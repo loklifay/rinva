@@ -1006,10 +1006,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "diagnostics: needs a physical disk, virtual disks of CI runners do not report seek penalty"]
     fn seek_penalty_probe_answers_for_system_drive() {
         let c = drive_seek_penalty('C');
         eprintln!("seek penalty: C={c:?}, D={:?}", drive_seek_penalty('D'));
         assert!(c.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn seek_penalty_is_false_for_a_drive_without_a_volume() {
+        let Some(letter) = ('D'..='Z')
+            .rev()
+            .find(|letter| !std::path::Path::new(&format!(r"{letter}:\")).exists())
+        else {
+            return;
+        };
+        assert_eq!(drive_seek_penalty(letter), None);
+        assert!(!has_seek_penalty(&format!(r"{letter}:\Photos")));
     }
 
     #[test]
