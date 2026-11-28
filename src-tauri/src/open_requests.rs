@@ -1,0 +1,149 @@
+//! Files requested to open from outside: Explorer association, command line, second instance.
+//!
+//! Explorer opens a multi-file selection as one process per file, and all but the first forward
+//! their path to the first through single-instance. Paths are therefore collected over a short
+//! window and opened as one list. Explorer passes all paths in one call only to a COM handler, and
+//! the verb's `MultiSelectModel` has no effect for an unregistered portable copy; the collection
+//! window works in every launch model.
+
+use parking_lot::Mutex;
+use std::path::Path;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+/// Processes of one selection arrive tens of milliseconds apart; the window also covers the cold
+/// start of a second instance.
+const BURST_WINDOW: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+struct Burst {
+    files: Vec<String>,
+    /// Incremented on every addition; only the most recently scheduled timer fires.
+    generation: u64,
+    /// Finished burst the frontend has not taken yet.
+    ready: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+pub struct OpenRequests(Mutex<Burst>);
+
+pub fn image_arguments(args: &[String]) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter(|arg| {
+            let path = Path::new(arg.as_str());
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(crate::utils::is_supported_extension)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Files the process itself was launched with. The boot payload already opens the first one, so
+/// here it only starts the burst that forwarded files join.
+pub fn seed(app: &AppHandle, files: Vec<String>) {
+    if files.is_empty() {
+        return;
+    }
+    let generation = {
+        let state = app.state::<OpenRequests>();
+        let mut burst = state.0.lock();
+        let mut seeded = files;
+        seeded.retain(|file| !contains(&burst.files, file));
+        seeded.append(&mut burst.files);
+        burst.files = seeded;
+        burst.generation += 1;
+        burst.generation
+    };
+    schedule_flush(app, generation);
+}
+
+/// Files forwarded by a second instance. The first file of a burst opens at once without waiting
+/// for the window; if more files follow, the burst then opens as a list.
+pub fn forward(app: &AppHandle, files: Vec<String>) {
+    let Some(first) = files.first().cloned() else {
+        return;
+    };
+    let (starts_burst, generation) = {
+        let state = app.state::<OpenRequests>();
+        let mut burst = state.0.lock();
+        let starts_burst = burst.files.is_empty();
+        for file in files {
+            if !contains(&burst.files, &file) {
+                burst.files.push(file);
+            }
+        }
+        burst.generation += 1;
+        (starts_burst, burst.generation)
+    };
+    if starts_burst {
+        crate::handle_file_open(app, &first);
+    }
+    schedule_flush(app, generation);
+}
+
+fn contains(files: &[String], file: &str) -> bool {
+    let key = crate::utils::path_compare_key(Path::new(file));
+    files
+        .iter()
+        .any(|known| crate::utils::path_compare_key(Path::new(known)) == key)
+}
+
+fn schedule_flush(app: &AppHandle, generation: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BURST_WINDOW).await;
+        let finished = {
+            let state = app.state::<OpenRequests>();
+            let mut burst = state.0.lock();
+            if burst.generation != generation {
+                return;
+            }
+            let files = std::mem::take(&mut burst.files);
+            let several = files.len() > 1;
+            if several {
+                burst.ready = Some(files);
+            }
+            several
+        };
+        if finished && let Err(error) = app.emit("open-files", ()) {
+            tracing::warn!("failed to report a batch of files: {error}");
+        }
+    });
+}
+
+/// The `open-files` event is only a signal: on a cold start the burst is ready before the frontend
+/// listens, so it takes the burst itself.
+#[tauri::command]
+pub fn take_open_files(state: tauri::State<'_, OpenRequests>) -> Option<Vec<String>> {
+    state.0.lock().ready.take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Argument zero is the executable itself.
+    #[test]
+    fn only_existing_images_are_taken_from_the_arguments() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let image = dir.path().join("a.png");
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&image, b"png").expect("write image");
+        std::fs::write(&text, b"text").expect("write text");
+        let as_string = |path: &Path| path.to_string_lossy().to_string();
+
+        let args = vec![
+            as_string(&image),
+            as_string(&image),
+            "--flag".to_string(),
+            as_string(&text),
+            as_string(&dir.path().join("missing.jpg")),
+        ];
+
+        assert_eq!(image_arguments(&args), vec![as_string(&image)]);
+    }
+}

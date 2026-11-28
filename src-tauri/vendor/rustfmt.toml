@@ -1,0 +1,3 @@
+# Forks keep the upstream style, so an update diff shows the fork's changes
+# rather than reformatted files.
+disable_all_formatting = true

@@ -1,0 +1,30 @@
+---
+source: tests/timelapse.rs
+expression: stored_gif_frames(&bytes)
+---
+[
+  {
+    "left": 0,
+    "top": 0,
+    "width": 64,
+    "height": 48,
+    "delay": 10,
+    "dispose": "Keep"
+  },
+  {
+    "left": 10,
+    "top": 8,
+    "width": 4,
+    "height": 4,
+    "delay": 10,
+    "dispose": "Keep"
+  },
+  {
+    "left": 40,
+    "top": 30,
+    "width": 6,
+    "height": 6,
+    "delay": 250,
+    "dispose": "Keep"
+  }
+]

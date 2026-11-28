@@ -1,0 +1,238 @@
+//! Designer timelapse recording.
+//!
+//! The frontend sends frames one at a time, so a recording lives across commands (begin, frames,
+//! finish or abort). The output goes to a temporary sibling and takes the destination name only
+//! at the end, under the file edit lock, so a long recording does not block edits of that path.
+
+use super::envelope::unpack_call;
+use crate::atomic_write::{Durability, TempExtension, TempFile, publish_temp};
+use crate::commands::file_ops::{edit_destination, refuse_unclaimed_sidecar};
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::timelapse::{TimelapseEncoder, TimelapseFormat};
+use crate::utils::resolve_output_path;
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::ipc::Request;
+
+/// The active recording, at most one. A new begin replaces it, which also drops a recording
+/// abandoned by a reloaded WebView.
+#[derive(Default)]
+pub struct TimelapseState(Mutex<Option<Arc<Recording>>>);
+
+struct Recording {
+    id: u64,
+    /// `None` once finished or aborted while a frame command still holds the recording.
+    output: Mutex<Option<Output>>,
+}
+
+/// Field order matters: both handles close before [`TempFile`] deletes the partial file, and
+/// Windows cannot delete an open file.
+struct Output {
+    encoder: TimelapseEncoder<BufWriter<File>>,
+    /// Second handle for syncing to disk: the APNG encoder consumes its writer on finish.
+    file: File,
+    temp: TempFile,
+    destination: PathBuf,
+}
+
+impl Output {
+    fn open(
+        path: &str,
+        format: TimelapseFormat,
+        width: u32,
+        height: u32,
+        frames: u32,
+    ) -> CommandResult<Self> {
+        let destination = resolve_output_path(path)?;
+        refuse_unclaimed_sidecar(&destination)?;
+        let temp = TempFile::beside(&destination, TempExtension::Service)?;
+        let file = File::create(temp.path()).context("Failed to create file")?;
+        let sync = file.try_clone().context("Failed to create file")?;
+        let encoder = TimelapseEncoder::new(BufWriter::new(file), format, width, height, frames)?;
+        Ok(Self {
+            encoder,
+            file: sync,
+            temp,
+            destination,
+        })
+    }
+
+    fn publish(self) -> CommandResult<u64> {
+        let Self {
+            encoder,
+            file,
+            temp,
+            destination,
+        } = self;
+        encoder.finish().context("Failed to save image")?;
+        let size = file.metadata().context("Failed to save image")?.len();
+        let _edit = edit_destination(&destination.to_string_lossy())?;
+        publish_temp(temp, file, Durability::Synced, &destination)?;
+        Ok(size)
+    }
+}
+
+fn not_recording() -> CommandError {
+    CommandError::new(ErrorCode::Internal, "Timelapse recording is not active")
+}
+
+impl TimelapseState {
+    fn current(&self, id: u64) -> CommandResult<Arc<Recording>> {
+        self.0
+            .lock()
+            .as_ref()
+            .filter(|recording| recording.id == id)
+            .cloned()
+            .ok_or_else(not_recording)
+    }
+
+    fn take(&self, id: u64) -> Option<Arc<Recording>> {
+        let mut slot = self.0.lock();
+        if slot.as_ref().is_some_and(|recording| recording.id == id) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// `frames` is the number of frames to come; APNG stores it in the header.
+#[tauri::command]
+pub async fn begin_timelapse(
+    state: tauri::State<'_, TimelapseState>,
+    id: u64,
+    path: String,
+    format: TimelapseFormat,
+    width: u32,
+    height: u32,
+    frames: u32,
+) -> CommandResult<()> {
+    crate::read_only::deny_write(&path)?;
+    let output =
+        tokio::task::spawn_blocking(move || Output::open(&path, format, width, height, frames))
+            .await
+            .context("Task error")??;
+    let recording = Arc::new(Recording {
+        id,
+        output: Mutex::new(Some(output)),
+    });
+    let replaced = state.0.lock().replace(recording);
+    if let Some(replaced) = replaced {
+        tokio::task::spawn_blocking(move || drop(replaced))
+            .await
+            .context("Task error")?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FrameArgs {
+    id: u64,
+    delay_ms: u32,
+}
+
+/// The envelope tail is RGBA at the clip size.
+#[tauri::command]
+pub async fn add_timelapse_frame(
+    state: tauri::State<'_, TimelapseState>,
+    request: Request<'_>,
+) -> CommandResult<()> {
+    let (args, rgba): (FrameArgs, Vec<u8>) = unpack_call(&request)?;
+    let recording = state.current(args.id)?;
+    tokio::task::spawn_blocking(move || {
+        recording
+            .output
+            .lock()
+            .as_mut()
+            .ok_or_else(not_recording)?
+            .encoder
+            .push(&rgba, args.delay_ms)
+    })
+    .await
+    .context("Task error")?
+}
+
+/// Returns the file size in bytes.
+#[tauri::command]
+pub async fn finish_timelapse(
+    state: tauri::State<'_, TimelapseState>,
+    id: u64,
+) -> CommandResult<u64> {
+    let recording = state.take(id).ok_or_else(not_recording)?;
+    tokio::task::spawn_blocking(move || {
+        let output = recording.output.lock().take().ok_or_else(not_recording)?;
+        output.publish()
+    })
+    .await
+    .context("Task error")?
+}
+
+#[tauri::command]
+pub async fn abort_timelapse(
+    state: tauri::State<'_, TimelapseState>,
+    id: u64,
+) -> CommandResult<()> {
+    let Some(recording) = state.take(id) else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || drop(recording.output.lock().take()))
+        .await
+        .context("Task error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn abandoned_recording_leaves_neither_temp_nor_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("timelapse.gif");
+        std::fs::write(&dest, b"previous").expect("write previous");
+
+        let mut output =
+            Output::open(&dest.to_string_lossy(), TimelapseFormat::Gif, 4, 4, 1).expect("open");
+        output.encoder.push(&[255; 64], 100).expect("frame");
+        drop(output);
+
+        assert_eq!(entries(dir.path()), ["timelapse.gif"]);
+        assert_eq!(std::fs::read(&dest).expect("read"), b"previous");
+    }
+
+    #[test]
+    fn published_recording_replaces_the_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("timelapse.png");
+        std::fs::write(&dest, b"previous").expect("write previous");
+
+        let mut output =
+            Output::open(&dest.to_string_lossy(), TimelapseFormat::Apng, 4, 4, 1).expect("open");
+        output.encoder.push(&[255; 64], 100).expect("frame");
+        let size = output.publish().expect("publish");
+
+        assert_eq!(entries(dir.path()), ["timelapse.png"]);
+        let written = std::fs::read(&dest).expect("read");
+        assert_eq!(written.len() as u64, size);
+        assert!(written.starts_with(b"\x89PNG"));
+    }
+}

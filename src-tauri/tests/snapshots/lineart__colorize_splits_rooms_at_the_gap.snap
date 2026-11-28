@@ -1,0 +1,14 @@
+---
+source: tests/lineart.rs
+expression: "colorized(4, None)"
+---
+ggggggggggggggg
+gggrrrrgbbbbbgg
+grrrrrrbbbbbbbg
+grrrrrrrbbbbbbg
+grrrrrrrbbbbbbg
+grrrrrrrbbbbbbg
+grrrrrrrbbbbbbg
+ggrrrrrgbbbbbgg
+ggggggggggggggg
+0,160,0 0,0,255 255,0,0

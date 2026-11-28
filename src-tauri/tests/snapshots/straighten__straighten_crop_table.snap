@@ -1,0 +1,328 @@
+---
+source: tests/straighten.rs
+expression: "json!({ \"cases\": cases })"
+---
+{
+  "cases": [
+    {
+      "angle": -45.0,
+      "height": 4000,
+      "outHeight": 2262,
+      "outWidth": 3394,
+      "scale": 0.565685424949238,
+      "width": 6000
+    },
+    {
+      "angle": -12.3,
+      "height": 4000,
+      "outHeight": 3085,
+      "outWidth": 4627,
+      "scale": 0.771253141001639,
+      "width": 6000
+    },
+    {
+      "angle": -0.1,
+      "height": 4000,
+      "outHeight": 3989,
+      "outWidth": 5984,
+      "scale": 0.9973903585849344,
+      "width": 6000
+    },
+    {
+      "angle": 0.0,
+      "height": 4000,
+      "outHeight": 4000,
+      "outWidth": 6000,
+      "scale": 1.0,
+      "width": 6000
+    },
+    {
+      "angle": 0.1,
+      "height": 4000,
+      "outHeight": 3989,
+      "outWidth": 5984,
+      "scale": 0.9973903585849344,
+      "width": 6000
+    },
+    {
+      "angle": 3.0,
+      "height": 4000,
+      "outHeight": 3713,
+      "outWidth": 5570,
+      "scale": 0.9283900544079475,
+      "width": 6000
+    },
+    {
+      "angle": 17.5,
+      "height": 4000,
+      "outHeight": 2847,
+      "outWidth": 4271,
+      "scale": 0.7118574414332277,
+      "width": 6000
+    },
+    {
+      "angle": 45.0,
+      "height": 4000,
+      "outHeight": 2262,
+      "outWidth": 3394,
+      "scale": 0.565685424949238,
+      "width": 6000
+    },
+    {
+      "angle": -45.0,
+      "height": 6000,
+      "outHeight": 3394,
+      "outWidth": 2262,
+      "scale": 0.565685424949238,
+      "width": 4000
+    },
+    {
+      "angle": -12.3,
+      "height": 6000,
+      "outHeight": 4627,
+      "outWidth": 3085,
+      "scale": 0.771253141001639,
+      "width": 4000
+    },
+    {
+      "angle": -0.1,
+      "height": 6000,
+      "outHeight": 5984,
+      "outWidth": 3989,
+      "scale": 0.9973903585849344,
+      "width": 4000
+    },
+    {
+      "angle": 0.0,
+      "height": 6000,
+      "outHeight": 6000,
+      "outWidth": 4000,
+      "scale": 1.0,
+      "width": 4000
+    },
+    {
+      "angle": 0.1,
+      "height": 6000,
+      "outHeight": 5984,
+      "outWidth": 3989,
+      "scale": 0.9973903585849344,
+      "width": 4000
+    },
+    {
+      "angle": 3.0,
+      "height": 6000,
+      "outHeight": 5570,
+      "outWidth": 3713,
+      "scale": 0.9283900544079475,
+      "width": 4000
+    },
+    {
+      "angle": 17.5,
+      "height": 6000,
+      "outHeight": 4271,
+      "outWidth": 2847,
+      "scale": 0.7118574414332277,
+      "width": 4000
+    },
+    {
+      "angle": 45.0,
+      "height": 6000,
+      "outHeight": 3394,
+      "outWidth": 2262,
+      "scale": 0.565685424949238,
+      "width": 4000
+    },
+    {
+      "angle": -45.0,
+      "height": 1000,
+      "outHeight": 707,
+      "outWidth": 707,
+      "scale": 0.7071067811865475,
+      "width": 1000
+    },
+    {
+      "angle": -12.3,
+      "height": 1000,
+      "outHeight": 840,
+      "outWidth": 840,
+      "scale": 0.8402824970964018,
+      "width": 1000
+    },
+    {
+      "angle": -0.1,
+      "height": 1000,
+      "outHeight": 998,
+      "outWidth": 998,
+      "scale": 0.9982592302842341,
+      "width": 1000
+    },
+    {
+      "angle": 0.0,
+      "height": 1000,
+      "outHeight": 1000,
+      "outWidth": 1000,
+      "scale": 1.0,
+      "width": 1000
+    },
+    {
+      "angle": 0.1,
+      "height": 1000,
+      "outHeight": 998,
+      "outWidth": 998,
+      "scale": 0.9982592302842341,
+      "width": 1000
+    },
+    {
+      "angle": 3.0,
+      "height": 1000,
+      "outHeight": 951,
+      "outWidth": 951,
+      "scale": 0.9515060280912325,
+      "width": 1000
+    },
+    {
+      "angle": 17.5,
+      "height": 1000,
+      "outHeight": 797,
+      "outWidth": 797,
+      "scale": 0.7971794196164828,
+      "width": 1000
+    },
+    {
+      "angle": 45.0,
+      "height": 1000,
+      "outHeight": 707,
+      "outWidth": 707,
+      "scale": 0.7071067811865475,
+      "width": 1000
+    },
+    {
+      "angle": -45.0,
+      "height": 1000,
+      "outHeight": 235,
+      "outWidth": 1178,
+      "scale": 0.2357022603955158,
+      "width": 5000
+    },
+    {
+      "angle": -12.3,
+      "height": 1000,
+      "outHeight": 489,
+      "outWidth": 2448,
+      "scale": 0.4896686031370392,
+      "width": 5000
+    },
+    {
+      "angle": -0.1,
+      "height": 1000,
+      "outHeight": 991,
+      "outWidth": 4956,
+      "scale": 0.9913503504763976,
+      "width": 5000
+    },
+    {
+      "angle": 0.0,
+      "height": 1000,
+      "outHeight": 1000,
+      "outWidth": 5000,
+      "scale": 1.0,
+      "width": 5000
+    },
+    {
+      "angle": 0.1,
+      "height": 1000,
+      "outHeight": 991,
+      "outWidth": 4956,
+      "scale": 0.9913503504763976,
+      "width": 5000
+    },
+    {
+      "angle": 3.0,
+      "height": 1000,
+      "outHeight": 793,
+      "outWidth": 3967,
+      "scale": 0.7934560090360901,
+      "width": 5000
+    },
+    {
+      "angle": 17.5,
+      "height": 1000,
+      "outHeight": 406,
+      "outWidth": 2034,
+      "scale": 0.4069596699118401,
+      "width": 5000
+    },
+    {
+      "angle": 45.0,
+      "height": 1000,
+      "outHeight": 235,
+      "outWidth": 1178,
+      "scale": 0.2357022603955158,
+      "width": 5000
+    },
+    {
+      "angle": -45.0,
+      "height": 77,
+      "outHeight": 47,
+      "outWidth": 61,
+      "scale": 0.6117665410265635,
+      "width": 101
+    },
+    {
+      "angle": -12.3,
+      "height": 77,
+      "outHeight": 61,
+      "outWidth": 80,
+      "scale": 0.7958773286030199,
+      "width": 101
+    },
+    {
+      "angle": -0.1,
+      "height": 77,
+      "outHeight": 76,
+      "outWidth": 100,
+      "scale": 0.9977174183678794,
+      "width": 101
+    },
+    {
+      "angle": 0.0,
+      "height": 77,
+      "outHeight": 77,
+      "outWidth": 101,
+      "scale": 1.0,
+      "width": 101
+    },
+    {
+      "angle": 0.1,
+      "height": 77,
+      "outHeight": 76,
+      "outWidth": 100,
+      "scale": 0.9977174183678794,
+      "width": 101
+    },
+    {
+      "angle": 3.0,
+      "height": 77,
+      "outHeight": 72,
+      "outWidth": 94,
+      "scale": 0.9369630058534851,
+      "width": 101
+    },
+    {
+      "angle": 17.5,
+      "height": 77,
+      "outHeight": 57,
+      "outWidth": 74,
+      "scale": 0.7417576447492723,
+      "width": 101
+    },
+    {
+      "angle": 45.0,
+      "height": 77,
+      "outHeight": 47,
+      "outWidth": 61,
+      "scale": 0.6117665410265635,
+      "width": 101
+    }
+  ]
+}

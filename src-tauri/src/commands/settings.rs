@@ -1,0 +1,277 @@
+use crate::app_dirs;
+use crate::models::AppSettings;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+
+fn get_settings_path() -> CommandResult<PathBuf> {
+    let config_dir = app_dirs::config_dir().ok_or("Could not determine config directory")?;
+
+    if !config_dir.exists() {
+        fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
+    }
+
+    Ok(config_dir.join("settings.json"))
+}
+
+pub fn load_settings_sync() -> AppSettings {
+    match get_settings_path() {
+        Ok(path) => load_settings_at(&path),
+        Err(_) => AppSettings::default(),
+    }
+}
+
+/// Takes the path as a parameter so tests do not touch the real profile.
+pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
+    if !path.exists() {
+        return AppSettings::default();
+    }
+
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("Failed to read settings, using defaults: {}", e);
+            return AppSettings::default();
+        }
+    };
+
+    match serde_json::from_str(&content) {
+        Ok(settings) => settings,
+        Err(e) => {
+            tracing::error!("Settings file is corrupt, using defaults: {}", e);
+            // Keep the corrupt file: the next save would overwrite it with defaults.
+            let backup = path.with_extension("json.bak");
+            if let Err(e) = fs::rename(path, &backup) {
+                tracing::error!(
+                    "Failed to preserve corrupt settings at {}: {}",
+                    backup.display(),
+                    e
+                );
+            }
+            AppSettings::default()
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn load_settings() -> CommandResult<AppSettings> {
+    tokio::task::spawn_blocking(load_settings_sync)
+        .await
+        .context("Task failed")
+}
+
+#[tauri::command]
+pub async fn save_settings(settings: AppSettings) -> CommandResult<()> {
+    let _guard = SETTINGS_RMW_LOCK.lock().await;
+    write_settings(settings).await
+}
+
+/// Writes without taking [`SETTINGS_RMW_LOCK`]; the caller already holds it, and the lock is
+/// not reentrant.
+async fn write_settings(settings: AppSettings) -> CommandResult<()> {
+    write_settings_at(get_settings_path()?, settings).await
+}
+
+pub async fn write_settings_at(
+    path: std::path::PathBuf,
+    settings: AppSettings,
+) -> CommandResult<()> {
+    tokio::task::spawn_blocking(move || write_settings_file(&path, &settings)).await?
+}
+
+fn write_settings_file(path: &std::path::Path, settings: &AppSettings) -> CommandResult<()> {
+    let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
+    crate::atomic_write::write_file_atomic(
+        path,
+        crate::atomic_write::Durability::Synced,
+        |writer| {
+            writer
+                .write_all(content.as_bytes())
+                .map_err(|e| CommandError::from(e).context("Failed to write settings"))
+        },
+    )
+}
+
+#[tauri::command]
+#[must_use]
+pub fn get_copy_webp_groups() -> Vec<crate::models::settings::CopyWebpGroup> {
+    crate::models::settings::COPY_WEBP_GROUPS.to_vec()
+}
+
+#[tauri::command]
+pub async fn reset_settings() -> CommandResult<AppSettings> {
+    let settings = AppSettings::default();
+    save_settings(settings.clone()).await?;
+    Ok(settings)
+}
+
+/// Serializes settings file writes.
+static SETTINGS_RMW_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[tauri::command]
+pub async fn export_settings(dest_path: String) -> CommandResult<()> {
+    let settings = load_settings().await?;
+
+    tokio::task::spawn_blocking(move || {
+        let dest = crate::utils::resolve_output_path(&dest_path)?;
+        write_settings_file(&dest, &settings)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn import_settings(source_path: String) -> CommandResult<AppSettings> {
+    // Settings JSON is a few KiB; the cap rejects unrelated huge files.
+    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+    let content = tokio::task::spawn_blocking(move || -> CommandResult<String> {
+        let source = crate::utils::resolve_output_path(&source_path)?;
+        let size = fs::metadata(&source)
+            .context("Failed to read settings file")?
+            .len();
+        if size > MAX_SETTINGS_BYTES {
+            return Err(CommandError::new(
+                ErrorCode::FileTooLarge,
+                format!("Settings file is {size} bytes (max {MAX_SETTINGS_BYTES})"),
+            )
+            .with("sizeBytes", size.to_string())
+            .with("maxBytes", MAX_SETTINGS_BYTES.to_string()));
+        }
+        fs::read_to_string(&source).context("Failed to read settings file")
+    })
+    .await??;
+
+    let settings: AppSettings =
+        serde_json::from_str(&content).context("Failed to parse settings")?;
+
+    save_settings(settings.clone()).await?;
+    Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::{AppSettings, ToolbarItemConfig};
+
+    #[test]
+    fn app_settings_default_version() {
+        let settings = AppSettings::default();
+        assert_eq!(
+            settings.version,
+            crate::models::SETTINGS_REVISION.to_string()
+        );
+    }
+
+    /// A file without `version` must read as older than the current revision, or the frontend
+    /// migrations skip it.
+    #[test]
+    fn settings_without_version_read_as_an_older_revision() {
+        let settings: AppSettings = serde_json::from_str("{}").expect("parsing an empty object");
+        assert_eq!(settings.version, "1");
+        assert!(
+            settings.version.parse::<u32>().expect("a number") < crate::models::SETTINGS_REVISION
+        );
+    }
+
+    #[test]
+    fn app_settings_default_shortcuts_exist() {
+        let settings = AppSettings::default();
+        assert!(
+            settings.shortcuts.contains_key("next"),
+            "shortcuts should contain 'next'"
+        );
+        assert!(
+            settings.shortcuts.contains_key("prev"),
+            "shortcuts should contain 'prev'"
+        );
+        assert!(
+            settings.shortcuts.contains_key("fullscreen"),
+            "shortcuts should contain 'fullscreen'"
+        );
+    }
+
+    #[test]
+    fn app_settings_serde_roundtrip() {
+        let settings = AppSettings::default();
+        let json = serde_json::to_string(&settings).expect("serialize AppSettings");
+        let deserialized: AppSettings =
+            serde_json::from_str(&json).expect("deserialize AppSettings");
+        assert_eq!(deserialized.version, settings.version);
+        assert_eq!(deserialized.shortcuts.len(), settings.shortcuts.len());
+        assert_eq!(
+            deserialized.recent_folders.len(),
+            settings.recent_folders.len()
+        );
+    }
+
+    #[test]
+    fn app_settings_deserialize_empty_json() {
+        let deserialized: AppSettings =
+            serde_json::from_str("{}").expect("deserialize empty JSON as AppSettings");
+        assert_eq!(deserialized.version, "1");
+        assert!(deserialized.shortcuts.contains_key("next"));
+        assert!(deserialized.recent_folders.is_empty());
+    }
+
+    #[test]
+    fn app_settings_recent_folders_empty_by_default() {
+        let settings = AppSettings::default();
+        assert!(settings.recent_folders.is_empty());
+    }
+
+    #[test]
+    fn app_settings_default_toolbar_layout() {
+        let settings = AppSettings::default();
+        assert!(
+            settings.toolbar.left.iter().any(|i| i.id == "settings"),
+            "left zone should contain the settings button"
+        );
+        assert!(
+            settings.toolbar.right.iter().any(|i| i.id == "zoomSlider"),
+            "right zone should contain the zoom slider"
+        );
+        assert_eq!(settings.toolbar.icon_size, 18);
+    }
+
+    #[test]
+    fn app_settings_without_toolbar_gets_default_layout() {
+        let deserialized: AppSettings =
+            serde_json::from_str("{}").expect("deserialize empty JSON as AppSettings");
+        assert!(
+            !deserialized.toolbar.center.is_empty(),
+            "settings.json predating the toolbar section must migrate to defaults"
+        );
+    }
+
+    #[test]
+    fn app_settings_toolbar_survives_roundtrip() {
+        let mut settings = AppSettings::default();
+        settings.toolbar.left = vec![
+            ToolbarItemConfig {
+                id: "gallery".to_string(),
+                visible: false,
+                priority: Some(97),
+            },
+            ToolbarItemConfig {
+                id: "separator:9".to_string(),
+                visible: true,
+                priority: None,
+            },
+        ];
+        settings.toolbar.hide_disabled = true;
+
+        let json = serde_json::to_string(&settings).expect("serialize AppSettings");
+        let back: AppSettings = serde_json::from_str(&json).expect("deserialize AppSettings");
+
+        assert_eq!(back.toolbar.left.len(), 2);
+        assert_eq!(back.toolbar.left[0].id, "gallery");
+        assert!(!back.toolbar.left[0].visible);
+        assert_eq!(back.toolbar.left[0].priority, Some(97));
+        assert_eq!(back.toolbar.left[1].id, "separator:9");
+        assert_eq!(back.toolbar.left[1].priority, None);
+        assert!(!json.contains(r#""priority":null"#));
+        assert!(back.toolbar.hide_disabled);
+    }
+}

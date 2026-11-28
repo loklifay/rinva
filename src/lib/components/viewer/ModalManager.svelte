@@ -1,0 +1,226 @@
+<script lang="ts">
+    import { onMount, type Component } from 'svelte';
+    import { t } from '#lib/i18n/index.js';
+    import { galleryStore } from '#lib/stores/gallery.svelte.js';
+    import { imageStore } from '#lib/stores/image.svelte.js';
+    import { overlayLayer } from '#lib/stores/overlay.svelte.js';
+    import { toast } from '#lib/stores/toast.svelte.js';
+    import { actionBatchRequest } from '#lib/services/action-batch.svelte.js';
+    import { lazyComponent, type LazyComponent } from './lazyComponent.svelte';
+
+    interface Props {
+        batchSelectedPaths: string[];
+        /** Images selected for printing in the gallery; empty means print the open one. */
+        printPaths: string[];
+        onCloseDesigner: () => void;
+    }
+
+    let { batchSelectedPaths, printPaths, onCloseDesigner }: Props = $props();
+
+    const printItems = $derived.by(() => {
+        if (printPaths.length > 0) return printPaths.map((path) => ({ path }));
+        const current = galleryStore.currentImage;
+        if (!current) return [];
+        const view = imageStore.state;
+        return [
+            {
+                path: current.path,
+                rotation: view.rotation,
+                flipHorizontal: view.flipHorizontal,
+                flipVertical: view.flipVertical,
+                invert: view.inverted
+            }
+        ];
+    });
+
+    const batchConvert = overlayLayer('batchConvert');
+    const batchResize = overlayLayer('batchResize');
+    const batchRename = overlayLayer('batchRename');
+    const batchMetadata = overlayLayer('batchMetadata');
+    const batchDate = overlayLayer('batchDate');
+    const batchAction = overlayLayer('batchAction');
+    const print = overlayLayer('print');
+    const compare = overlayLayer('compare');
+    const slideshow_ = overlayLayer('slideshow');
+    const designer = overlayLayer('designer');
+
+    type PlainWindow = Component<{ open?: boolean }, Record<string, never>, 'open'>;
+
+    function plainWindow(id: string, loader: () => Promise<{ default: PlainWindow }>) {
+        return { id, layer: overlayLayer(id), modal: lazyComponent(loader) };
+    }
+
+    /** Windows needing only `bind:open`; their layer, chunk and markup are identical. */
+    const plainWindows = [
+        plainWindow('settings', () => import('#lib/components/settings/SettingsModal.svelte')),
+        plainWindow('resize', () => import('#lib/components/settings/ResizeModal.svelte')),
+        plainWindow('convert', () => import('#lib/components/settings/ConvertModal.svelte')),
+        plainWindow('removeBg', () => import('#lib/components/settings/RemoveBgModal.svelte')),
+        plainWindow('restoreTrash', () => import('#lib/components/ui/RestoreTrashModal.svelte')),
+        plainWindow(
+            'cheatSheet',
+            () => import('#lib/components/viewer/ShortcutsCheatSheet.svelte')
+        ),
+        plainWindow('about', () => import('#lib/components/settings/AboutModal.svelte')),
+        plainWindow('update', () => import('#lib/components/settings/UpdateModal.svelte'))
+    ];
+
+    const batchConvertModal = lazyComponent(
+        () => import('#lib/components/settings/BatchConvertModal.svelte')
+    );
+    const batchResizeModal = lazyComponent(
+        () => import('#lib/components/settings/BatchResizeModal.svelte')
+    );
+    const batchRenameModal = lazyComponent(
+        () => import('#lib/components/settings/BatchRenameModal.svelte')
+    );
+    const batchMetadataModal = lazyComponent(
+        () => import('#lib/components/settings/BatchMetadataModal.svelte')
+    );
+    const batchDateModal = lazyComponent(
+        () => import('#lib/components/settings/BatchDateModal.svelte')
+    );
+    const batchActionModal = lazyComponent(
+        () => import('#lib/components/settings/BatchActionModal.svelte')
+    );
+    const printDialog = lazyComponent(() => import('#lib/components/viewer/PrintDialog.svelte'));
+    const compareView = lazyComponent(() => import('#lib/components/viewer/CompareView.svelte'));
+    const slideshow = lazyComponent(() => import('#lib/components/slideshow/Slideshow.svelte'));
+    const designerMode = lazyComponent(
+        () => import('#lib/components/designer/DesignerMode.svelte')
+    );
+
+    /** A layer and its window chunk, used for warm-up and for loading on open. */
+    const lazyLayers: readonly (readonly [{ open: boolean }, LazyComponent<unknown>])[] = [
+        ...plainWindows.map((entry) => [entry.layer, entry.modal] as const),
+        [batchConvert, batchConvertModal],
+        [batchResize, batchResizeModal],
+        [batchRename, batchRenameModal],
+        [batchMetadata, batchMetadataModal],
+        [batchDate, batchDateModal],
+        [batchAction, batchActionModal],
+        [print, printDialog],
+        [compare, compareView],
+        [slideshow_, slideshow],
+        [designer, designerMode]
+    ];
+
+    /**
+     * When the chunk fails to load, the layer is closed; left open it would mute viewer hotkeys
+     * with no window. The next open retries the load.
+     */
+    function ensureOpen(layer: { open: boolean }, modal: LazyComponent<unknown>) {
+        if (!layer.open) return;
+        void modal.ensure().then((loaded) => {
+            if (loaded || !layer.open) return;
+            layer.open = false;
+            toast.error($t('toast.windowLoadFailed'));
+        });
+    }
+
+    $effect(() => {
+        for (const [layer, modal] of lazyLayers) ensureOpen(layer, modal);
+    });
+
+    onMount(() => {
+        const timeout = setTimeout(() => {
+            const idle =
+                'requestIdleCallback' in window
+                    ? window.requestIdleCallback
+                    : (cb: () => void) => setTimeout(cb, 0);
+            idle(() => lazyLayers.forEach(([, modal]) => void modal.ensure()));
+        }, 3000);
+        return () => clearTimeout(timeout);
+    });
+</script>
+
+{#each plainWindows as entry (entry.id)}
+    {#if entry.modal.component}
+        {@const Window = entry.modal.component}
+        <Window bind:open={entry.layer.open} />
+    {/if}
+{/each}
+{#if batchConvertModal.component}
+    {@const BatchConvertModal = batchConvertModal.component}
+    <BatchConvertModal
+        bind:open={batchConvert.open}
+        selectedPaths={batchSelectedPaths}
+        onComplete={() => galleryStore.syncDirectory()}
+    />
+{/if}
+{#if batchResizeModal.component}
+    {@const BatchResizeModal = batchResizeModal.component}
+    <BatchResizeModal
+        bind:open={batchResize.open}
+        selectedPaths={batchSelectedPaths}
+        onComplete={() => galleryStore.syncDirectory()}
+    />
+{/if}
+{#if batchRenameModal.component}
+    {@const BatchRenameModal = batchRenameModal.component}
+    <BatchRenameModal
+        bind:open={batchRename.open}
+        selectedPaths={batchSelectedPaths}
+        onComplete={() => galleryStore.syncDirectory()}
+    />
+{/if}
+{#if batchMetadataModal.component}
+    {@const BatchMetadataModal = batchMetadataModal.component}
+    <BatchMetadataModal bind:open={batchMetadata.open} selectedPaths={batchSelectedPaths} />
+{/if}
+{#if batchDateModal.component}
+    {@const BatchDateModal = batchDateModal.component}
+    <BatchDateModal bind:open={batchDate.open} selectedPaths={batchSelectedPaths} />
+{/if}
+{#if batchActionModal.component}
+    {@const BatchActionModal = batchActionModal.component}
+    <BatchActionModal
+        bind:open={batchAction.open}
+        selectedPaths={actionBatchRequest.paths}
+        onComplete={() => galleryStore.syncDirectory()}
+    />
+{/if}
+
+{#if printDialog.component && printItems.length > 0}
+    {@const PrintDialog = printDialog.component}
+    <PrintDialog
+        bind:open={print.open}
+        items={printItems}
+        previewData={printPaths.length > 0 ? null : imageStore.state.data}
+        imageWidth={imageStore.state.width}
+        imageHeight={imageStore.state.height}
+    />
+{/if}
+
+{#if compare.open && compareView.component && galleryStore.currentImage && imageStore.state.data}
+    {@const CompareView = compareView.component}
+    <CompareView
+        leftImagePath={galleryStore.currentImage.path}
+        leftImageData={imageStore.state.data}
+        onClose={() => {
+            compare.open = false;
+        }}
+    />
+{/if}
+
+{#if slideshow_.open && slideshow.component && galleryStore.state.images.length > 0}
+    {@const Slideshow = slideshow.component}
+    <Slideshow
+        onExit={() => {
+            slideshow_.open = false;
+        }}
+    />
+{/if}
+
+{#if designer.open && designerMode.component && galleryStore.currentImage && imageStore.state.data}
+    {@const DesignerMode = designerMode.component}
+    <DesignerMode
+        imageData={imageStore.state.data}
+        imagePath={galleryStore.currentImage.path}
+        imageName={galleryStore.currentImage.name}
+        readOnly={galleryStore.readOnly}
+        width={imageStore.state.width}
+        height={imageStore.state.height}
+        onExit={onCloseDesigner}
+    />
+{/if}

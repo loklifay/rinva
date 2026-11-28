@@ -1,0 +1,371 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import ExifPanel from './ExifPanel.svelte';
+import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import type { FileDates } from '#lib/services/tauri/index.js';
+import type { ExifData, ExifWriteData, ImageEntry } from '#lib/types/index.js';
+import { formatDateTimeDisplay } from '#lib/utils.js';
+
+vi.hoisted(() => {
+    Object.defineProperty(globalThis, 'matchMedia', {
+        writable: true,
+        value: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
+    });
+});
+
+vi.mock('#lib/i18n/index.js', () => ({
+    t: {
+        subscribe: (cb: (v: (key: string) => string) => void) => {
+            cb((key: string) => key);
+            return () => {};
+        }
+    },
+    locale: {
+        subscribe: (cb: (v: string) => void) => {
+            cb('ru');
+            return () => {};
+        }
+    }
+}));
+
+const exifByPath = new Map<string, ExifData>();
+const exifWrites: { path: string; data: ExifWriteData }[] = [];
+let pendingExif: { path: string; resolve: () => void }[] = [];
+let holdExif = false;
+
+const datesByPath = new Map<string, FileDates>();
+/** Pending date writes; the test releases them. */
+let dateWrites: { path: string; created: number | null; resolve: () => void }[] = [];
+
+vi.mock('#lib/services/tauri/index.js', async (original) => {
+    const real = await original<typeof import('#lib/services/tauri/index.js')>();
+    return {
+        ...real,
+        getBasicExif: async () => null,
+        getFileDates: async (path: string) => datesByPath.get(path) ?? null,
+        setFileDates: (path: string, created: number | null) =>
+            new Promise<void>((resolve) => dateWrites.push({ path, created, resolve })),
+        getColorProfile: async () => null,
+        getMetadata: async () => real.emptyMetadata(),
+        getExif: (path: string) =>
+            new Promise<ExifData>((resolve) => {
+                const answer = () => resolve(exifByPath.get(path) ?? ({} as ExifData));
+                if (holdExif) pendingExif.push({ path, resolve: answer });
+                else answer();
+            }),
+        setExif: async (path: string, data: ExifWriteData) => {
+            exifWrites.push({ path, data });
+        }
+    };
+});
+
+/** A rename waiting on the name-conflict question. */
+const renameCalls: { path: string; name: string }[] = [];
+vi.mock('#lib/services/file-transfer.svelte.js', async (original) => ({
+    ...(await original<typeof import('#lib/services/file-transfer.svelte.js')>()),
+    renameResolvingConflict: (path: string, name: string) => {
+        renameCalls.push({ path, name });
+        return new Promise(() => {});
+    }
+}));
+
+function entry(path: string): ImageEntry {
+    return {
+        path,
+        name: path.split('/').at(-1) ?? path,
+        extension: 'jpg',
+        size: 1,
+        modified: 1,
+        isRaw: false,
+        isArchive: false
+    };
+}
+
+describe('EXIF editor', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+
+    beforeEach(() => {
+        target = document.createElement('div');
+        document.body.append(target);
+        exifByPath.clear();
+        exifWrites.length = 0;
+        renameCalls.length = 0;
+        pendingExif = [];
+        holdExif = false;
+        datesByPath.clear();
+        dateWrites = [];
+        exifByPath.set('C:/photos/a.jpg', {
+            dateTaken: '2024:01:15 10:30:45',
+            gps: { latitude: 10, longitude: 20 }
+        } as ExifData);
+        exifByPath.set('C:/photos/b.jpg', {} as ExifData);
+        galleryStore.state.images = [entry('C:/photos/a.jpg'), entry('C:/photos/b.jpg')];
+        galleryStore.state.currentIndex = 0;
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+    });
+
+    async function render() {
+        instance = mount(ExifPanel, { target, props: {} });
+        flushSync();
+        await settle();
+    }
+
+    async function settle() {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        flushSync();
+    }
+
+    function toggle() {
+        (target.querySelector('.exif-toggle-btn') as HTMLButtonElement).click();
+        flushSync();
+    }
+
+    function goTo(index: number) {
+        galleryStore.state.currentIndex = index;
+        flushSync();
+    }
+
+    function latitude(): string | undefined {
+        return target.querySelector<HTMLInputElement>('.exif-gps-row input')?.value;
+    }
+
+    function dateTaken(): HTMLInputElement | null {
+        return target.querySelector<HTMLInputElement>('.exif-fields input[type="datetime-local"]');
+    }
+
+    function type(input: HTMLInputElement | null, value: string) {
+        if (!input) throw new Error('field not found');
+        input.value = value;
+        input.dispatchEvent(new Event('input'));
+        flushSync();
+    }
+
+    async function save() {
+        (target.querySelector('.exif-fields .exif-save-btn') as HTMLButtonElement).click();
+        await settle();
+    }
+
+    it("switching frames closes the editor holding the previous file's fields", async () => {
+        await render();
+        toggle();
+        await settle();
+        expect(latitude()).toBe('10');
+
+        goTo(1);
+
+        expect(target.querySelector('.exif-fields')).toBeNull();
+        toggle();
+        await settle();
+        expect(latitude()).toBe('');
+    });
+
+    it("a read that arrives after a frame switch does not open the editor with another file's fields", async () => {
+        await render();
+        holdExif = true;
+        toggle();
+
+        goTo(1);
+        pendingExif.forEach((pending) => pending.resolve());
+        await settle();
+
+        expect(target.querySelector('.exif-fields')).toBeNull();
+        expect(exifWrites).toEqual([]);
+    });
+
+    it('editing coordinates does not rewrite the capture date', async () => {
+        await render();
+        toggle();
+        await settle();
+
+        type(target.querySelector('.exif-gps-row input'), '11');
+        await save();
+
+        expect(exifWrites).toEqual([
+            {
+                path: 'C:/photos/a.jpg',
+                data: { gps: { latitude: 11, longitude: 20, altitude: undefined } }
+            }
+        ]);
+    });
+
+    it('editing the date keeps the seconds', async () => {
+        await render();
+        toggle();
+        await settle();
+        expect(dateTaken()?.value).toBe('2024-01-15T10:30:45');
+
+        type(dateTaken(), '2024-01-16T10:30:45');
+        await save();
+
+        expect(exifWrites).toEqual([
+            { path: 'C:/photos/a.jpg', data: { dateTaken: '2024:01:16 10:30:45' } }
+        ]);
+    });
+
+    it('losing focus does not repeat a rename in progress', async () => {
+        await render();
+        (target.querySelector('.filename-editable') as HTMLButtonElement).click();
+        flushSync();
+        const input = target.querySelector<HTMLInputElement>('.filename-input');
+        type(input, 'c.jpg');
+
+        input?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        input?.dispatchEvent(new FocusEvent('blur'));
+        await settle();
+
+        expect(renameCalls).toEqual([{ path: 'C:/photos/a.jpg', name: 'c.jpg' }]);
+    });
+
+    describe('file dates', () => {
+        const aCreated = new Date(2024, 0, 10, 12).getTime() / 1000;
+        const bCreated = new Date(2023, 2, 1, 9).getTime() / 1000;
+        const typed = new Date(2020, 4, 6, 10).getTime() / 1000;
+
+        beforeEach(() => {
+            datesByPath.set('C:/photos/a.jpg', {
+                created: aCreated,
+                modified: new Date(2024, 1, 10, 12).getTime() / 1000
+            });
+            datesByPath.set('C:/photos/b.jpg', {
+                created: bCreated,
+                modified: new Date(2023, 3, 1, 9).getTime() / 1000
+            });
+        });
+
+        /** Dates are read after the pause the panel waits out while navigating. */
+        async function afterLoad() {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            flushSync();
+        }
+
+        function dateButton(label: string): HTMLButtonElement | undefined {
+            return [...target.querySelectorAll('button')].find((button) =>
+                button.textContent?.includes(label)
+            );
+        }
+
+        function shown(label: string): string | undefined {
+            return dateButton(label)?.textContent?.replace(/\s+/g, ' ').trim();
+        }
+
+        function display(label: string, timestamp: number): string {
+            const formatted = formatDateTimeDisplay(timestamp, 'ru');
+            return `${label} ${formatted?.time} | ${formatted?.date}`;
+        }
+
+        function dateInput(): HTMLInputElement | null {
+            return target.querySelector<HTMLInputElement>('input[type="date"]');
+        }
+
+        function editCreated() {
+            dateButton('details.created')?.click();
+            flushSync();
+            type(dateInput(), '2020-05-06');
+            type(target.querySelector('input[type="time"]'), '10:00');
+        }
+
+        function press(key: string) {
+            dateInput()?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+            flushSync();
+        }
+
+        async function finishWrites() {
+            dateWrites.forEach((write) => write.resolve());
+            await settle();
+        }
+
+        function written() {
+            return dateWrites.map(({ path, created }) => ({ path, created }));
+        }
+
+        it('date edit fields are named by the row label', async () => {
+            await render();
+            await afterLoad();
+            editCreated();
+
+            expect(dateInput()?.closest('[role="group"]')?.getAttribute('aria-label')).toBe(
+                'details.created'
+            );
+        });
+
+        it("a write that finishes after moving to another file does not change that file's dates", async () => {
+            await render();
+            await afterLoad();
+            editCreated();
+            press('Enter');
+
+            goTo(1);
+            await afterLoad();
+            await finishWrites();
+
+            expect(written()).toEqual([{ path: 'C:/photos/a.jpg', created: typed }]);
+            expect(shown('details.created')).toBe(display('details.created', bCreated));
+        });
+
+        it("a write does not show the previous file's date on a file without dates", async () => {
+            datesByPath.delete('C:/photos/b.jpg');
+            await render();
+            await afterLoad();
+            editCreated();
+            press('Enter');
+
+            goTo(1);
+            await afterLoad();
+            await finishWrites();
+
+            expect(dateButton('details.created')).toBeUndefined();
+            expect(dateButton('details.modified')).toBeUndefined();
+        });
+
+        it('after returning to the file, the earlier write does not close the new edit', async () => {
+            await render();
+            await afterLoad();
+            editCreated();
+            press('Enter');
+
+            goTo(1);
+            goTo(0);
+            await afterLoad();
+            dateButton('details.created')?.click();
+            flushSync();
+            await finishWrites();
+
+            expect(dateInput()).not.toBeNull();
+            press('Escape');
+            expect(shown('details.created')).toBe(display('details.created', typed));
+        });
+
+        it('a repeated Enter does not start a second write while the first is running', async () => {
+            await render();
+            await afterLoad();
+            editCreated();
+
+            press('Enter');
+            press('Enter');
+            await finishWrites();
+
+            expect(written()).toEqual([{ path: 'C:/photos/a.jpg', created: typed }]);
+            expect(shown('details.created')).toBe(display('details.created', typed));
+        });
+
+        it('a write started before the panel closed reaches its own file', async () => {
+            await render();
+            await afterLoad();
+            editCreated();
+            press('Enter');
+
+            if (instance) unmount(instance);
+            instance = undefined;
+            await finishWrites();
+
+            expect(written()).toEqual([{ path: 'C:/photos/a.jpg', created: typed }]);
+        });
+    });
+});

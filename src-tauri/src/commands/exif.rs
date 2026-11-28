@@ -1,0 +1,716 @@
+use crate::atomic_write::{TempExtension, TempFile};
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileEdit;
+use crate::models::{BasicExifInfo, ExifData, ExifWriteData, GpsCoords};
+use exif::{In, Reader, Tag, Value};
+use little_exif::exif_tag::ExifTag;
+use little_exif::metadata::Metadata;
+use std::fs::File;
+use std::io::{BufReader, Seek};
+use std::path::Path;
+
+/// ASCII tags skip `display_value()`, which adds quotes. An empty string equals a missing tag.
+fn get_exif_string(exif: &exif::Exif, tag: Tag) -> Option<String> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let text = match field.value {
+        // `Artist` stores several authors as separate strings of one tag.
+        Value::Ascii(ref parts) => parts
+            .iter()
+            .map(|part| String::from_utf8_lossy(part).trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ => field.display_value().to_string(),
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn get_exif_u32(exif: &exif::Exif, tag: Tag) -> Option<u32> {
+    exif.get_field(tag, In::PRIMARY).and_then(|f| {
+        if let Value::Short(ref v) = f.value {
+            v.first().map(|&x| x as u32)
+        } else if let Value::Long(ref v) = f.value {
+            v.first().copied()
+        } else {
+            None
+        }
+    })
+}
+
+fn read_gps(exif: &exif::Exif) -> Option<GpsCoords> {
+    let latitude = parse_gps_coord(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef)?;
+    let longitude = parse_gps_coord(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef)?;
+
+    let altitude = exif
+        .get_field(Tag::GPSAltitude, In::PRIMARY)
+        .and_then(|f| {
+            if let Value::Rational(ref v) = f.value {
+                v.first().map(|r| r.to_f64()).filter(|a| a.is_finite())
+            } else {
+                None
+            }
+        })
+        .map(|alt| if below_sea_level(exif) { -alt } else { alt });
+
+    Some(GpsCoords {
+        latitude,
+        longitude,
+        altitude,
+    })
+}
+
+/// Whether the point is below sea level. `GPSAltitude` holds the magnitude; the sign is carried
+/// by the `GPSAltitudeRef` byte (0 above, 1 below).
+fn below_sea_level(exif: &exif::Exif) -> bool {
+    exif.get_field(Tag::GPSAltitudeRef, In::PRIMARY)
+        .and_then(|f| match f.value {
+            Value::Byte(ref v) => v.first().copied(),
+            _ => None,
+        })
+        == Some(1)
+}
+
+fn parse_gps_coord(exif: &exif::Exif, coord_tag: Tag, ref_tag: Tag) -> Option<f64> {
+    let field = exif.get_field(coord_tag, In::PRIMARY)?;
+    let ref_field = exif.get_field(ref_tag, In::PRIMARY)?;
+
+    if let Value::Rational(ref rationals) = field.value
+        && rationals.len() >= 3
+    {
+        let degrees = rationals[0].to_f64();
+        let minutes = rationals[1].to_f64();
+        let seconds = rationals[2].to_f64();
+
+        let mut coord = degrees + minutes / 60.0 + seconds / 3600.0;
+
+        if !coord.is_finite() {
+            return None;
+        }
+
+        let ref_str = ref_field.display_value().to_string();
+        if ref_str.contains('S') || ref_str.contains('W') {
+            coord = -coord;
+        }
+
+        return Some(coord);
+    }
+
+    None
+}
+
+/// EXIF as the fallback source for [`crate::metadata`], after XMP and IPTC. Missing EXIF is not
+/// a failure, hence [`Option`].
+pub fn read_sync(path: &str) -> Option<ExifData> {
+    read(path).ok()
+}
+
+fn read(path: &str) -> CommandResult<ExifData> {
+    let file = File::open(path).context("Failed to open file")?;
+    let exif = exif_of(file).context("Failed to read EXIF")?;
+    Ok(build(&exif))
+}
+
+/// EXIF of a file in any format; for PNG see [`png_exif`]. Display and filtering reads go
+/// through this function, not `read_from_container` directly.
+pub(crate) fn exif_of(file: File) -> Result<exif::Exif, exif::Error> {
+    let mut reader = BufReader::new(file);
+    if crate::png_chunks::read_signature(&mut reader) {
+        return png_exif(&mut reader).map_or(Err(exif::Error::NotFound("PNG")), |data| {
+            Reader::new().read_raw(data)
+        });
+    }
+    reader.rewind()?;
+    Reader::new().read_from_container(&mut reader)
+}
+
+/// Largest `eXIf` chunk worth reading: a photo's whole EXIF is tens of kilobytes, and the chunk
+/// length comes from an untrusted file.
+const MAX_PNG_EXIF_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Keyword of the text chunk where ImageMagick and `little_exif` (used by the app) store EXIF.
+const RAW_PROFILE_EXIF: &[u8] = b"Raw profile type exif";
+
+/// PNG EXIF as TIFF, from `eXIf` or a [`RAW_PROFILE_EXIF`] chunk. Stops at the first `IDAT`; the
+/// `exif` crate scans to `IEND` and ignores the text chunk.
+fn png_exif(reader: &mut BufReader<File>) -> Option<Vec<u8>> {
+    use std::io::Read;
+    loop {
+        let chunk = crate::png_chunks::next_header(reader)?;
+        let wanted = matches!(&chunk.kind, b"eXIf" | b"zTXt" | b"tEXt");
+        if &chunk.kind == b"IDAT" || &chunk.kind == b"IEND" {
+            return None;
+        }
+        if !wanted || chunk.length > MAX_PNG_EXIF_BYTES {
+            crate::png_chunks::skip_rest(reader, chunk.length).ok()?;
+            continue;
+        }
+        let mut payload = vec![0u8; usize::try_from(chunk.length).ok()?];
+        reader.read_exact(&mut payload).ok()?;
+        crate::png_chunks::skip_rest(reader, 0).ok()?;
+        let found = match &chunk.kind {
+            b"eXIf" => Some(payload),
+            compressed => raw_profile_exif(&payload, compressed == b"zTXt"),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+}
+
+/// Payload after the keyword (zlib-compressed in `zTXt`): `\nexif\n<length>\n`, then hex bytes
+/// starting with an APP1-style `Exif\0\0` header.
+fn raw_profile_exif(payload: &[u8], compressed: bool) -> Option<Vec<u8>> {
+    let separator = payload.iter().position(|&byte| byte == 0)?;
+    let (keyword, rest) = payload.split_at(separator);
+    if keyword != RAW_PROFILE_EXIF {
+        return None;
+    }
+    let text = match rest.get(1..)? {
+        [0, deflated @ ..] if compressed => {
+            let limit = usize::try_from(MAX_PNG_EXIF_BYTES).ok()?;
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(deflated, limit).ok()?
+        }
+        plain if !compressed => plain.to_vec(),
+        _ => return None,
+    };
+    let mut words = text
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    if words.next()? != b"exif" {
+        return None;
+    }
+    let length: usize = std::str::from_utf8(words.next()?).ok()?.parse().ok()?;
+    let digits: Vec<u8> = words.flatten().copied().collect();
+    let mut bytes = Vec::with_capacity(length.min(digits.len() / 2));
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    for &[high, low] in digits.as_chunks::<2>().0.iter().take(length) {
+        bytes.push(u8::try_from(digit(high)? * 16 + digit(low)?).ok()?);
+    }
+    match bytes.strip_prefix(b"Exif\0\0") {
+        Some(tiff) => Some(tiff.to_vec()),
+        None => Some(bytes),
+    }
+}
+
+#[tauri::command]
+pub async fn get_exif(path: String) -> CommandResult<ExifData> {
+    crate::archive::ensure_ready(&path).await?;
+    tokio::task::spawn_blocking(move || read(&path)).await?
+}
+
+fn build(exif: &exif::Exif) -> ExifData {
+    ExifData {
+        camera_make: get_exif_string(exif, Tag::Make),
+        camera_model: get_exif_string(exif, Tag::Model),
+        date_taken: get_exif_string(exif, Tag::DateTimeOriginal)
+            .or_else(|| get_exif_string(exif, Tag::DateTime)),
+        exposure_time: get_exif_string(exif, Tag::ExposureTime),
+        f_number: get_exif_string(exif, Tag::FNumber),
+        iso: get_exif_u32(exif, Tag::PhotographicSensitivity),
+        focal_length: get_exif_string(exif, Tag::FocalLength),
+        flash: get_exif_string(exif, Tag::Flash),
+        orientation: get_exif_u32(exif, Tag::Orientation),
+        width: get_exif_u32(exif, Tag::PixelXDimension)
+            .or_else(|| get_exif_u32(exif, Tag::ImageWidth)),
+        height: get_exif_u32(exif, Tag::PixelYDimension)
+            .or_else(|| get_exif_u32(exif, Tag::ImageLength)),
+        software: get_exif_string(exif, Tag::Software),
+        artist: get_exif_string(exif, Tag::Artist),
+        copyright: get_exif_string(exif, Tag::Copyright),
+        description: get_exif_string(exif, Tag::ImageDescription),
+        gps: read_gps(exif),
+    }
+}
+
+/// Creation and modification time of a file, in seconds since the Unix epoch.
+pub(crate) type FileTimes = (Option<u64>, Option<u64>);
+
+pub(crate) fn file_times(path: &std::path::Path) -> Option<FileTimes> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let to_secs = |time| crate::utils::since_unix_epoch(time).map(|since| since.as_secs());
+    Some((to_secs(metadata.created()), to_secs(metadata.modified())))
+}
+
+/// Restores the file times captured before the file was replaced. A no-op outside Windows, where
+/// the set-times command does not exist either.
+pub(crate) fn restore_file_times(path: &std::path::Path, times: FileTimes) {
+    #[cfg(target_os = "windows")]
+    {
+        let (created, modified) = times;
+        if let Err(e) = crate::commands::file_ops::set_file_times_sync(path, created, modified) {
+            tracing::warn!("file times of {} not restored: {e}", path.display());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (path, times);
+}
+
+/// Denominator of the seconds in a coordinate: 1/10000 of a second, about 3 mm of latitude.
+const DMS_SECOND_SCALE: u32 = 10_000;
+
+/// Seconds are in units of [`DMS_SECOND_SCALE`]. Rounds once over the total, as per-component
+/// rounding yields "48° 59′ 60″" for 48.99999999.
+fn to_dms(value: f64) -> (u32, u32, u32) {
+    let total_units = (value * 3600.0 * f64::from(DMS_SECOND_SCALE)).round() as u64;
+    let units_per_minute = u64::from(DMS_SECOND_SCALE) * 60;
+    let units_per_degree = units_per_minute * 60;
+
+    let degrees = total_units / units_per_degree;
+    let minutes = (total_units % units_per_degree) / units_per_minute;
+    let seconds = total_units % units_per_minute;
+    (degrees as u32, minutes as u32, seconds as u32)
+}
+
+/// Coordinate magnitude as three EXIF rationals; the hemisphere goes in a separate tag.
+fn dms_rationals(coordinate: f64) -> Vec<little_exif::rational::uR64> {
+    use little_exif::rational::uR64;
+
+    let (degrees, minutes, seconds) = to_dms(coordinate.abs());
+    vec![
+        uR64 {
+            nominator: degrees,
+            denominator: 1,
+        },
+        uR64 {
+            nominator: minutes,
+            denominator: 1,
+        },
+        uR64 {
+            nominator: seconds,
+            denominator: DMS_SECOND_SCALE,
+        },
+    ]
+}
+
+#[tauri::command]
+pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
+    crate::read_only::deny_write(&path)?;
+    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+        use little_exif::rational::uR64;
+
+        let edit = FileEdit::begin(&path);
+        let file_path = Path::new(&path);
+        let mut metadata = open_for_write(file_path)?;
+
+        let date_taken = match &data.date_taken {
+            Some(text) => Some(crate::date_taken::parse_exif(text).ok_or_else(|| {
+                CommandError::new(ErrorCode::ExifWriteFailed, format!("Invalid date: {text}"))
+            })?),
+            None => None,
+        };
+        if let Some(value) = date_taken {
+            crate::date_taken::set_exif_tags(&mut metadata, value);
+        }
+        if let Some(gps) = &data.gps {
+            if !(-90.0..=90.0).contains(&gps.latitude) || !(-180.0..=180.0).contains(&gps.longitude)
+            {
+                return Err(CommandError::new(
+                    ErrorCode::ExifWriteFailed,
+                    format!(
+                        "GPS coordinates out of range: {}, {}",
+                        gps.latitude, gps.longitude
+                    ),
+                ));
+            }
+            // The range check above also rejects NaN and infinity.
+
+            metadata.set_tag(ExifTag::GPSLatitude(dms_rationals(gps.latitude)));
+            metadata.set_tag(ExifTag::GPSLatitudeRef(
+                if gps.latitude >= 0.0 { "N" } else { "S" }.to_string(),
+            ));
+
+            metadata.set_tag(ExifTag::GPSLongitude(dms_rationals(gps.longitude)));
+            metadata.set_tag(ExifTag::GPSLongitudeRef(
+                if gps.longitude >= 0.0 { "E" } else { "W" }.to_string(),
+            ));
+
+            if let Some(alt) = gps.altitude {
+                if !alt.is_finite() {
+                    return Err(CommandError::new(
+                        ErrorCode::ExifWriteFailed,
+                        format!("GPS altitude is not a number: {alt}"),
+                    ));
+                }
+                metadata.set_tag(ExifTag::GPSAltitude(vec![uR64 {
+                    nominator: (alt.abs() * 100.0).round() as u32,
+                    denominator: 100,
+                }]));
+                metadata.set_tag(ExifTag::GPSAltitudeRef(vec![u8::from(alt < 0.0)]));
+            }
+        }
+
+        write_metadata_atomically(&mut metadata, &edit)?;
+        match date_taken {
+            Some(value) => crate::date_taken::sync_xmp(&edit, value),
+            None => Ok(()),
+        }
+    })
+    .await?
+}
+
+/// Capture date of the first file before and after the edit, for a "was → now" line. Uses the
+/// same [`crate::date_taken::resolve`] as the write, so the preview matches what is written.
+#[tauri::command]
+pub async fn preview_date_taken(
+    path: String,
+    change: crate::date_taken::DateChange,
+) -> CommandResult<crate::date_taken::DatePreview> {
+    crate::archive::ensure_ready(&path).await?;
+    tokio::task::spawn_blocking(move || crate::date_taken::preview(&path, &change))
+        .await
+        .context("Task failed")
+}
+
+/// Returns the files left unchanged, with reasons. The frontend sends chunks under one
+/// `request_id`.
+#[tauri::command]
+pub async fn update_date_taken(
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+    request_id: u64,
+    paths: Vec<String>,
+    change: crate::date_taken::DateChange,
+) -> CommandResult<Vec<crate::commands::batch::FileFailure>> {
+    crate::commands::batch::edit_each(&cancel, request_id, paths, move |path| {
+        crate::date_taken::apply(path, &change)
+    })
+    .await
+}
+
+/// An empty set is created only if neither `little_exif` nor kamadak-exif finds tags; otherwise
+/// the write would erase EXIF `little_exif` cannot parse.
+pub(crate) fn open_for_write(file_path: &Path) -> CommandResult<Metadata> {
+    match Metadata::new_from_path(file_path) {
+        Ok(metadata) => Ok(metadata),
+        Err(_) => {
+            let existing = File::open(file_path).ok().and_then(|f| {
+                Reader::new()
+                    .read_from_container(&mut BufReader::new(f))
+                    .ok()
+            });
+            if existing.is_some() {
+                return Err(CommandError::new(
+                    ErrorCode::ExifReadFailed,
+                    "Failed to read existing EXIF; refusing to overwrite it",
+                ));
+            }
+            Ok(Metadata::new())
+        }
+    }
+}
+
+/// Writes through a [`TempFile`] with the destination's extension, which `little_exif` uses to
+/// pick the format.
+pub(crate) fn write_metadata_atomically(
+    metadata: &mut Metadata,
+    edit: &FileEdit,
+) -> CommandResult<()> {
+    write_metadata_from(Path::new(edit.path()), metadata, edit)
+}
+
+/// Like [`write_metadata_atomically`], but copies `source` (and its times) to the edit's path.
+fn write_metadata_from(
+    source: &Path,
+    metadata: &mut Metadata,
+    edit: &FileEdit,
+) -> CommandResult<()> {
+    let file_path = Path::new(edit.path());
+    let tmp = TempFile::beside(file_path, TempExtension::SameAsDestination)?;
+
+    // Replacing by rename brings in the temporary copy's times.
+    let original_times = file_times(source);
+
+    std::fs::copy(source, tmp.path())
+        .map_err(|e| CommandError::from(e).context("Failed to create temp copy"))?;
+
+    metadata.write_to_file(tmp.path()).map_err(|e| {
+        CommandError::new(
+            ErrorCode::ExifWriteFailed,
+            format!("Failed to write EXIF: {e}"),
+        )
+    })?;
+
+    // `little_exif` does not expose the file handle, so the file is reopened for fsync.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp.path())
+        .and_then(|f| f.sync_all())
+        .map_err(|e| CommandError::from(e).context("Failed to sync EXIF write"))?;
+
+    tmp.commit(file_path)?;
+
+    if let Some(times) = original_times {
+        restore_file_times(file_path, times);
+    }
+
+    Ok(())
+}
+
+/// EXIF orientation of the file; a missing or corrupt value counts as 1.
+pub fn read_orientation(path: &Path) -> crate::utils::Orientation {
+    let tag = File::open(path)
+        .ok()
+        .and_then(|file| exif_of(file).ok())
+        .and_then(|exif| {
+            exif.get_field(Tag::Orientation, In::PRIMARY)?
+                .value
+                .get_uint(0)
+        })
+        .unwrap_or(1);
+    crate::utils::Orientation::from_exif(tag as u8)
+}
+
+/// Writes only the orientation tag, for lossless JPEG rotation. `metadata` is `source`'s tags
+/// from [`open_for_write`].
+pub(crate) fn write_orientation(
+    source: &Path,
+    mut metadata: Metadata,
+    edit: &FileEdit,
+    orientation: crate::utils::Orientation,
+) -> CommandResult<()> {
+    metadata.set_tag(ExifTag::Orientation(vec![u16::from(orientation.to_exif())]));
+    write_metadata_from(source, &mut metadata, edit)
+}
+
+/// Header dimensions; `(0, 0)` for unrecognised formats (RAW, HEIC). Tries the extension, then
+/// the signature.
+fn header_dimensions(path: &str) -> (u32, u32) {
+    use image::ImageReader;
+
+    ImageReader::open(path)
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .or_else(|| {
+            ImageReader::open(path)
+                .ok()?
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()
+        })
+        .unwrap_or((0, 0))
+}
+
+#[tauri::command]
+pub async fn get_basic_exif(path: String) -> CommandResult<BasicExifInfo> {
+    crate::archive::ensure_ready(&path).await?;
+    tokio::task::spawn_blocking(move || -> CommandResult<BasicExifInfo> {
+        let file = File::open(&path).context("Failed to open file")?;
+        let exif = exif_of(file).ok();
+
+        let (width, height) = header_dimensions(&path);
+
+        let orientation = exif
+            .as_ref()
+            .and_then(|e| get_exif_u32(e, Tag::Orientation))
+            .and_then(|value| u8::try_from(value).ok())
+            .and_then(image::metadata::Orientation::from_exif)
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let (width, height) =
+            crate::frame_geometry::oriented_dimensions(orientation, width, height);
+
+        let dimensions = format!("{} x {}", width, height);
+
+        match exif {
+            Some(exif) => {
+                let camera = {
+                    let make = get_exif_string(&exif, Tag::Make);
+                    let model = get_exif_string(&exif, Tag::Model);
+                    match (make, model) {
+                        (Some(m), Some(mo)) => Some(format!("{} {}", m, mo)),
+                        (None, Some(mo)) => Some(mo),
+                        (Some(m), None) => Some(m),
+                        _ => None,
+                    }
+                };
+
+                Ok(BasicExifInfo {
+                    camera,
+                    date: get_exif_string(&exif, Tag::DateTimeOriginal)
+                        .or_else(|| get_exif_string(&exif, Tag::DateTime)),
+                    dimensions,
+                    iso: get_exif_u32(&exif, Tag::PhotographicSensitivity),
+                    exposure: get_exif_string(&exif, Tag::ExposureTime),
+                    aperture: get_exif_string(&exif, Tag::FNumber),
+                    focal_length: get_exif_string(&exif, Tag::FocalLength),
+                    gps: read_gps(&exif),
+                })
+            }
+            None => Ok(BasicExifInfo {
+                camera: None,
+                date: None,
+                dimensions,
+                iso: None,
+                exposure: None,
+                aperture: None,
+                focal_length: None,
+                gps: None,
+            }),
+        }
+    })
+    .await?
+}
+
+/// Capture date as `YYYY-MM-DDTHH:MM:SS`, by the same [`crate::date_taken::read`] rule as the EXIF
+/// panel. There is no UTC offset: JavaScript parses such a string as the camera clock's local time.
+fn read_capture_date(path: &str) -> Option<String> {
+    crate::date_taken::read(path).map(crate::date_taken::format_xmp)
+}
+
+/// Capture dates for a batch of files in path order; `None` means no date in EXIF. Cancellable
+/// by `request_id`.
+#[tauri::command]
+pub async fn get_capture_dates_batch(
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+    request_id: u64,
+    paths: Vec<String>,
+) -> CommandResult<Vec<Option<String>>> {
+    crate::commands::batch::read_ordered(&cancel, request_id, paths, read_capture_date).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DMS_SECOND_SCALE, header_dimensions, to_dms};
+
+    use crate::models::{BasicExifInfo, ExifData, GpsCoords};
+
+    #[test]
+    fn dms_carries_seconds_into_minutes_and_degrees() {
+        assert_eq!(to_dms(48.99999999), (49, 0, 0));
+        assert_eq!(to_dms(0.0), (0, 0, 0));
+        assert_eq!(to_dms(90.0), (90, 0, 0));
+
+        let (deg, min, sec) = to_dms(55.755826);
+        assert_eq!((deg, min), (55, 45));
+        assert!(sec < 60 * DMS_SECOND_SCALE, "seconds must be < 60");
+        // 55.755826° = 55° 45′ 20,9736″
+        assert_eq!(sec, 209_736);
+    }
+
+    #[test]
+    fn exif_data_default_all_none() {
+        let exif = ExifData::default();
+        assert!(exif.camera_make.is_none());
+        assert!(exif.camera_model.is_none());
+        assert!(exif.date_taken.is_none());
+        assert!(exif.gps.is_none());
+        assert!(exif.iso.is_none());
+        assert!(exif.width.is_none());
+        assert!(exif.height.is_none());
+    }
+
+    #[test]
+    fn header_dimensions_recognize_a_file_under_a_foreign_extension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("actually-png.jpg");
+        image::RgbaImage::new(7, 3)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .expect("write png");
+
+        assert_eq!(header_dimensions(&path.to_string_lossy()), (7, 3));
+    }
+
+    #[test]
+    fn header_dimensions_of_an_unknown_format_are_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("photo.cr2");
+        std::fs::write(&path, b"not an image").expect("write file");
+
+        assert_eq!(header_dimensions(&path.to_string_lossy()), (0, 0));
+    }
+
+    #[test]
+    fn basic_exif_info_serde_roundtrip() {
+        let info = BasicExifInfo {
+            camera: Some("Canon EOS R5".to_string()),
+            date: Some("2024:01:15 10:30:00".to_string()),
+            dimensions: "6000 x 4000".to_string(),
+            iso: Some(400),
+            exposure: Some("1/250".to_string()),
+            aperture: Some("f/2.8".to_string()),
+            focal_length: Some("85 mm".to_string()),
+            gps: Some(GpsCoords {
+                latitude: 48.8566,
+                longitude: 2.3522,
+                altitude: None,
+            }),
+        };
+        let json = serde_json::to_string(&info).expect("serialize BasicExifInfo");
+        let deserialized: BasicExifInfo =
+            serde_json::from_str(&json).expect("deserialize BasicExifInfo");
+        assert_eq!(deserialized.camera.expect("camera field"), "Canon EOS R5");
+        assert_eq!(deserialized.iso.expect("iso field"), 400);
+        assert_eq!(deserialized.dimensions, "6000 x 4000");
+        assert_eq!(deserialized.gps.expect("gps field").latitude, 48.8566);
+    }
+
+    #[test]
+    fn gps_coords_serde_roundtrip() {
+        let coords = GpsCoords {
+            latitude: 48.8566,
+            longitude: 2.3522,
+            altitude: Some(35.0),
+        };
+        let json = serde_json::to_string(&coords).expect("serialize GpsCoords");
+        let deserialized: GpsCoords = serde_json::from_str(&json).expect("deserialize GpsCoords");
+        assert!((deserialized.latitude - 48.8566).abs() < 0.0001);
+        assert!((deserialized.longitude - 2.3522).abs() < 0.0001);
+        assert_eq!(deserialized.altitude.expect("altitude field"), 35.0);
+    }
+
+    #[test]
+    fn gps_altitude_below_sea_level_round_trips() {
+        use super::{ExifTag, Metadata, read_sync};
+        use little_exif::rational::uR64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dead-sea.jpg");
+        image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgba([1u8, 2, 3, 255]),
+        ))
+        .save(&path)
+        .expect("write jpeg");
+
+        let dms = |deg: u32| {
+            vec![
+                uR64 {
+                    nominator: deg,
+                    denominator: 1,
+                },
+                uR64 {
+                    nominator: 0,
+                    denominator: 1,
+                },
+                uR64 {
+                    nominator: 0,
+                    denominator: 1,
+                },
+            ]
+        };
+        let mut meta = Metadata::new();
+        meta.set_tag(ExifTag::GPSLatitude(dms(31)));
+        meta.set_tag(ExifTag::GPSLatitudeRef("N".to_string()));
+        meta.set_tag(ExifTag::GPSLongitude(dms(35)));
+        meta.set_tag(ExifTag::GPSLongitudeRef("E".to_string()));
+        meta.set_tag(ExifTag::GPSAltitude(vec![uR64 {
+            nominator: 43000,
+            denominator: 100,
+        }]));
+        meta.set_tag(ExifTag::GPSAltitudeRef(vec![1u8]));
+        meta.write_to_file(&path).expect("write gps exif");
+
+        let altitude = read_sync(&path.to_string_lossy())
+            .expect("read exif")
+            .gps
+            .expect("gps present")
+            .altitude
+            .expect("altitude present");
+        assert!(altitude < 0.0, "below sea level must be read as negative");
+        assert!(
+            (altitude + 430.0).abs() < 1.0,
+            "expected about -430 m, got {altitude}"
+        );
+    }
+}

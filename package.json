@@ -1,0 +1,80 @@
+{
+    "name": "rinva",
+    "version": "2026.11.6",
+    "type": "module",
+    "description": "Modern image viewer",
+    "license": "EUPL-1.2",
+    "private": true,
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/loklifay/rinva.git"
+    },
+    "bugs": {
+        "url": "https://github.com/loklifay/rinva/issues"
+    },
+    "homepage": "https://github.com/loklifay/rinva#readme",
+    "scripts": {
+        "dev": "vite dev",
+        "build": "vite build",
+        "preview": "vite preview",
+        "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && node scripts/check-i18n.js && node scripts/check-colors.js",
+        "check:i18n": "node scripts/check-i18n.js",
+        "check:colors": "node scripts/check-colors.js",
+        "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
+        "tauri:dev": "node scripts/sync-version.js && tauri dev",
+        "tauri:build": "node scripts/sync-version.js && tauri build",
+        "sync:version": "node scripts/sync-version.js",
+        "sync:version:commit": "node scripts/sync-version.js --commit",
+        "sync:version:today": "node scripts/sync-version.js --today --commit",
+        "licenses:third-party": "node scripts/third-party.js",
+        "build:onnx": "node scripts/build-onnx-plugin.js",
+        "build:svg-thumb": "node scripts/build-svg-thumbnailer.js",
+        "test": "vitest run && cd src-tauri && cargo test",
+        "test:unit": "vitest run",
+        "test:rust": "cd src-tauri && cargo test",
+        "test:visual": "svelte-kit sync && node tests/visual/run.js",
+        "test:visual:update": "svelte-kit sync && node tests/visual/run.js --update",
+        "test:gpu": "svelte-kit sync && node tests/gpu/run.js",
+        "test:mutants": "cd src-tauri && cargo mutants",
+        "clean:target": "node scripts/clean-target.js",
+        "lint": "eslint .",
+        "lint:fix": "eslint . --fix",
+        "format": "prettier --write \"**/*.{ts,js,svelte,css,html,json}\"",
+        "format:check": "prettier --check \"**/*.{ts,js,svelte,css,html,json}\""
+    },
+    "engines": {
+        "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+    },
+    "dependencies": {
+        "@tauri-apps/api": "^2.12.5",
+        "@tauri-apps/plugin-dialog": "2.8.4",
+        "svelte-i18n": "^4.0.1"
+    },
+    "devDependencies": {
+        "@eslint/js": "^10.0.1",
+        "@sveltejs/adapter-static": "^4.0.1",
+        "@sveltejs/kit": "^3.4.1",
+        "@sveltejs/load-config": "^0.2.3",
+        "@sveltejs/vite-plugin-svelte": "^7.3.2",
+        "@tauri-apps/cli": "^2.12.6",
+        "@types/node": "^26.6.11",
+        "@vitest/coverage-v8": "^5.1.2",
+        "eslint": "^10.15.0",
+        "eslint-config-prettier": "^10.1.8",
+        "eslint-plugin-svelte": "^3.24.1",
+        "globals": "^17.14.0",
+        "jsdom": "^31.0.1",
+        "prettier": "^3.10.1",
+        "prettier-plugin-svelte": "^4.2.0",
+        "svelte": "^5.59.2",
+        "svelte-check": "^4.7.8",
+        "typescript": "~6.0.3",
+        "typescript-eslint": "^8.74.0",
+        "vite": "^8.4.0",
+        "vitest": "^5.1.2"
+    },
+    "packageManager": "pnpm@12.16.1+sha512.091d1dee7927575661b25dab3c2ae31cafc1c54d6b71ed6a6600cf0c1cb10434a447eae14015f1b23e2e6bedeed79df94a932e2164d2832280dce3fb32f656d1",
+    "imports": {
+        "#lib/*": "./src/lib/*"
+    }
+}

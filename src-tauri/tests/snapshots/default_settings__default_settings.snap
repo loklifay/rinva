@@ -1,0 +1,551 @@
+---
+source: tests/default_settings.rs
+expression: "AppSettings::default()"
+---
+{
+  "version": "3",
+  "appearance": {
+    "theme": "system",
+    "appIcon": "auto",
+    "language": "system",
+    "windowedBackground": {
+      "type": "checkerboard",
+      "color": "#808080"
+    },
+    "fullscreenBackground": {
+      "type": "checkerboard",
+      "color": "#808080"
+    },
+    "thumbnailSize": 50,
+    "showThumbnailsDefault": "auto",
+    "maxZoomPercent": 600,
+    "windowOpacity": 100,
+    "fullscreenOpacity": 40,
+    "imageInfoOpacity": 80,
+    "lastThumbnailsVisible": true,
+    "settingsNavCollapsed": true,
+    "detailsPanelPosition": "top-right",
+    "detailsPanelWidth": 320,
+    "settingsScale": 100,
+    "interfaceScale": 100,
+    "modeScale": {
+      "viewer": 100,
+      "gallery": 100,
+      "designer": 100
+    },
+    "galleryPreviewBackground": {
+      "type": "checkerboard",
+      "color": "#808080"
+    },
+    "breadcrumbsVisibility": "hover",
+    "accent": {
+      "preset": "mono",
+      "custom": "#3b82f6",
+      "exact": false
+    }
+  },
+  "window": {
+    "startMaximized": false,
+    "autoHidePanelInFullscreen": true,
+    "rememberSize": true,
+    "residentMode": false,
+    "svgExplorerThumbnails": false,
+    "lastWidth": null,
+    "lastHeight": null,
+    "lastX": null,
+    "lastY": null
+  },
+  "behavior": {
+    "wheelMode": "zoom",
+    "loopGallery": true,
+    "sortBy": "name",
+    "sortOrder": "asc",
+    "groupBy": "none",
+    "groupOrder": "desc",
+    "ctrlWheelToggle": true,
+    "swipeNavigation": false,
+    "swipeNavigationInvert": false,
+    "zoomOnNavigate": "fit",
+    "thumbnailInteraction": "navigate",
+    "hideOnFocusLoss": "yes",
+    "anonymizeCopyName": false,
+    "copyFormat": "original",
+    "copyWebpQuality": 90,
+    "copyWebpFormats": [
+      "png",
+      "bmp",
+      "gif",
+      "tiff",
+      "tif",
+      "ico",
+      "heic",
+      "heif",
+      "jxl",
+      "cr2",
+      "cr3",
+      "nef",
+      "arw",
+      "dng",
+      "orf",
+      "raf",
+      "pef",
+      "srw",
+      "rw2"
+    ],
+    "copyWebpOnlySmaller": true,
+    "copyWebpAdvanced": false,
+    "showRatings": true,
+    "showLabels": true,
+    "checkUpdatesOnStartup": true
+  },
+  "slideshow": {
+    "interval": 5000,
+    "transition": "fade",
+    "loopSlideshow": true,
+    "shuffle": false
+  },
+  "shortcuts": {
+    "changeFolder": "Ctrl+Shift+O",
+    "closeApp": "Escape",
+    "colorPicker": "C",
+    "compare": "Ctrl+Shift+K",
+    "copy": "Ctrl+C",
+    "copyAsFile": "Ctrl+Alt+C",
+    "copyPath": "Ctrl+Shift+C",
+    "crop": "X",
+    "delete": "Delete",
+    "designer": "D",
+    "duplicateFile": "Ctrl+Shift+D",
+    "findDuplicates": "Ctrl+D",
+    "first": "Home",
+    "fitMode": "F",
+    "flipHorizontal": "H",
+    "flipVertical": "Shift+V",
+    "fullscreen": "F12",
+    "help": "F1",
+    "info": "I",
+    "last": "End",
+    "magnifier": "Z",
+    "maximize": "F11",
+    "miniMap": "",
+    "next": "ArrowRight",
+    "nextFrame": "PageDown",
+    "openFile": "Ctrl+O",
+    "openInExplorer": "Ctrl+Shift+E",
+    "paste": "Ctrl+V",
+    "prev": "ArrowLeft",
+    "prevFrame": "PageUp",
+    "print": "Ctrl+P",
+    "rating0": "0",
+    "rating1": "1",
+    "rating2": "2",
+    "rating3": "3",
+    "rating4": "4",
+    "rating5": "5",
+    "redo": "Ctrl+Shift+Z",
+    "removeBackground": "B",
+    "rename": "F2",
+    "restoreLast": "Ctrl+Shift+T",
+    "rotateLeft": "Shift+R",
+    "rotateRight": "R",
+    "saveAs": "Ctrl+S",
+    "search": "Ctrl+F",
+    "settings": "Ctrl+Comma",
+    "slideshow": "F5",
+    "toggleThumbnails": "T",
+    "undo": "Ctrl+Z",
+    "zoomActual": "Ctrl+1",
+    "zoomIn": "Ctrl+Equal",
+    "zoomOut": "Ctrl+Minus",
+    "zoomReset": "Ctrl+0"
+  },
+  "recentFolders": [],
+  "keywordDictionary": [],
+  "recentDestinations": [],
+  "magnifier": {
+    "enabled": true,
+    "key": "Z",
+    "activation": "hold",
+    "zoom": 2.0,
+    "size": 200
+  },
+  "colorPicker": {
+    "enabled": true,
+    "position": "top-left",
+    "activation": "hold"
+  },
+  "crop": {
+    "gridColor": "#ffffff",
+    "gridMode": "adaptive",
+    "overwriteOriginal": false
+  },
+  "gallery": {
+    "scale": 100,
+    "minColumnWidth": 200,
+    "gap": 8,
+    "backgroundOpacity": 85,
+    "borderRadius": -1,
+    "borderWidth": 2,
+    "showGroupHeaders": true
+  },
+  "viewMode": "viewer",
+  "miniMap": {
+    "enabled": false,
+    "position": "bottom-right",
+    "scale": 100
+  },
+  "trash": {
+    "maxItems": 3
+  },
+  "duplicates": {
+    "hashMethod": "both",
+    "similarityThreshold": 90,
+    "includeSubfolders": false,
+    "minFileSize": 1024
+  },
+  "convert": {
+    "jpegQuality": 95,
+    "webpQuality": 80,
+    "pngCompression": 6,
+    "defaultBackgroundColor": "#FFFFFF",
+    "lastFormat": "",
+    "svgExportWidth": 1024,
+    "svgExportHeight": 1024,
+    "svgMaintainAspect": true
+  },
+  "backgroundRemoval": {
+    "enabled": true,
+    "provider": "local",
+    "localModel": "rmbg-1.4",
+    "customModelPath": null,
+    "modelsDirectory": null,
+    "device": "auto",
+    "downloadedModels": [],
+    "removeBgApiKey": null,
+    "carvePhotosApiKey": null
+  },
+  "designer": {
+    "defaultBrushSize": 20,
+    "defaultBrushHardness": 100,
+    "defaultBrushOpacity": 100,
+    "defaultBrushFlow": 100,
+    "brushSizeStep": 1,
+    "brushSmoothing": 0,
+    "quickShape": false,
+    "showToolOptions": true,
+    "foregroundColor": "#000000",
+    "backgroundColor": "#FFFFFF",
+    "gridVisible": false,
+    "snapToGrid": false,
+    "smartGuides": true,
+    "snapToAssistants": true,
+    "gridIsometric": false,
+    "perspectiveGrid": false,
+    "gridSize": 16,
+    "historyLimit": 50,
+    "historyMemoryLimitMb": 500,
+    "canvasBackground": {
+      "type": "checkerboard",
+      "color": "#808080",
+      "checkerboardSize": 16,
+      "checkerboardColor1": "#333333",
+      "checkerboardColor2": "#222222"
+    },
+    "canvasBackgroundOpacity": 100,
+    "workspaceColor": "#000000",
+    "workspaceOpacity": 100,
+    "panelOpacity": 92,
+    "panelPositions": {
+      "toolbar": null,
+      "options": null
+    },
+    "rightPanelWidth": 270,
+    "rightPanelLayout": [],
+    "gpuAcceleration": true,
+    "gpuMemoryLimitMb": 2048,
+    "autoHideLeftPanel": false,
+    "autoHideRightPanel": false,
+    "autoHideDelay": 300,
+    "showRulersDefault": false,
+    "showGuidesDefault": false,
+    "zoomSpeed": 1.0,
+    "ctrlWheelZoom": true,
+    "placeAsSmartObject": true,
+    "keepGpsOnExport": false,
+    "keepPlaceNamesOnExport": false,
+    "snapToPixels": false,
+    "marchingAntsSpeed": 1.0,
+    "autosaveEnabled": true,
+    "autosaveIntervalSec": 60,
+    "brushPresets": [
+      {
+        "name": "Soft round",
+        "size": 20,
+        "hardness": 0,
+        "opacity": 100,
+        "flow": 100,
+        "angle": 0.0,
+        "roundness": 100,
+        "spacing": 25,
+        "scatter": 0
+      },
+      {
+        "name": "Hard round",
+        "size": 20,
+        "hardness": 100,
+        "opacity": 100,
+        "flow": 100,
+        "angle": 0.0,
+        "roundness": 100,
+        "spacing": 25,
+        "scatter": 0
+      },
+      {
+        "name": "Flat",
+        "size": 40,
+        "hardness": 100,
+        "opacity": 100,
+        "flow": 100,
+        "angle": 45.0,
+        "roundness": 20,
+        "spacing": 10,
+        "scatter": 0
+      },
+      {
+        "name": "Spatter",
+        "size": 30,
+        "hardness": 0,
+        "opacity": 100,
+        "flow": 60,
+        "angle": 0.0,
+        "roundness": 100,
+        "spacing": 60,
+        "scatter": 120
+      }
+    ],
+    "swatches": [],
+    "libraryStyles": [],
+    "actionSets": [],
+    "shortcuts": {
+      "toolMove": "V",
+      "toolSelectRectangle": "M",
+      "toolSelectEllipse": "",
+      "toolLasso": "L",
+      "toolPolygonLasso": "",
+      "toolMagneticLasso": "",
+      "toolMagicWand": "W",
+      "toolQuickSelect": "",
+      "toolCrop": "C",
+      "toolEyedropper": "I",
+      "toolBrush": "B",
+      "toolPencil": "P",
+      "toolStamp": "S",
+      "toolHistoryBrush": "Y",
+      "toolHealingBrush": "J",
+      "toolEraser": "E",
+      "toolGradient": "G",
+      "toolFill": "K",
+      "toolBlur": "",
+      "toolSharpen": "N",
+      "toolDodge": "O",
+      "toolRedEye": "Shift+J",
+      "toolText": "T",
+      "toolShapeRectangle": "U",
+      "toolHand": "H",
+      "toolZoom": "Z",
+      "save": "Ctrl+S",
+      "saveAs": "Ctrl+Shift+S",
+      "undo": "Ctrl+Z",
+      "redo": "Ctrl+Shift+Z",
+      "selectAll": "Ctrl+A",
+      "deselect": "Ctrl+D",
+      "invertSelection": "Ctrl+Shift+I",
+      "cut": "Ctrl+X",
+      "copy": "Ctrl+C",
+      "paste": "Ctrl+V",
+      "pasteInPlace": "Ctrl+Shift+V",
+      "pasteInto": "Ctrl+Alt+Shift+V",
+      "copyToNewLayer": "Ctrl+J",
+      "cutToNewLayer": "Ctrl+Shift+J",
+      "copyMerged": "Ctrl+Shift+C",
+      "deleteSelection": "Delete",
+      "fill": "Shift+F5",
+      "fillForeground": "Alt+Backspace",
+      "fillBackground": "Ctrl+Backspace",
+      "newLayer": "Ctrl+Shift+N",
+      "invertColors": "Ctrl+I",
+      "transform": "Ctrl+T",
+      "transformAgain": "Ctrl+Shift+T",
+      "transformWarp": "",
+      "transformPuppet": "",
+      "contentAwareScale": "Ctrl+Alt+Shift+C",
+      "swapColors": "X",
+      "resetColors": "D",
+      "brushSizeIncrease": "BracketRight",
+      "brushSizeDecrease": "BracketLeft",
+      "brushHardnessIncrease": "Shift+BracketRight",
+      "brushHardnessDecrease": "Shift+BracketLeft",
+      "togglePanels": "Tab",
+      "toggleFullscreen": "F",
+      "toggleGuides": "Ctrl+Semicolon",
+      "toggleRulers": "Ctrl+Shift+Semicolon",
+      "flipHorizontal": "Shift+H",
+      "flipVertical": "Shift+V",
+      "corrections": "Ctrl+U",
+      "zoomIn": "Ctrl+Equal",
+      "zoomOut": "Ctrl+Minus",
+      "fitToWindow": "Ctrl+0",
+      "zoomActual": "Ctrl+1",
+      "rotateView": "R",
+      "mirrorView": "Alt+M",
+      "wrapAround": "Alt+W",
+      "imageSize": "Ctrl+Alt+I",
+      "canvasSize": "Ctrl+Alt+C",
+      "levels": "Ctrl+L",
+      "curves": "Ctrl+M",
+      "colorBalance": "Ctrl+B",
+      "desaturate": "Ctrl+Shift+U",
+      "blackWhite": "Ctrl+Alt+Shift+B",
+      "groupLayers": "Ctrl+G",
+      "ungroupLayers": "Ctrl+Shift+G",
+      "mergeDown": "Ctrl+E",
+      "mergeVisible": "Ctrl+Shift+E",
+      "stampVisible": "Ctrl+Alt+Shift+E",
+      "selectLayerAbove": "Alt+BracketRight",
+      "selectLayerBelow": "Alt+BracketLeft",
+      "addLayerAboveToSelection": "Alt+Shift+BracketRight",
+      "addLayerBelowToSelection": "Alt+Shift+BracketLeft",
+      "moveLayerUp": "Ctrl+BracketRight",
+      "moveLayerDown": "Ctrl+BracketLeft",
+      "moveLayerToTop": "Ctrl+Shift+BracketRight",
+      "moveLayerToBottom": "Ctrl+Shift+BracketLeft",
+      "quickMask": "Q",
+      "refineEdge": "Ctrl+Alt+R"
+    }
+  },
+  "toolbar": {
+    "left": [
+      {
+        "id": "settings",
+        "visible": true
+      },
+      {
+        "id": "changeFolder",
+        "visible": true
+      },
+      {
+        "id": "separator:1",
+        "visible": true
+      },
+      {
+        "id": "gallery",
+        "visible": true
+      },
+      {
+        "id": "sort",
+        "visible": true
+      },
+      {
+        "id": "separator:2",
+        "visible": true
+      },
+      {
+        "id": "toggleThumbnails",
+        "visible": true
+      },
+      {
+        "id": "info",
+        "visible": true
+      },
+      {
+        "id": "magnifier",
+        "visible": true
+      },
+      {
+        "id": "colorPicker",
+        "visible": true
+      }
+    ],
+    "center": [
+      {
+        "id": "rotateLeft",
+        "visible": true
+      },
+      {
+        "id": "rotateRight",
+        "visible": true
+      },
+      {
+        "id": "separator:3",
+        "visible": true
+      },
+      {
+        "id": "flipHorizontal",
+        "visible": true
+      },
+      {
+        "id": "flipVertical",
+        "visible": true
+      },
+      {
+        "id": "separator:4",
+        "visible": true
+      },
+      {
+        "id": "crop",
+        "visible": true
+      },
+      {
+        "id": "separator:5",
+        "visible": true
+      },
+      {
+        "id": "convert",
+        "visible": true
+      },
+      {
+        "id": "resize",
+        "visible": true
+      },
+      {
+        "id": "print",
+        "visible": true
+      },
+      {
+        "id": "separator:6",
+        "visible": true
+      },
+      {
+        "id": "designer",
+        "visible": true
+      }
+    ],
+    "right": [
+      {
+        "id": "zoomValue",
+        "visible": true
+      },
+      {
+        "id": "zoomOut",
+        "visible": true
+      },
+      {
+        "id": "zoomSlider",
+        "visible": true
+      },
+      {
+        "id": "zoomIn",
+        "visible": true
+      },
+      {
+        "id": "zoomReset",
+        "visible": true
+      }
+    ],
+    "iconSize": 18,
+    "gap": 4,
+    "hideDisabled": false,
+    "position": "bottom",
+    "autoHide": false
+  }
+}

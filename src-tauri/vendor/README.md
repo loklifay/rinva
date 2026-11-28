@@ -1,0 +1,35 @@
+# Dependency forks
+
+This directory holds published versions of third-party crates with changes for
+Rinva. Cargo substitutes them for crates.io through `[patch.crates-io]` in
+`Cargo.toml`. A crate is forked when a needed change cannot wait for an
+upstream release, and these crates are updated rarely.
+
+The sources are taken from the `.crate` archives unchanged, except for the
+changes listed below. Formatting is disabled here (`rustfmt.toml`): the upstream
+style is preserved, so a diff against a new version shows only the fork's
+changes.
+
+## What is changed
+
+| Crate | Version | Change | Why |
+|---|---|---|---|
+| `jxl-oxide` | 0.12.6 | `brotli-decompressor` 5 → 6.2 | A single Brotli decoder in the process, shared with `tauri-utils`: two versions put two copies of the 122,784-byte dictionary into the EXE. The `DecompressorWriter` API is the same in 5 and 6. The `[[example]]` section is removed because the fork has no `examples/` directory. |
+| `jxl-jbr` | 0.2.1 | `brotli-decompressor` 5 → 6.2 | Same as above. |
+| `little_exif` | 0.6.23 | `brotli` 8 → `brotli-decompressor` 6.2 | Same as above. The crate only needs to decompress the `brob` box in JXL. |
+| `little_exif` | 0.6.23 | `quick-xml` 0.37 → 0.42 (`src/xmp.rs`) | A single copy of the XML parser, shared with Rinva's own code and `plist`. This also resolves `RUSTSEC-2026-0194`/`0195`, which both concern 0.37. |
+| `little_exif` | 0.6.23 | Depth counting in `remove_exif_from_xmp` | Removing an `exif:` field with a nested `rdf:Seq` (for example, `exif:ISOSpeedRatings`) left closing tags without opening ones in the packet. Test: `tests/exif_writes.rs`. |
+| `little_exif` | 0.6.23 | Errors instead of a truncated packet and `assert_eq!` in `remove_exif_from_xmp` | An XMP parse error wrote a truncated packet into the file, and an unclosed `exif:` element crashed the process (`panic = "abort"`). |
+| `little_exif` | 0.6.23 | Length checks in `src/jxl.rs` | An `Exif`/`brob` box shorter than four bytes, or decompressed EXIF shorter than its header, caused an overflow or a panic on a foreign file. |
+
+## How to update
+
+1. Unpack the new version from crates.io into a temporary directory alongside.
+2. Diff it against the previous published version, not against the fork: this
+   shows what upstream changed.
+3. Port the changes from the table. If upstream has fixed something itself,
+   drop the change and its table row.
+4. When a fork has nothing left to carry, delete its directory and its line in
+   `[patch.crates-io]`.
+5. Run `cargo update -w`, then `cargo tree -d -e normal --target x86_64-pc-windows-msvc`:
+   `brotli-decompressor` and `quick-xml` must each stay at a single version.

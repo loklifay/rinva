@@ -1,0 +1,289 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  validate-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Checks every version site from scripts/sync-version.js; the plugin refuses a mismatch.
+      - name: Validate version consistency
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+
+          # YYYY.M.D without leading zeros is the only date form semver accepts.
+          if ! printf '%s' "$TAG_VERSION" | grep -qE '^[0-9]{4}\.[1-9][0-9]?\.[1-9][0-9]?$'; then
+            echo "::error::Tag $GITHUB_REF_NAME is not a calendar version: expected vYYYY.M.D without leading zeros"
+            exit 1
+          fi
+          if ! date -d "$(echo "$TAG_VERSION" | tr '.' '-')" >/dev/null 2>&1; then
+            echo "::error::Tag $GITHUB_REF_NAME points to a date that does not exist"
+            exit 1
+          fi
+
+          cargo_version() { grep -m1 '^version' "$1" | sed 's/.*"\(.*\)".*/\1/'; }
+          lock_version() { sed -n "/^name = \"$2\"$/{n;s/.*\"\(.*\)\".*/\1/p;}" "$1" | head -1; }
+
+          ERRORS=""
+          check() {
+            echo "$1: $2"
+            if [ "$TAG_VERSION" != "$2" ]; then
+              ERRORS="${ERRORS}Tag ($TAG_VERSION) != $1 ($2)\n"
+            fi
+          }
+
+          echo "Tag: $TAG_VERSION"
+          check "package.json" "$(node -p "require('./package.json').version")"
+          check "src-tauri/Cargo.toml" "$(cargo_version src-tauri/Cargo.toml)"
+          check "src-tauri/tauri.conf.json" "$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          check "src-tauri/onnx-plugin/Cargo.toml" "$(cargo_version src-tauri/onnx-plugin/Cargo.toml)"
+          check "src-tauri/svg-thumbnailer/Cargo.toml" "$(cargo_version src-tauri/svg-thumbnailer/Cargo.toml)"
+          check "src-tauri/Cargo.lock" "$(lock_version src-tauri/Cargo.lock rinva)"
+          check "src-tauri/onnx-plugin/Cargo.lock" "$(lock_version src-tauri/onnx-plugin/Cargo.lock rinva-onnx)"
+          check "src-tauri/svg-thumbnailer/Cargo.lock" "$(lock_version src-tauri/svg-thumbnailer/Cargo.lock rinva-svg-thumb)"
+
+          if [ -n "$ERRORS" ]; then
+            echo "::error::Version mismatch detected:"
+            echo -e "$ERRORS"
+            exit 1
+          fi
+
+          echo "All versions match: $TAG_VERSION"
+
+      # The updater signing key and the public key in the config must exist together.
+      - name: Validate updater keys
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          PUBKEY=$(node -p "require('./src-tauri/tauri.conf.json').plugins?.updater?.pubkey ?? ''")
+
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -z "$PUBKEY" ]; then
+            echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is set, but plugins.updater.pubkey in tauri.conf.json is empty: nothing could verify the update signature"
+            exit 1
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$PUBKEY" ]; then
+            echo "::warning::plugins.updater.pubkey is set, but the TAURI_SIGNING_PRIVATE_KEY secret is missing: the release will ship without an update manifest"
+          fi
+
+          echo "Updater pubkey: $([ -n "$PUBKEY" ] && echo set || echo empty)"
+          echo "Updater signing key: $([ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && echo set || echo empty)"
+
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [validate-version, test]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            src-tauri
+            src-tauri/onnx-plugin
+            src-tauri/svg-thumbnailer
+
+      # WINDOWS_CERTIFICATE (base64 .pfx) and WINDOWS_CERTIFICATE_PASSWORD enable Authenticode;
+      # without them the config patch is empty and the release is unsigned.
+      - name: Prepare Authenticode signing
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          # `tauri build --config` rejects a missing file.
+          $patchPath = Join-Path $env:RUNNER_TEMP 'signing.json'
+          "config=$patchPath" >> $env:GITHUB_OUTPUT
+
+          if (-not $env:WINDOWS_CERTIFICATE) {
+            Write-Output '::warning::WINDOWS_CERTIFICATE is not set: artifacts will ship without an Authenticode signature'
+            Set-Content -Path $patchPath -Value '{}' -Encoding utf8
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'code-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          # The bundler looks the certificate up by thumbprint in the user store.
+          $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfxPath -Force
+
+          $timestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+          "timestampUrl=$timestampUrl" >> $env:GITHUB_OUTPUT
+
+          # RFC 3161 timestamp (`/tr`); authorities no longer issue SHA-1 `/t` stamps.
+          @{ bundle = @{ windows = @{
+            certificateThumbprint = $cert.Thumbprint
+            digestAlgorithm = 'sha256'
+            timestampUrl = $timestampUrl
+            tsp = $true
+          } } } | ConvertTo-Json -Depth 5 | Set-Content -Path $patchPath -Encoding utf8
+
+          Write-Output "Signing enabled: $($cert.Subject), timestamp $timestampUrl"
+
+      # `createUpdaterArtifacts` fails `tauri build` without a signing key, so it needs the secret.
+      - name: Prepare updater artifacts
+        id: updater
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $patchPath = Join-Path $env:RUNNER_TEMP 'updater.json'
+          "config=$patchPath" >> $env:GITHUB_OUTPUT
+
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            Write-Output '::warning::TAURI_SIGNING_PRIVATE_KEY is not set: the release will ship without an update manifest, and installed copies will not learn about it'
+            Set-Content -Path $patchPath -Value '{}' -Encoding utf8
+            exit 0
+          }
+
+          Set-Content -Path $patchPath -Value '{ "bundle": { "createUpdaterArtifacts": true } }' -Encoding utf8
+          Write-Output 'Updater artifacts enabled'
+
+      - run: pnpm tauri build --config "${{ steps.signing.outputs.config }}" --config "${{ steps.updater.outputs.config }}"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      # Same limits as nightly.yml.
+      - name: Check artifact size
+        shell: pwsh
+        run: |
+          $limits = @{
+            'src-tauri/target/release/rinva.exe' = 24MB
+            'src-tauri/target/release/bundle/nsis/*.exe' = 8MB
+          }
+          $failed = $false
+          foreach ($pattern in $limits.Keys) {
+            $limit = $limits[$pattern]
+            foreach ($file in Get-ChildItem -Path $pattern) {
+              $size = [math]::Round($file.Length / 1MB, 2)
+              $cap = [math]::Round($limit / 1MB, 2)
+              if ($file.Length -gt $limit) {
+                Write-Output "::error::$($file.Name): $size MB exceeds the $cap MB limit"
+                $failed = $true
+              } else {
+                Write-Output "$($file.Name): $size MB (limit $cap MB)"
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      # The `.sig` becomes the manifest `signature` field in the `release` job.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rinva-nsis
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sig
+
+      # The plugin is about three times the installer size, so it ships as a separate archive.
+      - run: pnpm build:onnx
+
+      # The plugin bypasses the Tauri bundler, so it is signed here. `DirectML.dll` is already
+      # signed by Microsoft.
+      - name: Sign ONNX plugin
+        if: steps.signing.outputs.thumbprint != ''
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $signtool) { Write-Output '::error::signtool.exe not found in the Windows SDK'; exit 1 }
+          & $signtool.FullName sign `
+            /sha1 '${{ steps.signing.outputs.thumbprint }}' `
+            /fd sha256 `
+            /tr '${{ steps.signing.outputs.timestampUrl }}' /td sha256 `
+            src-tauri/onnx-plugin/dist/rinva_onnx.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package ONNX plugin
+        shell: pwsh
+        run: Compress-Archive -Path src-tauri/onnx-plugin/dist/*.dll -DestinationPath rinva-onnx-plugin.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rinva-onnx-plugin
+          path: rinva-onnx-plugin.zip
+
+      - run: pnpm build:svg-thumb
+
+      - name: Sign SVG thumbnail provider
+        if: steps.signing.outputs.thumbprint != ''
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $signtool) { Write-Output '::error::signtool.exe not found in the Windows SDK'; exit 1 }
+          & $signtool.FullName sign `
+            /sha1 '${{ steps.signing.outputs.thumbprint }}' `
+            /fd sha256 `
+            /tr '${{ steps.signing.outputs.timestampUrl }}' /td sha256 `
+            src-tauri/svg-thumbnailer/dist/rinva_svg_thumb.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package SVG thumbnail provider
+        shell: pwsh
+        run: Compress-Archive -Path src-tauri/svg-thumbnailer/dist/*.dll -DestinationPath rinva-svg-thumbnailer.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rinva-svg-thumbnailer
+          path: rinva-svg-thumbnailer.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # `tauri-plugin-updater` reads .../releases/latest/download/latest.json.
+      # A misspelled field silently disables updates, so the script is shared with manual releases.
+      - name: Build updater manifest
+        run: |
+          if ! ls artifacts/*-setup.exe.sig >/dev/null 2>&1; then
+            echo "::warning::No update signature among the artifacts: latest.json is not published"
+            exit 0
+          fi
+
+          node scripts/updater-manifest.js --dir artifacts --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --date "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # A draft is not `latest`, so installed copies do not see its manifest before publication.
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          files: artifacts/*

@@ -1,0 +1,63 @@
+export type OutputFormat = 'png' | 'jpg' | 'webp' | 'gif' | 'bmp' | 'ico' | 'tiff' | 'svg';
+
+export const OUTPUT_FORMATS: {
+    value: OutputFormat;
+    label: string;
+    supportsTransparency: boolean;
+}[] = [
+    { value: 'png', label: 'PNG', supportsTransparency: true },
+    { value: 'jpg', label: 'JPG', supportsTransparency: false },
+    { value: 'webp', label: 'WebP', supportsTransparency: true },
+    { value: 'gif', label: 'GIF', supportsTransparency: true },
+    { value: 'bmp', label: 'BMP', supportsTransparency: false },
+    { value: 'ico', label: 'ICO', supportsTransparency: true },
+    { value: 'tiff', label: 'TIFF', supportsTransparency: true },
+    { value: 'svg', label: 'SVG', supportsTransparency: true }
+];
+
+const BATCH_FORMAT_VALUES: readonly OutputFormat[] = ['png', 'jpg', 'webp', 'gif', 'bmp', 'tiff'];
+
+export const BATCH_OUTPUT_FORMATS = OUTPUT_FORMATS.filter((format) =>
+    BATCH_FORMAT_VALUES.includes(format.value)
+);
+
+/** JPG and WebP quality limits. */
+export const QUALITY_RANGE = { min: 1, max: 100 } as const;
+export const PNG_COMPRESSION_RANGE = { min: 0, max: 9 } as const;
+
+export interface CodecFields {
+    jpegQuality: number;
+    webpQuality: number;
+    pngCompression: number;
+}
+
+/** Only the parameters the chosen format supports. */
+export function codecOptions(
+    format: OutputFormat,
+    fields: CodecFields
+): { quality?: number; pngCompression?: number } {
+    return {
+        quality:
+            format === 'jpg'
+                ? fields.jpegQuality
+                : format === 'webp'
+                  ? fields.webpQuality
+                  : undefined,
+        pngCompression: format === 'png' ? fields.pngCompression : undefined
+    };
+}
+
+/** SVG output comes only from raster tracing; the backend has no vector encoder. */
+export function isFormatAvailable(format: OutputFormat, sourceIsSvg: boolean): boolean {
+    return !(sourceIsSvg && format === 'svg');
+}
+
+export function initialFormat(
+    lastFormat: string | null | undefined,
+    sourceIsSvg: boolean
+): OutputFormat {
+    const available = OUTPUT_FORMATS.filter((format) =>
+        isFormatAvailable(format.value, sourceIsSvg)
+    );
+    return (available.find((format) => format.value === lastFormat) ?? available[0]).value;
+}

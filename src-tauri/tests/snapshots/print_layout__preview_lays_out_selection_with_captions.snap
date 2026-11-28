@@ -1,0 +1,70 @@
+---
+source: tests/print_layout.rs
+expression: pages
+---
+[
+  [
+    {
+      "item": 0,
+      "image": {
+        "x": 0.0,
+        "y": 72.0,
+        "width": 100.0,
+        "height": 150.0
+      },
+      "rotated": true,
+      "cover": false,
+      "caption": {
+        "rect": {
+          "x": 0.0,
+          "y": 222.0,
+          "width": 100.0,
+          "height": 6.0
+        },
+        "text": "wide.png"
+      }
+    },
+    {
+      "item": 1,
+      "image": {
+        "x": 100.0,
+        "y": 72.0,
+        "width": 100.0,
+        "height": 150.0
+      },
+      "rotated": false,
+      "cover": false,
+      "caption": {
+        "rect": {
+          "x": 100.0,
+          "y": 222.0,
+          "width": 100.0,
+          "height": 6.0
+        },
+        "text": "tall.png"
+      }
+    }
+  ],
+  [
+    {
+      "item": 2,
+      "image": {
+        "x": 0.0,
+        "y": 72.0,
+        "width": 100.0,
+        "height": 150.0
+      },
+      "rotated": true,
+      "cover": false,
+      "caption": {
+        "rect": {
+          "x": 0.0,
+          "y": 222.0,
+          "width": 100.0,
+          "height": 6.0
+        },
+        "text": "wide.png"
+      }
+    }
+  ]
+]

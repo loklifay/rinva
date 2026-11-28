@@ -1,0 +1,1678 @@
+//! File operations over IPC, as the frontend sees them.
+
+// Clippy treats only `#[test]` functions as test code, so helpers need an explicit allow.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use image::GenericImageView;
+use rinva_lib::commands::file_ops::{
+    ConvertOptions, ExistingDestination, convert_image_cancellable, save_image_as,
+};
+use std::path::Path;
+
+fn tmp_leftovers(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.contains(".rinva_tmp"))
+        .collect()
+}
+
+fn write_source(path: &Path) {
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([3, 4, 5, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .save(path)
+        .expect("write source");
+}
+
+fn set_readonly(path: &Path, readonly: bool) {
+    let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+    perms.set_readonly(readonly);
+    std::fs::set_permissions(path, perms).expect("set permissions");
+}
+
+#[tokio::test]
+async fn conversion_to_a_readonly_destination_keeps_the_original() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+
+    let dest = dir.path().join("occupied.png");
+    std::fs::write(&dest, b"original bytes").expect("write destination");
+    set_readonly(&dest, true);
+
+    let result = convert_image_cancellable(
+        ConvertOptions {
+            source_path: source.to_string_lossy().to_string(),
+            dest_path: dest.to_string_lossy().to_string(),
+            existing: ExistingDestination::Replace,
+            format: "png".to_string(),
+            quality: None,
+            png_compression: None,
+            background_color: None,
+            frame: None,
+            svg_width: None,
+            svg_height: None,
+        },
+        Default::default(),
+    )
+    .await;
+
+    set_readonly(&dest, false);
+
+    assert!(
+        result.is_err(),
+        "writing to a protected file must return an error"
+    );
+    assert_eq!(
+        std::fs::read(&dest).expect("re-read destination"),
+        b"original bytes",
+        "the protected file must stay untouched"
+    );
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "debris was left next to the target after the refusal: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+#[tokio::test]
+async fn rotating_a_jpeg_keeps_its_pixels_byte_for_byte() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+
+    // An asymmetric frame, since a rotation of a symmetric one cannot be told from none.
+    let mut frame = image::RgbaImage::new(48, 32);
+    for (x, y, pixel) in frame.enumerate_pixels_mut() {
+        *pixel = image::Rgba([(x * 5) as u8, (y * 7) as u8, ((x + y) * 3) as u8, 255]);
+    }
+    image::DynamicImage::ImageRgba8(frame)
+        .to_rgb8()
+        .save_with_format(&source, image::ImageFormat::Jpeg)
+        .expect("write source");
+
+    let before = image::open(&source).expect("decode source").to_rgb8();
+
+    save_image_as(
+        source.to_string_lossy().to_string(),
+        source.to_string_lossy().to_string(),
+        90,
+        false,
+        false,
+        false,
+    )
+    .await
+    .expect("rotate");
+
+    // `image::open` ignores orientation, so the file's raw pixels are compared.
+    let after = image::open(&source).expect("decode result").to_rgb8();
+    assert_eq!(
+        before, after,
+        "the rotation must leave the frame itself untouched"
+    );
+
+    let file = std::fs::File::open(&source).expect("open result");
+    let exif = exif::Reader::new()
+        .read_from_container(&mut std::io::BufReader::new(file))
+        .expect("read exif");
+    let orientation = exif
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .expect("orientation tag");
+    assert_eq!(orientation, 6, "a 90° clockwise rotation is tag 6");
+}
+
+/// `little_exif` takes the first APP1 for EXIF and cannot parse a file with XMP before it.
+#[tokio::test]
+async fn rotating_a_jpeg_with_xmp_before_exif_keeps_its_exif() {
+    use little_exif::exif_tag::ExifTag;
+    use little_exif::metadata::Metadata;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([3, 4, 5]))
+        .save_with_format(&source, image::ImageFormat::Jpeg)
+        .expect("write source");
+    let mut tags = Metadata::new();
+    tags.set_tag(ExifTag::Artist("Photographer".to_string()));
+    tags.write_to_file(&source).expect("write exif");
+
+    let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>";
+    let length = u16::try_from(xmp.len() + 2).expect("segment length");
+    let mut bytes = std::fs::read(&source).expect("read source");
+    let segment = [&[0xFF, 0xE1], &length.to_be_bytes()[..], xmp].concat();
+    bytes.splice(2..2, segment);
+    std::fs::write(&source, bytes).expect("insert xmp");
+
+    let dest = dir.path().join("rotated.jpg");
+    save_image_as(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+        90,
+        false,
+        false,
+        false,
+    )
+    .await
+    .expect("rotate");
+
+    let file = std::fs::File::open(&dest).expect("open result");
+    let exif = exif::Reader::new()
+        .read_from_container(&mut std::io::BufReader::new(file))
+        .expect("read exif");
+    let artist = exif
+        .get_field(exif::Tag::Artist, exif::In::PRIMARY)
+        .map(|field| field.display_value().to_string());
+    assert_eq!(artist.as_deref(), Some("\"Photographer\""));
+    let rotated = image::open(&dest).expect("decode result");
+    let orientation = exif
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .unwrap_or(1);
+    assert_eq!(
+        (rotated.width(), rotated.height(), orientation),
+        (32, 48, 1),
+        "a frame that cannot be rotated by a tag must be rotated by pixels"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_conversion_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+
+    let dest = dir.path().join("out.webp");
+    let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let result = convert_image_cancellable(
+        ConvertOptions {
+            source_path: source.to_string_lossy().to_string(),
+            dest_path: dest.to_string_lossy().to_string(),
+            existing: ExistingDestination::Refuse,
+            format: "webp".to_string(),
+            quality: Some(80),
+            png_compression: None,
+            background_color: None,
+            frame: None,
+            svg_width: None,
+            svg_height: None,
+        },
+        token,
+    )
+    .await;
+
+    assert!(
+        result.is_err(),
+        "a cancelled conversion must return a refusal"
+    );
+    assert!(
+        !dest.exists(),
+        "the target must not be created after cancellation"
+    );
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "debris was left next to the target after cancellation: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+/// `resolve_output_path` cannot canonicalize a missing parent.
+#[tokio::test]
+async fn conversion_into_a_missing_directory_creates_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+
+    let dest = dir.path().join("no-such-dir").join("out.png");
+    let result = convert_image_cancellable(
+        ConvertOptions {
+            source_path: source.to_string_lossy().to_string(),
+            dest_path: dest.to_string_lossy().to_string(),
+            existing: ExistingDestination::Refuse,
+            format: "png".to_string(),
+            quality: None,
+            png_compression: None,
+            background_color: None,
+            frame: None,
+            svg_width: None,
+            svg_height: None,
+        },
+        Default::default(),
+    )
+    .await;
+
+    assert!(result.is_err());
+    assert!(!dest.exists());
+    assert!(!dir.path().join("no-such-dir").exists());
+    assert!(tmp_leftovers(dir.path()).is_empty());
+}
+
+/// The source is deliberately not an image: a read failure would mean the batch decodes files
+/// it cannot write anyway.
+#[tokio::test]
+async fn conversion_to_a_format_without_an_encoder_is_refused_before_decoding() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    std::fs::write(&source, b"not an image").expect("write source");
+
+    let dest = dir.path().join("out.avif");
+    let error = convert_image_cancellable(
+        ConvertOptions {
+            source_path: source.to_string_lossy().to_string(),
+            dest_path: dest.to_string_lossy().to_string(),
+            existing: ExistingDestination::Refuse,
+            format: "avif".to_string(),
+            quality: None,
+            png_compression: None,
+            background_color: None,
+            frame: None,
+            svg_width: None,
+            svg_height: None,
+        },
+        Default::default(),
+    )
+    .await
+    .expect_err("a format without an encoder must be refused");
+
+    assert_eq!(error.code(), ErrorCode::UnsupportedFormat);
+    assert!(!dest.exists());
+    assert!(tmp_leftovers(dir.path()).is_empty());
+}
+
+fn convert_options(source: &Path, dest: &Path, existing: ExistingDestination) -> ConvertOptions {
+    ConvertOptions {
+        source_path: source.to_string_lossy().to_string(),
+        dest_path: dest.to_string_lossy().to_string(),
+        existing,
+        format: "png".to_string(),
+        quality: None,
+        png_compression: None,
+        background_color: None,
+        frame: None,
+        svg_width: None,
+        svg_height: None,
+    }
+}
+
+#[tokio::test]
+async fn svg_converts_at_the_requested_size_with_its_transparency() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("vector.svg");
+    std::fs::write(
+        &source,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
+  <rect width="4" height="4" fill="#0c2238"/>
+</svg>"##,
+    )
+    .expect("write svg");
+
+    for (svg_width, svg_height, expected) in [
+        (Some(20), None, (20, 10)),
+        (None, Some(2), (4, 2)),
+        (Some(6), Some(9), (6, 9)),
+    ] {
+        let dest = dir
+            .path()
+            .join(format!("vector_{}x{}.png", expected.0, expected.1));
+        convert_image_cancellable(
+            ConvertOptions {
+                svg_width,
+                svg_height,
+                ..convert_options(&source, &dest, ExistingDestination::Refuse)
+            },
+            Default::default(),
+        )
+        .await
+        .expect("convert");
+
+        let result = image::open(&dest).expect("decode result").to_rgba8();
+        assert_eq!(result.dimensions(), expected);
+        assert_eq!(result.get_pixel(0, 0).0, [12, 34, 56, 255], "{expected:?}");
+        assert_eq!(result.get_pixel(expected.0 - 1, 0).0[3], 0, "{expected:?}");
+    }
+}
+
+fn write_half_transparent(path: &Path) {
+    let img = image::RgbaImage::from_fn(16, 16, |x, _| {
+        image::Rgba([10, 20, 30, if x < 8 { 0 } else { 255 }])
+    });
+    image::DynamicImage::ImageRgba8(img)
+        .save(path)
+        .expect("write source");
+}
+
+/// Transparency is checked on written files; the frontend compares the `supportsTransparency`
+/// of its format catalog with this snapshot.
+#[tokio::test]
+async fn conversion_keeps_transparency_only_where_the_format_stores_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("clear.png");
+    write_half_transparent(&source);
+
+    let mut keeps = std::collections::BTreeMap::new();
+    for format in ["png", "jpg", "webp", "gif", "bmp", "ico", "tiff"] {
+        let dest = dir.path().join(format!("result.{format}"));
+        convert_image_cancellable(
+            ConvertOptions {
+                format: format.to_string(),
+                background_color: Some("#FF0000".to_string()),
+                ..convert_options(&source, &dest, ExistingDestination::Refuse)
+            },
+            Default::default(),
+        )
+        .await
+        .expect(format);
+
+        let [red, green, blue, alpha] = image::open(&dest)
+            .expect(format)
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0;
+        if alpha == 255 {
+            assert!(
+                red > 200 && green < 60 && blue < 60,
+                "{format}: transparency is flattened onto the given background, not {:?}",
+                [red, green, blue]
+            );
+        }
+        keeps.insert(format, alpha == 0);
+    }
+
+    insta::assert_json_snapshot!("transparent_output_formats", keeps);
+}
+
+#[tokio::test]
+async fn the_background_color_is_parsed_only_for_formats_without_alpha() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("clear.png");
+    write_half_transparent(&source);
+
+    for (format, accepted) in [("png", true), ("jpg", false)] {
+        let dest = dir.path().join(format!("broken_background.{format}"));
+        let result = convert_image_cancellable(
+            ConvertOptions {
+                format: format.to_string(),
+                background_color: Some("#12".to_string()),
+                ..convert_options(&source, &dest, ExistingDestination::Refuse)
+            },
+            Default::default(),
+        )
+        .await;
+
+        assert_eq!(result.is_ok(), accepted, "{format}");
+        assert_eq!(dest.exists(), accepted, "{format}");
+    }
+}
+
+fn write_gif(path: &Path, width: u32, height: u32, colors: &[[u8; 4]]) {
+    let frames = colors.iter().map(|color| {
+        image::Frame::from_parts(
+            image::RgbaImage::from_pixel(width, height, image::Rgba(*color)),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(50, 1),
+        )
+    });
+    let file = std::fs::File::create(path).expect("create gif");
+    image::codecs::gif::GifEncoder::new(file)
+        .encode_frames(frames)
+        .expect("write gif");
+}
+
+#[tokio::test]
+async fn a_gif_converts_to_an_animated_webp_with_every_frame() {
+    use image::AnimationDecoder;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("animation.gif");
+    write_gif(&source, 8, 6, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let dest = dir.path().join("animation.webp");
+
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "webp".to_string(),
+            ..convert_options(&source, &dest, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+
+    let file = std::io::BufReader::new(std::fs::File::open(&dest).expect("open result"));
+    let frames = image::codecs::webp::WebPDecoder::new(file)
+        .expect("decode result")
+        .into_frames()
+        .collect_frames()
+        .expect("decode frames");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].buffer().dimensions(), (8, 6));
+}
+
+/// Each animation frame is a full canvas, and hundreds of them would exhaust memory.
+#[tokio::test]
+async fn a_gif_canvas_beyond_the_limit_is_refused_before_decoding_frames() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("huge.gif");
+    write_gif(&source, 1, 1, &[[255, 0, 0, 255]]);
+    let mut bytes = std::fs::read(&source).expect("read gif");
+    let side = 20_000u16.to_le_bytes();
+    bytes[6..10].copy_from_slice(&[side[0], side[1], side[0], side[1]]);
+    std::fs::write(&source, bytes).expect("enlarge canvas");
+    let dest = dir.path().join("huge.webp");
+
+    let error = convert_image_cancellable(
+        ConvertOptions {
+            format: "webp".to_string(),
+            ..convert_options(&source, &dest, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect_err("a canvas larger than the limit must be refused");
+
+    assert_eq!(error.code(), ErrorCode::ImageTooLarge);
+    assert!(!dest.exists());
+    assert!(tmp_leftovers(dir.path()).is_empty());
+}
+
+/// Batch conversion picks the name by swapping the extension, and another image may sit there.
+#[tokio::test]
+async fn conversion_does_not_overwrite_an_occupied_destination_unless_asked() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.bmp");
+    write_source(&source);
+    let dest = dir.path().join("photo.png");
+    std::fs::write(&dest, b"another photo").expect("write destination");
+
+    let error = convert_image_cancellable(
+        convert_options(&source, &dest, ExistingDestination::Refuse),
+        Default::default(),
+    )
+    .await
+    .expect_err("a taken name must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(
+        std::fs::read(&dest).expect("re-read destination"),
+        b"another photo"
+    );
+    assert!(tmp_leftovers(dir.path()).is_empty());
+
+    convert_image_cancellable(
+        convert_options(&source, &dest, ExistingDestination::Replace),
+        Default::default(),
+    )
+    .await
+    .expect("a replacement the user agreed to must go through");
+    assert_eq!(
+        image::open(&dest).expect("decode result").dimensions(),
+        (16, 16)
+    );
+}
+
+/// An orphan sidecar would pass to the result with foreign ratings, and consent to replace
+/// covers the image itself, which does not exist under that name.
+#[tokio::test]
+async fn conversion_refuses_an_orphaned_sidecar_at_the_destination() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.bmp");
+    write_source(&source);
+    let dest = dir.path().join("photo.png");
+    let orphan = dir.path().join("photo.png.xmp");
+    std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
+
+    for existing in [ExistingDestination::Refuse, ExistingDestination::Replace] {
+        let error = convert_image_cancellable(
+            convert_options(&source, &dest, existing),
+            Default::default(),
+        )
+        .await
+        .expect_err("an unowned sidecar must be refused");
+
+        assert_eq!(error.code(), ErrorCode::FileExists, "{existing:?}");
+        assert!(!dest.exists(), "{existing:?}: the target must not appear");
+    }
+}
+
+/// The system name dialog knows nothing about sidecars.
+#[tokio::test]
+async fn saving_under_a_new_name_refuses_an_orphaned_sidecar() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    let source_text = source.to_string_lossy().to_string();
+    let dest = dir.path().join("copy.png");
+    let dest_text = dest.to_string_lossy().to_string();
+    let orphan = dir.path().join("copy.png.xmp");
+    std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
+
+    let saved = save_image_as(
+        source_text.clone(),
+        dest_text.clone(),
+        90,
+        false,
+        false,
+        false,
+    )
+    .await
+    .expect_err("an unowned sidecar must be refused");
+    let resized = resize_image(source_text, dest_text, 8, 8, true)
+        .await
+        .expect_err("an unowned sidecar must be refused");
+
+    assert_eq!(saved.code(), ErrorCode::FileExists);
+    assert_eq!(resized.code(), ErrorCode::FileExists);
+    assert!(!dest.exists());
+    assert_eq!(
+        std::fs::read(&orphan).expect("re-read orphaned sidecar"),
+        b"orphaned marks"
+    );
+}
+
+#[tokio::test]
+async fn batch_rename_refuses_when_a_target_is_occupied() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("a.png");
+    let second = dir.path().join("b.png");
+    write_source(&first);
+    write_source(&second);
+
+    let blocked = dir.path().join("second.png");
+    std::fs::create_dir(&blocked).expect("create blocking directory");
+
+    let results = batch_rename(vec![
+        BatchRenameEntry {
+            path: first.to_string_lossy().to_string(),
+            new_name: "first.png".to_string(),
+        },
+        BatchRenameEntry {
+            path: second.to_string_lossy().to_string(),
+            new_name: "second.png".to_string(),
+        },
+    ])
+    .await
+    .expect("the command must return results, not an error as a whole");
+
+    assert!(
+        results.iter().all(|r| !r.success),
+        "when one is refused none may remain successful: {:?}",
+        results.iter().map(|r| r.success).collect::<Vec<_>>()
+    );
+    assert!(first.exists(), "the first file must keep its own name");
+    assert!(second.exists(), "the second file must stay in place");
+    assert!(
+        !dir.path().join("first.png").exists(),
+        "the rename must not have stuck"
+    );
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "temporary names were left after the refusal: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+#[tokio::test]
+async fn batch_rename_rolls_back_files_it_already_moved_aside() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("a.png");
+    write_source(&first);
+
+    // The second file is removed as if by another program between listing and rename.
+    let second = dir.path().join("b.png");
+
+    let results = batch_rename(vec![
+        BatchRenameEntry {
+            path: first.to_string_lossy().to_string(),
+            new_name: "first.png".to_string(),
+        },
+        BatchRenameEntry {
+            path: second.to_string_lossy().to_string(),
+            new_name: "second.png".to_string(),
+        },
+    ])
+    .await
+    .expect("the command must return results, not an error as a whole");
+
+    assert!(
+        results.iter().all(|r| !r.success),
+        "when one is refused none may remain successful: {:?}",
+        results.iter().map(|r| r.success).collect::<Vec<_>>()
+    );
+    assert!(
+        results.iter().all(|r| r
+            .error
+            .as_deref()
+            .is_some_and(|e| !e.contains("rollback failed"))),
+        "the rollback must have completed fully: {:?}",
+        results.iter().map(|r| r.error.clone()).collect::<Vec<_>>()
+    );
+    assert!(first.exists(), "the first file must return to its own name");
+    assert!(
+        !dir.path().join("first.png").exists(),
+        "the rename must not have stuck"
+    );
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "temporary names were left after the rollback: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+/// On Windows `std::fs::rename` uses `MOVEFILE_REPLACE_EXISTING` and overwrites silently, and
+/// an `exists()` check before it is racy.
+#[tokio::test]
+async fn move_does_not_overwrite_an_occupied_destination() {
+    use rinva_lib::commands::file_ops::move_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+
+    let dest = dir.path().join("occupied.png");
+    std::fs::write(&dest, b"original bytes").expect("write destination");
+
+    let result = move_file(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+    )
+    .await;
+
+    assert!(result.is_err(), "a move onto a taken name must be refused");
+    assert_eq!(
+        std::fs::read(&dest).expect("re-read destination"),
+        b"original bytes",
+        "the existing file must stay untouched"
+    );
+    assert!(source.exists(), "the source must stay in place");
+}
+
+#[tokio::test]
+async fn copy_does_not_overwrite_an_occupied_destination() {
+    use rinva_lib::commands::file_ops::copy_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+
+    let dest = dir.path().join("occupied.png");
+    std::fs::write(&dest, b"original bytes").expect("write destination");
+
+    let result = copy_file(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+    )
+    .await;
+
+    assert!(result.is_err(), "a copy onto a taken name must be refused");
+    assert_eq!(
+        std::fs::read(&dest).expect("re-read destination"),
+        b"original bytes",
+        "the existing file must stay untouched"
+    );
+}
+
+/// For formats whose marks live in a sibling `.xmp`, a copy without it loses ratings and captions.
+#[tokio::test]
+async fn copy_takes_the_sidecar_along_and_keeps_the_source() {
+    use rinva_lib::commands::file_ops::copy_file;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.bmp");
+    write_source(&source);
+    let sidecar = source_dir.path().join("scan.bmp.xmp");
+    std::fs::write(&sidecar, b"<x:xmpmeta/>").expect("write sidecar");
+
+    let dest = dest_dir.path().join("scan.bmp");
+    let copied = copy_file(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+    )
+    .await
+    .expect("copy");
+
+    assert!(copied.ends_with("scan.bmp"), "got: {copied}");
+    assert_eq!(
+        std::fs::read(&dest).expect("read copy"),
+        std::fs::read(&source).expect("read source")
+    );
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("scan.bmp.xmp")).expect("read copied sidecar"),
+        b"<x:xmpmeta/>"
+    );
+    assert!(sidecar.exists(), "the source sidecar must stay in place");
+    assert!(
+        tmp_leftovers(dest_dir.path()).is_empty(),
+        "debris was left next to the copy: {:?}",
+        tmp_leftovers(dest_dir.path())
+    );
+}
+
+/// A copy of a copy bumps its number instead of gaining a second `(2) (2)` suffix.
+#[tokio::test]
+async fn duplicate_takes_the_next_free_number() {
+    use rinva_lib::commands::file_ops::duplicate_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    std::fs::write(dir.path().join("photo (2).png"), b"taken").expect("occupy (2)");
+
+    let first = duplicate_file(source.to_string_lossy().to_string())
+        .await
+        .expect("duplicate");
+    assert!(first.ends_with("photo (3).png"), "got: {first}");
+
+    let second = duplicate_file(first.clone()).await.expect("duplicate copy");
+    assert!(second.ends_with("photo (4).png"), "got: {second}");
+    assert_eq!(
+        std::fs::read(dir.path().join("photo (2).png")).expect("re-read (2)"),
+        b"taken",
+        "the taken number must stay untouched"
+    );
+}
+
+#[tokio::test]
+async fn suggested_name_skips_occupied_numbers() {
+    use rinva_lib::commands::file_ops::suggest_free_name;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("photo.png"), b"a").expect("write");
+    std::fs::write(dir.path().join("photo (2).png"), b"b").expect("write");
+
+    let suggested = suggest_free_name(dir.path().join("photo.png").to_string_lossy().to_string())
+        .await
+        .expect("suggest");
+
+    assert_eq!(suggested, "photo (3).png");
+}
+
+#[tokio::test]
+async fn rename_does_not_overwrite_an_occupied_name() {
+    use rinva_lib::commands::file_ops::rename_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+
+    let dest = dir.path().join("occupied.png");
+    std::fs::write(&dest, b"original bytes").expect("write destination");
+
+    let result = rename_file(
+        source.to_string_lossy().to_string(),
+        "occupied.png".to_string(),
+    )
+    .await;
+
+    assert!(
+        result.is_err(),
+        "a rename onto a taken name must be refused"
+    );
+    assert_eq!(
+        std::fs::read(&dest).expect("re-read destination"),
+        b"original bytes"
+    );
+    assert!(source.exists(), "the source must stay in place");
+}
+
+/// A case change renames a file onto itself, so the name is taken by that file, not a foreign one.
+#[tokio::test]
+async fn rename_allows_changing_only_the_letter_case() {
+    use rinva_lib::commands::file_ops::rename_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+
+    let renamed = rename_file(
+        source.to_string_lossy().to_string(),
+        "PHOTO.png".to_string(),
+    )
+    .await
+    .expect("a case change must go through");
+
+    assert!(renamed.ends_with("PHOTO.png"), "got: {renamed}");
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "debris was left nearby: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+#[tokio::test]
+async fn rename_takes_the_sidecar_along() {
+    use rinva_lib::commands::file_ops::rename_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("capture.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    let sidecar = dir.path().join("capture.nef.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+
+    rename_file(
+        source.to_string_lossy().to_string(),
+        "sunset.nef".to_string(),
+    )
+    .await
+    .expect("rename");
+
+    assert_eq!(
+        std::fs::read(dir.path().join("sunset.nef.xmp")).expect("read moved sidecar"),
+        b"marks"
+    );
+    assert!(
+        !sidecar.exists(),
+        "the sidecar must not stay under the old name"
+    );
+}
+
+/// A Lightroom `<stem>.xmp` sidecar follows a new stem; an extension-only change keeps the
+/// stem and the sidecar.
+#[tokio::test]
+async fn rename_takes_a_base_name_sidecar_along() {
+    use rinva_lib::commands::file_ops::rename_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    let sidecar = dir.path().join("IMG_0001.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+
+    let renamed = rename_file(
+        source.to_string_lossy().to_string(),
+        "sunset.nef".to_string(),
+    )
+    .await
+    .expect("rename");
+
+    assert_eq!(
+        std::fs::read(dir.path().join("sunset.xmp")).expect("read moved sidecar"),
+        b"marks"
+    );
+    assert!(
+        !sidecar.exists(),
+        "the sidecar must not stay under the old stem"
+    );
+
+    rename_file(renamed, "sunset.dng".to_string())
+        .await
+        .expect("rename extension");
+    assert_eq!(
+        std::fs::read(dir.path().join("sunset.xmp")).expect("read kept sidecar"),
+        b"marks"
+    );
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "debris was left nearby: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+#[tokio::test]
+async fn duplicate_copies_a_base_name_sidecar() {
+    use rinva_lib::commands::file_ops::duplicate_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    let sidecar = dir.path().join("IMG_0001.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+
+    let copy = duplicate_file(source.to_string_lossy().to_string())
+        .await
+        .expect("duplicate");
+
+    assert!(copy.ends_with("IMG_0001 (2).nef"), "got: {copy}");
+    assert_eq!(
+        std::fs::read(dir.path().join("IMG_0001 (2).xmp")).expect("read copied sidecar"),
+        b"marks"
+    );
+    assert_eq!(std::fs::read(&sidecar).expect("re-read sidecar"), b"marks");
+}
+
+#[tokio::test]
+async fn move_takes_the_sidecar_along() {
+    use rinva_lib::commands::file_ops::move_file;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.bmp");
+    write_source(&source);
+    let sidecar = source_dir.path().join("scan.bmp.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+
+    move_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("scan.bmp")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await
+    .expect("move");
+
+    assert!(dest_dir.path().join("scan.bmp").exists());
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("scan.bmp.xmp")).expect("read moved sidecar"),
+        b"marks"
+    );
+    assert!(!source.exists(), "the source must disappear");
+    assert!(
+        !sidecar.exists(),
+        "the sidecar must not stay with the source"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_move_whose_sidecar_cannot_move_leaves_both_in_place() {
+    use rinva_lib::commands::file_ops::move_file;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("a.png");
+    write_source(&source);
+    let sidecar = dir.path().join("a.png.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&sidecar)
+        .expect("hold sidecar");
+
+    let result = move_file(
+        source.to_string_lossy().to_string(),
+        dir.path().join("b.png").to_string_lossy().to_string(),
+    )
+    .await;
+    drop(held);
+
+    assert!(
+        result.is_err(),
+        "a move without the sidecar must be refused"
+    );
+    assert!(source.exists(), "the image must stay in place");
+    assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), b"marks");
+    assert!(!dir.path().join("b.png").exists());
+    assert!(tmp_leftovers(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn move_does_not_overwrite_an_occupied_sidecar_name() {
+    use rinva_lib::commands::file_ops::move_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.bmp");
+    write_source(&source);
+    std::fs::write(source_dir.path().join("scan.bmp.xmp"), b"own marks").expect("write sidecar");
+    let foreign = dest_dir.path().join("scan.bmp.xmp");
+    std::fs::write(&foreign, b"foreign marks").expect("write foreign sidecar");
+
+    let error = move_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("scan.bmp")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await
+    .expect_err("a taken sidecar name must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(
+        std::fs::read(&foreign).expect("re-read foreign sidecar"),
+        b"foreign marks"
+    );
+    assert!(source.exists(), "the source must stay in place");
+    assert!(!dest_dir.path().join("scan.bmp").exists());
+}
+
+/// In a swap `A ↔ B`, moving sidecars after the images would overwrite `B`'s sidecar with `A`'s
+/// before `B` moved.
+#[tokio::test]
+async fn batch_rename_swaps_sidecars_together_with_their_images() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("a.tif");
+    let second = dir.path().join("b.tif");
+    std::fs::write(&first, b"image a").expect("write first");
+    std::fs::write(&second, b"image b").expect("write second");
+    std::fs::write(dir.path().join("a.tif.xmp"), b"marks a").expect("write first sidecar");
+    std::fs::write(dir.path().join("b.tif.xmp"), b"marks b").expect("write second sidecar");
+
+    let results = batch_rename(vec![
+        BatchRenameEntry {
+            path: first.to_string_lossy().to_string(),
+            new_name: "b.tif".to_string(),
+        },
+        BatchRenameEntry {
+            path: second.to_string_lossy().to_string(),
+            new_name: "a.tif".to_string(),
+        },
+    ])
+    .await
+    .expect("the command must return results, not an error as a whole");
+
+    assert!(
+        results.iter().all(|r| r.success),
+        "the swap must go through: {:?}",
+        results.iter().map(|r| r.error.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(std::fs::read(&second).expect("read b.tif"), b"image a");
+    assert_eq!(
+        std::fs::read(dir.path().join("b.tif.xmp")).expect("read b.tif.xmp"),
+        b"marks a"
+    );
+    assert_eq!(std::fs::read(&first).expect("read a.tif"), b"image b");
+    assert_eq!(
+        std::fs::read(dir.path().join("a.tif.xmp")).expect("read a.tif.xmp"),
+        b"marks b"
+    );
+    assert!(
+        tmp_leftovers(dir.path()).is_empty(),
+        "debris was left nearby: {:?}",
+        tmp_leftovers(dir.path())
+    );
+}
+
+/// A free image name does not guarantee that the rename overwrites nothing.
+#[tokio::test]
+async fn rename_does_not_overwrite_an_occupied_sidecar_name() {
+    use rinva_lib::commands::file_ops::rename_file;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.tif");
+    std::fs::write(&source, b"image").expect("write source");
+    let sidecar = dir.path().join("source.tif.xmp");
+    std::fs::write(&sidecar, b"own marks").expect("write sidecar");
+    let foreign = dir.path().join("target.tif.xmp");
+    std::fs::write(&foreign, b"foreign marks").expect("write foreign sidecar");
+
+    let error = rename_file(
+        source.to_string_lossy().to_string(),
+        "target.tif".to_string(),
+    )
+    .await
+    .expect_err("a taken sidecar name must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(
+        std::fs::read(&foreign).expect("re-read foreign sidecar"),
+        b"foreign marks"
+    );
+    assert_eq!(
+        std::fs::read(&sidecar).expect("re-read own sidecar"),
+        b"own marks"
+    );
+    assert!(source.exists(), "the source must stay in place");
+    assert!(!dir.path().join("target.tif").exists());
+}
+
+#[tokio::test]
+async fn copy_does_not_overwrite_an_occupied_sidecar_name() {
+    use rinva_lib::commands::file_ops::copy_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.bmp");
+    write_source(&source);
+    std::fs::write(source_dir.path().join("scan.bmp.xmp"), b"own marks").expect("write sidecar");
+    let foreign = dest_dir.path().join("scan.bmp.xmp");
+    std::fs::write(&foreign, b"foreign marks").expect("write foreign sidecar");
+
+    let error = copy_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("scan.bmp")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await
+    .expect_err("a taken sidecar name must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(
+        std::fs::read(&foreign).expect("re-read foreign sidecar"),
+        b"foreign marks"
+    );
+    assert!(
+        !dest_dir.path().join("scan.bmp").exists(),
+        "an image without its own sidecar must not be copied"
+    );
+    assert!(
+        tmp_leftovers(dest_dir.path()).is_empty(),
+        "debris was left next to the target: {:?}",
+        tmp_leftovers(dest_dir.path())
+    );
+}
+
+#[tokio::test]
+async fn duplicate_skips_a_number_whose_sidecar_name_is_taken() {
+    use rinva_lib::commands::file_ops::duplicate_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("scan.tif");
+    std::fs::write(&source, b"image").expect("write source");
+    std::fs::write(dir.path().join("scan.tif.xmp"), b"own marks").expect("write sidecar");
+    let foreign = dir.path().join("scan (2).tif.xmp");
+    std::fs::write(&foreign, b"foreign marks").expect("write foreign sidecar");
+
+    let copy = duplicate_file(source.to_string_lossy().to_string())
+        .await
+        .expect("duplicate");
+
+    assert!(copy.ends_with("scan (3).tif"), "got: {copy}");
+    assert_eq!(
+        std::fs::read(dir.path().join("scan (3).tif.xmp")).expect("read copied sidecar"),
+        b"own marks"
+    );
+    assert_eq!(
+        std::fs::read(&foreign).expect("re-read foreign sidecar"),
+        b"foreign marks"
+    );
+    assert!(
+        !dir.path().join("scan (2).tif").exists(),
+        "the skipped number must not stay taken"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_copy_whose_sidecar_cannot_be_copied_is_rolled_back() {
+    use rinva_lib::commands::file_ops::copy_file;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.bmp");
+    write_source(&source);
+    let sidecar = source_dir.path().join("scan.bmp.xmp");
+    std::fs::write(&sidecar, b"own marks").expect("write sidecar");
+    // No share mode, as another program would hold the file.
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&sidecar)
+        .expect("hold sidecar");
+
+    let result = copy_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("scan.bmp")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await;
+
+    assert!(
+        result.is_err(),
+        "a copy without the sidecar must be refused"
+    );
+    let left: Vec<_> = std::fs::read_dir(dest_dir.path())
+        .expect("read destination")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "files were left in the destination: {left:?}"
+    );
+}
+
+#[tokio::test]
+async fn rename_refuses_an_orphaned_sidecar_at_the_target() {
+    use rinva_lib::commands::file_ops::rename_file;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.tif");
+    std::fs::write(&source, b"image").expect("write source");
+    let orphan = dir.path().join("target.tif.xmp");
+    std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
+
+    let error = rename_file(
+        source.to_string_lossy().to_string(),
+        "target.tif".to_string(),
+    )
+    .await
+    .expect_err("an orphaned sidecar must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(
+        std::fs::read(&orphan).expect("re-read orphaned sidecar"),
+        b"orphaned marks"
+    );
+    assert!(source.exists(), "the source must stay in place");
+    assert!(!dir.path().join("target.tif").exists());
+}
+
+/// A Lightroom `<stem>.xmp` is read only for the sole image with that stem; otherwise it would
+/// become the copy's sidecar.
+#[tokio::test]
+async fn copy_refuses_an_orphaned_base_name_sidecar() {
+    use rinva_lib::commands::file_ops::copy_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    let orphan = dest_dir.path().join("IMG_0001.xmp");
+    std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
+
+    let error = copy_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("IMG_0001.nef")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await
+    .expect_err("an unowned Lightroom sidecar must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert!(!dest_dir.path().join("IMG_0001.nef").exists());
+}
+
+/// A new file with the same stem does not inherit a foreign `<stem>.xmp`; the sidecar becomes
+/// ambiguous and is not read.
+#[tokio::test]
+async fn a_base_name_sidecar_of_another_image_does_not_block_a_move() {
+    use rinva_lib::commands::file_ops::move_file;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    std::fs::write(dest_dir.path().join("IMG_0001.jpg"), b"jpeg").expect("write owner");
+    let owned = dest_dir.path().join("IMG_0001.xmp");
+    std::fs::write(&owned, b"owner marks").expect("write owned sidecar");
+
+    move_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("IMG_0001.nef")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await
+    .expect("move");
+
+    assert!(dest_dir.path().join("IMG_0001.nef").exists());
+    assert_eq!(
+        std::fs::read(&owned).expect("re-read owned sidecar"),
+        b"owner marks"
+    );
+}
+
+#[tokio::test]
+async fn numbered_names_skip_an_orphaned_sidecar() {
+    use rinva_lib::commands::file_ops::{duplicate_file, suggest_free_name};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    let orphan = dir.path().join("photo (2).png.xmp");
+    std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
+
+    let suggested = suggest_free_name(source.to_string_lossy().to_string())
+        .await
+        .expect("suggest");
+    assert_eq!(suggested, "photo (3).png");
+
+    let copy = duplicate_file(source.to_string_lossy().to_string())
+        .await
+        .expect("duplicate");
+    assert!(copy.ends_with("photo (3).png"), "got: {copy}");
+    assert_eq!(
+        std::fs::read(&orphan).expect("re-read orphaned sidecar"),
+        b"orphaned marks"
+    );
+}
+
+/// Only provable garbage is removed: derived bytes of a dead process that nobody holds open.
+/// A rename-swap neighbor holds the user's own file and stays.
+#[cfg(windows)]
+#[test]
+fn only_abandoned_scratch_temp_siblings_are_swept() {
+    use rinva_lib::atomic_write::sweep_abandoned_temp_siblings;
+
+    let mut finished = std::process::Command::new("cmd")
+        .args(["/C", "exit 0"])
+        .spawn()
+        .expect("spawn short-lived process");
+    let dead = finished.id();
+    finished.wait().expect("wait short-lived process");
+    let alive = std::process::id();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let abandoned = [
+        format!(".photo.png.rinva_tmp{dead}_d3"),
+        format!(".photo.rinva_tmp{dead}_d4.jpg"),
+    ];
+    let kept = [
+        format!(".photo.png.rinva_tmp{dead}_5"),
+        format!(".photo.png.rinva_tmp{alive}_d6"),
+        format!(".photo.png.rinva_tmp{dead}_d7"),
+    ];
+    for name in abandoned.iter().chain(&kept) {
+        std::fs::write(dir.path().join(name), b"bytes").expect("write leftover");
+    }
+    let _held = std::fs::File::open(dir.path().join(&kept[2])).expect("hold leftover");
+
+    let removed = sweep_abandoned_temp_siblings(dir.path());
+
+    assert_eq!(removed, abandoned.len());
+    let mut left = tmp_leftovers(dir.path());
+    left.sort();
+    let mut expected = kept.to_vec();
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
+/// Arbitrary ICC profile content; the encoder and decoder only carry it.
+const SAMPLE_ICC: &[u8] = b"rinva test icc profile";
+
+fn orientation_exif(tag: u16) -> Vec<u8> {
+    let mut exif = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
+    exif.extend_from_slice(&1u16.to_le_bytes());
+    exif.extend_from_slice(&0x0112u16.to_le_bytes());
+    exif.extend_from_slice(&3u16.to_le_bytes());
+    exif.extend_from_slice(&1u32.to_le_bytes());
+    exif.extend_from_slice(&tag.to_le_bytes());
+    exif.extend_from_slice(&[0, 0]);
+    exif.extend_from_slice(&0u32.to_le_bytes());
+    exif
+}
+
+/// A 40×20 JPEG with orientation 6 (shown as 20×40) and an ICC profile.
+fn oriented_jpeg(path: &Path) {
+    use image::ImageEncoder;
+
+    let file = std::fs::File::create(path).expect("create source");
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95);
+    encoder
+        .set_icc_profile(SAMPLE_ICC.to_vec())
+        .expect("set icc");
+    encoder
+        .set_exif_metadata(orientation_exif(6))
+        .expect("set exif");
+    let frame = image::RgbImage::from_fn(40, 20, |x, _| image::Rgb([(x * 6) as u8, 0, 0]));
+    encoder
+        .write_image(frame.as_raw(), 40, 20, image::ExtendedColorType::Rgb8)
+        .expect("encode source");
+}
+
+fn decoded_facts(path: &Path) -> ((u32, u32), Option<Vec<u8>>, image::metadata::Orientation) {
+    use image::ImageDecoder;
+
+    let mut decoder = image::ImageReader::open(path)
+        .expect("open result")
+        .with_guessed_format()
+        .expect("guess format")
+        .into_decoder()
+        .expect("decoder");
+    let orientation = decoder.orientation().expect("orientation");
+    let icc = decoder.icc_profile().expect("icc");
+    (decoder.dimensions(), icc, orientation)
+}
+
+/// Dialog sizes refer to the displayed frame: a 10×20 box on an image shown as 20×40 gives
+/// 10×20 with the rotation baked into the pixels.
+#[tokio::test]
+async fn resizing_in_place_keeps_metadata_and_the_visible_orientation() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::marks::{self, Marks};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.jpg");
+    oriented_jpeg(&path);
+    let path_text = path.to_string_lossy().to_string();
+    let rated = Marks {
+        rating: 5,
+        label: Some("Red".to_string()),
+    };
+    marks::write(&path_text, &rated).expect("write marks");
+
+    resize_image(path_text.clone(), path_text.clone(), 10, 20, true)
+        .await
+        .expect("resize");
+
+    let (dimensions, icc, orientation) = decoded_facts(&path);
+    assert_eq!(dimensions, (10, 20));
+    assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
+    assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
+    assert_eq!(marks::read(&path_text), rated);
+    assert!(tmp_leftovers(dir.path()).is_empty());
+}
+
+/// An XMP packet larger than a JPEG segment is stored as main and extended parts; the decoder
+/// returns only the main one.
+#[tokio::test]
+async fn resizing_in_place_keeps_an_extended_xmp_packet() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::file_edit::FileEdit;
+    use rinva_lib::marks::{self, Marks};
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.jpg");
+    oriented_jpeg(&path);
+    let path_text = path.to_string_lossy().to_string();
+    let keywords: Vec<String> = (0..6000).map(|index| format!("keyword {index}")).collect();
+    let packet = xmp::new_packet(&[(SUBJECT, Some(Value::Bag(keywords.clone())))]);
+    assert!(packet.len() > 2 * 65536);
+    xmp::write_packet(&FileEdit::begin(&path_text), Some(&packet)).expect("write packet");
+    let rated = Marks {
+        rating: 4,
+        label: None,
+    };
+    marks::write(&path_text, &rated).expect("write marks");
+
+    resize_image(path_text.clone(), path_text.clone(), 10, 20, true)
+        .await
+        .expect("resize");
+
+    let packet = xmp::read_packet(&path_text).expect("read packet");
+    assert_eq!(xmp::parse(&packet).list(SUBJECT), keywords.as_slice());
+    assert_eq!(marks::read(&path_text), rated);
+}
+
+/// The orientation tag is not carried over; it would rotate the rotated frame twice.
+#[tokio::test]
+async fn conversion_writes_the_visible_frame_with_its_profile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    oriented_jpeg(&source);
+    let dest = dir.path().join("photo.png");
+
+    convert_image_cancellable(
+        convert_options(&source, &dest, ExistingDestination::Refuse),
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+
+    let (dimensions, icc, orientation) = decoded_facts(&dest);
+    assert_eq!(dimensions, (20, 40));
+    assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
+    assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
+}
+
+#[tokio::test]
+async fn conversion_to_jpeg_keeps_the_profile_and_the_rating() {
+    use rinva_lib::marks::{self, Marks};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    oriented_jpeg(&source);
+    let rated = Marks {
+        rating: 3,
+        label: Some("Blue".to_string()),
+    };
+    marks::write(&source.to_string_lossy(), &rated).expect("write marks");
+    let dest = dir.path().join("photo_converted.jpg");
+
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "jpg".to_string(),
+            ..convert_options(&source, &dest, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+
+    let (dimensions, icc, orientation) = decoded_facts(&dest);
+    assert_eq!(dimensions, (20, 40));
+    assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
+    assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
+    assert_eq!(marks::read(&dest.to_string_lossy()), rated);
+}
+
+#[tokio::test]
+async fn background_removal_writes_the_visible_frame_with_its_profile() {
+    use rinva_lib::commands::background::remove_background_with;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    oriented_jpeg(&source);
+    let dest = dir.path().join("photo_nobg.png");
+
+    remove_background_with(
+        source.to_string_lossy().to_string(),
+        Some(dest.to_string_lossy().to_string()),
+        async |frame| Ok(frame.to_rgba8()),
+    )
+    .await
+    .expect("remove background");
+
+    let (dimensions, icc, orientation) = decoded_facts(&dest);
+    assert_eq!(dimensions, (20, 40));
+    assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
+    assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
+}
+
+/// A cloud request is paid, and after a "Replace" answer background removal reruns in full.
+#[tokio::test]
+async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provider() {
+    use rinva_lib::commands::background::remove_background_with;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    let dest = dir.path().join("photo_nobg.png");
+    std::fs::write(dir.path().join("photo_nobg.png.xmp"), b"orphaned marks")
+        .expect("write orphaned sidecar");
+    let asked = std::sync::atomic::AtomicBool::new(false);
+
+    let error = remove_background_with(
+        source.to_string_lossy().to_string(),
+        Some(dest.to_string_lossy().to_string()),
+        async |frame| {
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(frame.to_rgba8())
+        },
+    )
+    .await
+    .expect_err("an unowned sidecar must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!dest.exists());
+}
+
+/// 100000×100000 is 40 GB in one allocation, and an allocator failure would end the process.
+/// With aspect preserved the limit applies to the final frame, not the box.
+#[tokio::test]
+async fn an_oversized_resize_is_refused_with_a_message() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.png");
+    write_source(&source);
+    let source_text = source.to_string_lossy().to_string();
+    let dest = dir.path().join("out.png");
+    let dest_text = dest.to_string_lossy().to_string();
+
+    for maintain_aspect in [false, true] {
+        let error = resize_image(
+            source_text.clone(),
+            dest_text.clone(),
+            100_000,
+            100_000,
+            maintain_aspect,
+        )
+        .await
+        .expect_err("a huge size must be refused");
+        assert_eq!(error.code(), ErrorCode::ImageTooLarge);
+    }
+    assert!(!dest.exists());
+
+    resize_image(source_text, dest_text, 100_000, 8, true)
+        .await
+        .expect("the frame is wider than the limit, but the image fits into it at 8×8");
+    assert_eq!(
+        image::open(&dest).expect("decode result").dimensions(),
+        (8, 8)
+    );
+}
+
+#[tokio::test]
+async fn resizing_keeps_sixteen_bits_per_channel() {
+    use rinva_lib::commands::file_ops::resize_image;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("deep.png");
+    image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
+        16,
+        16,
+        image::Rgb([1000u16, 30000, 65535]),
+    ))
+    .save(&path)
+    .expect("write source");
+    let path_text = path.to_string_lossy().to_string();
+
+    resize_image(path_text.clone(), path_text, 8, 8, false)
+        .await
+        .expect("resize");
+
+    let result = image::open(&path).expect("decode result");
+    assert_eq!(result.color(), image::ColorType::Rgb16);
+    assert_eq!(result.dimensions(), (8, 8));
+}

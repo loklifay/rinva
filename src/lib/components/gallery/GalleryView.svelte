@@ -1,0 +1,460 @@
+<script lang="ts">
+    import { onDestroy } from 'svelte';
+    import { galleryStore } from '#lib/stores/gallery.svelte.js';
+    import { settingsStore } from '#lib/stores/settings.svelte.js';
+    import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
+    import { overlayStore, overlayLayer } from '#lib/stores/overlay.svelte.js';
+    import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
+    import { deleteToTrash, restoreDeletedPaths } from '#lib/services/trash.js';
+    import { requestActionBatch } from '#lib/services/action-batch.svelte.js';
+    import { toast } from '#lib/stores/toast.svelte.js';
+    import { BatchRun } from '#lib/services/batch-run.svelte.js';
+    import { isKeyboardBusy, resolveShortcutAction } from '#lib/services/keyboard/shortcuts.js';
+    import { t } from '#lib/i18n/index.js';
+    import { confirm } from '#lib/stores/confirm.svelte.js';
+    import GalleryGrid from './GalleryGrid.svelte';
+    import GalleryToolbar from './GalleryToolbar.svelte';
+    import GalleryPreview from './GalleryPreview.svelte';
+    import DuplicatesModal from './DuplicatesModal.svelte';
+    import { SvelteSet } from 'svelte/reactivity';
+    import type { ImageEntry, SortBy, SortOrder } from '#lib/types/index.js';
+    import { filterImages } from '#lib/utils.js';
+    import { marksStore } from '#lib/stores/marks.svelte.js';
+    import { captureDatesStore } from '#lib/stores/captureDates.svelte.js';
+    import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
+    import type { MarkLabel } from '#lib/services/tauri/index.js';
+    import {
+        filterByProperties,
+        isPropertyFilterActive,
+        needsCaptureDates,
+        needsDimensions,
+        NO_PROPERTY_FILTER,
+        type PropertyFilter,
+        type PropertyLookups
+    } from './propertyFilter';
+    import { liveSelection, type HeldSelection } from './gridSelection';
+
+    const duplicates = overlayLayer('duplicates');
+
+    // A layer entry left after unmount would block the viewer hotkeys.
+    onDestroy(() => {
+        duplicates.open = false;
+    });
+
+    /** Shared empty sets for a disabled filter. */
+    const EMPTY_RATINGS: ReadonlySet<number> = new Set();
+    const EMPTY_LABELS: ReadonlySet<MarkLabel> = new Set();
+
+    const propertyLookups: PropertyLookups = {
+        dimensionsOf: (path) => galleryCache.dimensions.dimensions.get(path),
+        captureDateOf: (path) => captureDatesStore.of(path)
+    };
+
+    interface Props {
+        onClose?: () => void;
+        onImageSelect?: () => void;
+        onOpenSettings?: () => void;
+        onOpenFolder?: () => void;
+        onTrashHistory?: () => void;
+        triggerSearch?: number;
+        onBatchConvert?: (paths: string[]) => void;
+        onBatchResize?: (paths: string[]) => void;
+        onBatchRename?: (paths: string[]) => void;
+        onBatchMetadata?: (paths: string[]) => void;
+        onBatchDate?: (paths: string[]) => void;
+        onBatchPrint?: (paths: string[]) => void;
+    }
+
+    let {
+        onClose,
+        onImageSelect,
+        onOpenSettings,
+        onOpenFolder,
+        onTrashHistory,
+        triggerSearch = 0,
+        onBatchConvert,
+        onBatchResize,
+        onBatchRename,
+        onBatchMetadata,
+        onBatchDate,
+        onBatchPrint
+    }: Props = $props();
+
+    let lastTriggerSearch = $state(0);
+    $effect(() => {
+        if (triggerSearch > 0 && triggerSearch !== lastTriggerSearch) {
+            lastTriggerSearch = triggerSearch;
+            searchVisible = true;
+            setTimeout(() => gridRef?.focusSearch(), 0);
+        }
+    });
+
+    let searchQuery = $state('');
+    let searchVisible = $state(false);
+
+    let gridRef:
+        | {
+              focusSearch: () => void;
+              keyboardTargets: () => string[];
+              shownPaths: () => readonly string[];
+          }
+        | undefined = $state();
+
+    // The type filter lives in the store because the viewer navigates by it too.
+    let sortBy = $derived(galleryStore.state.sortBy);
+    let sortOrder = $derived(galleryStore.state.sortOrder);
+    let groupBy = $derived(galleryStore.state.groupBy);
+    let groupOrder = $derived(galleryStore.state.groupOrder);
+    let typeFilter = $derived(galleryStore.state.typeFilter);
+    let ratingFilter = $state<Set<number>>(new Set());
+    let labelFilter = $state<Set<MarkLabel>>(new Set());
+
+    // A hidden rating does not filter the list, as the menu could not clear it. The set is kept.
+    let showRatings = $derived(settingsStore.state.behavior.showRatings);
+    let showLabels = $derived(settingsStore.state.behavior.showLabels);
+    let activeRatings = $derived(showRatings ? ratingFilter : EMPTY_RATINGS);
+    let activeLabels = $derived(showLabels ? labelFilter : EMPTY_LABELS);
+
+    // Ratings are read here, not on folder open, where the sweep would compete with thumbnails.
+    $effect(() => {
+        if (!showRatings && !showLabels) return;
+        marksStore.loadDirectory(galleryStore.state.directory, galleryStore.state.images);
+    });
+
+    let heldSelection = $state.raw<HeldSelection>({ directory: null, paths: new Set() });
+    /** Tiles of a collapsed group are hidden, so batch commands and keys must skip them. */
+    let listedPaths = $derived.by(() => {
+        const collapsed = galleryStore.collapsedGroups;
+        const images = galleryStore.state.images;
+        const shown =
+            collapsed.size === 0
+                ? images
+                : images.filter((image) => !collapsed.has(galleryStore.groupKey(image)));
+        return new Set(shown.map((image) => image.path));
+    });
+    let selectedImages = $derived(
+        liveSelection(heldSelection, galleryStore.state.directory, () => listedPaths)
+    );
+    let isSelectionMode = $derived(selectedImages.size > 0);
+    const deleteRun = new BatchRun();
+
+    let previewVisible = $state(false);
+    let previewImage = $state<ImageEntry | null>(null);
+
+    // The gallery preview lives outside ModalManager, so it registers here.
+    $effect(() => {
+        overlayStore.set('galleryPreview', previewVisible);
+        return () => overlayStore.set('galleryPreview', false);
+    });
+
+    const closeLayer: Record<string, () => void> = {
+        galleryPreview: () => closePreview(),
+        duplicates: () => {
+            duplicates.open = false;
+        },
+        gallerySortMenu: () => overlayStore.set('gallerySortMenu', false)
+    };
+
+    let scale = $derived(settingsStore.state.gallery.scale);
+
+    let propertyFilter = $state<PropertyFilter>(NO_PROPERTY_FILTER);
+
+    $effect(() => {
+        if (needsCaptureDates(propertyFilter)) {
+            captureDatesStore.load(galleryStore.state.directory, galleryStore.state.images);
+        } else {
+            captureDatesStore.stop();
+        }
+    });
+    onDestroy(() => captureDatesStore.stop());
+
+    /**
+     * Filter on what is known immediately; a separate stage so a batch of dates and dimensions
+     * does not repeat the folder-wide name search.
+     */
+    let knownImages = $derived(
+        filterByProperties(
+            filterImages(galleryStore.state.images, {
+                typeFilter,
+                searchQuery,
+                ratings: activeRatings,
+                labels: activeLabels,
+                marksOf: (path) => marksStore.of(path)
+            }),
+            {
+                ...NO_PROPERTY_FILTER,
+                minSize: propertyFilter.minSize,
+                maxSize: propertyFilter.maxSize
+            },
+            propertyLookups
+        )
+    );
+
+    /**
+     * List before the aspect-ratio filter, for dimension prefetch: the filtered list omits files
+     * whose dimensions are still unknown.
+     */
+    let sweepImages = $derived.by(() => {
+        if (!needsCaptureDates(propertyFilter)) return knownImages;
+        void captureDatesStore.revision;
+        return filterByProperties(
+            knownImages,
+            {
+                ...NO_PROPERTY_FILTER,
+                takenFrom: propertyFilter.takenFrom,
+                takenTo: propertyFilter.takenTo
+            },
+            propertyLookups
+        );
+    });
+
+    let filteredImages = $derived.by(() => {
+        if (!needsDimensions(propertyFilter)) return sweepImages;
+        void galleryCache.dimensionsVersion;
+        return filterByProperties(
+            sweepImages,
+            { ...NO_PROPERTY_FILTER, aspects: propertyFilter.aspects },
+            propertyLookups
+        );
+    });
+
+    let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function clearSearchDebounce() {
+        if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+        }
+    }
+
+    function handleSearchQueryChange(v: string) {
+        clearSearchDebounce();
+        if (v === '') {
+            searchQuery = '';
+            return;
+        }
+        searchDebounceTimer = setTimeout(() => {
+            searchQuery = v;
+        }, 200);
+    }
+
+    onDestroy(() => {
+        clearSearchDebounce();
+    });
+
+    function handleSortByChange(newSortBy: SortBy) {
+        galleryStore.setSortBy(newSortBy);
+    }
+
+    function handleSortOrderChange(newSortOrder: SortOrder) {
+        galleryStore.setSortOrder(newSortOrder);
+    }
+
+    function setSelection(paths: Set<string>) {
+        heldSelection = { directory: galleryStore.state.directory, paths };
+    }
+
+    function clearSelection() {
+        setSelection(new Set());
+    }
+
+    /** A single file is deleted without confirmation, as in the viewer; a batch is confirmed. */
+    async function deletePaths(pathsToDelete: string[]) {
+        if (pathsToDelete.length === 0 || galleryStore.readOnly || deleteRun.running) return;
+
+        if (pathsToDelete.length > 1) {
+            const confirmed = await confirm({
+                title: $t('dialogs.deleteMultipleTitle'),
+                message: $t('dialogs.deleteMultipleMessage', {
+                    values: { count: pathsToDelete.length }
+                }),
+                confirmLabel: $t('dialogs.confirmDelete'),
+                icon: 'delete'
+            });
+            if (!confirmed) return;
+        }
+
+        const deleted: string[] = [];
+        const sidecarWarnings = new SidecarWarnings();
+
+        deleteRun.start(pathsToDelete.length, $t('toast.deleting'));
+        const previewFrom = pathsToDelete.length - settingsStore.state.trash.maxItems;
+        try {
+            for (const [index, path] of pathsToDelete.entries()) {
+                if (deleteRun.cancelled) break;
+                try {
+                    const info = await deleteToTrash(path, {
+                        withPreview: index >= previewFrom,
+                        batch: sidecarWarnings
+                    });
+                    galleryStore.removeImage(path);
+                    deleted.push(info.originalPath);
+                } catch {
+                    deleteRun.failed++;
+                }
+                deleteRun.progress++;
+            }
+        } finally {
+            deleteRun.finish();
+        }
+        const failed = deleteRun.failed;
+
+        if (deleted.length > 0) {
+            toast.success($t('toast.movedToTrash'), {
+                action: {
+                    icon: 'undo',
+                    label: $t('actions.undo'),
+                    run: () => restoreDeletedPaths(deleted)
+                }
+            });
+        }
+        sidecarWarnings.show();
+        if (failed > 0) {
+            toast.error($t('toast.deleteFailedCount', { values: { count: failed } }));
+        }
+    }
+
+    function handlePreviewImage(image: ImageEntry) {
+        previewImage = image;
+        previewVisible = true;
+    }
+
+    function closePreview() {
+        previewVisible = false;
+        previewImage = null;
+        contextMenuStore.close();
+    }
+
+    /** An open layer owns the keys; the gallery closes its own layers topmost first. */
+    function handleKeyDown(e: KeyboardEvent) {
+        const top = overlayStore.top;
+        if (top) {
+            if (e.key === 'Escape' && top in closeLayer) closeLayer[top]();
+            return;
+        }
+
+        if (e.ctrlKey && e.code === 'KeyA' && !(e.target instanceof HTMLInputElement)) {
+            e.preventDefault();
+            setSelection(
+                new SvelteSet(gridRef?.shownPaths() ?? filteredImages.map((img) => img.path))
+            );
+            return;
+        }
+
+        if (!isKeyboardBusy(e) && resolveShortcutAction(e) === 'delete') {
+            e.preventDefault();
+            void deletePaths(gridRef?.keyboardTargets() ?? []);
+            return;
+        }
+
+        if (e.ctrlKey && e.code === 'KeyF') {
+            e.preventDefault();
+            if (searchVisible) {
+                clearSearchDebounce();
+                searchVisible = false;
+                searchQuery = '';
+            } else {
+                searchVisible = true;
+                setTimeout(() => gridRef?.focusSearch(), 0);
+            }
+            return;
+        }
+
+        if (e.key === 'Escape') {
+            if (searchVisible) {
+                clearSearchDebounce();
+                searchVisible = false;
+                searchQuery = '';
+            } else if (contextMenuStore.state.visible) {
+                contextMenuStore.close();
+            } else if (isSelectionMode) {
+                clearSelection();
+            } else {
+                onClose?.();
+            }
+        }
+    }
+</script>
+
+<svelte:window onkeydown={handleKeyDown} />
+
+<GalleryGrid
+    bind:this={gridRef}
+    {filteredImages}
+    {sweepImages}
+    {searchQuery}
+    {searchVisible}
+    typeFiltered={typeFilter.types.size > 0 || isPropertyFilterActive(propertyFilter)}
+    {scale}
+    {selectedImages}
+    {isSelectionMode}
+    {onClose}
+    {onImageSelect}
+    onSelectionChange={setSelection}
+    onDelete={(paths) => void deletePaths(paths)}
+    onPreviewImage={handlePreviewImage}
+    onSearchQueryChange={handleSearchQueryChange}
+    onSearchClose={() => {
+        clearSearchDebounce();
+        searchVisible = false;
+        searchQuery = '';
+    }}
+    {onOpenFolder}
+    {onTrashHistory}
+/>
+
+<GalleryToolbar
+    {filteredImages}
+    {searchQuery}
+    {typeFilter}
+    onTypeFilterChange={(value) => galleryStore.setTypeFilter(value)}
+    ratings={activeRatings}
+    labels={activeLabels}
+    onRatingsChange={(value) => {
+        ratingFilter = value;
+    }}
+    onLabelsChange={(value) => {
+        labelFilter = value;
+    }}
+    {propertyFilter}
+    onPropertyFilterChange={(value) => {
+        propertyFilter = value;
+    }}
+    {sortBy}
+    {sortOrder}
+    {groupBy}
+    {groupOrder}
+    {scale}
+    {isSelectionMode}
+    selectedCount={selectedImages.size}
+    {onOpenSettings}
+    {onOpenFolder}
+    {onClose}
+    onShowDuplicates={() => {
+        duplicates.open = true;
+    }}
+    onSortByChange={handleSortByChange}
+    onSortOrderChange={handleSortOrderChange}
+    onGroupByChange={(v) => galleryStore.setGroupBy(v)}
+    onGroupOrderChange={(v) => galleryStore.setGroupOrder(v)}
+    onDeleteSelected={() => void deletePaths([...selectedImages])}
+    onClearSelection={clearSelection}
+    onBatchConvert={() => onBatchConvert?.([...selectedImages])}
+    onBatchResize={() => onBatchResize?.([...selectedImages])}
+    onBatchRename={() => onBatchRename?.([...selectedImages])}
+    onBatchMetadata={() => onBatchMetadata?.([...selectedImages])}
+    onBatchDate={() => onBatchDate?.([...selectedImages])}
+    onBatchAction={() => requestActionBatch([...selectedImages])}
+    onBatchPrint={() =>
+        onBatchPrint?.(
+            galleryStore.state.images
+                .filter((image) => selectedImages.has(image.path))
+                .map((image) => image.path)
+        )}
+/>
+
+{#if previewVisible && previewImage}
+    <GalleryPreview image={previewImage} onClose={closePreview} />
+{/if}
+
+<DuplicatesModal bind:open={duplicates.open} />

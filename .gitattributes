@@ -1,0 +1,2 @@
+# Prettier requires endOfLine "lf", whatever core.autocrlf says.
+* text=auto eol=lf

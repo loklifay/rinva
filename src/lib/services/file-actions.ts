@@ -1,0 +1,94 @@
+import { get } from 'svelte/store';
+import { t } from '#lib/i18n/index.js';
+import { toast } from '#lib/stores/toast.svelte.js';
+import { errorText } from '#lib/errors.js';
+import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { withFileName } from '#lib/paths.js';
+import { deleteToTrash, restoreDeletedPaths } from '#lib/services/trash.js';
+import {
+    copyFileToClipboard,
+    copyImageToClipboard,
+    copyToClipboard,
+    openInExplorer,
+    openWithChooser
+} from '#lib/services/tauri/index.js';
+
+async function announce(action: () => Promise<void>, successKey: string, failureKey: string) {
+    const translate = get(t);
+    try {
+        await action();
+        toast.success(translate(successKey));
+    } catch (e) {
+        toast.error(`${translate(failureKey)}: ${errorText(e)}`);
+    }
+}
+
+export function copyImageWithToast(path: string): Promise<void> {
+    return announce(
+        () => copyImageToClipboard(path),
+        'toast.copiedToClipboard',
+        'toast.copyFailed'
+    );
+}
+
+/** Copies a file reference to the clipboard, for pasting in Explorer. */
+export function copyFileWithToast(path: string): Promise<void> {
+    return announce(
+        () => copyFileToClipboard(path),
+        'toast.copiedFileToClipboard',
+        'toast.copyFailed'
+    );
+}
+
+export function copyPathWithToast(path: string): Promise<void> {
+    return announce(() => copyToClipboard(path), 'toast.pathCopied', 'toast.copyFailed');
+}
+
+/** Silent on success and on cancelling the app chooser. */
+export async function openWithChooserReporting(path: string): Promise<void> {
+    const translate = get(t);
+    try {
+        await openWithChooser(path);
+    } catch (e) {
+        toast.error(`${translate('toast.openFailed')}: ${errorText(e)}`);
+    }
+}
+
+/** Moves the file to the trash with an undo toast; returns whether the delete succeeded. */
+export async function deleteImageToTrashWithToast(path: string): Promise<boolean> {
+    const translate = get(t);
+    try {
+        const info = await deleteToTrash(path);
+        galleryStore.removeImage(path);
+        toast.success(translate('toast.movedToTrash'), {
+            action: {
+                icon: 'undo',
+                label: translate('actions.undo'),
+                run: () => restoreDeletedPaths([info.originalPath])
+            }
+        });
+        return true;
+    } catch (e) {
+        toast.error(`${translate('toast.deleteFailed')}: ${errorText(e)}`);
+        return false;
+    }
+}
+
+/**
+ * Save dialog suggestion: `name` in the current image's folder. A cache copy (archive, clipboard)
+ * gets the bare name, so the dialog keeps its last folder.
+ */
+export function besideCurrentImage(name: string): string {
+    const image = galleryStore.currentImage;
+    if (!image || galleryStore.readOnly) return name;
+    return withFileName(image.path, name);
+}
+
+export async function revealInExplorerReporting(path: string): Promise<void> {
+    const translate = get(t);
+    try {
+        await openInExplorer(path);
+    } catch (e) {
+        toast.error(`${translate('toast.openExplorerFailed')}: ${errorText(e)}`);
+    }
+}

@@ -1,0 +1,408 @@
+//! ZIP/CBZ archive viewing: the directory is read at once, entries on access.
+
+// Clippy treats only `#[test]` functions as test code, so helpers need an explicit allow.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use zip::write::SimpleFileOptions;
+
+/// Solid-color PNG, so the unpacked entry can be identified by its color.
+fn png(color: [u8; 4]) -> Vec<u8> {
+    let frame = image::RgbaImage::from_pixel(4, 4, image::Rgba(color));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(frame)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .expect("encode png");
+    bytes
+}
+
+/// Uses Deflate like archives from other tools, which needs the `zip` feature `deflate-flate2`.
+fn build_archive(path: &Path, entries: &[(&str, Vec<u8>)]) {
+    let file = std::fs::File::create(path).expect("create archive");
+    let mut writer = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in entries {
+        writer.start_file(*name, options).expect("start entry");
+        writer.write_all(bytes).expect("write entry");
+    }
+    writer.finish().expect("finish archive");
+}
+
+/// The archive registry is process-wide and keeps only a few recent archives, so parallel tests
+/// serialize on this lock, held by [`Fixture`].
+static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Fixture {
+    _registry: std::sync::MutexGuard<'static, ()>,
+    _root: tempfile::TempDir,
+    archive: PathBuf,
+    cache: PathBuf,
+}
+
+fn fixture(name: &str, entries: &[(&str, Vec<u8>)]) -> Fixture {
+    // A poisoned lock only means another test failed while holding it.
+    let registry = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().expect("tempdir");
+    let archive = root.path().join(name);
+    build_archive(&archive, entries);
+    let cache = root.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("create cache root");
+    Fixture {
+        _registry: registry,
+        _root: root,
+        archive,
+        cache,
+    }
+}
+
+fn open(fixture: &Fixture) -> Vec<rinva_lib::models::ImageEntry> {
+    rinva_lib::archive::open_at(&fixture.archive.to_string_lossy(), &fixture.cache)
+        .expect("open archive")
+}
+
+#[test]
+fn the_listing_arrives_before_anything_is_unpacked() {
+    let fixture = fixture(
+        "book.cbz",
+        &[
+            ("ch01/002.png", png([10, 20, 30, 255])),
+            ("ch01/001.png", png([200, 0, 0, 255])),
+        ],
+    );
+
+    let entries = open(&fixture);
+
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["001.png", "002.png"],
+        "pages must arrive in natural name order"
+    );
+    for entry in &entries {
+        assert!(
+            !Path::new(&entry.path).exists(),
+            "the entry was unpacked before it was requested: {}",
+            entry.path
+        );
+    }
+}
+
+#[test]
+fn an_entry_is_unpacked_on_the_first_request() {
+    let red = png([200, 0, 0, 255]);
+    let fixture = fixture("book.cbz", &[("ch01/001.png", red.clone())]);
+
+    let entries = open(&fixture);
+    let page = &entries[0];
+
+    rinva_lib::archive::ensure_ready_blocking(&page.path).expect("unpack entry");
+
+    assert_eq!(
+        std::fs::read(&page.path).expect("read unpacked entry"),
+        red,
+        "the unpacked page must match the archive entry"
+    );
+    assert_eq!(
+        rinva_lib::archive::owner_of(&page.path).as_deref(),
+        Some(fixture.archive.as_path()),
+        "the archive itself must be found by the entry path"
+    );
+}
+
+#[test]
+fn reopening_an_archive_reuses_what_is_already_unpacked() {
+    let bytes = png([7, 7, 7, 255]);
+    let fixture = fixture("book.cbz", &[("001.png", bytes.clone())]);
+
+    let first = open(&fixture);
+    rinva_lib::archive::ensure_ready_blocking(&first[0].path).expect("unpack entry");
+
+    // A same-length mark: unpacking again would overwrite it with the entry content.
+    let mut marked = std::fs::read(&first[0].path).expect("read unpacked entry");
+    marked[0] ^= 0xff;
+    std::fs::write(&first[0].path, &marked).expect("mark unpacked entry");
+
+    let second = open(&fixture);
+    rinva_lib::archive::ensure_ready_blocking(&second[0].path).expect("second open");
+
+    assert_eq!(
+        std::fs::read(&second[0].path).expect("read again"),
+        marked,
+        "what was unpacked on the previous open must stay in place"
+    );
+}
+
+/// ZIP distinguishes `A.png` from `a.png`; Windows does not.
+#[test]
+fn entries_differing_only_in_case_unpack_into_separate_files() {
+    let red = png([200, 0, 0, 255]);
+    let blue = png([0, 0, 200, 255]);
+    let green = png([0, 200, 0, 255]);
+    let gray = png([90, 90, 90, 255]);
+    let fixture = fixture(
+        "book.cbz",
+        &[
+            ("A.png", red.clone()),
+            ("a.png", blue.clone()),
+            ("ch01/001.png", green.clone()),
+            ("ch02/001.png", gray.clone()),
+        ],
+    );
+
+    for pass in ["first open", "repeated open"] {
+        let entries = open(&fixture);
+        let mut keys: Vec<String> = entries
+            .iter()
+            .map(|entry| rinva_lib::utils::path_compare_key(Path::new(&entry.path)))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4, "{pass}: every entry has its own path");
+
+        let mut pages = Vec::new();
+        for entry in &entries {
+            rinva_lib::archive::ensure_ready_blocking(&entry.path).expect("unpack entry");
+            pages.push((
+                entry.name.clone(),
+                std::fs::read(&entry.path).expect("read unpacked entry"),
+            ));
+        }
+        pages.sort();
+        let mut expected = vec![
+            ("001.png".to_string(), green.clone()),
+            ("001.png".to_string(), gray.clone()),
+            ("A.png".to_string(), red.clone()),
+            ("a.png".to_string(), blue.clone()),
+        ];
+        expected.sort();
+        assert!(
+            pages == expected,
+            "{pass}: every name must open its own content"
+        );
+    }
+}
+
+/// The thumbnail cache key uses size and date, so they must match before and after unpacking.
+#[test]
+fn entry_size_and_date_are_known_before_unpacking() {
+    let bytes = png([0, 128, 255, 255]);
+    let fixture = fixture("book.cbz", &[("001.png", bytes.clone())]);
+
+    let entries = open(&fixture);
+    let page = &entries[0];
+    let before = rinva_lib::archive::entry_stat(&page.path).expect("stat before unpacking");
+
+    rinva_lib::archive::ensure_ready_blocking(&page.path).expect("unpack entry");
+
+    assert_eq!(before.0, bytes.len() as u64);
+    assert_eq!(
+        rinva_lib::archive::entry_stat(&page.path),
+        Some(before),
+        "unpacking must not change the entry size and date"
+    );
+}
+
+#[test]
+fn an_unpacked_entry_refuses_to_be_written() {
+    let fixture = fixture("book.cbz", &[("001.png", png([1, 2, 3, 255]))]);
+
+    let entries = open(&fixture);
+
+    assert!(
+        rinva_lib::read_only::deny_write(&entries[0].path).is_err(),
+        "an edit of the entry would go into the unpack cache and vanish with its cleanup"
+    );
+    assert!(
+        rinva_lib::read_only::deny_write(&fixture.archive.to_string_lossy()).is_ok(),
+        "the archive itself is not an archive entry"
+    );
+}
+
+/// Nine other archives evict the first from the registry, which keeps only a few.
+#[test]
+fn an_evicted_archive_is_reopened_on_request() {
+    let red = png([200, 0, 0, 255]);
+    let fixture = fixture("book.cbz", &[("001.png", red.clone())]);
+    let page = open(&fixture).remove(0);
+
+    let others = fixture.cache.parent().expect("fixture root");
+    for index in 0..9 {
+        let other = others.join(format!("other-{index}.cbz"));
+        build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
+        rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
+            .expect("open other archive");
+    }
+    assert_eq!(
+        rinva_lib::archive::owner_of(&page.path),
+        None,
+        "the first archive must be evicted from the registry"
+    );
+
+    assert!(
+        rinva_lib::read_only::deny_write(&page.path).is_err(),
+        "eviction does not lift the write ban"
+    );
+    rinva_lib::archive::ensure_ready_blocking(&page.path).expect("unpack evicted entry");
+    assert_eq!(
+        std::fs::read(&page.path).expect("read unpacked entry"),
+        red,
+        "the unpacked page must match the entry of its own archive"
+    );
+    assert_eq!(
+        rinva_lib::archive::owner_of(&page.path).as_deref(),
+        Some(fixture.archive.as_path())
+    );
+}
+
+#[test]
+fn a_batch_read_answers_an_archive_entry_with_an_empty_slot() {
+    let fixture = fixture("book.cbz", &[("001.png", png([4, 5, 6, 255]))]);
+    let entries = open(&fixture);
+    let plain = fixture.archive.with_file_name("plain.png");
+    std::fs::write(&plain, png([6, 5, 4, 255])).expect("write plain file");
+    let plain = plain.to_string_lossy().into_owned();
+    let paths = vec![plain.clone(), entries[0].path.clone(), plain.clone()];
+
+    let answers = rinva_lib::commands::batch::read_ordered_blocking(
+        &paths,
+        &AtomicBool::new(false),
+        |path| Some(path.to_string()),
+    );
+
+    assert_eq!(answers, vec![Some(plain.clone()), None, Some(plain)]);
+}
+
+#[test]
+fn a_cancelled_batch_read_keeps_length_and_order() {
+    let fixture = fixture("book.cbz", &[("001.png", png([4, 5, 6, 255]))]);
+    let entries = open(&fixture);
+    let mut paths: Vec<String> = (0..1024)
+        .map(|index| format!("plain-{index}.png"))
+        .collect();
+    paths.insert(1, entries[0].path.clone());
+    let cancelled = AtomicBool::new(false);
+
+    let answers = rinva_lib::commands::batch::read_ordered_blocking(&paths, &cancelled, |path| {
+        cancelled.store(true, Ordering::Relaxed);
+        Some(path.to_string())
+    });
+
+    assert_eq!(answers.len(), paths.len());
+    assert_eq!(answers[1], None, "an archive entry is not readable");
+    for (path, answer) in paths.iter().zip(&answers) {
+        if let Some(answer) = answer {
+            assert_eq!(
+                answer, path,
+                "the answer must sit at the position of its path"
+            );
+        }
+    }
+    assert!(
+        answers.iter().filter(|answer| answer.is_none()).count() > 1,
+        "after cancellation the paths must be skipped"
+    );
+}
+
+/// The ZIP header allows a name like `..\\..\\system32\\a.png`.
+#[test]
+fn an_entry_cannot_escape_the_unpack_directory() {
+    let fixture = fixture(
+        "evil.zip",
+        &[
+            ("../escaped.png", png([255, 0, 0, 255])),
+            ("__MACOSX/._001.png", png([0, 255, 0, 255])),
+            ("readme.txt", b"not an image".to_vec()),
+            ("001.png", png([0, 0, 255, 255])),
+        ],
+    );
+
+    let entries = open(&fixture);
+
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["001.png"],
+        "only the real page must remain in the list"
+    );
+}
+
+/// Five 1 KB pages against a 2.5 KB limit.
+fn long_book(protected_for: std::time::Duration) -> (Fixture, Vec<String>) {
+    let pages: Vec<(String, Vec<u8>)> = (0..5u8)
+        .map(|page| (format!("{page:03}.png"), vec![page; 1000]))
+        .collect();
+    let named: Vec<(&str, Vec<u8>)> = pages
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    let fixture = fixture("long.cbz", &named);
+    let limit = rinva_lib::archive::CacheLimit {
+        bytes: 2500,
+        protected_for,
+    };
+    let paths = rinva_lib::archive::open_with_limit(
+        &fixture.archive.to_string_lossy(),
+        &fixture.cache,
+        limit,
+    )
+    .expect("open archive")
+    .into_iter()
+    .map(|entry| entry.path)
+    .collect();
+    (fixture, paths)
+}
+
+#[test]
+fn a_long_read_keeps_the_open_book_within_the_limit() {
+    let (_fixture, pages) = long_book(std::time::Duration::ZERO);
+
+    for page in &pages {
+        rinva_lib::archive::ensure_ready_blocking(page).expect("unpack page");
+        assert!(
+            Path::new(page).exists(),
+            "the requested page must be on disk"
+        );
+    }
+
+    let unpacked = pages.iter().filter(|page| Path::new(page).exists()).count();
+    assert!(unpacked <= 2, "{unpacked} pages on disk exceed the limit");
+    rinva_lib::archive::ensure_ready_blocking(&pages[0]).expect("unpack again");
+    assert_eq!(
+        std::fs::read(&pages[0]).expect("read page"),
+        vec![0u8; 1000]
+    );
+}
+
+/// The WebView or WIC may still be reading a page requested a moment ago.
+#[test]
+fn pages_read_a_moment_ago_are_not_evicted() {
+    let (_fixture, pages) = long_book(std::time::Duration::from_secs(600));
+
+    for page in &pages {
+        rinva_lib::archive::ensure_ready_blocking(page).expect("unpack page");
+    }
+
+    assert!(pages.iter().all(|page| Path::new(page).exists()));
+}
+
+#[test]
+fn the_sweep_keeps_the_open_archive_and_evicts_the_rest() {
+    let fixture = fixture("book.cbz", &[("001.png", png([9, 9, 9, 255]))]);
+
+    let entries = open(&fixture);
+    rinva_lib::archive::ensure_ready_blocking(&entries[0].path).expect("unpack entry");
+
+    let stale = fixture.cache.join("00000000deadbeef");
+    std::fs::create_dir_all(&stale).expect("create stale dir");
+    std::fs::write(stale.join("old.png"), vec![0u8; 4096]).expect("write stale file");
+
+    rinva_lib::archive::gc_at(&fixture.cache, 0);
+
+    assert!(!stale.exists(), "the orphaned directory must go");
+    assert!(
+        Path::new(&entries[0].path).exists(),
+        "cleanup must not touch the directory of an open archive"
+    );
+}

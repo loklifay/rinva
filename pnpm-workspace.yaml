@@ -1,0 +1,12 @@
+storeDir: /.pnpm-store
+
+overrides:
+  esbuild: '>=0.25.0'
+
+allowBuilds:
+  es5-ext: false
+  esbuild: false
+
+audit:
+  ignore:
+    - GHSA-gcqx-w48m-w2h4

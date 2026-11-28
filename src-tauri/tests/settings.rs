@@ -1,0 +1,277 @@
+//! Parsing of `settings.json` as the application sees it.
+
+use rinva_lib::commands::settings::{load_settings_at, write_settings_at};
+use rinva_lib::models::{AppSettings, LocalModelType, SortBy, Theme};
+
+/// An unknown enum value arrives when the app is rolled back a version; without
+/// `#[serde(other)]` the whole file would move to `.bak`.
+#[test]
+fn unknown_enum_variant_does_not_reset_the_file() {
+    let json = r#"{
+        "appearance": { "theme": "neon", "settingsScale": 125 },
+        "behavior": { "sortBy": "megapixels" }
+    }"#;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing must not fail");
+
+    assert!(matches!(settings.appearance.theme, Theme::System));
+    assert!(matches!(settings.behavior.sort_by, SortBy::Name));
+    assert_eq!(
+        settings.appearance.settings_scale, 125,
+        "neighboring fields must survive an unknown variant"
+    );
+}
+
+#[test]
+fn settings_from_an_older_file_keep_user_values() {
+    // A slice of a real 0.8.x settings.json: some sections, including toolbar, are missing.
+    let json = r#"{
+        "version": "0.8.3",
+        "appearance": {
+            "theme": "dark",
+            "language": "ru",
+            "thumbnailSize": 220,
+            "maxZoomPercent": 800
+        },
+        "behavior": { "loopGallery": false, "ctrlWheelToggle": false },
+        "recentFolders": ["D:\\Photos\\2024", "D:\\Photos\\2023"],
+        "shortcuts": { "next": "D", "prev": "A" }
+    }"#;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing an old file");
+    let fresh = AppSettings::default();
+
+    assert!(matches!(settings.appearance.theme, Theme::Dark));
+    assert_eq!(settings.appearance.language, "ru");
+    assert_eq!(settings.appearance.thumbnail_size, 220);
+    assert_eq!(settings.appearance.max_zoom_percent, 800);
+    assert!(!settings.behavior.loop_gallery);
+    assert!(!settings.behavior.ctrl_wheel_toggle);
+    assert_eq!(settings.recent_folders.len(), 2);
+
+    assert_eq!(
+        settings.shortcuts.get("next").map(String::as_str),
+        Some("D"),
+        "an overridden hotkey must be preserved"
+    );
+
+    assert_eq!(
+        settings.appearance.settings_scale, fresh.appearance.settings_scale,
+        "a missing field takes the default value"
+    );
+    assert!(
+        !settings.toolbar.center.is_empty(),
+        "a section absent from the old file arrives with the default layout"
+    );
+}
+
+/// Autosave, import and reset write the same file; a shared temp file would interleave their
+/// content and parsing would send the file to `.bak`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_saves_publish_one_whole_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    let languages = ["ru", "en", "de", "fr", "es", "it", "pt", "pl"];
+
+    for _ in 0..8 {
+        let writers = languages.map(|language| {
+            let path = path.clone();
+            let mut settings = AppSettings::default();
+            settings.appearance.language = language.to_string();
+            // Inflates the write so the window between create and rename is noticeable.
+            settings.recent_folders = (0..2000).map(|i| format!("D:/photos/{i}")).collect();
+            tokio::spawn(async move { write_settings_at(path, settings).await })
+        });
+
+        for writer in writers {
+            writer.await.expect("write task").expect("writing settings");
+        }
+
+        let written = load_settings_at(&path);
+        assert!(
+            languages.contains(&written.appearance.language.as_str()),
+            "a mix of writes was published: language {:?}",
+            written.appearance.language
+        );
+        assert_eq!(
+            written.recent_folders.len(),
+            2000,
+            "the file was not published whole"
+        );
+        assert!(
+            !path.with_extension("json.bak").exists(),
+            "parsing failed and the file went to .bak"
+        );
+    }
+
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.contains(".rinva_tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files were left: {leftovers:?}"
+    );
+}
+
+/// The next autosave would overwrite the only copy of the settings.
+#[test]
+fn corrupt_file_is_preserved_next_to_the_defaults() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, b"{ this is not json").expect("write corrupt");
+
+    let loaded = load_settings_at(&path);
+
+    assert_eq!(loaded.version, AppSettings::default().version);
+    assert!(!path.exists(), "the corrupted file must be renamed");
+    assert_eq!(
+        std::fs::read(path.with_extension("json.bak")).expect("read backup"),
+        b"{ this is not json"
+    );
+}
+
+/// Optional fields from JS are absent, not `null`.
+#[test]
+fn absent_optional_fields_deserialize_as_none() {
+    let json = r#"{
+        "window": {
+            "startFullscreen": false,
+            "autoHidePanelInFullscreen": true,
+            "rememberSize": true,
+            "residentMode": false
+        }
+    }"#;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing without Option fields");
+
+    assert!(settings.window.last_width.is_none());
+    assert!(settings.window.last_x.is_none());
+}
+
+/// Settings reach the frontend already parsed here; without the alias the value would vanish
+/// before the frontend could migrate it.
+#[test]
+fn renamed_start_maximized_reads_the_old_key() {
+    let json = r#"{ "window": { "startFullscreen": true } }"#;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing an old key");
+
+    assert!(settings.window.start_maximized);
+}
+
+/// Without the alias `#[serde(other)]` would silently switch the choice to RMBG 1.4.
+#[test]
+fn removed_rmbg_2_choice_moves_to_birefnet() {
+    let json = r#"{ "backgroundRemoval": { "localModel": "rmbg-2.0" } }"#;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing an old model");
+
+    assert!(matches!(
+        settings.background_removal.local_model,
+        LocalModelType::BiRefNet
+    ));
+    assert_eq!(
+        serde_json::to_value(&settings.background_removal.local_model).expect("writing"),
+        "birefnet"
+    );
+}
+
+#[test]
+fn default_shortcuts_separate_maximize_from_fullscreen() {
+    let shortcuts = AppSettings::default().shortcuts;
+
+    assert_eq!(shortcuts.get("maximize").map(String::as_str), Some("F11"));
+    assert_eq!(shortcuts.get("fullscreen").map(String::as_str), Some("F12"));
+}
+
+/// Only the frontend knows the layer style sections; the backend must pass them through, or a
+/// rollback would silently truncate styles in the library.
+#[test]
+fn library_style_keeps_sections_unknown_to_the_backend() {
+    let json = r##"{
+        "designer": {
+            "libraryStyles": [{
+                "id": "a",
+                "name": "Shadow",
+                "style": { "shadow": { "blur": 4 }, "bevel": { "depth": 3 } }
+            }]
+        }
+    }"##;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing the style library");
+    let written = serde_json::to_value(&settings).expect("writing settings");
+
+    assert_eq!(
+        written["designer"]["libraryStyles"][0]["style"]["bevel"]["depth"], 3,
+        "a section the backend does not know is preserved as is"
+    );
+}
+
+#[test]
+fn action_steps_keep_fields_unknown_to_the_backend() {
+    let json = r##"{
+        "designer": {
+            "actionSets": [{
+                "id": "set",
+                "name": "Set",
+                "actions": [{
+                    "id": "action",
+                    "name": "Shrink",
+                    "steps": [{ "version": 2, "id": "s", "command": { "kind": "warp", "mesh": [1, 2] } }]
+                }]
+            }]
+        }
+    }"##;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing action sets");
+    let written = serde_json::to_value(&settings).expect("writing settings");
+
+    assert_eq!(
+        written["designer"]["actionSets"][0]["actions"][0]["steps"][0]["command"]["mesh"][1],
+        2
+    );
+}
+
+#[test]
+fn actions_file_round_trips_through_an_atomic_write() {
+    use rinva_lib::commands::action_sets::{load_actions_file_at, save_actions_file_at};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("Ретушь.rinva-actions");
+    let contents = serde_json::json!({
+        "format": "rinva-actions",
+        "version": 1,
+        "set": { "id": "a", "name": "Ретушь", "actions": [] }
+    });
+
+    save_actions_file_at(&path.to_string_lossy(), &contents).expect("save");
+
+    assert_eq!(load_actions_file_at(&path).expect("load"), contents);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| name != "Ретушь.rinva-actions")
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn oversized_actions_file_is_refused_before_reading() {
+    use rinva_lib::commands::action_sets::{MAX_ACTIONS_FILE_BYTES, load_actions_file_at};
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("huge.rinva-actions");
+    std::fs::File::create(&path)
+        .expect("create")
+        .set_len(MAX_ACTIONS_FILE_BYTES + 1)
+        .expect("grow");
+
+    let error = load_actions_file_at(&path).expect_err("file too large");
+
+    assert_eq!(error.code(), ErrorCode::FileTooLarge);
+}

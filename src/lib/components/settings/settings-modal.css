@@ -1,0 +1,16 @@
+/* The settings window draws its own header and padding, so the `Modal` frame drops its padding and
+   size limits. Selectors are global because `Modal` renders the markup. */
+
+@import './settings-tabs.css';
+
+.modal-backdrop:has(.settings-container) .modal {
+    max-width: calc(96vw * var(--modal-unzoom, 1));
+    max-height: calc(96vh * var(--modal-unzoom, 1));
+    border-radius: var(--radius-2xl);
+    background: var(--pane-bg);
+}
+
+.modal-backdrop:has(.settings-container) .modal-content {
+    padding: 0;
+    overflow: hidden;
+}

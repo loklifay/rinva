@@ -1,0 +1,8 @@
+Rinva
+Copyright 2026 Fay C.
+
+Licensed under the European Union Public Licence, version 1.2 (EUPL-1.2;
+see LICENSE).
+
+Third-party components bundled into rinva.exe are listed in THIRD-PARTY.md,
+with their full license texts in src/lib/third-party-licenses.txt.

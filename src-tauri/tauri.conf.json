@@ -1,0 +1,235 @@
+{
+    "$schema": "https://schema.tauri.app/config/2",
+    "version": "2026.11.6",
+
+    "productName": "Rinva",
+    "identifier": "dev.loklifay.rinva",
+
+    "build": {
+        "beforeDevCommand": "pnpm dev",
+        "devUrl": "http://localhost:1420",
+        "beforeBuildCommand": "pnpm build",
+        "frontendDist": "../build",
+        "removeUnusedCommands": true
+    },
+
+    "app": {
+        "windows": [
+            {
+                "label": "main",
+                "create": false,
+                "title": "Rinva",
+                "width": 1280,
+                "height": 800,
+                "minWidth": 800,
+                "minHeight": 600,
+                "visible": false,
+                "transparent": true,
+                "decorations": false,
+                "resizable": true,
+                "fullscreen": false,
+                "dragDropEnabled": true,
+                "shadow": true,
+                "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-features=msWebView2CodeCache"
+            }
+        ],
+
+        "security": {
+            "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; connect-src 'self' ipc: http://ipc.localhost http://asset.localhost https://asset.localhost https://api.remove.bg https://api.carve.photos; font-src 'self' data:; media-src 'self' blob: asset: http://asset.localhost https://asset.localhost",
+            "assetProtocol": {
+                "enable": true,
+                "scope": ["**"]
+            }
+        }
+    },
+
+    "plugins": {
+        "updater": {
+            "endpoints": ["https://github.com/loklifay/rinva/releases/latest/download/latest.json"],
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ1RTA4NjU5NTNCOTU1OTAKUldTUVZibFRXWWJnUmNMQWxtaWdGYjJjZnA0ZkJTY3FTdFRvL1dIWjVZODRaa0lYNUdjR1VYYW0K",
+            "windows": {
+                "installMode": "passive"
+            }
+        }
+    },
+
+    "bundle": {
+        "active": true,
+        "targets": ["nsis"],
+        "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+        "windows": {
+            "webviewInstallMode": {
+                "silent": false,
+                "type": "downloadBootstrapper"
+            },
+
+            "nsis": {
+                "installMode": "currentUser",
+                "installerHooks": "nsis/hooks.nsh",
+
+                "installerIcon": "icons/icon.ico",
+
+                "headerImage": "icons/installer-header.bmp",
+                "sidebarImage": "icons/installer-sidebar.bmp",
+
+                "displayLanguageSelector": true,
+                "languages": ["Russian", "English"]
+            },
+
+            "wix": {
+                "language": "en-US",
+                "upgradeCode": "8a758bf2-327c-4ba7-a2ce-36b71e073ce0"
+            }
+        },
+
+        "fileAssociations": [
+            {
+                "ext": ["jpg", "jpeg"],
+                "name": "JPEG Image",
+                "description": "JPEG Image File",
+                "role": "Viewer",
+                "mimeType": "image/jpeg"
+            },
+            {
+                "ext": ["png"],
+                "name": "PNG Image",
+                "description": "PNG Image File",
+                "role": "Viewer",
+                "mimeType": "image/png"
+            },
+            {
+                "ext": ["gif"],
+                "name": "GIF Image",
+                "description": "GIF Animation",
+                "role": "Viewer",
+                "mimeType": "image/gif"
+            },
+            {
+                "ext": ["bmp"],
+                "name": "BMP Image",
+                "description": "Bitmap Image File",
+                "role": "Viewer",
+                "mimeType": "image/bmp"
+            },
+            {
+                "ext": ["webp"],
+                "name": "WebP Image",
+                "description": "WebP Image File",
+                "role": "Viewer",
+                "mimeType": "image/webp"
+            },
+            {
+                "ext": ["tif", "tiff"],
+                "name": "TIFF Image",
+                "description": "TIFF Image File",
+                "role": "Viewer",
+                "mimeType": "image/tiff"
+            },
+            {
+                "ext": ["svg"],
+                "name": "SVG Image",
+                "description": "SVG Vector Image",
+                "role": "Viewer",
+                "mimeType": "image/svg+xml"
+            },
+            {
+                "ext": ["ico"],
+                "name": "Icon File",
+                "description": "Windows Icon File",
+                "role": "Viewer",
+                "mimeType": "image/x-icon"
+            },
+            {
+                "ext": ["cr2"],
+                "name": "Canon RAW",
+                "description": "Canon RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-canon-cr2"
+            },
+            {
+                "ext": ["cr3"],
+                "name": "Canon RAW 3",
+                "description": "Canon RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-canon-cr3"
+            },
+            {
+                "ext": ["nef"],
+                "name": "Nikon RAW",
+                "description": "Nikon RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-nikon-nef"
+            },
+            {
+                "ext": ["arw"],
+                "name": "Sony RAW",
+                "description": "Sony RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-sony-arw"
+            },
+            {
+                "ext": ["dng"],
+                "name": "Adobe DNG",
+                "description": "Adobe Digital Negative",
+                "role": "Viewer",
+                "mimeType": "image/x-adobe-dng"
+            },
+            {
+                "ext": ["orf"],
+                "name": "Olympus RAW",
+                "description": "Olympus RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-olympus-orf"
+            },
+            {
+                "ext": ["raf"],
+                "name": "Fuji RAW",
+                "description": "Fujifilm RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-fuji-raf"
+            },
+            {
+                "ext": ["pef"],
+                "name": "Pentax RAW",
+                "description": "Pentax RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-pentax-pef"
+            },
+            {
+                "ext": ["srw"],
+                "name": "Samsung RAW",
+                "description": "Samsung RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-samsung-srw"
+            },
+            {
+                "ext": ["rw2"],
+                "name": "Panasonic RAW",
+                "description": "Panasonic RAW Image",
+                "role": "Viewer",
+                "mimeType": "image/x-panasonic-rw2"
+            },
+            {
+                "ext": ["heic", "heif"],
+                "name": "HEIF Image",
+                "description": "High Efficiency Image File",
+                "role": "Viewer",
+                "mimeType": "image/heic"
+            },
+            {
+                "ext": ["jxl"],
+                "name": "JPEG XL Image",
+                "description": "JPEG XL Image File",
+                "role": "Viewer",
+                "mimeType": "image/jxl"
+            },
+            {
+                "ext": ["avif"],
+                "name": "AVIF Image",
+                "description": "AV1 Image File",
+                "role": "Viewer",
+                "mimeType": "image/avif"
+            }
+        ]
+    }
+}

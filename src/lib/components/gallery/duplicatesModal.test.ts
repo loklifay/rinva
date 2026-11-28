@@ -1,0 +1,397 @@
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import DuplicatesModal from './DuplicatesModal.svelte';
+import { duplicatesStore } from '#lib/stores/duplicates.svelte.js';
+
+// jsdom lacks matchMedia (queried by `svelte/motion` on load), IntersectionObserver and
+// ResizeObserver.
+vi.hoisted(() => {
+    Object.defineProperty(globalThis, 'matchMedia', {
+        writable: true,
+        value: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
+    });
+    class InertObserver {
+        observe() {}
+        disconnect() {}
+    }
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+        writable: true,
+        value: InertObserver
+    });
+    Object.defineProperty(globalThis, 'ResizeObserver', { writable: true, value: InertObserver });
+});
+
+vi.mock('#lib/i18n/index.js', () => ({
+    t: {
+        subscribe: (cb: (v: (key: string) => string) => void) => {
+            cb((key: string) => key);
+            return () => {};
+        }
+    },
+    locale: {
+        subscribe: (cb: (v: string) => void) => {
+            cb('en');
+            return () => {};
+        }
+    }
+}));
+
+const cancelBatch = vi.fn();
+vi.mock('#lib/services/batch-cancel.js', () => ({
+    nextBatchId: () => 1,
+    cancelBatch: (...ids: number[]) => cancelBatch(...ids)
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+    listen: async () => () => {},
+    emit: async () => {}
+}));
+
+vi.mock('#lib/stores/gallery.svelte.js', () => ({
+    galleryStore: {
+        state: { directory: 'C:/photos' },
+        syncDirectory: async () => {}
+    }
+}));
+
+/** A sweep that never finishes, to test the window while it runs. */
+let releaseScan: ((groups?: unknown[]) => void) | null = null;
+const deleteDuplicates = vi.fn();
+vi.mock('@tauri-apps/api/core', () => ({
+    convertFileSrc: (path: string) => path,
+    invoke: (command: string, args: Record<string, unknown>) => {
+        if (command === 'scan_duplicates') {
+            return new Promise((resolve) => {
+                releaseScan = (groups = []) => resolve(groups);
+            });
+        }
+        if (command === 'delete_duplicates') {
+            deleteDuplicates(args.paths);
+            return Promise.resolve({ failed: [], sidecarFailures: [] });
+        }
+        if (command === 'load_image') {
+            return Promise.resolve({ data: `blob:${args.path}`, width: 400, height: 300 });
+        }
+        if (command === 'generate_thumbnail') {
+            return Promise.reject(new Error('thumbnails are not needed in these tests'));
+        }
+        return Promise.resolve([]);
+    }
+}));
+
+function image(name: string, isBest = false) {
+    return {
+        path: `C:/photos/${name}`,
+        name,
+        size: 1000,
+        modified: 0,
+        width: 400,
+        height: 300,
+        isBest
+    };
+}
+
+/** Two groups: a pair of identical files and three similar frames. */
+const GROUPS = [
+    { id: 1, matchType: 'exact', similarity: 100, images: [image('a.jpg', true), image('b.jpg')] },
+    {
+        id: 2,
+        matchType: 'similar',
+        similarity: 92,
+        images: [image('c.png', true), image('d.png'), image('e.png')]
+    }
+];
+
+describe('duplicate search window', () => {
+    let instance: Record<string, unknown> | undefined;
+
+    beforeEach(() => {
+        cancelBatch.mockClear();
+        deleteDuplicates.mockClear();
+        releaseScan = null;
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        releaseScan?.();
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+    });
+
+    function render() {
+        const target = document.createElement('div');
+        document.body.append(target);
+        instance = mount(DuplicatesModal, { target, props: { open: true } });
+        flushSync();
+        return target;
+    }
+
+    function closeButton(): HTMLButtonElement {
+        const button = document.querySelector<HTMLButtonElement>('.modal-header .close-button');
+        if (!button) throw new Error('the close button is missing from the window markup');
+        return button;
+    }
+
+    function button(label: string, root: ParentNode = document): HTMLButtonElement {
+        const found = Array.from(root.querySelectorAll<HTMLButtonElement>('button')).find(
+            (candidate) => candidate.textContent?.trim() === label
+        );
+        if (!found) throw new Error(`the "${label}" button is missing from the markup`);
+        return found;
+    }
+
+    function startScan() {
+        button('duplicates.scan').click();
+        flushSync();
+    }
+
+    async function scanWithResults() {
+        render();
+        startScan();
+        await vi.waitFor(() => expect(releaseScan).not.toBeNull());
+        releaseScan?.(structuredClone(GROUPS));
+        await vi.waitFor(() => expect(duplicatesStore.groups).toHaveLength(2));
+        flushSync();
+    }
+
+    function confirmDialog(): HTMLElement {
+        const dialog = Array.from(document.querySelectorAll<HTMLElement>('.modal')).find((modal) =>
+            modal.querySelector('.confirm-message')
+        );
+        if (!dialog) throw new Error('the confirmation dialog is missing');
+        return dialog;
+    }
+
+    function press(key: string, code = '') {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true }));
+        flushSync();
+    }
+
+    function shownName(): string | null | undefined {
+        return document.querySelector('.viewer .info-name')?.textContent;
+    }
+
+    it('closes with the close button', () => {
+        render();
+        expect(document.querySelector('.modal-backdrop')).not.toBeNull();
+
+        closeButton().click();
+        flushSync();
+
+        expect(document.querySelector('.modal-backdrop')).toBeNull();
+    });
+
+    it('keeps the close button available during the scan', async () => {
+        render();
+        startScan();
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(true));
+        flushSync();
+
+        expect(closeButton().disabled).toBe(false);
+    });
+
+    it('aborts the scan on close', async () => {
+        render();
+        startScan();
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(true));
+        flushSync();
+
+        closeButton().click();
+        flushSync();
+
+        expect(cancelBatch).toHaveBeenCalled();
+        expect(document.querySelector('.modal-backdrop')).toBeNull();
+    });
+
+    /* Cancelling does not stop a response in flight; its groups must not reappear on reopen. */
+    it('ignores a scan response that arrives after closing', async () => {
+        render();
+        startScan();
+        await vi.waitFor(() => expect(releaseScan).not.toBeNull());
+
+        closeButton().click();
+        flushSync();
+        releaseScan?.(structuredClone(GROUPS));
+
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(false));
+        expect(duplicatesStore.groups).toHaveLength(0);
+    });
+
+    /* Escape and a backdrop click close the window without the button handler. */
+    it('cleans up state on every close path', async () => {
+        render();
+        startScan();
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(true));
+        flushSync();
+
+        const backdrop = document.querySelector('.modal-backdrop');
+        backdrop?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        flushSync();
+
+        expect(cancelBatch).toHaveBeenCalled();
+        expect(document.querySelector('.modal-backdrop')).toBeNull();
+    });
+
+    it('deletes nothing without consent in the confirmation dialog', async () => {
+        await scanWithResults();
+        duplicatesStore.selectAllNonBest();
+        flushSync();
+
+        button('duplicates.deleteSelected').click();
+        flushSync();
+        button('common.cancel', confirmDialog()).click();
+        flushSync();
+
+        expect(deleteDuplicates).not.toHaveBeenCalled();
+        expect(duplicatesStore.selectedCount).toBe(3);
+    });
+
+    it('confirmation sends exactly the marked copies to the trash', async () => {
+        await scanWithResults();
+        duplicatesStore.selectAllNonBest();
+        flushSync();
+
+        button('duplicates.deleteSelected').click();
+        flushSync();
+        button('dialogs.confirmDelete', confirmDialog()).click();
+        flushSync();
+
+        await vi.waitFor(() => expect(deleteDuplicates).toHaveBeenCalled());
+        expect(deleteDuplicates.mock.calls[0][0]).toEqual([
+            'C:/photos/b.jpg',
+            'C:/photos/d.png',
+            'C:/photos/e.png'
+        ]);
+    });
+
+    /// Previews are requested before deletion and may arrive after it.
+    it('returns the preview of a copy deleted before its delivery', async () => {
+        await scanWithResults();
+        duplicatesStore.toggleSelection('C:/photos/b.jpg');
+        await duplicatesStore.deleteSelected();
+        const revoke = vi.fn();
+        vi.stubGlobal('URL', { ...URL, revokeObjectURL: revoke });
+
+        duplicatesStore.setImageThumbnails(
+            [{ groupId: 1, imagePath: 'C:/photos/b.jpg', thumbnail: 'blob:b' }],
+            duplicatesStore.scanToken
+        );
+
+        expect(revoke).toHaveBeenCalledWith('blob:b');
+    });
+
+    it('the delete bar is available only when copies are marked', async () => {
+        await scanWithResults();
+        const bar = () => document.querySelector('.selection-bar') as HTMLElement;
+        expect(bar().inert).toBe(true);
+
+        duplicatesStore.toggleSelection('C:/photos/b.jpg');
+        flushSync();
+        expect(bar().inert).toBe(false);
+
+        bar().querySelector<HTMLButtonElement>('[aria-label="duplicates.clearSelection"]')?.click();
+        flushSync();
+        expect(bar().inert).toBe(true);
+    });
+
+    /// "Select all duplicates" spares the best copy, but tile clicks can mark a whole group.
+    it('warns when all copies of a group are marked', async () => {
+        await scanWithResults();
+        duplicatesStore.selectAllNonBest();
+        flushSync();
+
+        button('duplicates.deleteSelected').click();
+        flushSync();
+        expect(confirmDialog().querySelector('.confirm-warning')).toBeNull();
+
+        button('common.cancel', confirmDialog()).click();
+        duplicatesStore.toggleSelection('C:/photos/a.jpg');
+        flushSync();
+        button('duplicates.deleteSelected').click();
+        flushSync();
+
+        expect(confirmDialog().querySelector('.confirm-warning')?.textContent).toContain(
+            'duplicates.wipedWarning'
+        );
+    });
+
+    /// All copies share one folder.
+    it('marking by folder does not wipe out a whole group', async () => {
+        await scanWithResults();
+
+        button('duplicates.rules.byFolder').click();
+        flushSync();
+        document
+            .querySelector<HTMLButtonElement>('.folder-rule button[title="C:/photos"]')
+            ?.click();
+        flushSync();
+        button('duplicates.rules.apply').click();
+        flushSync();
+
+        expect(duplicatesStore.selectedCount).toBe(3);
+        expect(duplicatesStore.wipedGroupCount).toBe(0);
+        expect(duplicatesStore.isSelected('C:/photos/a.jpg')).toBe(false);
+        expect(duplicatesStore.isSelected('C:/photos/c.png')).toBe(false);
+    });
+
+    it('undoing auto-select restores the marks made by hand', async () => {
+        await scanWithResults();
+        duplicatesStore.toggleSelection('C:/photos/e.png');
+
+        button('duplicates.selectAll').click();
+        flushSync();
+        button('duplicates.rules.keepNewest').click();
+        flushSync();
+        document.querySelector<HTMLButtonElement>('[aria-label="duplicates.rules.undo"]')?.click();
+        flushSync();
+
+        expect(Array.from(duplicatesStore.selectedForDeletion)).toEqual(['C:/photos/e.png']);
+        expect(duplicatesStore.appliedRule).toBeNull();
+    });
+
+    it('the viewer cycles through copies and switches groups with the up and down arrows', async () => {
+        await scanWithResults();
+
+        button('duplicates.viewer.open').click();
+        flushSync();
+        expect(shownName()).toBe('a.jpg');
+
+        press('ArrowRight');
+        expect(shownName()).toBe('b.jpg');
+        press('ArrowRight');
+        expect(shownName()).toBe('a.jpg');
+
+        press('ArrowDown');
+        expect(shownName()).toBe('c.png');
+        press('3', 'Digit3');
+        expect(shownName()).toBe('e.png');
+    });
+
+    it('Space in the viewer marks the shown copy and unmarks it', async () => {
+        await scanWithResults();
+        button('duplicates.viewer.open').click();
+        flushSync();
+        press('ArrowRight');
+
+        press(' ');
+        expect(duplicatesStore.isSelected('C:/photos/b.jpg')).toBe(true);
+        press(' ');
+        expect(duplicatesStore.isSelected('C:/photos/b.jpg')).toBe(false);
+    });
+
+    /// The viewer stacks over the duplicates window.
+    it('Escape closes the viewer while the duplicates window stays open', async () => {
+        await scanWithResults();
+        button('duplicates.viewer.open').click();
+        flushSync();
+
+        press('Escape');
+
+        expect(document.querySelector('.viewer')).toBeNull();
+        expect(document.querySelector('.modal-backdrop')).not.toBeNull();
+        expect(duplicatesStore.groups).toHaveLength(2);
+    });
+});

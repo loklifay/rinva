@@ -1,0 +1,49 @@
+name: Suggestion
+description: Something is missing or should work differently
+labels: [enhancement]
+body:
+    - type: textarea
+      id: problem
+      attributes:
+          label: What gets in the way now
+          description: >-
+              Not "add a button", but what exactly you have to work around.
+              A problem is clearer than a solution: there may be a better
+              option than the one suggested.
+          placeholder: >-
+              I filter photos by stars, and every time I switch folders the
+              filter resets, so I have to set it up again.
+      validations:
+          required: true
+
+    - type: textarea
+      id: proposal
+      attributes:
+          label: How you see the solution
+          description: If another program already does it, say which one and how it works there.
+
+    - type: dropdown
+      id: area
+      attributes:
+          label: Which part it is about
+          options:
+              - Viewer
+              - Gallery
+              - Designer (editor)
+              - Metadata, ratings, labels
+              - File operations, conversion
+              - Settings, shortcuts
+              - Installation, updates, portable mode
+              - Other
+      validations:
+          required: true
+
+    - type: checkboxes
+      id: checked
+      attributes:
+          label: Checked
+          options:
+              - label: There is no such suggestion among the issues yet
+                required: true
+              - label: There is no setting that already does this
+                required: true

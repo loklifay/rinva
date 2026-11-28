@@ -1,0 +1,424 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+import { reportOwnWrites } from '#lib/services/own-writes.js';
+import type { GroupBy, ImageEntry, SortBy, SortOrder } from '#lib/types/index.js';
+import type { FileFailure } from './metadataService';
+
+/** `recursive` includes files of all subfolders except hidden folders and links. */
+export async function listImages(directory: string, recursive: boolean): Promise<ImageEntry[]> {
+    return await invoke<ImageEntry[]>('list_images', { directory, recursive });
+}
+
+/**
+ * Listing entries for the given files, without enumerating directories.
+ * Unsupported and inaccessible paths are omitted from the result.
+ */
+export async function entriesForPaths(paths: string[]): Promise<ImageEntry[]> {
+    return await invoke<ImageEntry[]>('entries_for_paths', { paths });
+}
+
+export interface ListingProbe {
+    entries: ImageEntry[];
+    folders: string[];
+    uncertain: boolean;
+}
+
+/**
+ * What listing `directory` would report for each path, without enumerating it. `folders`
+ * are paths that are now subfolders; `uncertain` means some path could not be read.
+ */
+export async function probeListingPaths(
+    directory: string,
+    recursive: boolean,
+    paths: string[]
+): Promise<ListingProbe> {
+    return await invoke<ListingProbe>('probe_listing_paths', { directory, recursive, paths });
+}
+
+/** Files Explorer asked to open together; `null` when there is no batch. Taken once. */
+export async function takeOpenFiles(): Promise<string[] | null> {
+    return await invoke<string[] | null>('take_open_files');
+}
+
+export async function getDirectoryFromFile(filePath: string): Promise<string> {
+    return await invoke<string>('get_directory_from_file', { filePath });
+}
+
+export interface ExplorerSort {
+    by: SortBy;
+    order: SortOrder;
+    groupBy: GroupBy;
+    groupOrder: SortOrder;
+}
+
+/** Sort of an open Explorer window showing this folder; `null` when there is none. */
+export async function getExplorerSort(directory: string): Promise<ExplorerSort | null> {
+    return await invoke<ExplorerSort | null>('get_explorer_sort', { directory });
+}
+
+/** Name ranks by `StrCmpLogicalW`, matching Explorer's name order exactly. */
+export async function getNaturalNameOrder(names: string[]): Promise<number[]> {
+    return await invoke<number[]>('get_natural_name_order', { names });
+}
+
+export async function getSupportedExtensions(): Promise<string[]> {
+    return await invoke<string[]>('get_supported_extensions');
+}
+
+/** Extensions the app opens as a folder of images. */
+export async function getArchiveExtensions(): Promise<string[]> {
+    return await invoke<string[]>('get_archive_extensions');
+}
+
+/**
+ * Archive contents as listing entries. Only the ZIP central directory is read; the
+ * returned paths do not exist on disk until first accessed.
+ */
+export async function listArchiveImages(path: string): Promise<ImageEntry[]> {
+    return await invoke<ImageEntry[]>('list_archive_images', { path });
+}
+
+/**
+ * Type names from Explorer's "Type" column, in extension order; an extension unknown to
+ * the system yields an empty string.
+ */
+export async function getTypeNames(extensions: string[]): Promise<string[]> {
+    return await invoke<string[]>('get_type_names', { extensions });
+}
+
+/** Formats the app can write; used as the save-dialog filter. */
+export async function getWritableExtensions(): Promise<string[]> {
+    return await invoke<string[]>('get_writable_extensions');
+}
+
+export type ListingEvent =
+    | { kind: 'batch'; data: ImageEntry[] }
+    | { kind: 'progress'; data: number }
+    | { kind: 'complete'; data: number };
+
+/**
+ * Resolves to the number of entries sent, once the listing is complete. Each request has
+ * its own channel, so a cancelled listing of the previous folder cannot reach the handler.
+ */
+export async function listImagesStreaming(
+    requestId: number,
+    directory: string,
+    recursive: boolean,
+    batchSize: number,
+    onEvent: (event: ListingEvent) => void
+): Promise<number> {
+    const channel = new Channel<ListingEvent>();
+    channel.onmessage = onEvent;
+    return await invoke<number>('list_images_streaming', {
+        requestId,
+        directory,
+        recursive,
+        batchSize,
+        onEvent: channel
+    });
+}
+
+export async function checkDirectoryAccessible(
+    directory: string,
+    timeoutMs: number = 3000
+): Promise<boolean> {
+    return await invoke<boolean>('check_directory_accessible', { directory, timeoutMs });
+}
+
+/** Returns sidecars that stayed at the old location during a cross-volume move. */
+export async function moveFile(from: string, to: string): Promise<FileFailure[]> {
+    const stranded = await invoke<FileFailure[]>('move_file', { from, to });
+    reportOwnWrites([from, to]);
+    return stranded;
+}
+
+/** Returns the copy's path. An existing destination fails with `file.exists`. */
+export async function copyFile(from: string, to: string): Promise<string> {
+    const copy = await invoke<string>('copy_file', { from, to });
+    reportOwnWrites([copy]);
+    return copy;
+}
+
+/** Copies beside the original under the first free name `name (N).ext`; returns its path. */
+export async function duplicateFile(path: string): Promise<string> {
+    const copy = await invoke<string>('duplicate_file', { path });
+    reportOwnWrites([copy]);
+    return copy;
+}
+
+/** A currently free name `name (N).ext` for the path; the name is not reserved. */
+export async function suggestFreeName(path: string): Promise<string> {
+    return await invoke<string>('suggest_free_name', { path });
+}
+
+export async function renameFile(path: string, newName: string): Promise<string> {
+    const newPath = await invoke<string>('rename_file', { path, newName });
+    reportOwnWrites([path, newPath]);
+    return newPath;
+}
+
+export interface BatchRenameEntry {
+    path: string;
+    new_name: string;
+}
+
+export interface BatchRenameResult {
+    old_path: string;
+    new_path: string;
+    success: boolean;
+    error: string | null;
+}
+
+export async function batchRename(entries: BatchRenameEntry[]): Promise<BatchRenameResult[]> {
+    const results = await invoke<BatchRenameResult[]>('batch_rename', { entries });
+    reportOwnWrites(results.filter((r) => r.success).flatMap((r) => [r.old_path, r.new_path]));
+    return results;
+}
+
+export async function isDirectory(path: string): Promise<boolean> {
+    return await invoke<boolean>('is_directory', { path });
+}
+
+export async function copyFileToClipboard(path: string): Promise<void> {
+    return await invoke('copy_file_to_clipboard', { path });
+}
+
+/**
+ * Puts the pixels on the clipboard, for pasting into editors and messengers.
+ * {@link copyFileToClipboard} puts the file reference that Explorer expects.
+ */
+export async function copyImageToClipboard(path: string): Promise<void> {
+    return await invoke('copy_image_to_clipboard', { path });
+}
+
+/** PNG bytes are sent raw, without a JSON wrapper. */
+export async function copyPngToClipboard(png: Uint8Array<ArrayBuffer>): Promise<void> {
+    return await invoke('copy_png_to_clipboard', png);
+}
+
+/** The clipboard image as PNG. */
+export async function readClipboardImage(): Promise<Uint8Array<ArrayBuffer>> {
+    const result = await invoke<ArrayBuffer>('read_clipboard_image');
+    return new Uint8Array(result);
+}
+
+/** The clipboard image, written to the app cache as a read-only file. */
+export async function openClipboardImage(): Promise<ImageEntry> {
+    return await invoke<ImageEntry>('open_clipboard_image');
+}
+
+export async function clipboardHasImage(): Promise<boolean> {
+    return await invoke<boolean>('clipboard_has_image');
+}
+
+export async function saveImageAs(
+    sourcePath: string,
+    destPath: string,
+    rotation: number,
+    flipHorizontal: boolean,
+    flipVertical: boolean,
+    invert: boolean = false
+): Promise<void> {
+    await invoke('save_image_as', {
+        sourcePath,
+        destPath,
+        rotation,
+        flipHorizontal,
+        flipVertical,
+        invert
+    });
+    reportOwnWrites([destPath]);
+}
+
+export async function resizeImage(
+    sourcePath: string,
+    destPath: string,
+    width: number,
+    height: number,
+    maintainAspect: boolean
+): Promise<void> {
+    await invoke('resize_image', {
+        sourcePath,
+        destPath,
+        width,
+        height,
+        maintainAspect
+    });
+    reportOwnWrites([destPath]);
+}
+
+export async function openInExplorer(path: string): Promise<void> {
+    return await invoke('open_in_explorer', { path });
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+    await navigator.clipboard.writeText(text);
+}
+
+export async function openUrl(url: string): Promise<void> {
+    return await invoke('open_url', { url });
+}
+
+/** Opens the path with the default app; for a directory that is Explorer. */
+export async function openWithDefault(path: string): Promise<void> {
+    return await invoke('open_with_default', { path });
+}
+
+/** System "Open with" dialog for an image. Cancelling is not an error. */
+export async function openWithChooser(path: string): Promise<void> {
+    return await invoke('open_with_chooser', { path });
+}
+
+/** The app's log directory; created if missing. */
+export async function getLogsDir(): Promise<string> {
+    return await invoke<string>('get_logs_dir');
+}
+
+/** Where the app keeps settings, cache and log. */
+export interface StorageInfo {
+    /** Storage sits next to the executable rather than in the user profile. */
+    portable: boolean;
+    /** Storage root; an empty string when the directory could not be determined. */
+    root: string;
+    /** Name of the marker file that enables portable mode. */
+    marker: string;
+}
+
+export async function getStorageInfo(): Promise<StorageInfo> {
+    return await invoke<StorageInfo>('get_storage_info');
+}
+
+export interface FileDates {
+    created: number | null;
+    modified: number | null;
+}
+
+export async function getFileDates(path: string): Promise<FileDates> {
+    return await invoke<FileDates>('get_file_dates', { path });
+}
+
+export async function setFileDates(
+    path: string,
+    created?: number | null,
+    modified?: number | null
+): Promise<void> {
+    await invoke('set_file_dates', { path, created, modified });
+    reportOwnWrites([path]);
+}
+
+export interface PrinterInfo {
+    name: string;
+    isDefault: boolean;
+    isOnline: boolean;
+}
+
+export interface PrintSettings extends PrintLayout {
+    printerName: string;
+    paperSize: string;
+    grayscale: boolean;
+}
+
+/**
+ * Settings that determine the sheet layout. The preview receives only these, so changing
+ * the printer or grayscale does not recompute it.
+ */
+export interface PrintLayout {
+    copies: number;
+    orientation: string;
+    scaleMode: string;
+    customScale: number;
+    centerOnPage: boolean;
+    margins: { top: number; bottom: number; left: number; right: number };
+    /** Grid for a portrait sheet; rows and columns swap in landscape. */
+    rows: number;
+    columns: number;
+    /** Gap between cells, in mm. */
+    gap: number;
+    autoRotate: boolean;
+    caption: PrintCaption;
+}
+
+export type PrintCaption = 'none' | 'fileName' | 'dateTaken';
+
+/**
+ * Rotation, flips and inversion as the viewer shows the image: the user's view is
+ * printed, not the file.
+ */
+export interface PrintItem {
+    path: string;
+    rotation?: number;
+    flipHorizontal?: boolean;
+    flipVertical?: boolean;
+    invert?: boolean;
+}
+
+export interface PrintRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+/** Preview cell; coordinates are in sheet millimeters. */
+export interface PrintPreviewCell {
+    item: number;
+    image: PrintRect;
+    rotated: boolean;
+    cover: boolean;
+    caption: { rect: PrintRect; text: string } | null;
+}
+
+export async function getPrinters(): Promise<PrinterInfo[]> {
+    return await invoke<PrinterInfo[]>('get_printers');
+}
+
+/**
+ * Paper size is in millimeters and already in print orientation, as for the preview.
+ * Needed by printing without GDI, where the backend lays out the sheet itself.
+ */
+export async function printImages(
+    items: PrintItem[],
+    settings: PrintSettings,
+    paperWidth: number,
+    paperHeight: number
+): Promise<void> {
+    return await invoke('print_images', { items, settings, paperWidth, paperHeight });
+}
+
+/** Preview sheet; `page` is the sheet shown, the last one if the requested sheet no longer exists. */
+export interface PrintPreviewPage {
+    page: number;
+    pageCount: number;
+    cells: PrintPreviewCell[];
+}
+
+/**
+ * Sheet number `page` as printing would lay it out, using the same Rust layout code.
+ * Only the images of this sheet are read.
+ */
+export async function previewPrintPage(
+    items: PrintItem[],
+    layout: PrintLayout,
+    paperWidth: number,
+    paperHeight: number,
+    page: number
+): Promise<PrintPreviewPage> {
+    return await invoke<PrintPreviewPage>('preview_print_page', {
+        items,
+        layout,
+        paperWidth,
+        paperHeight,
+        page
+    });
+}
+
+export type WallpaperFit = 'fill' | 'fit' | 'stretch' | 'center' | 'tile';
+
+/** Without `fit` the system's current fit mode is kept. */
+export async function setWallpaper(path: string, fit?: WallpaperFit): Promise<void> {
+    return await invoke('set_wallpaper', { path, fit: fit ?? null });
+}
+
+/** Restores the wallpaper that was set before the last `setWallpaper`. */
+export async function restoreWallpaper(): Promise<void> {
+    return await invoke('restore_wallpaper');
+}

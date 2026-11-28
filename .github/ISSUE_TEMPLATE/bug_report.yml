@@ -1,0 +1,80 @@
+name: Bug
+description: The app does something it should not
+labels: [bug]
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Do not report vulnerabilities here, use a
+              [private report](https://github.com/loklifay/rinva/security/advisories/new).
+              A public description of a working attack spreads faster than the fix.
+
+    - type: input
+      id: version
+      attributes:
+          label: App version
+          description: Settings → the window footer, or the About window.
+          placeholder: 2026.8.30
+      validations:
+          required: true
+
+    - type: dropdown
+      id: install
+      attributes:
+          label: How it is installed
+          options:
+              - NSIS installer
+              - Portable copy (portable.txt next to rinva.exe)
+              - Built from source
+      validations:
+          required: true
+
+    - type: input
+      id: windows
+      attributes:
+          label: Windows version
+          description: Settings → System → About, the "OS build" line.
+          placeholder: Windows 11 Pro 26200
+      validations:
+          required: true
+
+    - type: textarea
+      id: what-happens
+      attributes:
+          label: What happens
+          description: What you did, what you expected to see and what you saw instead.
+          placeholder: |
+              1. Opened a folder with 300 NEF photos
+              2. Switched to masonry
+              3. Half of the tiles stayed gray although the files open fine
+      validations:
+          required: true
+
+    - type: input
+      id: file
+      attributes:
+          label: Which file
+          description: >-
+              Extension, rough size and where the file comes from (camera,
+              phone, download). If only one file is affected, attach it, unless
+              it is private.
+          placeholder: NEF, 25 MB, Nikon Z6
+
+    - type: textarea
+      id: log
+      attributes:
+          label: Log
+          description: >-
+              Settings → Behavior → Diagnostics → Log file → Open folder. The
+              file for the day the bug happened is needed; the timestamped lines
+              around the event are enough.
+          render: text
+
+    - type: textarea
+      id: extra
+      attributes:
+          label: Anything else
+          description: >-
+              Several monitors, display scaling, a network or external drive,
+              antivirus, resident mode turned on: anything that sets your
+              machine apart from a typical one.

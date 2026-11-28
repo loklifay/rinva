@@ -1,0 +1,13 @@
+---
+source: tests/file_ops.rs
+expression: keeps
+---
+{
+  "bmp": false,
+  "gif": true,
+  "ico": true,
+  "jpg": false,
+  "png": true,
+  "tiff": true,
+  "webp": true
+}

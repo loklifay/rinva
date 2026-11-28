@@ -1,0 +1,33 @@
+export interface ImageEntry {
+    path: string;
+    name: string;
+    extension: string;
+    size: number;
+    modified: number;
+    isRaw: boolean;
+    /** A ZIP or CBZ archive; shown as a folder in the gallery and skipped by viewer browsing. */
+    isArchive: boolean;
+}
+
+export interface ImageData {
+    data: string;
+    width: number;
+    height: number;
+    format: string;
+    vector: boolean;
+}
+
+export interface ThumbnailResult {
+    path: string;
+    data: string;
+    width?: number;
+    height?: number;
+    success: boolean;
+    error?: string;
+    /** Dropped on cancel; the file is fine and must be requested again. */
+    cancelled?: boolean;
+    /** Edited just now and possibly still being written; request again later. */
+    deferred?: boolean;
+}
+
+export type FitMode = 'contain' | 'cover' | 'actual' | 'width' | 'height';

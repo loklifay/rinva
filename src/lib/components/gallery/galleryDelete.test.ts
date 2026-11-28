@@ -1,0 +1,164 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { flushSync, mount, tick, unmount } from 'svelte';
+import GalleryView from './GalleryView.svelte';
+import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
+import type { ImageEntry } from '#lib/types/index.js';
+
+vi.hoisted(() => {
+    Object.defineProperty(globalThis, 'matchMedia', {
+        writable: true,
+        value: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
+    });
+    globalThis.ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+    };
+});
+
+vi.mock('#lib/i18n/index.js', () => ({
+    t: {
+        subscribe: (cb: (v: (key: string) => string) => void) => {
+            cb((key: string) => key);
+            return () => {};
+        }
+    },
+    locale: {
+        subscribe: (cb: (v: string) => void) => {
+            cb('ru');
+            return () => {};
+        }
+    }
+}));
+
+const trashed: string[] = [];
+
+vi.mock('#lib/services/trash.js', () => ({
+    deleteToTrash: async (path: string) => {
+        trashed.push(path);
+        return { originalPath: path };
+    },
+    restoreDeletedPaths: vi.fn()
+}));
+
+const confirmed = vi.fn(() => Promise.resolve(true));
+vi.mock('#lib/stores/confirm.svelte.js', () => ({ confirm: () => confirmed() }));
+
+function entry(path: string): ImageEntry {
+    return {
+        path,
+        name: path.split('/').at(-1) ?? path,
+        extension: 'jpg',
+        size: 1,
+        modified: 1,
+        isRaw: false,
+        isArchive: false
+    };
+}
+
+const PATHS = ['C:/photos/a.jpg', 'C:/photos/b.jpg', 'C:/photos/c.jpg'];
+
+/**
+ * Delete in the gallery acts on the selection. The viewer listens to the same shortcut, but its
+ * file is not visible here and must not be deleted instead.
+ */
+describe('deleting from the gallery with the key', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+
+    beforeEach(() => {
+        trashed.length = 0;
+        confirmed.mockClear();
+        target = document.createElement('div');
+        document.body.append(target);
+        galleryStore.state.images = PATHS.map(entry);
+        galleryStore.state.currentIndex = 0;
+        instance = mount(GalleryView, { target });
+        flushSync();
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+        galleryStore.state.groupBy = 'none';
+        galleryCache.clear();
+    });
+
+    function press(init: KeyboardEventInit) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...init }));
+        flushSync();
+    }
+
+    async function settle() {
+        for (let round = 0; round < 10; round++) await tick();
+        flushSync();
+    }
+
+    it('deletes the whole selection after confirmation', async () => {
+        press({ key: 'a', code: 'KeyA', ctrlKey: true });
+        press({ key: 'Delete', code: 'Delete' });
+        await settle();
+
+        expect(confirmed).toHaveBeenCalledTimes(1);
+        expect([...trashed].sort()).toEqual(PATHS);
+        expect(galleryStore.state.images).toEqual([]);
+    });
+
+    it('deletes nothing without a selection or a focused tile', async () => {
+        press({ key: 'Delete', code: 'Delete' });
+        await settle();
+
+        expect(trashed).toEqual([]);
+    });
+
+    /** Grouped by name: each file is its own group and the first header is `a.jpg`. */
+    describe('with a collapsed group', () => {
+        beforeEach(() => {
+            galleryStore.state.groupBy = 'name';
+            flushSync();
+        });
+
+        function toggleFirstGroup(): HTMLElement | null {
+            const header = target.querySelector<HTMLElement>('.group-header');
+            header?.click();
+            flushSync();
+            return header;
+        }
+
+        it('select all and delete do not touch it', async () => {
+            const header = toggleFirstGroup();
+            press({ key: 'a', code: 'KeyA', ctrlKey: true });
+            press({ key: 'Delete', code: 'Delete' });
+            await settle();
+
+            expect(header?.getAttribute('aria-expanded')).toBe('false');
+            expect([...trashed].sort()).toEqual(PATHS.slice(1));
+        });
+
+        it('collapsing clears the selection and expanding does not restore it', async () => {
+            press({ key: 'a', code: 'KeyA', ctrlKey: true });
+            toggleFirstGroup();
+            const header = toggleFirstGroup();
+            press({ key: 'Delete', code: 'Delete' });
+            await settle();
+
+            expect(header?.getAttribute('aria-expanded')).toBe('true');
+            expect([...trashed].sort()).toEqual(PATHS.slice(1));
+        });
+
+        it('arrow keys skip its tiles', () => {
+            toggleFirstGroup();
+            target
+                .querySelector('.gallery-view')
+                ?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+            flushSync();
+
+            expect(target.querySelector('.gallery-item.focused')?.getAttribute('aria-label')).toBe(
+                'b.jpg'
+            );
+        });
+    });
+});

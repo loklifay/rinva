@@ -1,0 +1,234 @@
+import { get } from 'svelte/store';
+import { open } from '@tauri-apps/plugin-dialog';
+import { t } from '#lib/i18n/index.js';
+import { errorText } from '#lib/errors.js';
+import {
+    copyFile,
+    duplicateFile,
+    moveFile,
+    renameFile,
+    suggestFreeName
+} from '#lib/services/tauri/index.js';
+import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
+import { BatchRun } from '#lib/services/batch-run.svelte.js';
+import { deleteToTrash } from '#lib/services/trash.js';
+import { askConflict, type ConflictOperation } from '#lib/stores/conflict.svelte.js';
+import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { settingsStore } from '#lib/stores/settings.svelte.js';
+import { toast } from '#lib/stores/toast.svelte.js';
+import { trashStore } from '#lib/stores/trash.svelte.js';
+import { fileNameOf, joinPath, samePath, withFileName } from '#lib/paths.js';
+import { runTransfer, type TransferDeps, type TransferDone, type TransferStep } from './transfer';
+
+export type TransferMode = 'copy' | 'move';
+
+/** A replaced file goes to the trash so an accidental "Replace" is recoverable. */
+export function replacedFiles(batch?: SidecarWarnings): Pick<TransferDeps, 'trash' | 'restore'> {
+    return {
+        trash: async (target) => {
+            await deleteToTrash(target, { batch });
+        },
+        restore: (target) => trashStore.restoreItem(target, batch)
+    };
+}
+
+/**
+ * Undoes a transfer. A copy that replaced a file is first moved to a free name, so the
+ * original can be restored from the trash to its path.
+ */
+async function undoTransfer(done: readonly TransferDone[], mode: TransferMode): Promise<void> {
+    const sidecarWarnings = new SidecarWarnings();
+    const trashOptions = { withPreview: false, batch: sidecarWarnings };
+    try {
+        for (const item of [...done].reverse()) {
+            if (mode === 'move') {
+                sidecarWarnings.add('leftBehind', await moveFile(item.target, item.source));
+            } else if (item.replaced.length > 0) {
+                const aside = withFileName(item.target, await suggestFreeName(item.target));
+                sidecarWarnings.add('leftBehind', await moveFile(item.target, aside));
+                await deleteToTrash(aside, trashOptions);
+            } else {
+                await deleteToTrash(item.target, trashOptions);
+            }
+            for (const path of [...item.replaced].reverse()) {
+                await trashStore.restoreItem(path, sidecarWarnings);
+            }
+        }
+        toast.info(get(t)('toast.undone'));
+    } catch (e) {
+        toast.error(`${get(t)('fileTransfer.undoFailed')}: ${errorText(e)}`);
+    } finally {
+        sidecarWarnings.show();
+        await galleryStore.syncDirectory();
+    }
+}
+
+/**
+ * Copies or moves files into a folder, asking about each name collision. A copy into the
+ * same folder duplicates the file; a move into the same folder does nothing.
+ */
+export async function transferFiles(
+    paths: readonly string[],
+    destination: string,
+    mode: TransferMode
+): Promise<void> {
+    const translate = get(t);
+    const steps = paths
+        .map((source) => ({ source, target: joinPath(destination, fileNameOf(source)) }))
+        .filter((step) => mode === 'copy' || !samePath(step.source, step.target));
+    if (steps.length === 0) return;
+
+    settingsStore.addRecentDestination(destination);
+    const run = new BatchRun();
+    run.start(
+        steps.length,
+        translate(mode === 'copy' ? 'fileTransfer.copying' : 'fileTransfer.moving')
+    );
+
+    const sidecarWarnings = new SidecarWarnings();
+    let outcome;
+    try {
+        outcome = await runTransfer(steps, {
+            operation: mode,
+            perform: async (source, target) => {
+                if (samePath(source, target)) return await duplicateFile(source);
+                if (mode === 'copy') return await copyFile(source, target);
+                sidecarWarnings.add('leftBehind', await moveFile(source, target));
+                return target;
+            },
+            suggestName: suggestFreeName,
+            ...replacedFiles(sidecarWarnings),
+            ask: askConflict,
+            stopped: () => run.cancelled,
+            onProgress: (done) => {
+                run.progress = done;
+            }
+        });
+    } finally {
+        run.finish();
+    }
+
+    await galleryStore.syncDirectory();
+
+    const { done, skipped, failed } = outcome;
+    if (done.length > 0) {
+        const key = mode === 'copy' ? 'fileTransfer.copied' : 'toast.filesMoved';
+        toast.success(translate(key, { values: { count: done.length } }), {
+            action: {
+                icon: 'undo',
+                label: translate('actions.undo'),
+                run: () => undoTransfer(done, mode)
+            }
+        });
+    }
+    sidecarWarnings.show();
+    if (skipped > 0) {
+        toast.info(translate('fileTransfer.skipped', { values: { count: skipped } }));
+    }
+    if (failed.length > 0) {
+        toast.error(
+            translate('fileTransfer.failed', {
+                values: { count: failed.length, error: errorText(failed[0].error) }
+            })
+        );
+    }
+}
+
+export async function chooseDestination(): Promise<string | null> {
+    const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: settingsStore.state.recentDestinations[0]
+    });
+    return typeof selected === 'string' ? selected : null;
+}
+
+export async function transferToChosenFolder(
+    paths: readonly string[],
+    mode: TransferMode
+): Promise<void> {
+    const destination = await chooseDestination();
+    if (destination) await transferFiles(paths, destination, mode);
+}
+
+export async function duplicateFiles(paths: readonly string[]): Promise<void> {
+    const translate = get(t);
+    const created: string[] = [];
+    let failure: unknown = null;
+
+    for (const path of paths) {
+        try {
+            created.push(await duplicateFile(path));
+        } catch (e) {
+            failure = e;
+        }
+    }
+
+    if (created.length > 0) {
+        await galleryStore.syncDirectory();
+        toast.success(
+            created.length === 1
+                ? translate('fileTransfer.duplicated', {
+                      values: { name: fileNameOf(created[0]) }
+                  })
+                : translate('fileTransfer.copied', { values: { count: created.length } })
+        );
+    }
+    if (failure !== null) {
+        toast.error(`${translate('fileTransfer.duplicateFailed')}: ${errorText(failure)}`);
+    }
+}
+
+/**
+ * Runs one operation, asking about a name collision. Returns `null` if the user skipped or
+ * cancelled. `replaced` means the previous file went to the trash.
+ */
+async function performResolvingConflict(
+    step: TransferStep,
+    operation: ConflictOperation,
+    perform: TransferDeps['perform']
+): Promise<{ path: string; replaced: boolean } | null> {
+    const outcome = await runTransfer([step], {
+        operation,
+        perform,
+        suggestName: suggestFreeName,
+        ...replacedFiles(),
+        ask: askConflict
+    });
+
+    const [failure] = outcome.failed;
+    if (failure) throw failure.error;
+    const [done] = outcome.done;
+    return done ? { path: done.target, replaced: done.replaced.length > 0 } : null;
+}
+
+export async function renameResolvingConflict(
+    path: string,
+    newName: string
+): Promise<{ path: string; replaced: boolean } | null> {
+    return await performResolvingConflict(
+        { source: path, target: withFileName(path, newName) },
+        'rename',
+        (source, target) => renameFile(source, fileNameOf(target))
+    );
+}
+
+/**
+ * Writes under a name from the system save dialog. The dialog confirms only the image;
+ * an existing sidecar fails with `file.exists` and is asked about.
+ */
+export async function writeResolvingConflict(
+    source: string,
+    destination: string,
+    write: (target: string) => Promise<unknown>
+): Promise<string | null> {
+    const done = await performResolvingConflict(
+        { source, target: destination },
+        'save',
+        async (_source, target) => {
+            await write(target);
+            return target;
+        }
+    );
+    return done?.path ?? null;
+}

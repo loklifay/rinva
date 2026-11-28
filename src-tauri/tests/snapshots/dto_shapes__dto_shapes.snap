@@ -1,0 +1,172 @@
+---
+source: tests/dto_shapes.rs
+expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateGroup\": duplicate_group, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ImageMetadata\": image_metadata, \"MetadataPatch\":\n    metadata_patch, \"FileFailure\": file_failure, \"TrashOutcome\":\n    trash_outcome, \"DeleteDuplicatesOutcome\": delete_duplicates_outcome,\n    \"DateChangeSet\": date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info,\n})"
+---
+{
+  "DateChangeFromModified": {
+    "mode": "fromModified"
+  },
+  "DateChangeSet": {
+    "mode": "set",
+    "value": "2024:01:15 10:30:00"
+  },
+  "DateChangeShift": {
+    "mode": "shift",
+    "seconds": -3600
+  },
+  "DatePreview": {
+    "after": "2024:01:15 09:30:00",
+    "before": "2024:01:15 10:30:00"
+  },
+  "DeleteDuplicatesOutcome": {
+    "failed": [
+      "C:\\photos\\b.jpg"
+    ],
+    "sidecarFailures": [
+      {
+        "error": {
+          "code": "exif.dateTakenMissing",
+          "detail": "no date",
+          "params": {
+            "name": "a.jpg"
+          }
+        },
+        "path": "C:\\photos\\a.jpg"
+      }
+    ]
+  },
+  "DeletedImageInfo": {
+    "deletedAt": 5,
+    "name": "a.jpg",
+    "originalPath": "C:\\photos\\a.jpg",
+    "size": 6,
+    "thumbnail": "blob:thumb"
+  },
+  "DuplicateGroup": {
+    "id": 7,
+    "images": [
+      {
+        "height": 10,
+        "isBest": true,
+        "modified": 17,
+        "name": "a.jpg",
+        "path": "C:\\photos\\a.jpg",
+        "size": 8,
+        "width": 9
+      }
+    ],
+    "matchType": "exact",
+    "similarity": 100
+  },
+  "FileDates": {
+    "created": 14,
+    "modified": 15
+  },
+  "FileFailure": {
+    "error": {
+      "code": "exif.dateTakenMissing",
+      "detail": "no date",
+      "params": {
+        "name": "a.jpg"
+      }
+    },
+    "path": "C:\\photos\\a.jpg"
+  },
+  "FrameInfo": {
+    "frameCount": 16,
+    "kind": "animation"
+  },
+  "ImageData": {
+    "data": "asset:C:\\photos\\a.jpg",
+    "format": "jpeg",
+    "height": 4,
+    "vector": false,
+    "width": 3
+  },
+  "ImageEntry": {
+    "extension": "jpg",
+    "isArchive": false,
+    "isRaw": false,
+    "modified": 2,
+    "name": "a.jpg",
+    "path": "C:\\photos\\a.jpg",
+    "size": 1
+  },
+  "ImageMetadata": {
+    "city": "Sochi",
+    "copyright": "(c) 2026",
+    "country": "Russia",
+    "creators": [
+      "Ivanova"
+    ],
+    "credit": "Archive",
+    "description": "A quiet evening",
+    "headline": "Headline",
+    "instructions": "Do not crop",
+    "keywords": [
+      "sea"
+    ],
+    "source": "Archive",
+    "state": "Krasnodar",
+    "title": "Sunset"
+  },
+  "MetadataPatch": {
+    "city": null,
+    "copyright": null,
+    "country": null,
+    "creators": null,
+    "credit": null,
+    "description": null,
+    "headline": null,
+    "instructions": null,
+    "keywords": {
+      "add": [
+        "sea"
+      ],
+      "remove": [
+        "sky"
+      ]
+    },
+    "source": null,
+    "state": null,
+    "title": "Sunset"
+  },
+  "ScanProgress": {
+    "current": 12,
+    "phase": "hashing",
+    "total": 13
+  },
+  "ScanRequest": {
+    "directory": "C:\\photos",
+    "hashMethod": "exact",
+    "includeSubfolders": true,
+    "minFileSize": 11,
+    "similarityThreshold": 90
+  },
+  "StorageInfo": {
+    "marker": "portable.txt",
+    "portable": true,
+    "root": "E:\\Rinva\\data"
+  },
+  "TrashOutcome": {
+    "item": {
+      "deletedAt": 5,
+      "name": "a.jpg",
+      "originalPath": "C:\\photos\\a.jpg",
+      "size": 6,
+      "thumbnail": "blob:thumb"
+    },
+    "sidecarFailures": [
+      {
+        "error": {
+          "code": "exif.dateTakenMissing",
+          "detail": "no date",
+          "params": {
+            "name": "a.jpg"
+          }
+        },
+        "path": "C:\\photos\\a.jpg"
+      }
+    ]
+  }
+}

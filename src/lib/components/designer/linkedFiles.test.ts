@@ -1,0 +1,122 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+
+vi.mock('./placeFile', () => ({ decodeFileImage: vi.fn() }));
+
+import { designerStore } from '#lib/stores/designer.svelte.js';
+import type { SmartObjectData } from '#lib/types/designer.js';
+import { installFakeCanvas } from './history/fakeCanvas';
+import { decodeFileImage } from './placeFile';
+import { newSmartObject } from './smartObjects';
+import {
+    embedLinkedLayer,
+    relativeLinkPath,
+    resolveLinkPath,
+    updateLinkedLayers
+} from './linkedFiles';
+import { isLinkMissing } from './linkStatus.svelte';
+
+installFakeCanvas();
+
+const SIZE = 32;
+const PATH = 'C:\\art\\logo.png';
+
+/** Image as the decoder returns it: a canvas with `<img>` dimensions. */
+function fileImage(width: number, height: number): HTMLImageElement {
+    return Object.assign(new OffscreenCanvas(width, height), {
+        naturalWidth: width,
+        naturalHeight: height
+    }) as unknown as HTMLImageElement;
+}
+
+describe('link paths in a project', () => {
+    it.each([
+        ['C:\\work\\poster.rinva', 'C:\\work\\logo.png', 'logo.png'],
+        ['C:\\work\\poster.rinva', 'c:/work/assets/logo.png', 'assets\\logo.png'],
+        ['C:\\work\\a\\poster.rinva', 'C:\\work\\b\\logo.png', '..\\b\\logo.png'],
+        ['\\\\nas\\share\\poster.rinva', '\\\\nas\\share\\img\\logo.png', 'img\\logo.png']
+    ])(
+        'a file next to project %s gets a relative path that leads back',
+        (project, file, relative) => {
+            expect(relativeLinkPath(project, file)).toBe(relative);
+            expect(resolveLinkPath(project, relative).toLowerCase()).toBe(
+                file.replace(/\//g, '\\').toLowerCase()
+            );
+        }
+    );
+
+    it.each([
+        ['C:\\work\\poster.rinva', 'D:\\art\\logo.png'],
+        ['C:\\work\\poster.rinva', '\\\\nas\\share\\logo.png'],
+        ['\\\\nas\\share\\poster.rinva', '\\\\nas\\other\\logo.png']
+    ])('project %s and file %s have no common root - only an absolute path', (project, file) => {
+        expect(relativeLinkPath(project, file)).toBeNull();
+    });
+});
+
+describe('file layer', () => {
+    let layerId = '';
+    const history = vi.fn();
+
+    beforeEach(() => {
+        history.mockReset();
+        vi.mocked(decodeFileImage).mockReset();
+        designerStore.activate('', SIZE, SIZE);
+        designerStore.initLayers(SIZE, SIZE, undefined, 'bg');
+        designerStore.addVectorLayer('logo', {
+            kind: 'smart',
+            smart: {
+                ...newSmartObject(new OffscreenCanvas(4, 4), [2, 0, 0, 2, 10, 10]),
+                link: { path: PATH }
+            }
+        });
+        layerId = designerStore.state.activeLayerId ?? '';
+    });
+
+    function smart(): SmartObjectData {
+        const data = designerStore.state.layers.find((layer) => layer.id === layerId)?.smart;
+        if (!data) throw new Error('no smart object');
+        return data;
+    }
+
+    it('a changed file is centered at the previous position with the same scale and writes a step', async () => {
+        vi.mocked(decodeFileImage).mockResolvedValue(fileImage(8, 2));
+
+        expect(await updateLinkedLayers(['c:/ART/logo.png'], history)).toBe(true);
+
+        expect(smart().source.canvas).toMatchObject({ width: 8, height: 2 });
+        expect(smart().transform).toEqual([2, 0, 0, 2, 6, 12]);
+        expect(smart().link).toEqual({ path: PATH });
+        expect(history).toHaveBeenCalledWith('smartLinkUpdate', { layerIds: [] });
+    });
+
+    it('an unavailable file keeps the last content and marks the link', async () => {
+        const before = smart();
+        vi.mocked(decodeFileImage).mockRejectedValue(new Error('missing'));
+
+        expect(await updateLinkedLayers([PATH], history)).toBe(false);
+
+        expect(smart()).toBe(before);
+        expect(isLinkMissing({ path: PATH })).toBe(true);
+        expect(history).not.toHaveBeenCalled();
+
+        vi.mocked(decodeFileImage).mockResolvedValue(fileImage(4, 4));
+        await updateLinkedLayers([PATH], history);
+        expect(isLinkMissing({ path: PATH })).toBe(false);
+    });
+
+    it('the layer does not reread an unrelated file', async () => {
+        expect(await updateLinkedLayers(['C:\\art\\other.png'], history)).toBe(false);
+
+        expect(decodeFileImage).not.toHaveBeenCalled();
+    });
+
+    it('an embedded layer stops watching the file while its content remains', async () => {
+        const source = smart().source;
+
+        embedLinkedLayer(layerId, history);
+
+        expect(smart().link).toBeNull();
+        expect(smart().source).toBe(source);
+        expect(await updateLinkedLayers([PATH], history)).toBe(false);
+    });
+});

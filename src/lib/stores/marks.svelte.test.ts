@@ -1,0 +1,272 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { flushSync } from 'svelte';
+
+vi.mock('#lib/services/tauri/index.js', () => ({
+    getMarks: vi.fn().mockResolvedValue({ rating: 0, label: null }),
+    getMarksBatch: vi.fn().mockResolvedValue([]),
+    setMarks: vi.fn().mockResolvedValue(undefined),
+    NO_MARKS: { rating: 0, label: null }
+}));
+
+vi.mock('#lib/services/batch-cancel.js', () => ({
+    cancelBatch: vi.fn(),
+    nextBatchId: vi.fn(() => 1)
+}));
+
+vi.mock('./toast.svelte', () => ({
+    toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() }
+}));
+
+vi.mock('#lib/i18n/index.js', () => ({
+    t: {
+        subscribe: vi.fn((cb: (v: unknown) => void) => {
+            cb((k: string) => k);
+            return () => {};
+        })
+    }
+}));
+
+// Static import: `vi.resetModules()` would load a second Svelte runtime, and the test's
+// `$effect` would silently miss store writes.
+import { marksStore } from './marks.svelte';
+import { getMarks, getMarksBatch, setMarks, type Marks } from '#lib/services/tauri/index.js';
+import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
+
+/** An IPC reply the test settles manually. */
+function pending<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((onResolve, onReject) => {
+        resolve = onResolve;
+        reject = onReject;
+    });
+    return { promise, resolve, reject };
+}
+
+describe('marksStore', () => {
+    beforeEach(() => {
+        // Background chunk signals are coalesced per frame, and Node has no frames.
+        vi.stubGlobal('requestAnimationFrame', (cb: () => void) => setTimeout(cb, 0));
+        vi.stubGlobal('cancelAnimationFrame', (id: ReturnType<typeof setTimeout>) =>
+            clearTimeout(id)
+        );
+        marksStore.reset();
+        vi.mocked(getMarksBatch).mockReset().mockResolvedValue([]);
+        vi.mocked(setMarks).mockReset().mockResolvedValue(undefined);
+    });
+
+    describe('rating change counter', () => {
+        it('increments on reset', () => {
+            const before = marksStore.ratingRevision;
+
+            marksStore.reset();
+
+            expect(marksStore.ratingRevision).toBe(before + 1);
+        });
+
+        it('does not increment on labels or read empty ratings', async () => {
+            vi.mocked(getMarksBatch).mockResolvedValue([
+                { rating: 0, label: 'Red' },
+                { rating: 0, label: null }
+            ]);
+            const before = marksStore.ratingRevision;
+
+            await marksStore.loadDirectory('C:\\dir', [
+                { path: 'C:\\dir\\a.jpg' },
+                { path: 'C:\\dir\\b.jpg' }
+            ]);
+            await marksStore.setLabel('C:\\dir\\b.jpg', 'Blue');
+            await new Promise((settled) => setTimeout(settled, 0));
+
+            expect(marksStore.of('C:\\dir\\b.jpg').label).toBe('Blue');
+            expect(marksStore.ratingRevision).toBe(before);
+        });
+
+        it('a manual rating increments it immediately, read chunks once per frame', async () => {
+            const paths = Array.from({ length: 450 }, (_, i) => ({ path: `C:\\dir\\${i}.jpg` }));
+            vi.mocked(getMarksBatch).mockImplementation(async (_id, chunk) =>
+                chunk.map(() => ({ rating: 2, label: null }))
+            );
+            const before = marksStore.ratingRevision;
+
+            await marksStore.loadDirectory('C:\\dir', paths);
+            expect(marksStore.ratingRevision).toBe(before);
+            await new Promise((settled) => setTimeout(settled, 0));
+            expect(marksStore.ratingRevision).toBe(before + 1);
+
+            void marksStore.setRating('C:\\dir\\0.jpg', 5);
+            expect(marksStore.ratingRevision).toBe(before + 2);
+        });
+
+        it('does not subscribe the calling effect to its own write', () => {
+            let directory = $state<string | null>(null);
+            let runs = 0;
+
+            const stop = $effect.root(() => {
+                $effect(() => {
+                    void directory;
+                    runs += 1;
+                    marksStore.reset();
+                });
+            });
+
+            flushSync();
+            expect(runs).toBe(1);
+
+            directory = 'C:\\other';
+            flushSync();
+            expect(runs).toBe(2);
+
+            stop();
+        });
+    });
+
+    describe('loadDirectory', () => {
+        it('reads the remaining paths that streamed in after a folder change', async () => {
+            vi.mocked(getMarksBatch).mockResolvedValue([{ rating: 3, label: null }]);
+
+            await marksStore.loadDirectory('C:\\dir', []);
+            await marksStore.loadDirectory('C:\\dir', [{ path: 'C:\\dir\\a.jpg' }]);
+
+            expect(getMarksBatch).toHaveBeenCalledWith(expect.any(Number), ['C:\\dir\\a.jpg']);
+            expect(marksStore.of('C:\\dir\\a.jpg').rating).toBe(3);
+        });
+
+        it('does not re-read paths that were already read', async () => {
+            vi.mocked(getMarksBatch).mockResolvedValue([{ rating: 1, label: null }]);
+
+            await marksStore.loadDirectory('C:\\dir', [{ path: 'C:\\dir\\a.jpg' }]);
+            vi.mocked(getMarksBatch).mockClear();
+            await marksStore.loadDirectory('C:\\dir', [{ path: 'C:\\dir\\a.jpg' }]);
+
+            expect(getMarksBatch).not.toHaveBeenCalled();
+        });
+
+        it('does not store a response that arrived after a reset', async () => {
+            const read = pending<Marks[]>();
+            vi.mocked(getMarksBatch).mockReturnValueOnce(read.promise);
+
+            const loading = marksStore.loadDirectory('C:\\a', [{ path: 'C:\\a\\1.jpg' }]);
+            marksStore.reset();
+            read.resolve([{ rating: 5, label: null }]);
+            await loading;
+
+            expect(marksStore.of('C:\\a\\1.jpg').rating).toBe(0);
+        });
+
+        it('the previous walk does not read further chunks after a folder change', async () => {
+            const paths = Array.from({ length: 201 }, (_, index) => ({
+                path: `C:\\a\\${index}.jpg`
+            }));
+            const firstChunk = pending<Marks[]>();
+            vi.mocked(getMarksBatch).mockReturnValueOnce(firstChunk.promise);
+
+            const loading = marksStore.loadDirectory('C:\\a', paths);
+            await marksStore.loadDirectory('C:\\b', [{ path: 'C:\\b\\1.jpg' }]);
+            firstChunk.resolve([]);
+            await loading;
+
+            const chunks = vi.mocked(getMarksBatch).mock.calls.map(([, chunk]) => chunk);
+            expect(chunks).toEqual([paths.slice(0, 200).map(({ path }) => path), ['C:\\b\\1.jpg']]);
+        });
+
+        it('an old response does not block cancelling a new request', async () => {
+            const oldRead = pending<Marks[]>();
+            const newRead = pending<Marks[]>();
+            vi.mocked(nextBatchId).mockReturnValueOnce(1).mockReturnValueOnce(2);
+            vi.mocked(getMarksBatch)
+                .mockReturnValueOnce(oldRead.promise)
+                .mockReturnValueOnce(newRead.promise);
+
+            const oldLoading = marksStore.loadDirectory('C:\\a', [{ path: 'C:\\a\\1.jpg' }]);
+            const newLoading = marksStore.loadDirectory('C:\\b', [{ path: 'C:\\b\\1.jpg' }]);
+            oldRead.resolve([]);
+            await oldLoading;
+            vi.mocked(cancelBatch).mockClear();
+            marksStore.reset();
+            newRead.resolve([]);
+            await newLoading;
+
+            expect(cancelBatch).toHaveBeenCalledWith(2);
+        });
+
+        it('a response started before an edit does not override it', async () => {
+            const read = pending<Marks[]>();
+            vi.mocked(getMarksBatch).mockReturnValueOnce(read.promise);
+
+            const loading = marksStore.loadDirectory('C:\\a', [{ path: 'C:\\a\\1.jpg' }]);
+            await marksStore.applyRating('C:\\a\\1.jpg', 4);
+            read.resolve([{ rating: 1, label: null }]);
+            await loading;
+
+            expect(marksStore.of('C:\\a\\1.jpg').rating).toBe(4);
+        });
+    });
+
+    describe('ensure', () => {
+        it('a response started before an edit does not override it', async () => {
+            const read = pending<Marks>();
+            vi.mocked(getMarks).mockReturnValueOnce(read.promise);
+
+            const loading = marksStore.ensure('C:\\a\\1.jpg');
+            await marksStore.applyRating('C:\\a\\1.jpg', 4);
+            read.resolve({ rating: 1, label: null });
+            await loading;
+
+            expect(marksStore.of('C:\\a\\1.jpg').rating).toBe(4);
+        });
+    });
+
+    describe('apply', () => {
+        const path = 'C:\\dir\\a.jpg';
+
+        beforeEach(async () => {
+            await marksStore.ensure(path);
+        });
+
+        it('rating a file with unread marks keeps its label', async () => {
+            const unread = 'C:\\dir\\unread.jpg';
+            vi.mocked(getMarks).mockResolvedValueOnce({ rating: 2, label: 'Red' });
+
+            await marksStore.applyRating(unread, 4);
+
+            expect(setMarks).toHaveBeenCalledWith(unread, { rating: 4, label: 'Red' });
+        });
+
+        it('sends writes for one file in turn', async () => {
+            const first = pending<void>();
+            vi.mocked(setMarks).mockReturnValueOnce(first.promise);
+
+            const writing = marksStore.applyRating(path, 3);
+            const next = marksStore.applyRating(path, 5);
+            await Promise.resolve();
+
+            expect(setMarks).toHaveBeenCalledTimes(1);
+            first.resolve();
+            await Promise.all([writing, next]);
+
+            expect(vi.mocked(setMarks).mock.calls.map(([, marks]) => marks.rating)).toEqual([3, 5]);
+        });
+
+        it('a late failure does not roll back a newer edit', async () => {
+            const first = pending<void>();
+            vi.mocked(setMarks).mockReturnValueOnce(first.promise);
+
+            const writing = marksStore.applyRating(path, 3);
+            const next = marksStore.applyRating(path, 5);
+            first.reject(new Error('disk busy'));
+            await Promise.all([writing, next]);
+
+            expect(marksStore.of(path).rating).toBe(5);
+        });
+
+        it('a failure of the last edit restores the last written value', async () => {
+            await marksStore.applyRating(path, 3);
+            vi.mocked(setMarks).mockRejectedValueOnce(new Error('disk busy'));
+
+            await marksStore.applyRating(path, 5);
+
+            expect(marksStore.of(path).rating).toBe(3);
+        });
+    });
+});

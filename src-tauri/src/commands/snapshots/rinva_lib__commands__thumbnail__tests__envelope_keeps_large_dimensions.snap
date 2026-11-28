@@ -1,0 +1,14 @@
+---
+source: src/commands/thumbnail.rs
+expression: describe_envelope(&bytes)
+---
+0000  count                    01 00 00 00
+0004  [0] path_len             03 00 00 00
+0008  [0] path                 62 69 67
+0011  [0] status               01
+0012  [0] width                70 11 01 00
+0016  [0] height               01 00 00 00
+0020  [0] data_len             00 00 00 00
+0024  [0] data                 
+0024  final                    00
+0025  <end>

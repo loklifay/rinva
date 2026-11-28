@@ -1,0 +1,206 @@
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { ImageData, ImageEntry } from './image';
+import type {
+    DateChange,
+    DatePreview,
+    FileDates,
+    FileFailure,
+    FrameInfo,
+    ImageMetadata,
+    MetadataPatch,
+    StorageInfo
+} from '#lib/services/tauri/index.js';
+import type { DeletedImageInfo, TrashOutcome } from '#lib/services/tauri/trashService.js';
+import type {
+    DeleteDuplicatesOutcome,
+    DuplicateGroup,
+    ScanProgress,
+    ScanRequest
+} from '#lib/services/tauri/duplicatesService.js';
+
+// `svelte-check` knows nothing about Rust, so this comparison against the serialized DTO
+// snapshot is what catches a field renamed in Rust.
+const SNAPSHOT = resolve(process.cwd(), 'src-tauri/tests/snapshots/dto_shapes__dto_shapes.snap');
+
+function readRustShapes(): Record<string, unknown> {
+    const raw = readFileSync(SNAPSHOT, 'utf-8');
+    const body = raw
+        .split(/^---\r?$|^---$/m)
+        .slice(2)
+        .join('---');
+    if (!body.trim()) throw new Error(`empty DTO snapshot: ${SNAPSHOT}`);
+    return JSON.parse(body) as Record<string, unknown>;
+}
+
+/** Flat map of leaf path to value type; an array reduces to its first element. */
+function shape(value: unknown, prefix = ''): Map<string, string> {
+    const out = new Map<string, string>();
+    if (Array.isArray(value)) {
+        if (value.length > 0) {
+            for (const [key, kind] of shape(value[0], `${prefix}[]`)) out.set(key, kind);
+        }
+        return out;
+    }
+    if (value !== null && typeof value === 'object') {
+        for (const [key, nested] of Object.entries(value)) {
+            for (const [path, kind] of shape(nested, prefix ? `${prefix}.${key}` : key)) {
+                out.set(path, kind);
+            }
+        }
+        return out;
+    }
+    out.set(prefix, value === null ? 'null' : typeof value);
+    return out;
+}
+
+/**
+ * An extra field fails to compile through `satisfies`; a missing one fails the comparison.
+ * Only leaf paths and types matter, not values.
+ */
+const samples: Record<string, unknown> = {
+    ImageEntry: {
+        path: '',
+        name: '',
+        extension: '',
+        size: 0,
+        modified: 0,
+        isRaw: false,
+        isArchive: false
+    } satisfies ImageEntry,
+
+    ImageData: {
+        data: '',
+        width: 0,
+        height: 0,
+        format: '',
+        vector: false
+    } satisfies ImageData,
+
+    DeletedImageInfo: {
+        originalPath: '',
+        name: '',
+        thumbnail: '',
+        deletedAt: 0,
+        size: 0
+    } satisfies DeletedImageInfo,
+
+    DuplicateGroup: {
+        id: 0,
+        images: [
+            {
+                path: '',
+                name: '',
+                size: 0,
+                modified: 0,
+                width: 0,
+                height: 0,
+                isBest: false
+            }
+        ],
+        matchType: 'exact',
+        similarity: 0
+    } satisfies DuplicateGroup,
+
+    ScanRequest: {
+        directory: '',
+        includeSubfolders: false,
+        hashMethod: 'exact',
+        similarityThreshold: 0,
+        minFileSize: 0
+    } satisfies ScanRequest,
+
+    ScanProgress: {
+        phase: 'hashing',
+        current: 0,
+        total: 0
+    } satisfies ScanProgress,
+
+    FileDates: {
+        created: 0,
+        modified: 0
+    } satisfies FileDates,
+
+    FrameInfo: {
+        frameCount: 0,
+        kind: 'animation'
+    } satisfies FrameInfo,
+
+    StorageInfo: {
+        portable: false,
+        root: '',
+        marker: ''
+    } satisfies StorageInfo,
+
+    ImageMetadata: {
+        title: '',
+        description: '',
+        creators: [''],
+        keywords: [''],
+        copyright: '',
+        headline: '',
+        instructions: '',
+        city: '',
+        state: '',
+        country: '',
+        credit: '',
+        source: ''
+    } satisfies ImageMetadata,
+
+    MetadataPatch: {
+        title: '',
+        description: null,
+        creators: null,
+        keywords: { add: [''], remove: [''] },
+        copyright: null,
+        headline: null,
+        instructions: null,
+        city: null,
+        state: null,
+        country: null,
+        credit: null,
+        source: null
+    } satisfies MetadataPatch,
+
+    FileFailure: {
+        path: '',
+        error: { code: '', params: { name: '' }, detail: '' }
+    } satisfies FileFailure,
+
+    TrashOutcome: {
+        item: { originalPath: '', name: '', thumbnail: '', deletedAt: 0, size: 0 },
+        sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
+    } satisfies TrashOutcome,
+
+    DeleteDuplicatesOutcome: {
+        failed: [''],
+        sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
+    } satisfies DeleteDuplicatesOutcome,
+
+    DateChangeSet: { mode: 'set', value: '' } satisfies DateChange,
+    DateChangeShift: { mode: 'shift', seconds: 0 } satisfies DateChange,
+    DateChangeFromModified: { mode: 'fromModified' } satisfies DateChange,
+
+    DatePreview: { before: '', after: '' } satisfies DatePreview
+};
+
+describe('the DTO shape matches what Rust serializes', () => {
+    const rust = readRustShapes();
+
+    it('the snapshot describes the same structures as the samples', () => {
+        expect(Object.keys(samples).sort()).toEqual(Object.keys(rust).sort());
+    });
+
+    for (const [name, sample] of Object.entries(samples)) {
+        it(name, () => {
+            const expected = shape(rust[name]);
+            const actual = shape(sample);
+
+            expect([...actual.keys()].sort()).toEqual([...expected.keys()].sort());
+            for (const [path, kind] of expected) {
+                expect(actual.get(path), `${name}.${path}`).toBe(kind);
+            }
+        });
+    }
+});

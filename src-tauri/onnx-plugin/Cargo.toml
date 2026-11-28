@@ -1,0 +1,25 @@
+[package]
+name = "rinva-onnx"
+version = "2026.11.6"
+edition = "2024"
+rust-version = "1.100"
+description = "ONNX Runtime plugin for Rinva image viewer"
+license = "EUPL-1.2"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pinned: `ort` release candidates break the API.
+ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+ndarray = "0.17"
+
+# The plugin exchanges PNG only; other codecs would add size.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

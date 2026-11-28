@@ -1,0 +1,2908 @@
+use crate::atomic_write::Durability;
+use crate::commands::file_ops::ReservedPath;
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileEdit;
+use crate::frame_geometry::{header_dimensions, oriented_dimensions};
+use crate::models::ImageData;
+use crate::utils::{
+    MAX_IMAGE_DIMENSIONS, dimensions_too_large, exceeds_max_dimensions, ext_of, is_raw_format,
+    limited_reader, output_format, sniffed_reader, try_decode_with_formats,
+};
+use image::ImageReader;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+/// A decoded frame, speeding up repeated pixel color queries.
+struct DecodedFrame {
+    path: String,
+    /// Number of the displayed frame or page: for a multi-page file the eyedropper must see the
+    /// same page as the user.
+    frame: u32,
+    signature: String,
+    image: Arc<DynamicImage>,
+    /// [`sweep_idle_caches`] evicts by this.
+    last_used: std::time::Instant,
+}
+
+/// Eyedropper frames, freshest last. They do not take a [`VIEWER_MEMORY`] share: holding one
+/// would stall the next file.
+struct SamplingFrames {
+    entries: Vec<DecodedFrame>,
+    budget_bytes: u64,
+}
+
+static DECODED_FRAMES: std::sync::Mutex<SamplingFrames> =
+    std::sync::Mutex::new(SamplingFrames::new(MAX_CACHED_BYTES));
+
+/// Serializes eyedropper decodes: cursor requests outpace a large decode.
+static SAMPLING_DECODE: LazyLock<std::sync::Mutex<()>> =
+    LazyLock::new(|| std::sync::Mutex::new(()));
+
+static RENDERED_CACHE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    let dir = std::env::temp_dir().join("rinva-rendered");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+});
+
+/// Shared limit on background decodes (prefetch, thumbnails): half the cores, so the current
+/// image (`load_image`) always gets free cores and disk.
+pub(crate) static BACKGROUND_DECODE_SLOTS: LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(crate::utils::half_of_cores()))
+    });
+
+static CACHE_CLEANUP_LAST: LazyLock<std::sync::Mutex<std::time::Instant>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::time::Instant::now()));
+
+static CACHE_CLEANUP_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const CACHE_MAX_SIZE_BYTES: u64 = 512 * 1024 * 1024;
+const CACHE_TTL_SECS: u64 = 3600;
+const CACHE_CLEANUP_INTERVAL_SECS: u64 = 300;
+
+fn maybe_cleanup_rendered_cache() {
+    let now = std::time::Instant::now();
+    {
+        let mut last = CACHE_CLEANUP_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(*last).as_secs() < CACHE_CLEANUP_INTERVAL_SECS {
+            return;
+        }
+        *last = now;
+    }
+
+    if CACHE_CLEANUP_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        let _guard = CleanupGuard;
+        let _ = cleanup_rendered_cache();
+    });
+}
+
+/// Clears the "cleanup running" flag on every exit, including panic unwinding.
+struct CleanupGuard;
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        CACHE_CLEANUP_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Frames and descriptors are removed as pairs, descriptor first. Age counts from last reuse.
+fn cleanup_rendered_cache() -> std::io::Result<()> {
+    let dir = &*RENDERED_CACHE_DIR;
+    let now = std::time::SystemTime::now();
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut descriptors: Vec<PathBuf> = Vec::new();
+    let mut total_size: u64 = 0;
+
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == DESCRIPTOR_EXT) {
+            descriptors.push(path);
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let modified = meta.modified().unwrap_or(now);
+            let size = meta.len();
+            total_size += size;
+            entries.push((path, size, modified));
+        }
+    }
+
+    let remove = |path: &Path| {
+        let _ = std::fs::remove_file(path.with_extension(DESCRIPTOR_EXT));
+        std::fs::remove_file(path).is_ok()
+    };
+
+    entries.sort_by_key(|(_, _, modified)| *modified);
+    let mut kept = std::collections::HashSet::with_capacity(entries.len());
+    for (path, size, modified) in entries {
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age.as_secs() > CACHE_TTL_SECS);
+        let over_limit = total_size > CACHE_MAX_SIZE_BYTES;
+        if (expired || over_limit) && remove(&path) {
+            total_size -= size;
+        } else {
+            kept.insert(path.with_extension(""));
+        }
+    }
+
+    for descriptor in descriptors {
+        if !kept.contains(&descriptor.with_extension("")) {
+            let _ = std::fs::remove_file(descriptor);
+        }
+    }
+
+    Ok(())
+}
+
+fn asset_marker(path: &Path) -> String {
+    format!("asset:{}", path.to_string_lossy())
+}
+
+fn rendered_cache_path(cache_key: u64, ext: &str) -> PathBuf {
+    RENDERED_CACHE_DIR.join(format!("{:016x}.{}", cache_key, ext))
+}
+
+/// Puts ready bytes into the render cache and returns a link for the WebView. The only write
+/// path into this cache from outside the module: atomic, with cleanup by limit.
+pub(crate) fn save_bytes_to_cache(
+    bytes: &[u8],
+    cache_key: u64,
+    ext: &str,
+) -> CommandResult<String> {
+    let path = rendered_cache_path(cache_key, ext);
+    crate::atomic_write::write_file_atomic(&path, Durability::Buffered, |writer| {
+        writer
+            .write_all(bytes)
+            .map_err(|e| CommandError::from(e).context("Failed to write rendered cache"))
+    })?;
+    maybe_cleanup_rendered_cache();
+    Ok(asset_marker(&path))
+}
+
+/// PNG for alpha and 16-bit frames, JPEG otherwise: a 24 MP PNG takes seconds to encode.
+/// `icc` is embedded as is; the WebView converts colors.
+fn write_frame_file(
+    img: &DynamicImage,
+    icc: Option<Vec<u8>>,
+    cache_key: u64,
+) -> CommandResult<PathBuf> {
+    use image::ColorType;
+
+    // Neither encoder below accepts floating-point channels.
+    let reduced;
+    let img = if matches!(img.color(), ColorType::Rgb32F | ColorType::Rgba32F) {
+        reduced = DynamicImage::ImageRgba16(img.to_rgba16());
+        &reduced
+    } else {
+        img
+    };
+
+    let lossless = img.color().has_alpha()
+        || matches!(
+            img.color(),
+            ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16
+        );
+
+    let path = rendered_cache_path(cache_key, if lossless { "png" } else { "jpg" });
+    crate::atomic_write::write_file_atomic(&path, Durability::Buffered, |writer| {
+        if lossless {
+            let mut encoder = crate::pixel_source::transient_png_encoder(writer);
+            embed_icc(&mut encoder, icc);
+            img.write_with_encoder(encoder)
+        } else {
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, 95);
+            embed_icc(&mut encoder, icc);
+            img.write_with_encoder(encoder)
+        }
+        .map_err(|e| CommandError::from(e).context("Failed to encode image"))
+    })?;
+    Ok(path)
+}
+
+const DESCRIPTOR_EXT: &str = "ready";
+
+/// Written next to a render cache frame once the frame is complete.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RenderDescriptor {
+    identity: String,
+    /// `png` or `jpg`, chosen by the frame itself.
+    extension: String,
+    length: u64,
+    width: u32,
+    height: u32,
+    format: String,
+}
+
+/// Source with version signature, frame, rotation and profile policy. Its hash names the file and
+/// the text is stored in the descriptor to catch collisions. Unversioned sources are never ready.
+struct RenderIdentity {
+    text: String,
+    versioned: bool,
+}
+
+/// A decoded frame before publication. The memory budget share is held until the frame is
+/// encoded into the cache.
+struct Rendered {
+    image: DynamicImage,
+    icc: Option<Vec<u8>>,
+    memory: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Renders of one key run in turn, so prefetch and display do not decode a file twice.
+static RENDERS_IN_FLIGHT: LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<u64, Arc<parking_lot::Mutex<()>>>>,
+> = LazyLock::new(Default::default);
+
+impl RenderIdentity {
+    fn new(kind: &str, path: &str, details: std::fmt::Arguments<'_>) -> Self {
+        let signature = file_signature(path);
+        Self {
+            versioned: !signature.is_empty(),
+            text: format!("{kind}:{path}:{signature}:{details}"),
+        }
+    }
+
+    fn frame(path: &str, frame: u32, policy: ProfilePolicy) -> Self {
+        Self::new("frame", path, format_args!("{frame}:{policy:?}"))
+    }
+
+    fn transform(path: &str, transform: &ViewTransform, frame: u32, policy: ProfilePolicy) -> Self {
+        let ViewTransform {
+            rotation,
+            flip_horizontal,
+            flip_vertical,
+            invert,
+            straighten_degrees: _,
+        } = transform;
+        Self::new(
+            "transform",
+            path,
+            format_args!(
+                "{frame}:{rotation}:{flip_horizontal}:{flip_vertical}:{invert}:{policy:?}"
+            ),
+        )
+    }
+
+    fn key(&self) -> u64 {
+        hash_key(&self.text)
+    }
+
+    /// The ready frame, if the descriptor describes exactly this source and the frame file is
+    /// present with the same length.
+    fn ready(&self) -> Option<ImageData> {
+        if !self.versioned {
+            return None;
+        }
+        let key = self.key();
+        let bytes = std::fs::read(rendered_cache_path(key, DESCRIPTOR_EXT)).ok()?;
+        let descriptor: RenderDescriptor = serde_json::from_slice(&bytes).ok()?;
+        if descriptor.identity != self.text
+            || !matches!(descriptor.extension.as_str(), "png" | "jpg")
+        {
+            return None;
+        }
+        let path = rendered_cache_path(key, &descriptor.extension);
+        if std::fs::metadata(&path).ok()?.len() != descriptor.length {
+            return None;
+        }
+        if let Err(error) = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        {
+            tracing::debug!("reuse time for {} not recorded: {error}", path.display());
+        }
+        Some(ImageData {
+            data: asset_marker(&path),
+            width: descriptor.width,
+            height: descriptor.height,
+            format: descriptor.format,
+            vector: false,
+        })
+    }
+
+    /// The ready frame or a new render from `render`, at most one per key at a time.
+    fn ready_or_render(
+        &self,
+        format: String,
+        render: impl FnOnce() -> CommandResult<Rendered>,
+    ) -> CommandResult<ImageData> {
+        let key = self.key();
+        let turn = Arc::clone(RENDERS_IN_FLIGHT.lock().entry(key).or_default());
+        let result = {
+            let _turn = turn.lock();
+            match self.ready() {
+                Some(ready) => Ok(ready),
+                None => render().and_then(|rendered| {
+                    let published = self.publish(&rendered.image, rendered.icc, format);
+                    drop(rendered.memory);
+                    published
+                }),
+            }
+        };
+        let mut in_flight = RENDERS_IN_FLIGHT.lock();
+        if Arc::strong_count(&turn) == 2 {
+            in_flight.remove(&key);
+        }
+        result
+    }
+
+    /// The descriptor is written after the frame: a found descriptor means the frame is already
+    /// fully published.
+    fn publish(
+        &self,
+        img: &DynamicImage,
+        icc: Option<Vec<u8>>,
+        format: String,
+    ) -> CommandResult<ImageData> {
+        let key = self.key();
+        let path = write_frame_file(img, icc, key)?;
+        let data = ImageData {
+            data: asset_marker(&path),
+            width: img.width(),
+            height: img.height(),
+            format,
+            vector: false,
+        };
+        let descriptor = std::fs::metadata(&path).map(|metadata| RenderDescriptor {
+            identity: self.text.clone(),
+            extension: path
+                .extension()
+                .map(|ext| ext.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            length: metadata.len(),
+            width: data.width,
+            height: data.height,
+            format: data.format.clone(),
+        });
+        let written = descriptor
+            .map_err(CommandError::from)
+            .and_then(|descriptor| {
+                crate::atomic_write::write_file_atomic(
+                    rendered_cache_path(key, DESCRIPTOR_EXT),
+                    Durability::Buffered,
+                    |writer| {
+                        serde_json::to_writer(writer, &descriptor)
+                            .map_err(|e| CommandError::from(e.to_string()))
+                    },
+                )
+            });
+        if let Err(error) = written {
+            tracing::warn!(
+                "render descriptor for {} not recorded: {error}",
+                path.display()
+            );
+        }
+        maybe_cleanup_rendered_cache();
+        Ok(data)
+    }
+}
+
+/// Embeds the profile into the encoder, or logs when the format rejects it. A rejection does not
+/// stop the image from being shown: without a profile it is read as sRGB.
+fn embed_icc<E: image::ImageEncoder>(encoder: &mut E, icc: Option<Vec<u8>>) {
+    if let Some(profile) = icc
+        && let Err(error) = encoder.set_icc_profile(profile)
+    {
+        tracing::warn!("failed to embed the ICC profile into the intermediate frame: {error}");
+    }
+}
+
+/// Read in a header pass without decoder limits, since [`oversized_frame`] needs it too. RAW
+/// returns `None`: `image` would report the first TIFF directory's profile.
+fn source_icc_profile(path: &str, ext: &str) -> Option<Vec<u8>> {
+    if ext == "jxl" {
+        let file = std::fs::File::open(path).ok()?;
+        let mut decoder = jxl_oxide::integration::JxlDecoder::new(file).ok()?;
+        return decoder.icc_profile().ok().flatten();
+    }
+
+    if is_raw_format(ext) {
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    if matches!(ext, "heic" | "heif" | "avif") {
+        return crate::windows_wic::color_profile(path);
+    }
+
+    // A tiny TIFF with a large profile hits the IFD limit and shows as sRGB; the limit must stay.
+    ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?
+        .icc_profile()
+        .ok()
+        .flatten()
+}
+
+/// Whether to apply the embedded profile to the displayed frame. `Ignore` means the "Apply
+/// embedded profile" toggle is off: the frame is shown as if its values were already sRGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfilePolicy {
+    Apply,
+    Ignore,
+}
+
+impl ProfilePolicy {
+    fn from_flag(apply_profile: Option<bool>) -> Self {
+        if apply_profile.unwrap_or(true) {
+            Self::Apply
+        } else {
+            Self::Ignore
+        }
+    }
+
+    /// The profile carried into the intermediate copy.
+    fn profile(self, path: &str, ext: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Apply => source_icc_profile(path, ext),
+            Self::Ignore => None,
+        }
+    }
+
+    /// Separate cache keys per policy, so the toggle yields a different copy.
+    fn cache_key(self, key: u64) -> u64 {
+        match self {
+            Self::Apply => key,
+            Self::Ignore => hash_key(&format!("without-profile:{key}")),
+        }
+    }
+}
+
+/// The embedded profile of the displayed frame, for file details.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorProfileInfo {
+    /// Name from the `desc` tag; `None` for a profile without one.
+    pub description: Option<String>,
+    /// Whether the frame can be shown without the profile. The WebView shows WebP and AVIF
+    /// itself, and the profile cannot be removed from them without re-encoding.
+    pub switchable: bool,
+}
+
+/// The frame's profile, if present and applied when displaying.
+#[tauri::command]
+pub async fn get_color_profile(path: String) -> CommandResult<Option<ColorProfileInfo>> {
+    crate::archive::ensure_ready(&path).await?;
+    tokio::task::spawn_blocking(move || {
+        let ext = ext_of(&path);
+        if ext == "svg" {
+            return None;
+        }
+        let profile = source_icc_profile(&path, &ext)?;
+        Some(ColorProfileInfo {
+            description: crate::icc::description(&profile),
+            switchable: (!is_browser_native(&ext) && ext != "avif")
+                || matches!(ext.as_str(), "jpg" | "jpeg" | "png"),
+        })
+    })
+    .await
+    .context("Task join error")
+}
+
+/// A cached copy with the profile stripped; `None` if there is nothing to strip.
+fn browser_native_without_profile(path: &str, ext: &str) -> CommandResult<Option<String>> {
+    let strip = match ext {
+        "jpg" | "jpeg" => crate::icc::strip_jpeg,
+        "png" => crate::icc::strip_png,
+        _ => return Ok(None),
+    };
+    let data = std::fs::read(path).context("Failed to read image")?;
+    let Some(stripped) = strip(&data) else {
+        return Ok(None);
+    };
+    let key = ProfilePolicy::Ignore.cache_key(file_cache_key(path));
+    save_bytes_to_cache(&stripped, key, ext).map(Some)
+}
+
+fn hash_key(input: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(input.as_bytes())
+}
+
+/// File version: size, modification time and content epoch, the same that distinguishes versions
+/// in the thumbnail key when size and time coincide. An empty string means the file was unreadable.
+fn file_signature(path: &str) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mtime = crate::utils::since_unix_epoch(m.modified()).map_or(0, |d| d.as_nanos());
+            let epoch = crate::content_epochs::current(Path::new(path));
+            format!("{}:{}:{epoch}", m.len(), mtime)
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn file_cache_key(path: &str) -> u64 {
+    hash_key(&format!("{}:{}", path, file_signature(path)))
+}
+
+fn sample_pixel(img: &DynamicImage, x: u32, y: u32) -> CommandResult<[u8; 4]> {
+    use image::GenericImageView;
+    if x >= img.width() || y >= img.height() {
+        return Err(CommandError::new(
+            ErrorCode::RegionOutOfBounds,
+            "Coordinates out of bounds",
+        ));
+    }
+    let p = img.get_pixel(x, y);
+    Ok([p[0], p[1], p[2], p[3]])
+}
+
+/// Eyedropper frame budget. The last frame stays even above it, up to
+/// [`crate::utils::MAX_DECODE_ALLOC`], until [`release_pixel_sampling`].
+const MAX_CACHED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bytes a frame actually occupies: a 16-bit or floating-point frame of the same area weighs two
+/// to four times an RGBA8 one.
+fn frame_bytes(img: &DynamicImage) -> u64 {
+    img.as_bytes().len() as u64
+}
+
+impl SamplingFrames {
+    const fn new(budget_bytes: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            budget_bytes,
+        }
+    }
+
+    /// Matches by signature too, since an overwrite keeps the path.
+    fn get(&mut self, path: &str, frame: u32, signature: &str) -> Option<Arc<DynamicImage>> {
+        let at = self.entries.iter().position(|entry| {
+            entry.path == path && entry.frame == frame && entry.signature == signature
+        })?;
+        let mut entry = self.entries.remove(at);
+        entry.last_used = std::time::Instant::now();
+        let image = Arc::clone(&entry.image);
+        self.entries.push(entry);
+        Some(image)
+    }
+
+    fn store(&mut self, path: &str, frame: u32, signature: String, image: Arc<DynamicImage>) {
+        if frame_bytes(&image) > crate::utils::MAX_DECODE_ALLOC {
+            return;
+        }
+
+        self.entries
+            .retain(|entry| entry.path != path || entry.frame != frame);
+        self.entries.push(DecodedFrame {
+            path: path.to_string(),
+            frame,
+            signature,
+            image,
+            last_used: std::time::Instant::now(),
+        });
+
+        let mut total: u64 = self
+            .entries
+            .iter()
+            .map(|entry| frame_bytes(&entry.image))
+            .sum();
+        while total > self.budget_bytes && self.entries.len() > 1 {
+            let evicted = self.entries.remove(0);
+            total -= frame_bytes(&evicted.image);
+        }
+    }
+
+    fn sweep(&mut self, now: std::time::Instant) {
+        self.entries
+            .retain(|entry| now.duration_since(entry.last_used) < FRAME_CACHE_TTL);
+    }
+
+    fn release(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn sampling_frames() -> std::sync::MutexGuard<'static, SamplingFrames> {
+    DECODED_FRAMES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Idle time before an eyedropper frame is dropped.
+const FRAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Periodic cleanup of eyedropper frames and the `%TEMP%\rinva-rendered` copies.
+pub fn sweep_idle_caches() {
+    sampling_frames().sweep(std::time::Instant::now());
+    let _ = cleanup_rendered_cache();
+}
+
+/// The eyedropper is closed: its frames are no longer needed, and the last may weigh up to
+/// [`crate::utils::MAX_DECODE_ALLOC`].
+#[tauri::command]
+pub async fn release_pixel_sampling() {
+    sampling_frames().release();
+}
+
+/// Cached or decoded, one decode at a time. A cancelled request never starts a decode.
+fn sampling_frame(
+    path: &str,
+    frame: u32,
+    ticket: &DecodeTicket,
+) -> CommandResult<Arc<DynamicImage>> {
+    let signature = file_signature(path);
+    if let Some(image) = sampling_frames().get(path, frame, &signature) {
+        return Ok(image);
+    }
+
+    let _guard = SAMPLING_DECODE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(image) = sampling_frames().get(path, frame, &signature) {
+        return Ok(image);
+    }
+
+    let memory = ticket.admit(path)?;
+    let image = Arc::new(viewer_frame(path, frame)?);
+    drop(memory);
+    sampling_frames().store(path, frame, signature, Arc::clone(&image));
+    Ok(image)
+}
+
+/// Frame zero is read by [`crate::pixel_source::read`] with EXIF applied. Other pages get no
+/// orientation: multi-frame EXIF describes the whole file.
+fn editable_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
+    if frame > 0 {
+        return page_frame(path, frame);
+    }
+    decode_oriented(path)
+}
+
+/// Frames of one file are requested in sequence and share a sequential decode session.
+fn page_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
+    crate::frames::sequential_frame(path, &file_signature(path), frame)
+}
+
+pub(crate) fn decode_oriented(path: &str) -> CommandResult<DynamicImage> {
+    crate::pixel_source::read(path).map(|source| source.image)
+}
+
+/// An SVG tree and the dimensions the viewer shows it at: the logical size reduced to
+/// [`MAX_IMAGE_DIMENSIONS`].
+struct ViewerSvg {
+    tree: resvg::usvg::Tree,
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+impl ViewerSvg {
+    fn read(path: &str) -> CommandResult<Self> {
+        let tree = crate::utils::read_svg_tree(path)?;
+        let size = tree.size();
+        let (width, height) = (size.width() as u32, size.height() as u32);
+        let max = MAX_IMAGE_DIMENSIONS;
+        let scale = if width > max || height > max {
+            (max as f32 / width.max(1) as f32).min(max as f32 / height.max(1) as f32)
+        } else {
+            1.0
+        };
+        Ok(Self {
+            width: ((width as f32 * scale) as u32).clamp(1, max),
+            height: ((height as f32 * scale) as u32).clamp(1, max),
+            scale,
+            tree,
+        })
+    }
+
+    fn render(&self) -> CommandResult<resvg::tiny_skia::Pixmap> {
+        crate::utils::render_svg(
+            &self.tree,
+            self.width,
+            self.height,
+            resvg::tiny_skia::Transform::from_scale(self.scale, self.scale),
+        )
+    }
+}
+
+/// Preheating of an image opened via file association: decoding starts with the process, in
+/// parallel with WebView2 initialization.
+#[derive(Default)]
+pub struct PreheatState(
+    pub  parking_lot::Mutex<
+        Option<(
+            String,
+            tauri::async_runtime::JoinHandle<CommandResult<ImageData>>,
+        )>,
+    >,
+);
+
+#[tauri::command]
+pub async fn load_image(
+    path: String,
+    request_id: Option<u64>,
+    preheat: tauri::State<'_, PreheatState>,
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+) -> CommandResult<ImageData> {
+    let guard = request_id.map(|id| cancel.begin(id));
+    crate::archive::ensure_ready(&path).await?;
+
+    let preheated = {
+        let mut guard = preheat.0.lock();
+        match guard.as_ref() {
+            Some((p, _)) if *p == path => guard.take().map(|(_, handle)| handle),
+            // The preheated image was never requested; abort it so the frame is not held.
+            Some(_) => {
+                if let Some((_, handle)) = guard.take() {
+                    handle.abort();
+                }
+                None
+            }
+            None => None,
+        }
+    };
+    if let Some(handle) = preheated
+        && let Ok(result) = handle.await
+    {
+        return result;
+    }
+
+    let stop = guard.as_ref().map_or_else(
+        Default::default,
+        crate::commands::cancel::CancelGuard::signal,
+    );
+    let ticket = DecodeTicket::viewer(Some(stop.clone()));
+    let timeout = std::time::Duration::from_secs(30);
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            load_image_with(&path, 0, ProfilePolicy::Apply, &ticket)
+        }),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            stop.cancel();
+            Err(CommandError::new(
+                ErrorCode::ImageLoadTimeout,
+                "Image loading timed out",
+            ))
+        }
+    }
+}
+
+/// Always re-encodes into the render cache, unlike [`load_image`], which hands browser formats to
+/// the WebView. `request_id` is as in [`load_image`].
+#[tauri::command]
+pub async fn load_image_frame(
+    path: String,
+    frame_index: u32,
+    apply_profile: Option<bool>,
+    request_id: Option<u64>,
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+) -> CommandResult<ImageData> {
+    let guard = request_id.map(|id| cancel.begin(id));
+    load_image_frame_cancellable(
+        path,
+        frame_index,
+        apply_profile,
+        guard
+            .as_ref()
+            .map(crate::commands::cancel::CancelGuard::signal),
+    )
+    .await
+}
+
+/// [`load_image_frame`] with cancellation by `stop`; `None` means not cancellable.
+pub async fn load_image_frame_cancellable(
+    path: String,
+    frame_index: u32,
+    apply_profile: Option<bool>,
+    stop: Option<crate::commands::cancel::CancelSignal>,
+) -> CommandResult<ImageData> {
+    crate::archive::ensure_ready(&path).await?;
+    let policy = ProfilePolicy::from_flag(apply_profile);
+    let ticket = DecodeTicket::viewer(stop);
+    tokio::task::spawn_blocking(move || load_image_with(&path, frame_index, policy, &ticket))
+        .await
+        .context("Task join error")?
+}
+
+/// Extensions the WebView renders itself, applying EXIF orientation. Shared with [`viewer_frame`]
+/// to keep eyedropper coordinates on screen.
+const BROWSER_NATIVE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "ico"];
+
+fn is_browser_native(ext: &str) -> bool {
+    BROWSER_NATIVE_EXTENSIONS.contains(&ext)
+}
+
+/// Decode of a format the WebView cannot show. A re-encoded copy goes out without EXIF, so no
+/// orientation is applied to it, and the eyedropper must see exactly the same frame.
+fn recoded_frame(path: &str) -> CommandResult<DynamicImage> {
+    match limited_reader(path) {
+        Ok(reader) => match reader.decode() {
+            Ok(img) => Ok(img),
+            Err(_) => try_decode_with_formats(path),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Load whose memory is already paid by the caller: prefetch pays [`PREFETCH_MEMORY`], and the
+/// startup preheat decodes a single frame.
+pub(crate) fn load_image_sync(path: &str) -> CommandResult<ImageData> {
+    load_image_with(path, 0, ProfilePolicy::Apply, &DecodeTicket::prepaid())
+}
+
+/// How a frame reaches the screen, shared by display ([`load_image_with`]) and pixel operations
+/// ([`viewer_frame`]) so the eyedropper and pHash see what the user sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameRoute {
+    /// An animation frame or document page other than the first.
+    Page(u32),
+    Svg,
+    Jxl,
+    /// The embedded preview, not a sensor development.
+    Raw,
+    #[cfg(target_os = "windows")]
+    Heif,
+    /// Shown by the WebView, with dimensions and pixels from the system codec: the `image` crate
+    /// is built without AVIF and cannot open even the header.
+    #[cfg(target_os = "windows")]
+    Avif,
+    /// The WebView shows the file itself and applies EXIF orientation itself, so the dimensions
+    /// are already rotated, like a browser's `naturalWidth`/`naturalHeight`.
+    Browser {
+        width: u32,
+        height: u32,
+    },
+    /// A side above [`MAX_IMAGE_DIMENSIONS`]: the frame is shown downscaled.
+    Oversized {
+        width: u32,
+        height: u32,
+    },
+    /// A re-encoded copy: no EXIF remains and no orientation is applied. Dimensions come from the
+    /// header if it was readable.
+    Recoded {
+        dimensions: Option<(u32, u32)>,
+    },
+}
+
+impl FrameRoute {
+    fn select(path: &str, ext: &str, frame: u32) -> CommandResult<Self> {
+        if frame > 0 {
+            return Ok(Self::Page(frame));
+        }
+        match ext {
+            "svg" => return Ok(Self::Svg),
+            "jxl" => return Ok(Self::Jxl),
+            _ if is_raw_format(ext) => return Ok(Self::Raw),
+            #[cfg(target_os = "windows")]
+            "heic" | "heif" => return Ok(Self::Heif),
+            #[cfg(target_os = "windows")]
+            "avif" => return Ok(Self::Avif),
+            _ if is_browser_native(ext) => return Self::browser(path),
+            _ => {}
+        }
+        Ok(match header_dimensions(path) {
+            Some((width, height)) if exceeds_max_dimensions(width, height) => {
+                Self::Oversized { width, height }
+            }
+            dimensions => Self::Recoded { dimensions },
+        })
+    }
+
+    /// Prefetch weight ([`frame_footprint_mib`]). Browser frames cost 1, as Rust does not decode
+    /// them; SVG is weighed by file size.
+    fn footprint_mib(self, path: &str) -> u32 {
+        let dimensions = match self {
+            Self::Browser { .. } => return 1,
+            Self::Svg => None,
+            Self::Oversized { width, height } => Some((width, height)),
+            Self::Recoded { dimensions } => {
+                dimensions.or_else(|| crate::frame_geometry::read_source_dimensions(path))
+            }
+            Self::Page(_) | Self::Jxl | Self::Raw => {
+                crate::frame_geometry::read_source_dimensions(path)
+            }
+            #[cfg(target_os = "windows")]
+            Self::Heif | Self::Avif => crate::frame_geometry::read_source_dimensions(path),
+        };
+        frame_footprint_mib(path, dimensions)
+    }
+
+    /// Sniffs the signature, so a JPEG named `.png` still opens.
+    fn browser(path: &str) -> CommandResult<Self> {
+        let (reader, _) = sniffed_reader(path).context("Failed to open file")?;
+        let mut decoder = reader.into_decoder().context("Failed to read image")?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let (width, height) = decoder.dimensions();
+        if exceeds_max_dimensions(width, height) {
+            return Ok(Self::Oversized { width, height });
+        }
+        let (width, height) = oriented_dimensions(orientation, width, height);
+        Ok(Self::Browser { width, height })
+    }
+
+    /// Frame pixels as displayed.
+    fn decode(self, path: &str, ext: &str) -> CommandResult<DynamicImage> {
+        match self {
+            Self::Page(index) => page_frame(path, index),
+            Self::Svg => svg_frame(path),
+            Self::Jxl => jxl_frame(path),
+            Self::Raw => crate::pixel_source::raw_frame(path),
+            #[cfg(target_os = "windows")]
+            Self::Heif | Self::Avif => wic_frame(path, ext),
+            Self::Browser { .. } => decode_oriented(path),
+            Self::Oversized { width, height } => oversized_frame(path, width, height),
+            Self::Recoded { .. } => recoded_frame(path),
+        }
+    }
+}
+
+/// Whether the WebView can get the file itself. For the rest, a ready render is looked up before
+/// the header is read, as an extra head seek on an HDD.
+fn may_show_source(ext: &str) -> bool {
+    ext == "svg" || is_browser_native(ext) || (cfg!(target_os = "windows") && ext == "avif")
+}
+
+fn load_image_with(
+    path: &str,
+    frame: u32,
+    policy: ProfilePolicy,
+    ticket: &DecodeTicket,
+) -> CommandResult<ImageData> {
+    load_image_routed(path, frame, policy, ticket, None)
+}
+
+/// `route` is the route of `frame` already chosen by the caller; `None` chooses it here.
+fn load_image_routed(
+    path: &str,
+    frame: u32,
+    policy: ProfilePolicy,
+    ticket: &DecodeTicket,
+    route: Option<FrameRoute>,
+) -> CommandResult<ImageData> {
+    ticket.interrupted()?;
+    let ext = ext_of(path);
+    let early =
+        (frame > 0 || !may_show_source(&ext)).then(|| RenderIdentity::frame(path, frame, policy));
+    if let Some(ready) = early.as_ref().and_then(RenderIdentity::ready) {
+        return Ok(ready);
+    }
+    let route = match route {
+        Some(route) => route,
+        None => FrameRoute::select(path, &ext, frame)?,
+    };
+    let format = match route {
+        FrameRoute::Svg => return load_svg_sync(path),
+        #[cfg(target_os = "windows")]
+        FrameRoute::Avif => return load_avif_sync(path),
+        FrameRoute::Browser { width, height } => {
+            let data = match policy {
+                ProfilePolicy::Apply => None,
+                ProfilePolicy::Ignore => browser_native_without_profile(path, &ext)?,
+            };
+            return Ok(ImageData {
+                data: data.unwrap_or_else(|| format!("asset:{path}")),
+                width,
+                height,
+                format: ext,
+                vector: false,
+            });
+        }
+        FrameRoute::Raw => "raw".to_string(),
+        #[cfg(target_os = "windows")]
+        FrameRoute::Heif => "heif".to_string(),
+        FrameRoute::Page(_)
+        | FrameRoute::Jxl
+        | FrameRoute::Oversized { .. }
+        | FrameRoute::Recoded { .. } => ext.clone(),
+    };
+
+    let identity = early.unwrap_or_else(|| RenderIdentity::frame(path, frame, policy));
+    identity.ready_or_render(format, || {
+        let memory = ticket.admit(path)?;
+        let image = route.decode(path, &ext)?;
+        ticket.interrupted()?;
+        Ok(Rendered {
+            image,
+            icc: policy.profile(path, &ext),
+            memory,
+        })
+    })
+}
+
+/// Needs [`crate::windows_wic::decode_scaled`]; codecs without `IWICBitmapSourceTransform` (PNG)
+/// are refused.
+fn oversized_frame(path: &str, raw_w: u32, raw_h: u32) -> CommandResult<DynamicImage> {
+    #[cfg(windows)]
+    match crate::windows_wic::decode_scaled_oriented(path, MAX_IMAGE_DIMENSIONS) {
+        Ok(img) => return Ok(img),
+        Err(e) => {
+            tracing::warn!("downscaling decode of {path} ({raw_w}x{raw_h}) failed: {e}");
+        }
+    }
+
+    Err(dimensions_too_large(raw_w, raw_h))
+}
+
+/// The frame in exactly the coordinate system in which the frontend got its dimensions from
+/// [`load_image`] or [`load_image_frame`].
+pub(crate) fn viewer_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
+    let ext = ext_of(path);
+    FrameRoute::select(path, &ext, frame)?.decode(path, &ext)
+}
+
+/// The SVG raster at the dimensions [`load_svg_sync`] reported to the frontend.
+fn svg_frame(path: &str) -> CommandResult<DynamicImage> {
+    crate::utils::svg_pixmap_to_image(&ViewerSvg::read(path)?.render()?)
+}
+
+pub(crate) fn jxl_frame(path: &str) -> CommandResult<DynamicImage> {
+    let file = std::fs::File::open(path).context("Failed to open JXL file")?;
+    let mut decoder =
+        jxl_oxide::integration::JxlDecoder::new(file).context("Failed to decode JXL")?;
+    // Without limits an allocation failure on a huge frame aborts the whole process.
+    decoder
+        .set_limits(crate::utils::decode_limits())
+        .context("JXL image is too large")?;
+
+    DynamicImage::from_decoder(decoder).context("Failed to convert JXL to image")
+}
+
+/// The WebView renders AVIF itself: the `image` crate is built without the `avif` feature. The
+/// system codec supplies the dimensions for fitting, zoom and the eyedropper.
+#[cfg(target_os = "windows")]
+fn load_avif_sync(path: &str) -> CommandResult<ImageData> {
+    let (width, height) = crate::windows_wic::frame_dimensions(path)?;
+
+    if exceeds_max_dimensions(width, height) {
+        return Err(dimensions_too_large(width, height));
+    }
+
+    Ok(ImageData {
+        data: format!("asset:{}", path),
+        width,
+        height,
+        format: "avif".to_string(),
+        vector: false,
+    })
+}
+
+fn load_svg_sync(path: &str) -> CommandResult<ImageData> {
+    let file_size = std::fs::metadata(path)
+        .context("Failed to read SVG metadata")?
+        .len();
+    // Chromium re-rasterizes complex SVGs on the main thread, which hangs zoom.
+    const VECTOR_MAX_BYTES: u64 = 3 * 1024 * 1024;
+
+    let svg = ViewerSvg::read(path)?;
+    let (width, height) = (svg.width, svg.height);
+
+    if file_size <= VECTOR_MAX_BYTES {
+        return Ok(ImageData {
+            data: format!("asset:{}", path),
+            width,
+            height,
+            format: "svg".to_string(),
+            vector: true,
+        });
+    }
+
+    let png_data = svg.render()?.encode_png().map_err(|error| {
+        CommandError::new(ErrorCode::EncodeFailed, error.to_string())
+            .context("Failed to encode PNG")
+    })?;
+
+    let cache_key = file_cache_key(path);
+    let data = save_bytes_to_cache(&png_data, cache_key, "png")?;
+
+    Ok(ImageData {
+        data,
+        width,
+        height,
+        format: "svg".to_string(),
+        vector: false,
+    })
+}
+
+/// `request_id` is as in [`load_image_frame`].
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn transform_image(
+    path: String,
+    rotation: i32,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    invert: bool,
+    frame: Option<u32>,
+    apply_profile: Option<bool>,
+    request_id: Option<u64>,
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+) -> CommandResult<ImageData> {
+    let guard = request_id.map(|id| cancel.begin(id));
+    transform_image_cancellable(
+        path,
+        ViewTransform {
+            rotation,
+            flip_horizontal,
+            flip_vertical,
+            invert,
+            straighten_degrees: 0.0,
+        },
+        frame,
+        apply_profile,
+        guard
+            .as_ref()
+            .map(crate::commands::cancel::CancelGuard::signal),
+    )
+    .await
+}
+
+/// `None` for `stop` means not cancellable.
+pub async fn transform_image_cancellable(
+    path: String,
+    transform: ViewTransform,
+    frame: Option<u32>,
+    apply_profile: Option<bool>,
+    stop: Option<crate::commands::cancel::CancelSignal>,
+) -> CommandResult<ImageData> {
+    crate::archive::ensure_ready(&path).await?;
+
+    let frame = frame.unwrap_or(0);
+    let policy = ProfilePolicy::from_flag(apply_profile);
+    let ticket = DecodeTicket::viewer(stop);
+    tokio::task::spawn_blocking(move || {
+        transform_image_sync(&path, transform, frame, policy, &ticket)
+    })
+    .await
+    .context("Task join error")?
+}
+
+fn transform_image_sync(
+    path: &str,
+    transform: ViewTransform,
+    frame: u32,
+    policy: ProfilePolicy,
+    ticket: &DecodeTicket,
+) -> CommandResult<ImageData> {
+    ticket.interrupted()?;
+    let ext = ext_of(path);
+    let identity = RenderIdentity::transform(path, &transform, frame, policy);
+    let ViewTransform {
+        rotation,
+        flip_horizontal,
+        flip_vertical,
+        invert,
+        straighten_degrees: _,
+    } = transform;
+
+    // Without the profile the rotation would change colors too.
+    identity.ready_or_render(ext.clone(), || {
+        let memory = ticket.admit(path)?;
+        let image = crate::utils::apply_view_transform(
+            editable_frame(path, frame)?,
+            rotation,
+            flip_horizontal,
+            flip_vertical,
+            invert,
+        );
+        ticket.interrupted()?;
+        Ok(Rendered {
+            image,
+            icc: policy.profile(path, &ext),
+            memory,
+        })
+    })
+}
+
+#[tauri::command]
+pub async fn get_pixel_color(
+    path: String,
+    x: u32,
+    y: u32,
+    frame: Option<u32>,
+    request_id: Option<u64>,
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+) -> CommandResult<[u8; 4]> {
+    let guard = request_id.map(|id| cancel.begin(id));
+    crate::archive::ensure_ready(&path).await?;
+
+    let frame = frame.unwrap_or(0);
+    let ticket = DecodeTicket::viewer(
+        guard
+            .as_ref()
+            .map(crate::commands::cancel::CancelGuard::signal),
+    );
+    tokio::task::spawn_blocking(move || get_pixel_color_sync(&path, x, y, frame, &ticket))
+        .await
+        .context("Task join error")?
+}
+
+fn get_pixel_color_sync(
+    path: &str,
+    x: u32,
+    y: u32,
+    frame: u32,
+    ticket: &DecodeTicket,
+) -> CommandResult<[u8; 4]> {
+    let image = sampling_frame(path, frame, ticket)?;
+    sample_pixel(&image, x, y)
+}
+
+/// MiB for full decodes of the displayed frame, separate from background budgets. The largest
+/// frame ([`crate::utils::MAX_DECODE_ALLOC`]) fits whole.
+const VIEWER_MEMORY_BUDGET_MIB: u32 = 1024;
+
+static VIEWER_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        VIEWER_MEMORY_BUDGET_MIB as usize,
+    ))
+});
+
+/// A share of the decode memory budget for synchronous code: a blocking task or a rayon thread.
+/// The semaphore is fair (FIFO), so a large frame is not starved by small ones.
+pub(crate) fn acquire_memory_blocking(
+    budget: &Arc<tokio::sync::Semaphore>,
+    permits: u32,
+) -> CommandResult<tokio::sync::OwnedSemaphorePermit> {
+    tauri::async_runtime::block_on(Arc::clone(budget).acquire_many_owned(permits))
+        .context("Semaphore acquire failed")
+}
+
+/// Cancelling `stop` leaves the fair queue at once, so an abandoned large request cannot block
+/// smaller ones.
+fn acquire_memory_until_cancelled(
+    budget: &Arc<tokio::sync::Semaphore>,
+    permits: u32,
+    stop: &crate::commands::cancel::CancelSignal,
+) -> CommandResult<tokio::sync::OwnedSemaphorePermit> {
+    tauri::async_runtime::block_on(async {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(crate::commands::cancel::cancelled_error()),
+            permit = Arc::clone(budget).acquire_many_owned(permits) => {
+                permit.context("Semaphore acquire failed")
+            }
+        }
+    })
+}
+
+/// What a full frame decode pays with and what can interrupt it.
+struct DecodeTicket {
+    budget: DecodeBudget,
+    stop: Option<crate::commands::cancel::CancelSignal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeBudget {
+    /// A [`VIEWER_MEMORY`] share is taken for the decode itself.
+    Viewer,
+    /// The caller already paid from its own budget (prefetch).
+    Prepaid,
+}
+
+impl DecodeTicket {
+    fn prepaid() -> Self {
+        Self {
+            budget: DecodeBudget::Prepaid,
+            stop: None,
+        }
+    }
+
+    fn viewer(stop: Option<crate::commands::cancel::CancelSignal>) -> Self {
+        Self {
+            budget: DecodeBudget::Viewer,
+            stop,
+        }
+    }
+
+    fn interrupted(&self) -> CommandResult<()> {
+        self.stop
+            .as_ref()
+            .map_or(Ok(()), crate::commands::cancel::CancelSignal::interrupted)
+    }
+
+    /// Cancellation is checked before, during and after the wait.
+    fn admit(&self, path: &str) -> CommandResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.interrupted()?;
+        let memory = match self.budget {
+            DecodeBudget::Prepaid => None,
+            DecodeBudget::Viewer => {
+                let dimensions = crate::frame_geometry::read_source_dimensions(path);
+                let permits = frame_footprint_mib(path, dimensions).min(VIEWER_MEMORY_BUDGET_MIB);
+                Some(match &self.stop {
+                    Some(stop) => acquire_memory_until_cancelled(&VIEWER_MEMORY, permits, stop)?,
+                    None => acquire_memory_blocking(&VIEWER_MEMORY, permits)?,
+                })
+            }
+        };
+        self.interrupted()?;
+        Ok(memory)
+    }
+}
+
+/// MiB of decoded frames prefetch holds at once.
+const PREFETCH_MEMORY_BUDGET_MIB: u32 = 256;
+
+/// One [`PREFETCH_MEMORY_BUDGET_MIB`] budget per process: overlapping batches would add up.
+static PREFETCH_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        PREFETCH_MEMORY_BUDGET_MIB as usize,
+    ))
+});
+
+/// Route and prefetch weight (MiB) from one header read. File size is no weight: a 1 MB
+/// compressed TIFF decodes to hundreds. Archive entries get no route; the decode picks it.
+fn prefetch_plan(path: &str) -> (Option<FrameRoute>, u32) {
+    let ext = ext_of(path);
+    if crate::archive::is_archive_entry(path) {
+        let dimensions = (ext != "svg")
+            .then(|| crate::frame_geometry::read_source_dimensions(path))
+            .flatten();
+        return (None, frame_footprint_mib(path, dimensions));
+    }
+    match FrameRoute::select(path, &ext, 0) {
+        Ok(route) => (Some(route), route.footprint_mib(path)),
+        Err(_) => (None, frame_footprint_mib(path, None)),
+    }
+}
+
+/// What prefetch does with a path.
+enum PrefetchStep {
+    /// The frame is already in the render cache: returned at once, without budget or header read.
+    Ready(ImageData),
+    /// See [`prefetch_plan`].
+    Decode(Option<FrameRoute>, u32),
+}
+
+/// Looks up a ready render before reading the header (a head seek on an HDD), as
+/// [`load_image_routed`] does. Archive entries are left to the decode.
+fn prefetch_step(path: &str) -> PrefetchStep {
+    if !crate::archive::is_archive_entry(path)
+        && !may_show_source(&ext_of(path))
+        && let Some(ready) = RenderIdentity::frame(path, 0, ProfilePolicy::Apply).ready()
+    {
+        return PrefetchStep::Ready(ready);
+    }
+    let (route, footprint) = prefetch_plan(path);
+    PrefetchStep::Decode(route, footprint)
+}
+
+/// MiB of a decoded frame, counted as RGBA8 like [`crate::utils::MAX_DECODE_ALLOC`]. Without
+/// dimensions the estimate falls back to file size.
+pub(crate) fn frame_footprint_mib(path: &str, dimensions: Option<(u32, u32)>) -> u32 {
+    const MIB: u64 = 1024 * 1024;
+    match dimensions {
+        Some((width, height)) => {
+            let bytes = u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(4);
+            u32::try_from(bytes.div_ceil(MIB))
+                .unwrap_or(u32::MAX)
+                .max(1)
+        }
+        None => {
+            let file_mib = std::fs::metadata(path).map_or(0, |metadata| metadata.len() / MIB);
+            u32::try_from(file_mib.saturating_mul(16))
+                .unwrap_or(u32::MAX)
+                .max(16)
+        }
+    }
+}
+
+/// Prefetch of neighboring frames, cancellable by `request_id` (see [`cancel_batches`]).
+///
+/// [`cancel_batches`]: crate::commands::cancel::cancel_batches
+#[tauri::command]
+pub async fn load_images_batch(
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+    request_id: u64,
+    paths: Vec<String>,
+) -> CommandResult<Vec<(String, Option<ImageData>)>> {
+    use tokio::task::JoinSet;
+
+    let guard = cancel.begin(request_id);
+
+    let decode_slots = BACKGROUND_DECODE_SLOTS.clone();
+    let mut join_set = JoinSet::new();
+    let mut results = Vec::new();
+
+    // Planning each path just before its decode keeps the nearest frame from waiting on headers.
+    for path in paths {
+        if guard.is_cancelled() {
+            break;
+        }
+        let step = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || prefetch_step(&path))
+                .await
+                .context("Task failed")?
+        };
+        let (route, footprint) = match step {
+            PrefetchStep::Ready(ready) => {
+                results.push((path, Some(ready)));
+                continue;
+            }
+            PrefetchStep::Decode(route, footprint) => (route, footprint),
+        };
+        let permits = footprint.min(PREFETCH_MEMORY_BUDGET_MIB);
+
+        // Both semaphores are fair: a cancelled batch left queued would delay later batches.
+        let reserved = tokio::select! {
+            biased;
+            () = guard.cancelled() => None,
+            reserved = async {
+                let permit = PREFETCH_MEMORY.clone().acquire_many_owned(permits).await?;
+                let slot = decode_slots.clone().acquire_owned().await?;
+                Ok::<_, tokio::sync::AcquireError>((permit, slot))
+            } => Some(reserved.context("Semaphore acquire failed")?),
+        };
+        let Some((permit, slot)) = reserved else {
+            break;
+        };
+        let path_key = path.clone();
+        // Checked again inside the task: the prefetch window moves on while the slot is awaited.
+        let cancelled = guard.token();
+        join_set.spawn_blocking(move || {
+            let result = if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                None
+            } else {
+                crate::archive::ensure_ready_blocking(&path)
+                    .ok()
+                    .and_then(|()| {
+                        load_image_routed(
+                            &path,
+                            0,
+                            ProfilePolicy::Apply,
+                            &DecodeTicket::prepaid(),
+                            route,
+                        )
+                        .ok()
+                    })
+            };
+            drop(slot);
+            drop(permit);
+            (path_key, result)
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(item) = res {
+            results.push(item);
+        }
+    }
+
+    Ok(results)
+}
+
+/// Returns the result path. Without `dest_path` it is a free sibling `name_crop.ext`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn crop_image(
+    path: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    rotation: i32,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    invert: bool,
+    dest_path: Option<String>,
+    frame: Option<u32>,
+    straighten: Option<f64>,
+) -> CommandResult<String> {
+    crate::archive::ensure_ready(&path).await?;
+    match dest_path.as_deref() {
+        Some(destination) => crate::read_only::deny_write(destination)?,
+        None => crate::read_only::deny_write(&path)?,
+    }
+
+    let frame = frame.unwrap_or(0);
+    tokio::task::spawn_blocking(move || {
+        if let Some(ref dp) = dest_path {
+            crate::utils::resolve_output_path(dp)?;
+        }
+        crop_image_sync(
+            &path,
+            CropRegion {
+                x,
+                y,
+                width,
+                height,
+            },
+            ViewTransform {
+                rotation,
+                flip_horizontal,
+                flip_vertical,
+                invert,
+                straighten_degrees: straighten.unwrap_or(0.0),
+            },
+            dest_path,
+            frame,
+        )
+    })
+    .await
+    .context("Task join error")?
+}
+
+/// Crop rectangle in coordinates of the displayed frame.
+struct CropRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// How the viewer shows a frame, both when rebuilding the display and at crop time.
+pub struct ViewTransform {
+    pub rotation: i32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub invert: bool,
+    /// Clockwise horizon straightening, applied last ([`crate::straighten`]). Display rebuilds
+    /// ignore it.
+    pub straighten_degrees: f64,
+}
+
+/// Maps a box on the displayed frame onto the straightened frame; the two differ only by scale.
+fn straightened_region(
+    region: &CropRegion,
+    (width, height): (u32, u32),
+    (out_width, out_height): (u32, u32),
+) -> CropRegion {
+    let scale_x = f64::from(out_width) / f64::from(width.max(1));
+    let scale_y = f64::from(out_height) / f64::from(height.max(1));
+    let x = ((f64::from(region.x) * scale_x).round() as u32).min(out_width.saturating_sub(1));
+    let y = ((f64::from(region.y) * scale_y).round() as u32).min(out_height.saturating_sub(1));
+    CropRegion {
+        x,
+        y,
+        width: ((f64::from(region.width) * scale_x).round() as u32).clamp(1, out_width - x),
+        height: ((f64::from(region.height) * scale_y).round() as u32).clamp(1, out_height - y),
+    }
+}
+
+/// Reserves a free name `<name>_crop.<ext>` next to the original; if taken, `_crop2`, `_crop3`
+/// and so on.
+fn claim_crop_sibling(source: &str) -> CommandResult<ReservedPath> {
+    const MAX_ATTEMPTS: u32 = 1000;
+    let path = Path::new(source);
+    let parent = path
+        .parent()
+        .ok_or("Invalid source path: no parent directory")?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid source file name")?;
+    let ext = ext_of(source);
+
+    let candidates = (1..=MAX_ATTEMPTS).map(|attempt| {
+        parent.join(if attempt == 1 {
+            format!("{stem}_crop.{ext}")
+        } else {
+            format!("{stem}_crop{attempt}.{ext}")
+        })
+    });
+    ReservedPath::claim_first_free(candidates, || {
+        CommandError::new(
+            ErrorCode::NoFreeName,
+            format!("No free name for the cropped copy of {source} after {MAX_ATTEMPTS} tries"),
+        )
+        .with("name", source)
+    })
+}
+
+/// The destination edit is taken before reading: a replacing crop writes into the source.
+fn crop_image_sync(
+    path: &str,
+    region: CropRegion,
+    transform: ViewTransform,
+    dest_path: Option<String>,
+    frame: u32,
+) -> CommandResult<String> {
+    let ext = ext_of(path);
+
+    let straighten_degrees = transform.straighten_degrees;
+    if !straighten_degrees.is_finite()
+        || straighten_degrees.abs() > crate::straighten::MAX_ANGLE_DEGREES
+    {
+        return Err(format!("Straighten angle {straighten_degrees} is out of range").into());
+    }
+
+    let dest_edit = dest_path
+        .as_deref()
+        .map(crate::commands::file_ops::edit_destination)
+        .transpose()?;
+
+    // The box is placed on the displayed frame, not on the file.
+    let source = crate::pixel_source::read_frame(path, frame)?;
+    let img = crate::utils::apply_view_transform(
+        source.image,
+        transform.rotation,
+        transform.flip_horizontal,
+        transform.flip_vertical,
+        transform.invert,
+    );
+
+    let x_overflow = region
+        .x
+        .checked_add(region.width)
+        .is_none_or(|v| v > img.width());
+    let y_overflow = region
+        .y
+        .checked_add(region.height)
+        .is_none_or(|v| v > img.height());
+    if x_overflow || y_overflow {
+        return Err(CommandError::new(
+            ErrorCode::RegionOutOfBounds,
+            "Crop region exceeds image bounds",
+        ));
+    }
+
+    let (img, region) = if straighten_degrees == 0.0 {
+        (img, region)
+    } else {
+        let straightened = crate::straighten::straighten(&img, straighten_degrees);
+        let region = straightened_region(
+            &region,
+            (img.width(), img.height()),
+            (straightened.width(), straightened.height()),
+        );
+        (straightened, region)
+    };
+
+    let cropped = img.crop_imm(region.x, region.y, region.width, region.height);
+
+    let save_ext = dest_path
+        .as_deref()
+        .map(ext_of)
+        .filter(|dest_ext| !dest_ext.is_empty())
+        .unwrap_or(ext);
+    let format = output_format(&save_ext)?;
+
+    let (edit, reserved) = match dest_edit {
+        Some(edit) => (edit, None),
+        None => {
+            let reserved = claim_crop_sibling(path)?;
+            (
+                FileEdit::begin(&reserved.path().to_string_lossy()),
+                Some(reserved),
+            )
+        }
+    };
+    crate::commands::file_ops::save_image_with_metadata(&cropped, &edit, format, &source.metadata)?;
+    if let Some(reserved) = reserved {
+        reserved.commit();
+    }
+
+    Ok(edit.path().to_string())
+}
+
+/// HEIC/HEIF and AVIF via the system codec, a Store extension that may be missing.
+#[cfg(target_os = "windows")]
+fn wic_frame(path: &str, ext: &str) -> CommandResult<DynamicImage> {
+    use crate::windows_wic::DecodeError;
+
+    crate::windows_wic::decode_native(path).map_err(|error| match error {
+        DecodeError::NoCodec => CommandError::from(format!(
+            "Failed to decode {}. Ensure the matching Media Extensions are installed",
+            ext.to_uppercase()
+        )),
+        DecodeError::TooLarge { width, height } => dimensions_too_large(width, height),
+        DecodeError::Failed(message) => {
+            CommandError::from(message).context(format!("Failed to decode {ext}"))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, ImageEncoder, ImageFormat, Rgba};
+
+    #[test]
+    fn asset_marker_format() {
+        let path = Path::new("/tmp/test.png");
+        let result = asset_marker(path);
+        assert!(result.starts_with("asset:"));
+        assert!(result.contains("test.png"));
+    }
+
+    #[test]
+    fn oriented_dims_matches_apply_orientation() {
+        for orientation in [
+            Orientation::NoTransforms,
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::Rotate270,
+            Orientation::FlipHorizontal,
+            Orientation::FlipVertical,
+            Orientation::Rotate90FlipH,
+            Orientation::Rotate270FlipH,
+        ] {
+            let mut img = DynamicImage::ImageRgba8(ImageBuffer::<Rgba<u8>, _>::new(100, 200));
+            img.apply_orientation(orientation);
+            assert_eq!(
+                (img.width(), img.height()),
+                oriented_dimensions(orientation, 100, 200),
+                "orientation {:?}",
+                orientation
+            );
+        }
+    }
+
+    #[test]
+    fn hash_key_deterministic() {
+        let a = hash_key("hello");
+        let b = hash_key("hello");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn hash_key_different_inputs() {
+        let a = hash_key("hello");
+        let b = hash_key("world");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn save_bytes_to_cache_creates_file() {
+        let bytes = b"fake png data";
+        let cache_key = hash_key("test_bytes");
+        let result = save_bytes_to_cache(bytes, cache_key, "png").unwrap();
+        assert!(result.starts_with("asset:"));
+        let path = rendered_cache_path(cache_key, "png");
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_frame_file_creates_file() {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
+        let dyn_img = DynamicImage::ImageRgba8(img);
+        let cache_key = hash_key("test_image");
+        let path = write_frame_file(&dyn_img, None, cache_key).unwrap();
+        assert_eq!(path, rendered_cache_path(cache_key, "png"));
+        assert!(path.exists());
+        // The PNG is written by the encoder without filtering.
+        let decoded = image::open(&path).unwrap();
+        assert_eq!(decoded.to_rgba8().into_raw(), dyn_img.to_rgba8().into_raw());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The extension matches the content because Tauri detects the content type by signature.
+    #[test]
+    fn opaque_frame_goes_to_jpeg() {
+        let dyn_img =
+            DynamicImage::ImageRgb8(ImageBuffer::from_pixel(2, 2, image::Rgb([10u8, 200, 30])));
+        let cache_key = hash_key("opaque_frame");
+        let path = write_frame_file(&dyn_img, None, cache_key).unwrap();
+        assert_eq!(path, rendered_cache_path(cache_key, "jpg"));
+        assert_eq!(
+            image::ImageReader::open(&path)
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .format(),
+            Some(ImageFormat::Jpeg)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deep_frame_stays_lossless() {
+        let dyn_img = DynamicImage::ImageRgb16(ImageBuffer::from_pixel(
+            2,
+            2,
+            image::Rgb([40_000u16, 1000, 65_535]),
+        ));
+        let cache_key = hash_key("deep_frame");
+        let path = write_frame_file(&dyn_img, None, cache_key).unwrap();
+        assert_eq!(path, rendered_cache_path(cache_key, "png"));
+        let decoded = image::open(&path).unwrap();
+        assert_eq!(decoded.color(), image::ColorType::Rgb16);
+        assert_eq!(decoded.to_rgb16().into_raw(), dyn_img.to_rgb16().into_raw());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn icc_of_cached(data: &str) -> Option<Vec<u8>> {
+        let cached = data.strip_prefix("asset:").expect("asset marker");
+        image::ImageReader::open(cached)
+            .expect("open cached")
+            .with_guessed_format()
+            .expect("guess format")
+            .into_decoder()
+            .expect("decoder")
+            .icc_profile()
+            .expect("icc")
+    }
+
+    #[test]
+    fn a_recoded_frame_without_profile_is_a_separate_copy() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("tagged.tiff");
+        let file = std::fs::File::create(&source).expect("create tiff");
+        let mut encoder = image::codecs::tiff::TiffEncoder::new(std::io::BufWriter::new(file));
+        encoder
+            .set_icc_profile(b"fake icc profile".to_vec())
+            .expect("tiff icc");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 64, image::Rgb([1u8, 2, 3])))
+            .write_with_encoder(encoder)
+            .expect("write tiff");
+        let source = source.to_string_lossy().to_string();
+
+        let ticket = DecodeTicket::prepaid();
+        let managed = load_image_with(&source, 0, ProfilePolicy::Apply, &ticket).expect("load");
+        let plain =
+            load_image_with(&source, 0, ProfilePolicy::Ignore, &ticket).expect("load plain");
+
+        assert_ne!(managed.data, plain.data);
+        assert!(icc_of_cached(&managed.data).is_some());
+        assert_eq!(icc_of_cached(&plain.data), None);
+    }
+
+    #[test]
+    fn a_jpeg_named_png_takes_the_browser_route() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.png");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(6, 4, image::Rgb([9u8, 8, 7])))
+            .save_with_format(&source, ImageFormat::Jpeg)
+            .expect("write jpeg");
+        let source = source.to_string_lossy().to_string();
+
+        assert_eq!(
+            FrameRoute::select(&source, "png", 0).expect("route"),
+            FrameRoute::Browser {
+                width: 6,
+                height: 4
+            }
+        );
+    }
+
+    #[test]
+    fn a_browser_jpeg_loses_only_its_profile_segment() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let tagged = dir.path().join("tagged.jpg");
+        let file = std::fs::File::create(&tagged).expect("create jpeg");
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::io::BufWriter::new(file));
+        encoder
+            .set_icc_profile(b"fake icc profile".to_vec())
+            .expect("jpeg icc");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 8, image::Rgb([1u8, 2, 3])))
+            .write_with_encoder(encoder)
+            .expect("write jpeg");
+        let tagged = tagged.to_string_lossy().to_string();
+
+        let ticket = DecodeTicket::prepaid();
+        let plain =
+            load_image_with(&tagged, 0, ProfilePolicy::Ignore, &ticket).expect("load plain");
+        assert_eq!((plain.width, plain.height), (16, 8));
+        assert_eq!(icc_of_cached(&plain.data), None);
+        assert_eq!(
+            load_image_with(&tagged, 0, ProfilePolicy::Apply, &ticket)
+                .expect("load")
+                .data,
+            format!("asset:{tagged}")
+        );
+
+        let untagged = dir.path().join("untagged.jpg");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 8, image::Rgb([1u8, 2, 3])))
+            .save(&untagged)
+            .expect("write jpeg");
+        let untagged = untagged.to_string_lossy().to_string();
+        assert_eq!(
+            load_image_with(&untagged, 0, ProfilePolicy::Ignore, &ticket)
+                .expect("load")
+                .data,
+            format!("asset:{untagged}")
+        );
+    }
+
+    /// TIFF is the only format reaching the common re-encoding path, and it most often carries a
+    /// non-sRGB profile.
+    #[test]
+    fn intermediate_frame_carries_the_source_profile() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("tagged.tiff");
+
+        // The profile is compared by bytes, so any non-empty sequence works.
+        let profile = b"fake icc profile".to_vec();
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(
+            128,
+            128,
+            image::Rgb([10u8, 20, 30]),
+        ));
+        let file = std::fs::File::create(&source).expect("create tiff");
+        let mut encoder = image::codecs::tiff::TiffEncoder::new(std::io::BufWriter::new(file));
+        encoder.set_icc_profile(profile.clone()).expect("tiff icc");
+        img.write_with_encoder(encoder).expect("write tiff");
+
+        let source = source.to_string_lossy().to_string();
+        assert_eq!(source_icc_profile(&source, "tiff"), Some(profile.clone()));
+
+        let loaded = load_image_sync(&source).expect("load tiff");
+        let cached = loaded
+            .data
+            .strip_prefix("asset:")
+            .expect("asset marker")
+            .to_string();
+        // A TIFF without alpha goes to JPEG, where the profile sits in an APP2 segment.
+        let mut decoder = image::ImageReader::open(&cached)
+            .expect("open cached")
+            .with_guessed_format()
+            .expect("guess format")
+            .into_decoder()
+            .expect("decoder");
+        assert_eq!(decoder.icc_profile().expect("icc"), Some(profile));
+        let _ = std::fs::remove_file(&cached);
+    }
+
+    fn region(x: u32, y: u32, width: u32, height: u32) -> CropRegion {
+        CropRegion {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// The viewer shows the frame as is, in the same coordinate system as the file.
+    fn untransformed() -> ViewTransform {
+        ViewTransform {
+            rotation: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            invert: false,
+            straighten_degrees: 0.0,
+        }
+    }
+
+    fn straightened(angle: f64) -> ViewTransform {
+        ViewTransform {
+            straighten_degrees: angle,
+            ..untransformed()
+        }
+    }
+
+    fn write_solid_png(dir: &Path, width: u32, height: u32) -> String {
+        let source = dir.join("horizon.png");
+        DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            width,
+            height,
+            Rgba([10u8, 20, 30, 255]),
+        ))
+        .save(&source)
+        .expect("write source");
+        source.to_str().expect("source to str").to_string()
+    }
+
+    #[test]
+    fn straightening_keeps_the_inscribed_rectangle() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = write_solid_png(dir.path(), 600, 400);
+
+        let saved = crop_image_sync(&source, region(0, 0, 600, 400), straightened(-4.2), None, 0)
+            .expect("straighten");
+
+        let result = image::open(&saved).expect("reopen");
+        assert_eq!(
+            (result.width(), result.height()),
+            crate::straighten::straightened_size(600, 400, -4.2)
+        );
+    }
+
+    #[test]
+    fn a_crop_frame_scales_onto_the_straightened_frame() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = write_solid_png(dir.path(), 600, 400);
+        let (width, height) = crate::straighten::straightened_size(600, 400, 10.0);
+
+        let saved = crop_image_sync(&source, region(0, 0, 300, 400), straightened(10.0), None, 0)
+            .expect("straighten");
+
+        let result = image::open(&saved).expect("reopen");
+        assert_eq!(
+            (result.width(), result.height()),
+            ((width as f64 / 2.0).round() as u32, height)
+        );
+    }
+
+    #[test]
+    fn a_straighten_angle_beyond_45_degrees_is_refused() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = write_solid_png(dir.path(), 60, 40);
+
+        for angle in [45.5, -90.0, f64::NAN] {
+            assert!(
+                crop_image_sync(&source, region(0, 0, 60, 40), straightened(angle), None, 0)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn crop_follows_the_rotation_the_viewer_shows() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("wide.png");
+
+        // An 8×4 frame: the left half is red, the right half blue.
+        let img = ImageBuffer::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                Rgba([255u8, 0, 0, 255])
+            } else {
+                Rgba([0u8, 0, 255, 255])
+            }
+        });
+        DynamicImage::ImageRgba8(img)
+            .save(&source)
+            .expect("write source");
+
+        // After rotation the frame is 4×8: red on top, blue below; the file itself is only 4 high.
+        let saved = crop_image_sync(
+            source.to_str().expect("source to str"),
+            region(0, 4, 4, 4),
+            ViewTransform {
+                rotation: 90,
+                ..untransformed()
+            },
+            None,
+            0,
+        )
+        .expect("crop");
+
+        let cropped = image::open(&saved).expect("reopen").to_rgba8();
+        assert_eq!((cropped.width(), cropped.height()), (4, 4));
+        assert_eq!(cropped.get_pixel(0, 0), &Rgba([0, 0, 255, 255]));
+        assert_eq!(cropped.get_pixel(3, 3), &Rgba([0, 0, 255, 255]));
+
+        assert!(
+            crop_image_sync(
+                source.to_str().expect("source to str"),
+                region(0, 4, 4, 4),
+                untransformed(),
+                None,
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn crop_without_rotation_takes_the_other_half() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("wide.png");
+        let img = ImageBuffer::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                Rgba([255u8, 0, 0, 255])
+            } else {
+                Rgba([0u8, 0, 255, 255])
+            }
+        });
+        DynamicImage::ImageRgba8(img)
+            .save(&source)
+            .expect("write source");
+
+        let saved = crop_image_sync(
+            source.to_str().expect("source to str"),
+            region(0, 0, 4, 4),
+            untransformed(),
+            None,
+            0,
+        )
+        .expect("crop");
+
+        let cropped = image::open(&saved).expect("reopen").to_rgba8();
+        assert_eq!(cropped.get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn crop_without_dest_writes_a_copy_and_keeps_the_original() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(8, 8, Rgba([10, 20, 30, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save(&source)
+            .expect("write source");
+        let original = std::fs::read(&source).expect("read source");
+
+        let saved = crop_image_sync(
+            source.to_str().expect("source to str"),
+            region(0, 0, 4, 4),
+            untransformed(),
+            None,
+            0,
+        )
+        .expect("crop");
+
+        assert_eq!(
+            std::path::Path::new(&saved),
+            dir.path().join("photo_crop.png"),
+            "without dest_path the result must go to a sibling, not over the original"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("re-read source"),
+            original,
+            "the original must not change"
+        );
+
+        // A second crop of the same file does not overwrite the first copy.
+        let second = crop_image_sync(
+            source.to_str().expect("source to str"),
+            region(0, 0, 2, 2),
+            untransformed(),
+            None,
+            0,
+        )
+        .expect("crop again");
+        assert_eq!(
+            std::path::Path::new(&second),
+            dir.path().join("photo_crop2.png")
+        );
+    }
+
+    #[test]
+    fn the_automatic_crop_name_skips_an_orphaned_sidecar() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(8, 8, Rgba([10, 20, 30, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save(&source)
+            .expect("write source");
+        let orphan = dir.path().join("photo_crop.png.xmp");
+        std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
+
+        let saved = crop_image_sync(
+            source.to_str().expect("source to str"),
+            region(0, 0, 4, 4),
+            untransformed(),
+            None,
+            0,
+        )
+        .expect("crop");
+
+        assert_eq!(
+            std::path::Path::new(&saved),
+            dir.path().join("photo_crop2.png")
+        );
+        assert!(!dir.path().join("photo_crop.png").exists());
+        assert_eq!(
+            std::fs::read(&orphan).expect("re-read orphaned sidecar"),
+            b"orphaned marks"
+        );
+    }
+
+    #[test]
+    fn concurrent_crops_write_two_copies() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(8, 8, Rgba([10, 20, 30, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save(&source)
+            .expect("write source");
+        let source = source.to_str().expect("source to str");
+        let start = std::sync::Barrier::new(2);
+
+        let saved: Vec<String> = std::thread::scope(|scope| {
+            let crops: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        crop_image_sync(source, region(0, 0, 4, 4), untransformed(), None, 0)
+                            .expect("crop")
+                    })
+                })
+                .collect();
+            crops
+                .into_iter()
+                .map(|crop| crop.join().expect("crop thread"))
+                .collect()
+        });
+
+        assert_ne!(saved[0], saved[1], "the crops must get different names");
+        for path in &saved {
+            assert!(
+                image::open(path).is_ok(),
+                "the copy {path} must be a whole image"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_with_dest_equal_to_source_overwrites() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(8, 8, Rgba([10, 20, 30, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save(&source)
+            .expect("write source");
+
+        let path = source.to_str().expect("source to str").to_string();
+        let saved = crop_image_sync(
+            &path,
+            region(0, 0, 4, 4),
+            untransformed(),
+            Some(path.clone()),
+            0,
+        )
+        .expect("crop in place");
+
+        assert_eq!(saved, path);
+        let reopened = image::open(&source).expect("reopen");
+        assert_eq!((reopened.width(), reopened.height()), (4, 4));
+        assert!(
+            !dir.path().join("photo_crop.png").exists(),
+            "an explicit dest_path must not spawn copies"
+        );
+    }
+
+    /// An uncompressed TIFF: files of the same dimensions and different colors have equal length.
+    fn write_flat_tiff(path: &Path, color: [u8; 3]) -> u64 {
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 48, image::Rgb(color)))
+            .save(path)
+            .expect("write tiff");
+        std::fs::metadata(path).expect("tiff metadata").len()
+    }
+
+    /// Replaces the content while keeping length and modification time, an edit that size and
+    /// time do not reveal.
+    fn replace_keeping_size_and_time(path: &Path, write: impl FnOnce(&Path)) {
+        let before = std::fs::metadata(path).expect("metadata");
+        write(path);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(before.modified().expect("mtime")))
+            .expect("restore mtime");
+        assert_eq!(
+            std::fs::metadata(path).expect("metadata").len(),
+            before.len()
+        );
+    }
+
+    fn cached_path(data: &str) -> PathBuf {
+        PathBuf::from(data.strip_prefix("asset:").expect("asset marker"))
+    }
+
+    /// The source is garbled before the second request, so a reused result proves no decode ran.
+    #[test]
+    fn a_published_render_is_reused_until_the_content_changes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("scan.tiff");
+        let length = write_flat_tiff(&path, [10, 20, 30]);
+        let file = path.to_str().expect("path to str");
+
+        let first = load_image_with(file, 0, ProfilePolicy::Apply, &DecodeTicket::viewer(None))
+            .expect("first load");
+        replace_keeping_size_and_time(&path, |path| {
+            std::fs::write(path, vec![0u8; usize::try_from(length).expect("length")])
+                .expect("garble");
+        });
+        let reused = load_image_with(file, 0, ProfilePolicy::Apply, &DecodeTicket::viewer(None))
+            .expect("reused load");
+        assert_eq!(reused.data, first.data);
+        assert_eq!((reused.width, reused.height), (64, 48));
+        assert_eq!(reused.format, "tiff");
+
+        replace_keeping_size_and_time(&path, |path| {
+            write_flat_tiff(path, [200, 100, 50]);
+        });
+        crate::content_epochs::mark_changed([&path]);
+        let changed = load_image_with(file, 0, ProfilePolicy::Apply, &DecodeTicket::viewer(None))
+            .expect("changed load");
+        assert_ne!(changed.data, first.data);
+        let pixel = image::open(cached_path(&changed.data))
+            .expect("open render")
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0;
+        for (actual, expected) in pixel.into_iter().zip([200u8, 100, 50]) {
+            assert!(actual.abs_diff(expected) <= 3, "{pixel:?}");
+        }
+
+        std::fs::remove_file(cached_path(&changed.data)).expect("drop render");
+        let rendered_again =
+            load_image_with(file, 0, ProfilePolicy::Apply, &DecodeTicket::viewer(None))
+                .expect("render again");
+        assert_eq!(rendered_again.data, changed.data);
+        assert!(cached_path(&rendered_again.data).exists());
+    }
+
+    #[test]
+    fn a_repeated_rotation_reuses_the_published_render() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("turn.tiff");
+        let length = write_flat_tiff(&path, [10, 20, 30]);
+        let file = path.to_str().expect("path to str");
+        let quarter = || ViewTransform {
+            rotation: 90,
+            flip_horizontal: false,
+            flip_vertical: false,
+            invert: false,
+            straighten_degrees: 0.0,
+        };
+
+        let turn = || {
+            transform_image_sync(
+                file,
+                quarter(),
+                0,
+                ProfilePolicy::Apply,
+                &DecodeTicket::viewer(None),
+            )
+        };
+        let first = turn().expect("first turn");
+        assert_eq!((first.width, first.height), (48, 64));
+        replace_keeping_size_and_time(&path, |path| {
+            std::fs::write(path, vec![0u8; usize::try_from(length).expect("length")])
+                .expect("garble");
+        });
+        let reused = turn().expect("reused turn");
+        assert_eq!(reused.data, first.data);
+
+        crate::content_epochs::mark_changed([&path]);
+        assert!(
+            turn().is_err(),
+            "after an edit the frame must be decoded again"
+        );
+    }
+
+    fn stopped_ticket() -> (crate::commands::cancel::CancelSignal, DecodeTicket) {
+        let stop = crate::commands::cancel::CancelSignal::new();
+        let ticket = DecodeTicket::viewer(Some(stop.clone()));
+        (stop, ticket)
+    }
+
+    /// The source is unreadable, so a decode attempt would not yield `Cancelled`.
+    #[test]
+    fn a_cancelled_load_decodes_nothing() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("garbled.tiff");
+        std::fs::write(&path, [0u8; 4096]).expect("write garbage");
+        let file = path.to_str().expect("path to str").to_string();
+
+        let (stop, ticket) = stopped_ticket();
+        stop.cancel();
+        let early = load_image_with(&file, 0, ProfilePolicy::Apply, &ticket);
+        assert_eq!(
+            early.map_err(|e| e.code()).err(),
+            Some(ErrorCode::Cancelled)
+        );
+
+        let held = acquire_memory_blocking(&VIEWER_MEMORY, VIEWER_MEMORY_BUDGET_MIB)
+            .expect("hold viewer budget");
+        let (stop, ticket) = stopped_ticket();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(load_image_with(&file, 0, ProfilePolicy::Apply, &ticket));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stop.cancel();
+        let late = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        drop(held);
+        let late = late.expect("cancelled load kept waiting for the budget");
+        assert_eq!(late.map_err(|e| e.code()).err(), Some(ErrorCode::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_wait_leaves_the_budget_queue() {
+        let budget = Arc::new(tokio::sync::Semaphore::new(10));
+        let held = acquire_memory_blocking(&budget, 6).expect("hold part of the budget");
+
+        let stop = crate::commands::cancel::CancelSignal::new();
+        let large = {
+            let (budget, stop) = (Arc::clone(&budget), stop.clone());
+            std::thread::spawn(move || acquire_memory_until_cancelled(&budget, 8, &stop).map(drop))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let _ = sender.send(acquire_memory_blocking(&budget, 2).map(drop));
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stop.cancel();
+
+        let small = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        drop(held);
+        assert!(
+            matches!(small, Ok(Ok(()))),
+            "the small request waited behind the cancelled large one"
+        );
+        assert_eq!(
+            large
+                .join()
+                .expect("join large")
+                .map_err(|e| e.code())
+                .err(),
+            Some(ErrorCode::Cancelled)
+        );
+    }
+
+    #[test]
+    fn the_shown_frame_does_not_wait_for_background_decodes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("shown.tiff");
+        write_flat_tiff(&path, [40, 50, 60]);
+        let file = path.to_str().expect("path to str").to_string();
+
+        let prefetch = acquire_memory_blocking(&PREFETCH_MEMORY, PREFETCH_MEMORY_BUDGET_MIB)
+            .expect("hold prefetch budget");
+        let slots = acquire_memory_blocking(
+            &BACKGROUND_DECODE_SLOTS,
+            u32::try_from(crate::utils::half_of_cores()).expect("slot count"),
+        )
+        .expect("hold background slots");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(load_image_with(
+                &file,
+                0,
+                ProfilePolicy::Apply,
+                &DecodeTicket::viewer(None),
+            ));
+        });
+        let shown = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        drop((prefetch, slots));
+
+        let shown = shown.expect("shown frame waited for background work");
+        assert_eq!(
+            shown.map(|data| (data.width, data.height)).ok(),
+            Some((64, 48))
+        );
+    }
+
+    #[test]
+    fn cleanup_never_leaves_a_descriptor_without_its_frame() {
+        let orphan = rendered_cache_path(hash_key("cleanup:orphan"), DESCRIPTOR_EXT);
+        std::fs::write(&orphan, b"{}").expect("write orphan");
+
+        let expired_key = hash_key("cleanup:expired");
+        let expired = rendered_cache_path(expired_key, "jpg");
+        let expired_descriptor = rendered_cache_path(expired_key, DESCRIPTOR_EXT);
+        std::fs::write(&expired, b"frame").expect("write frame");
+        std::fs::write(&expired_descriptor, b"{}").expect("write descriptor");
+        let two_hours_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * CACHE_TTL_SECS);
+        std::fs::File::options()
+            .write(true)
+            .open(&expired)
+            .and_then(|file| file.set_modified(two_hours_ago))
+            .expect("age frame");
+
+        cleanup_rendered_cache().expect("cleanup");
+
+        assert!(!orphan.exists());
+        assert!(!expired.exists());
+        assert!(!expired_descriptor.exists());
+    }
+
+    #[test]
+    fn rendered_cache_path_format() {
+        let key: u64 = 0xDEAD_BEEF;
+        let path = rendered_cache_path(key, "jpg");
+        let filename = path.file_name().unwrap().to_string_lossy();
+        assert!(filename.ends_with(".jpg"));
+        assert!(filename.contains(&format!("{:016x}", key)));
+    }
+
+    fn solid_frame(color: [u8; 4]) -> Arc<DynamicImage> {
+        Arc::new(DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            2,
+            2,
+            Rgba(color),
+        )))
+    }
+
+    #[test]
+    fn frame_cache_answers_only_for_the_same_file_version() {
+        let mut cache = SamplingFrames::new(MAX_CACHED_BYTES);
+        let path = "test://cache/version";
+        cache.store(path, 0, "size:1".to_string(), solid_frame([1, 2, 3, 255]));
+
+        assert!(cache.get(path, 0, "size:1").is_some());
+        assert!(
+            cache.get(path, 0, "size:2").is_none(),
+            "an overwritten file must not serve the color of the previous version"
+        );
+
+        cache.store(path, 0, "size:2".to_string(), solid_frame([4, 5, 6, 255]));
+        assert!(
+            cache.get(path, 0, "size:1").is_none(),
+            "the stale version must be evicted, not kept alongside"
+        );
+    }
+
+    #[test]
+    fn frame_cache_holds_more_than_one_file() {
+        let mut cache = SamplingFrames::new(MAX_CACHED_BYTES);
+        let first = "test://cache/first";
+        let second = "test://cache/second";
+        cache.store(first, 0, "sig".to_string(), solid_frame([9, 9, 9, 255]));
+        cache.store(second, 0, "sig".to_string(), solid_frame([8, 8, 8, 255]));
+
+        assert!(
+            cache.get(first, 0, "sig").is_some(),
+            "paging back and forth must not decode the neighboring file again"
+        );
+        assert!(cache.get(second, 0, "sig").is_some());
+    }
+
+    /// A 16-bit frame of the same area weighs twice as much and evicts a neighbor that an RGBA8
+    /// frame would leave.
+    #[test]
+    fn frame_cache_counts_the_live_bytes_of_each_frame() {
+        let mut cache = SamplingFrames::new(48);
+        cache.store(
+            "test://first",
+            0,
+            "sig".to_string(),
+            solid_frame([1, 1, 1, 255]),
+        );
+        cache.store(
+            "test://second",
+            0,
+            "sig".to_string(),
+            solid_frame([2, 2, 2, 255]),
+        );
+        assert!(cache.get("test://first", 0, "sig").is_some());
+
+        let deep = DynamicImage::ImageRgba16(ImageBuffer::from_pixel(2, 2, Rgba([3u16; 4])));
+        cache.store("test://deep", 0, "sig".to_string(), Arc::new(deep));
+
+        assert!(cache.get("test://second", 0, "sig").is_none());
+        assert!(cache.get("test://first", 0, "sig").is_some());
+        assert!(cache.get("test://deep", 0, "sig").is_some());
+    }
+
+    #[test]
+    fn the_sampled_frame_stays_above_the_budget_until_release() {
+        let mut cache = SamplingFrames::new(8);
+        cache.store(
+            "test://large",
+            0,
+            "sig".to_string(),
+            solid_frame([5, 5, 5, 255]),
+        );
+        assert!(cache.get("test://large", 0, "sig").is_some());
+
+        cache.store(
+            "test://next",
+            0,
+            "sig".to_string(),
+            solid_frame([6, 6, 6, 255]),
+        );
+        assert!(cache.get("test://large", 0, "sig").is_none());
+        assert!(cache.get("test://next", 0, "sig").is_some());
+
+        cache.release();
+        assert!(cache.get("test://next", 0, "sig").is_none());
+    }
+
+    #[test]
+    fn a_cancelled_sampling_request_decodes_nothing() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("garbled.tiff");
+        std::fs::write(&path, [0u8; 4096]).expect("write garbage");
+        let file = path.to_str().expect("path to str");
+
+        let (stop, ticket) = stopped_ticket();
+        stop.cancel();
+        let sampled = get_pixel_color_sync(file, 0, 0, 0, &ticket);
+
+        assert_eq!(
+            sampled.map_err(|e| e.code()).err(),
+            Some(ErrorCode::Cancelled)
+        );
+    }
+
+    #[test]
+    fn pixel_color_keeps_channels_under_zero_alpha() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("transparent.png");
+        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(2, 1);
+        img.put_pixel(0, 0, Rgba([74, 123, 200, 0]));
+        img.put_pixel(1, 0, Rgba([10, 20, 30, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save(&path)
+            .expect("write png");
+
+        let file = path.to_str().expect("path to str");
+        // Background removal edits only alpha; the UI decides what counts as "transparent".
+        assert_eq!(
+            get_pixel_color_sync(file, 0, 0, 0, &DecodeTicket::viewer(None))
+                .expect("sample transparent"),
+            [74, 123, 200, 0]
+        );
+        assert_eq!(
+            get_pixel_color_sync(file, 1, 0, 0, &DecodeTicket::viewer(None))
+                .expect("sample opaque"),
+            [10, 20, 30, 255]
+        );
+        assert!(
+            get_pixel_color_sync(file, 2, 0, 0, &DecodeTicket::viewer(None)).is_err(),
+            "the point is outside the frame"
+        );
+    }
+
+    #[test]
+    fn viewer_frame_matches_the_dimensions_reported_to_the_frontend() {
+        // Formats on both sides of the fork: the WebView renders png, tiff and bmp arrive recoded.
+        let dir = tempfile::tempdir().expect("create tempdir");
+        for ext in ["png", "tiff", "bmp"] {
+            let path = dir.path().join(format!("frame.{ext}"));
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+                ImageBuffer::from_pixel(5, 3, Rgba([12, 34, 56, 255]));
+            DynamicImage::ImageRgba8(img)
+                .save(&path)
+                .unwrap_or_else(|e| panic!("write {ext}: {e}"));
+
+            let file = path.to_str().expect("path to str");
+            let reported = load_image_sync(file).unwrap_or_else(|e| panic!("load {ext}: {e}"));
+            let frame = viewer_frame(file, 0).unwrap_or_else(|e| panic!("frame {ext}: {e}"));
+
+            assert_eq!(
+                (reported.width, reported.height),
+                (frame.width(), frame.height()),
+                "{ext}: the eyedropper frame dimensions differ from the displayed ones"
+            );
+        }
+    }
+
+    /// A 40×20 JPEG with orientation 6, which the WebView shows as 20×40.
+    fn write_turned_jpeg(path: &Path) {
+        let mut exif = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&[6, 0, 0, 0]);
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let file = std::fs::File::create(path).expect("create jpeg");
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95);
+        encoder.set_exif_metadata(exif).expect("set exif");
+        let frame = image::RgbImage::from_pixel(40, 20, image::Rgb([1, 2, 3]));
+        encoder
+            .write_image(frame.as_raw(), 40, 20, image::ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+    }
+
+    /// A TIFF directory with one `JpegInterchangeFormat` pair and no sensor data. The 1200×800
+    /// preview is shown as is.
+    fn write_preview_raw(path: &Path) {
+        let mut preview = Vec::new();
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1200,
+            800,
+            image::Rgb([9, 8, 7]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut preview), ImageFormat::Jpeg)
+        .expect("encode preview");
+        let offset: u32 = 8 + 2 + 2 * 12 + 4;
+        let mut bytes = b"II*\0".to_vec();
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        let length = u32::try_from(preview.len()).expect("preview length");
+        for (tag, value) in [(0x0201u16, offset), (0x0202, length)] {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&4u16.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&preview);
+        std::fs::write(path, bytes).expect("write raw");
+    }
+
+    /// A GIF of two 6×4 frames of different colors.
+    fn write_two_frame_gif(path: &Path) {
+        let frames = [[200u8, 0, 0, 255], [0, 0, 200, 255]]
+            .map(|color| image::Frame::new(ImageBuffer::from_pixel(6, 4, Rgba(color))));
+        let file = std::fs::File::create(path).expect("create gif");
+        image::codecs::gif::GifEncoder::new(file)
+            .encode_frames(frames)
+            .expect("write gif");
+    }
+
+    #[test]
+    fn viewer_frame_follows_every_shown_route() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let turned = dir.path().join("turned.jpg");
+        write_turned_jpeg(&turned);
+        let raw = dir.path().join("preview.nef");
+        write_preview_raw(&raw);
+        let gif = dir.path().join("animated.gif");
+        write_two_frame_gif(&gif);
+
+        for (file, frame, expected) in [
+            (&turned, 0, (20, 40)),
+            (&raw, 0, (1200, 800)),
+            (&gif, 1, (6, 4)),
+        ] {
+            let name = file.display();
+            let file = file.to_str().expect("path to str");
+            let reported =
+                load_image_with(file, frame, ProfilePolicy::Apply, &DecodeTicket::prepaid())
+                    .unwrap_or_else(|e| panic!("load {name}: {e}"));
+            let pixels = viewer_frame(file, frame).unwrap_or_else(|e| panic!("frame {name}: {e}"));
+
+            assert_eq!((reported.width, reported.height), expected, "{name}");
+            assert_eq!((pixels.width(), pixels.height()), expected, "{name}");
+        }
+
+        let second = viewer_frame(gif.to_str().expect("path to str"), 1)
+            .expect("second frame")
+            .to_rgba8();
+        assert_eq!(second.get_pixel(0, 0).0, [0, 0, 200, 255]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_oversized_tiff_is_sampled_as_shown() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("scan.tiff");
+        DynamicImage::ImageLuma8(ImageBuffer::from_pixel(
+            MAX_IMAGE_DIMENSIONS + 16,
+            8,
+            image::Luma([90u8]),
+        ))
+        .save(&path)
+        .expect("write tiff");
+
+        let file = path.to_str().expect("path to str");
+        let reported = load_image_sync(file).expect("load");
+        let pixels = viewer_frame(file, 0).expect("frame");
+
+        assert_eq!(reported.width, MAX_IMAGE_DIMENSIONS);
+        assert_eq!(
+            (reported.width, reported.height),
+            (pixels.width(), pixels.height())
+        );
+    }
+
+    #[test]
+    fn svg_viewer_frame_matches_the_dimensions_reported_to_the_frontend() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        for (name, width, height, expected) in [
+            ("fractional", "10.6", "5.4", (10, 5)),
+            ("at_limit", "16384", "2", (MAX_IMAGE_DIMENSIONS, 2)),
+            ("beyond_limit", "40000", "20", (MAX_IMAGE_DIMENSIONS, 8)),
+        ] {
+            let path = dir.path().join(format!("{name}.svg"));
+            std::fs::write(
+                &path,
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"></svg>"#
+                ),
+            )
+            .expect("write svg");
+
+            let file = path.to_str().expect("path to str");
+            let reported = load_image_sync(file).unwrap_or_else(|e| panic!("load {name}: {e}"));
+            let frame = viewer_frame(file, 0).unwrap_or_else(|e| panic!("frame {name}: {e}"));
+
+            assert_eq!((reported.width, reported.height), expected, "{name}");
+            assert_eq!((frame.width(), frame.height()), expected, "{name}");
+        }
+    }
+
+    /// The fill color arrives as in the file, without tiny-skia's premultiplied alpha.
+    #[test]
+    fn svg_viewer_frame_keeps_transparency_and_colour() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("shape.svg");
+        std::fs::write(
+            &path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
+  <rect x="2" y="1" width="4" height="2" fill="#0c2238" fill-opacity="0.5"/>
+</svg>"##,
+        )
+        .expect("write svg");
+
+        let frame = viewer_frame(path.to_str().expect("path to str"), 0)
+            .expect("svg frame")
+            .to_rgba8();
+
+        assert_eq!(frame.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        let [red, green, blue, alpha] = frame.get_pixel(3, 2).0;
+        assert_eq!(alpha, 128);
+        for (actual, expected) in [(red, 12), (green, 34), (blue, 56)] {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "{:?}",
+                frame.get_pixel(3, 2)
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_color_follows_the_frame_the_viewer_shows() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("frame.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(3, 3, Rgba([7, 8, 9, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save(&path)
+            .expect("write png");
+
+        let file = path.to_str().expect("path to str");
+        let frame = viewer_frame(file, 0).expect("viewer frame");
+        assert_eq!((frame.width(), frame.height()), (3, 3));
+        assert_eq!(
+            get_pixel_color_sync(file, 2, 2, 0, &DecodeTicket::viewer(None)).expect("sample"),
+            [7, 8, 9, 255]
+        );
+    }
+
+    #[test]
+    fn prefetch_footprint_follows_the_header_not_the_file_size() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+
+        let tiff = dir.path().join("flat.tiff");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(
+            4096,
+            2048,
+            image::Rgb([10u8, 20, 30]),
+        ))
+        .save(&tiff)
+        .expect("write tiff");
+        assert_eq!(prefetch_plan(tiff.to_str().expect("path to str")).1, 32);
+
+        let png = dir.path().join("flat.png");
+        DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            4096,
+            2048,
+            Rgba([10u8, 20, 30, 255]),
+        ))
+        .save(&png)
+        .expect("write png");
+        assert_eq!(
+            prefetch_plan(png.to_str().expect("path to str")).1,
+            1,
+            "the WebView displays the PNG, Rust reads only the header"
+        );
+    }
+
+    /// The garbled file keeps size and time, so only a ready-render check avoids the decode.
+    #[test]
+    fn prefetch_hands_out_a_ready_render_before_reading_the_header() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("ready.tiff");
+        let length = write_flat_tiff(&path, [70, 80, 90]);
+        let file = path.to_str().expect("path to str");
+
+        let shown = load_image_with(file, 0, ProfilePolicy::Apply, &DecodeTicket::viewer(None))
+            .expect("render frame");
+        replace_keeping_size_and_time(&path, |path| {
+            std::fs::write(path, vec![0u8; usize::try_from(length).expect("length")])
+                .expect("garble");
+        });
+
+        match prefetch_step(file) {
+            PrefetchStep::Ready(ready) => assert_eq!(ready.data, shown.data),
+            PrefetchStep::Decode(..) => panic!("a ready frame went to decode"),
+        }
+    }
+}

@@ -1,0 +1,46 @@
+# cargo-mutants config. A run takes hours and is manual (`pnpm test:mutants`), not part of CI.
+# Equivalent mutants go to `exclude_re` with the reason the replacement changes nothing.
+
+# Only modules without windows, disk or COM: mutants in window glue always survive.
+examine_globs = [
+    "src/utils.rs",
+    "src/marks.rs",
+    "src/metadata.rs",
+    "src/iptc.rs",
+    "src/xmp.rs",
+    "src/frames.rs",
+    "src/raw_preview.rs",
+    "src/error.rs",
+    "src/app_dirs.rs",
+    "src/commands/envelope.rs",
+]
+
+exclude_re = [
+    "impl Debug",
+    # The test binary has no portable-layout marker, so both functions return `None` anyway.
+    # The rule itself is covered through `webview_dir_in` and `window_state_file_in`.
+    "replace webview_dir -> Option<PathBuf> with None",
+    "replace window_state_file -> Option<PathBuf> with None",
+
+    # Unviable: `CommandResult` is a `Result` and has neither `new` nor `from_iter`.
+    "raw_developed_image -> CommandResult<DynamicImage> with CommandResult::(new|from_iter)",
+
+    # `(quarters + 2) % 4` equals `(quarters - 2) % 4`.
+    "replace \\+ with - in Orientation::from_view",
+
+    # `read` into a full buffer returns `Ok(0)`, which ends the loop the same way.
+    "replace < with <= in detect_format_from_magic",
+
+    # The longest extension comes from the first list; the second pass changes nothing.
+    # `max_extension_len_covers_both_lists` guards the invariant.
+    "replace > with >= in max_extension_len",
+    "replace > with == in max_extension_len",
+    "replace < with == in max_extension_len",
+    "replace < with > in max_extension_len",
+]
+
+build_timeout_multiplier = 3.0
+timeout_multiplier = 5.0
+
+# Integration tests touch real files, so parallel mutants would interfere.
+additional_cargo_test_args = ["--lib"]

@@ -1,0 +1,14 @@
+{
+    "extends": "$app/tsconfig",
+
+    "compilerOptions": {
+        "sourceMap": true,
+        "strict": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "noImplicitReturns": true,
+        "noFallthroughCasesInSwitch": true,
+        "erasableSyntaxOnly": true
+    },
+    "include": ["src", "vite.config.js", "tests"]
+}

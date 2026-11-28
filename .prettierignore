@@ -1,0 +1,8 @@
+build/
+.svelte-kit/
+dist/
+src-tauri/target/
+node_modules/
+
+package.json
+pnpm-lock.yaml

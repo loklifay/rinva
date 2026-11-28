@@ -1,0 +1,41 @@
+[package]
+name = "rinva-svg-thumb"
+version = "2026.11.6"
+edition = "2024"
+rust-version = "1.100"
+description = "SVG thumbnail provider (Windows shell extension) for Rinva image viewer"
+license = "EUPL-1.2"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# usvg comes from the `resvg::usvg` re-export so the versions cannot diverge.
+resvg = "0.50"
+
+# Direct dependency: `#[implement]` generates `::windows_core` paths.
+windows-core = "0.62"
+
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Graphics_Gdi",
+] }
+
+[lints.clippy]
+# A panic across the COM boundary aborts the Explorer surrogate process.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

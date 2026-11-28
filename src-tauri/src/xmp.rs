@@ -1,0 +1,2368 @@
+//! XMP packet location, parsing, editing and storage.
+//!
+//! The packet is shared by ratings with labels ([`crate::marks`]) and descriptive fields
+//! ([`crate::metadata`]). Where it lives depends on the container:
+//!
+//! | Format | Location |
+//! |--------|----------|
+//! | JPEG   | `APP1` segment; a large packet splits into standard and extended parts (`extended`) |
+//! | PNG    | `iTXt` chunk |
+//! | other  | `<name>.xmp` sidecar next to the file; the original is untouched |
+//!
+//! Only JPEG and PNG are written in place, since insertion there is cheap and unambiguous. RAW,
+//! HEIC, TIFF and WebP get a sidecar, as in Lightroom and digiKam, so a large scan is not
+//! rewritten for a caption.
+
+use crate::atomic_write::{Durability, write_file_atomic};
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileEdit;
+use crate::png_chunks;
+use crate::utils::{ext_of, is_supported_extension};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, OnceLock};
+
+mod extended;
+
+/// Read-time packet size cap: the file declares the length and this code allocates the buffer
+/// (PNG chunks reach 4 GB).
+const MAX_PACKET_BYTES: usize = 1024 * 1024;
+
+/// The packet from the container, else from a sidecar (also for JPEG and PNG). A written packet
+/// shadows the sidecar, so the first edit stores a patched copy in the container or the file's
+/// own `<file name>.xmp`; a foreign sidecar is untouched.
+pub fn read_packet(path: &str) -> Option<String> {
+    read_embedded(path).or_else(|| read_sidecar(path))
+}
+
+/// The packet inside a JPEG or PNG, ignoring sidecars. A JPEG's extended part is already merged
+/// in, matching what a write stores back.
+pub(crate) fn read_embedded(path: &str) -> Option<String> {
+    match ext_of(path).as_str() {
+        "jpg" | "jpeg" => jpeg::read_packet(path),
+        "png" => png::read_packet(path),
+        _ => None,
+    }
+}
+
+/// The file's own `<file name>.xmp`, else a foreign `<stem>.xmp` ([`foreign_sidecar`]).
+fn read_sidecar(path: &str) -> Option<String> {
+    std::fs::read_to_string(sidecar_path(path))
+        .ok()
+        .or_else(|| std::fs::read_to_string(foreign_sidecar(path)?).ok())
+}
+
+/// Sidecar of the Lightroom, Bridge and Pix scheme (`<stem>.xmp`), read-only here and only when
+/// unambiguous: `IMG.jpg` and `IMG.nef` share one `IMG.xmp`, so exactly one image may have the
+/// stem. The folder is listed only if the file exists.
+fn foreign_sidecar(path: &str) -> Option<PathBuf> {
+    base_name_sidecar(path).and_then(|(candidate, images)| (images == 1).then_some(candidate))
+}
+
+/// The sidecar a file would inherit if it appeared under `path` (which has no file yet): its own
+/// `<file name>.xmp`, or a `<stem>.xmp` that no image in the folder claims.
+pub fn unclaimed_sidecar(path: &str) -> Option<PathBuf> {
+    let own = sidecar_path(path);
+    if own.is_file() {
+        return Some(own);
+    }
+    base_name_sidecar(path).and_then(|(candidate, images)| (images == 0).then_some(candidate))
+}
+
+/// Sidecar naming scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarNaming {
+    /// `<file name>.xmp`, the app's own scheme ([`sidecar_path`]).
+    FullName,
+    /// `<stem>.xmp`, the Lightroom, Bridge and Pix scheme ([`base_sidecar_path`]).
+    BaseName,
+}
+
+impl SidecarNaming {
+    /// Sidecar path of this scheme for `image`; an image without an extension has no stem and
+    /// gets the full name.
+    pub fn path_for(self, image: &str) -> PathBuf {
+        match self {
+            Self::FullName => sidecar_path(image),
+            Self::BaseName => base_sidecar_path(image).unwrap_or_else(|| sidecar_path(image)),
+        }
+    }
+}
+
+/// Sidecars belonging to `path`: its own and an unambiguous `<stem>.xmp` ([`foreign_sidecar`]).
+/// They follow the image on rename, move, copy and trash, or the next file with that name would
+/// inherit them.
+pub fn companions(path: &str) -> Vec<(PathBuf, SidecarNaming)> {
+    let own = sidecar_path(path);
+    let own = own.is_file().then_some((own, SidecarNaming::FullName));
+    let foreign = foreign_sidecar(path).map(|sidecar| (sidecar, SidecarNaming::BaseName));
+    own.into_iter().chain(foreign).collect()
+}
+
+/// `<stem>.xmp` next to `path`; a file without an extension has no stem.
+pub fn base_sidecar_path(path: &str) -> Option<PathBuf> {
+    let source = Path::new(path);
+    source.extension()?;
+    let mut name = source.file_stem()?.to_os_string();
+    name.push(".xmp");
+    Some(source.with_file_name(name))
+}
+
+/// `<stem>.xmp` next to `path` if it exists, plus the number of images in the folder with that
+/// stem, capped at two. Inside [`with_stem_index`] the count comes from the batch index.
+fn base_name_sidecar(path: &str) -> Option<(PathBuf, usize)> {
+    let source = Path::new(path);
+    let candidate = base_sidecar_path(path)?;
+    if !candidate.is_file() {
+        return None;
+    }
+
+    let stem = source.file_stem()?.to_string_lossy().to_lowercase();
+    let directory = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let images = match STEM_INDEX.with(|slot| slot.borrow().clone()) {
+        Some(index) => index.count(directory, &stem)?,
+        None => std::fs::read_dir(directory)
+            .ok()?
+            .flatten()
+            .filter(|entry| {
+                image_stem(Path::new(&entry.file_name())).is_some_and(|other| other == stem)
+            })
+            .take(2)
+            .count(),
+    };
+    Some((candidate, images.min(2)))
+}
+
+/// Lowercase image stem; `None` if the file is not an image.
+fn image_stem(name: &Path) -> Option<String> {
+    let extension = name.extension()?.to_str()?;
+    if !is_supported_extension(extension) {
+        return None;
+    }
+    Some(name.file_stem()?.to_string_lossy().to_lowercase())
+}
+
+/// Image counts per name stem and directory for one batch read. Later edits are invisible, so it
+/// serves reads only ([`companions`], [`unclaimed_sidecar`] check the disk).
+#[derive(Default)]
+pub struct StemIndex {
+    directories: parking_lot::Mutex<HashMap<String, StemCell>>,
+}
+
+/// Number of images per name stem in one directory.
+type StemCounts = HashMap<String, usize>;
+
+/// Counts for one directory, listed by whoever needs them first.
+type StemCell = Arc<OnceLock<Option<StemCounts>>>;
+
+/// Stem counts for directories under the gallery watcher, kept across batches. The watcher drops
+/// a directory's counts on any change ([`forget_stem_counts`]), the app's own writes included.
+#[derive(Default)]
+struct WatchedStems {
+    roots: Vec<PathBuf>,
+    recursive: bool,
+    directories: HashMap<String, StemCell>,
+}
+
+impl WatchedStems {
+    fn watches(&self, directory: &Path) -> bool {
+        let key = crate::utils::path_compare_key(directory);
+        self.roots.iter().any(|root| {
+            crate::utils::path_compare_key(root) == key
+                || (self.recursive && crate::utils::is_within(directory, root))
+        })
+    }
+}
+
+static WATCHED_STEMS: LazyLock<parking_lot::Mutex<WatchedStems>> = LazyLock::new(Default::default);
+
+/// The gallery watcher moved to `roots`, so earlier counts are stale.
+pub(crate) fn watch_stem_counts(roots: Vec<PathBuf>, recursive: bool) {
+    *WATCHED_STEMS.lock() = WatchedStems {
+        roots,
+        recursive,
+        directories: HashMap::new(),
+    };
+}
+
+/// The watcher is gone: changes are invisible, so counts must not outlive a batch.
+pub(crate) fn unwatch_stem_counts() {
+    *WATCHED_STEMS.lock() = WatchedStems::default();
+}
+
+/// Something in the directory appeared, disappeared or was renamed.
+pub(crate) fn forget_stem_counts(directory: &Path) {
+    WATCHED_STEMS
+        .lock()
+        .directories
+        .remove(&crate::utils::path_compare_key(directory));
+}
+
+/// Some watcher events were lost, so it is unknown which counts are stale.
+pub(crate) fn forget_all_stem_counts() {
+    WATCHED_STEMS.lock().directories.clear();
+}
+
+impl StemIndex {
+    fn cell(&self, directory: &Path) -> StemCell {
+        let key = crate::utils::path_compare_key(directory);
+        {
+            let mut watched = WATCHED_STEMS.lock();
+            if watched.watches(directory) {
+                return Arc::clone(watched.directories.entry(key).or_default());
+            }
+        }
+        Arc::clone(self.directories.lock().entry(key).or_default())
+    }
+
+    /// `None` if the directory is unreadable, as with direct listing.
+    fn count(&self, directory: &Path, stem: &str) -> Option<usize> {
+        let cell = self.cell(directory);
+        let counts = cell.get_or_init(|| {
+            let mut counts = HashMap::new();
+            for entry in std::fs::read_dir(directory).ok()?.flatten() {
+                if let Some(stem) = image_stem(Path::new(&entry.file_name())) {
+                    *counts.entry(stem).or_insert(0) += 1;
+                }
+            }
+            Some(counts)
+        });
+        counts
+            .as_ref()
+            .map(|counts| counts.get(stem).copied().unwrap_or(0))
+    }
+}
+
+thread_local! {
+    /// Index of the batch this thread is reading. It is per thread so that a single read beside
+    /// a batch sees the disk, not the batch snapshot.
+    static STEM_INDEX: RefCell<Option<Arc<StemIndex>>> = const { RefCell::new(None) };
+}
+
+/// Runs `read` with `<stem>.xmp` sidecars resolved through `index`.
+pub fn with_stem_index<T>(index: &Arc<StemIndex>, read: impl FnOnce() -> T) -> T {
+    /// Restores the thread's previous index, also on panic unwinding, so a pool thread does not
+    /// carry a batch snapshot into other work.
+    struct Restore(Option<Arc<StemIndex>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            STEM_INDEX.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+
+    let _restore = Restore(STEM_INDEX.with(|slot| slot.replace(Some(Arc::clone(index)))));
+    read()
+}
+
+/// Whether a sidecar would show through if the file lost its own packet and bring a cleared rating
+/// back. Such a file keeps an empty packet that shadows the sidecar.
+fn sidecar_shows_through(path: &str) -> bool {
+    match ext_of(path).as_str() {
+        "jpg" | "jpeg" | "png" => sidecar_path(path).is_file() || foreign_sidecar(path).is_some(),
+        _ => foreign_sidecar(path).is_some(),
+    }
+}
+
+/// Stores the packet where it is read from; `None` erases it.
+pub fn write_packet(edit: &FileEdit, packet: Option<&str>) -> CommandResult<()> {
+    let path = edit.path();
+    match ext_of(path).as_str() {
+        "jpg" | "jpeg" => rewrite_file(path, packet, jpeg::write_with_packet),
+        "png" => rewrite_file(path, packet, png::write_with_packet),
+        _ => {
+            let sidecar = sidecar_path(path);
+            match packet {
+                Some(packet) => write_file_atomic(&sidecar, Durability::Synced, |writer| {
+                    writer
+                        .write_all(packet.as_bytes())
+                        .map_err(|e| CommandError::from(e).context("Failed to write sidecar"))
+                }),
+                None => {
+                    let _own = crate::own_writes::begin([&sidecar]);
+                    match std::fs::remove_file(&sidecar) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            Err(CommandError::from(error).context("Failed to drop sidecar"))
+                        }
+                        _ => Ok(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encoded JPEG or PNG with the packet embedded; other containers are returned unchanged (see
+/// the module table).
+pub(crate) fn embed_packet(
+    format: image::ImageFormat,
+    data: Vec<u8>,
+    packet: &str,
+) -> CommandResult<Vec<u8>> {
+    match format {
+        image::ImageFormat::Jpeg => rewrite_in_memory(&data, Some(packet), jpeg::write_with_packet),
+        image::ImageFormat::Png => rewrite_in_memory(&data, Some(packet), png::write_with_packet),
+        _ => Ok(data),
+    }
+}
+
+/// Rewrites a container with a new packet (`None` removes it), streaming the source. `length` is
+/// the full source length, letting PNG spot a truncated chunk before copying it.
+type Rewrite = fn(&mut dyn BufRead, u64, Option<&str>, &mut dyn Write) -> CommandResult<()>;
+
+fn rewrite_file(path: &str, packet: Option<&str>, rewrite: Rewrite) -> CommandResult<()> {
+    let (mut reader, length) = open_source(path)?;
+    // The source moves into the closure so it closes before the swap; open, it blocks the rename.
+    publish(path, move |writer| {
+        rewrite(&mut reader, length, packet, writer)
+    })
+}
+
+fn open_source(path: &str) -> CommandResult<(BufReader<File>, u64)> {
+    let file = File::open(path).context("Failed to read image")?;
+    let length = file.metadata().context("Failed to read image")?.len();
+    Ok((BufReader::new(file), length))
+}
+
+/// For an encoder's finished buffer; capacity includes the packet to avoid reallocation.
+fn rewrite_in_memory(
+    data: &[u8],
+    packet: Option<&str>,
+    rewrite: Rewrite,
+) -> CommandResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() + packet.map_or(0, str::len) + 4096);
+    let mut source = data;
+    rewrite(&mut source, data.len() as u64, packet, &mut out)?;
+    Ok(out)
+}
+
+/// Appends up to `count` source bytes to `buffer`; `false` if the source ended early, leaving
+/// what was read in `buffer`.
+fn read_into(input: &mut dyn BufRead, count: usize, buffer: &mut Vec<u8>) -> CommandResult<bool> {
+    let read = input
+        .take(count as u64)
+        .read_to_end(buffer)
+        .context("Failed to read image")?;
+    Ok(read == count)
+}
+
+/// Copies exactly `count` bytes to the output. The caller checked them against the source length,
+/// so a shortfall means the file changed during the write.
+fn copy_exact(input: &mut dyn BufRead, count: u64, out: &mut dyn Write) -> CommandResult<()> {
+    let copied = std::io::copy(&mut input.take(count), out).context("Failed to copy image")?;
+    if copied != count {
+        return Err(CommandError::new(
+            ErrorCode::Internal,
+            "Image changed while it was being rewritten",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_rest(input: &mut dyn BufRead, out: &mut dyn Write) -> CommandResult<()> {
+    std::io::copy(input, out).context("Failed to copy image")?;
+    Ok(())
+}
+
+/// `tiff:Orientation`: the EXIF orientation tag, duplicated in the packet by Lightroom and Bridge.
+pub(crate) const TIFF_ORIENTATION: Property = Property {
+    qname: "tiff:Orientation",
+    namespace: "http://ns.adobe.com/tiff/1.0/",
+};
+
+/// Reads the packet, sets properties and stores it back; the only write path for ratings and
+/// descriptive fields.
+pub fn update(edit: &FileEdit, edits: &[(Property, Option<Value>)]) -> CommandResult<()> {
+    write_packet(edit, next_packet(edit.path(), edits).as_deref())
+}
+
+/// [`update`] for a JPEG whose other segments change in the same publish; `rewrite` gets the head
+/// with the new packet. One publish keeps the packet consistent with the IIM digest it references
+/// (`photoshop:LegacyIPTCDigest`).
+pub fn update_jpeg_with(
+    edit: &FileEdit,
+    edits: &[(Property, Option<Value>)],
+    rewrite: impl FnOnce(&[u8], &mut dyn Write) -> CommandResult<()>,
+) -> CommandResult<()> {
+    let path = edit.path();
+    let packet = next_packet(path, edits);
+    let (mut reader, _length) = open_source(path)?;
+    publish(path, move |writer| {
+        let mut head = Vec::new();
+        let unwritten = jpeg::write_head(&mut reader, packet.as_deref(), &mut head)?;
+        head.extend_from_slice(&unwritten);
+        rewrite(&head, writer)?;
+        copy_rest(&mut reader, writer)
+    })
+}
+
+fn write_image_bytes(writer: &mut (impl Write + ?Sized), bytes: &[u8]) -> CommandResult<()> {
+    writer
+        .write_all(bytes)
+        .map_err(|e| CommandError::from(e).context("Failed to write image"))
+}
+
+fn next_packet(path: &str, edits: &[(Property, Option<Value>)]) -> Option<String> {
+    patched_packet(read_packet(path).as_deref(), edits)
+        .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[])))
+}
+
+/// `<file name>.xmp`, the Adobe convention: the extension is appended, so `snapshot.jpg` and
+/// `snapshot.png` in one folder do not share a sidecar.
+pub fn sidecar_path(path: &str) -> PathBuf {
+    let path = Path::new(path);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".xmp");
+    path.with_file_name(name)
+}
+
+/// An XMP property: the prefixed name, since other programs look up `dc:title` under exactly that
+/// prefix, and its namespace URI, declared on write if missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Property {
+    pub qname: &'static str,
+    pub namespace: &'static str,
+}
+
+/// How a value appears in the packet. A simple value is an attribute, as inserting elements into
+/// a foreign structure is riskier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// A plain string: `photoshop:City`, `xmp:Rating`.
+    Simple(String),
+    /// Language-tagged text (an `rdf:Alt` with one `x-default` `rdf:li`): `dc:title`,
+    /// `dc:description`, `dc:rights`.
+    LangAlt(String),
+    /// Ordered list (`rdf:Seq`): `dc:creator`, where author order matters.
+    Seq(Vec<String>),
+    /// Unordered list (`rdf:Bag`): `dc:subject` keywords.
+    Bag(Vec<String>),
+}
+
+/// Parsed packet: property name to the strings found, without distinguishing attribute, language
+/// alternative or list forms. Nested structures (`Iptc4xmpExt` and similar) flatten into leaves.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Properties(HashMap<String, Vec<String>>);
+
+impl Properties {
+    /// First non-empty value of the property.
+    pub fn text(&self, property: Property) -> Option<&str> {
+        self.0
+            .get(property.qname)?
+            .iter()
+            .map(String::as_str)
+            .find(|value| !value.is_empty())
+    }
+
+    /// All values of the property in packet order.
+    pub fn list(&self, property: Property) -> &[String] {
+        self.0
+            .get(property.qname)
+            .map_or(&[] as &[String], Vec::as_slice)
+    }
+}
+
+/// Parses a packet. Malformed XML yields what was read before the break, since a foreign
+/// packet's tail may be damaged while its start is usually intact.
+pub fn parse(packet: &str) -> Properties {
+    use quick_xml::events::Event;
+
+    let mut found: HashMap<String, Vec<String>> = HashMap::new();
+    let mut reader = quick_xml::Reader::from_str(packet);
+    // Depth makes the property's own `End` close it, not an inner `rdf:li`.
+    let mut inside: Option<(String, usize)> = None;
+    let mut depth = 0usize;
+    // Entity references (`&amp;`) arrive as separate events and split the value.
+    let mut text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let empty = matches!(event, Event::Empty(_));
+                let (Event::Start(element) | Event::Empty(element)) = &event else {
+                    continue;
+                };
+                let name = element.name().as_ref().to_string();
+                text.clear();
+
+                for attribute in element.attributes().flatten() {
+                    let key = attribute.key.as_ref().to_string();
+                    if is_skeleton_attribute(&key) {
+                        continue;
+                    }
+                    let value = attribute
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(std::borrow::Cow::into_owned)
+                        .unwrap_or_default();
+                    found.entry(key).or_default().push(value);
+                }
+
+                if !empty {
+                    depth += 1;
+                    // `rdf:Alt`, `rdf:Seq`, `rdf:Bag` and `rdf:li` are markup inside a property.
+                    if inside.is_none() && !name.starts_with("rdf:") && !name.starts_with("x:") {
+                        inside = Some((name, depth));
+                    }
+                }
+            }
+            Ok(Event::Text(chunk)) => {
+                if inside.is_some() {
+                    text.push_str(chunk.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if inside.is_some()
+                    && let Ok(resolved) =
+                        quick_xml::escape::unescape(&format!("&{};", reference.as_ref()))
+                {
+                    text.push_str(&resolved);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some((name, opened_at)) = &inside {
+                    let value = text.trim();
+                    if !value.is_empty() {
+                        found
+                            .entry(name.clone())
+                            .or_default()
+                            .push(value.to_string());
+                    }
+                    if *opened_at == depth {
+                        inside = None;
+                    }
+                }
+                text.clear();
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    Properties(found)
+}
+
+/// Record skeleton, not content: subject address, namespace declarations and language tag. They
+/// say nothing about foreign work in the packet.
+fn is_skeleton_attribute(key: &str) -> bool {
+    key == "rdf:about" || key == "xml:lang" || key.starts_with("xmlns:")
+}
+
+/// The packet with properties set, or `None` if parsing failed. The flag tells whether anything
+/// besides the listed properties remains; if not, we wrote the packet.
+pub fn patch(packet: &str, edits: &[(Property, Option<Value>)]) -> Option<(String, bool)> {
+    rewrite(packet, edits, |_| false)
+}
+
+/// The packet without every `exif:GPS*` at any depth, nested structure fields included. `None` if
+/// parsing failed and coordinates may remain.
+pub(crate) fn without_gps(packet: &str) -> Option<String> {
+    if !packet.contains(GPS_PREFIX) {
+        return Some(packet.to_string());
+    }
+    rewrite(packet, &[], |name| name.starts_with(GPS_PREFIX)).map(|(patched, _)| patched)
+}
+
+/// The packet without IPTC place names: Core fields and the Extension "location created" and
+/// "location shown" structures. The author's contact address stays. `None` if parsing failed.
+pub(crate) fn without_place_names(packet: &str) -> Option<String> {
+    if !PLACE_PROPERTIES.iter().any(|name| packet.contains(name)) {
+        return Some(packet.to_string());
+    }
+    rewrite(packet, &[], |name| PLACE_PROPERTIES.contains(&name)).map(|(patched, _)| patched)
+}
+
+/// Prefixes are the ones Photoshop and other programs write, as with [`GPS_PREFIX`].
+const PLACE_PROPERTIES: [&str; 7] = [
+    "photoshop:City",
+    "photoshop:State",
+    "photoshop:Country",
+    "Iptc4xmpCore:Location",
+    "Iptc4xmpCore:CountryCode",
+    "Iptc4xmpExt:LocationCreated",
+    "Iptc4xmpExt:LocationShown",
+];
+
+/// GPS properties live in the EXIF namespace; the prefix is part of the name ([`Property`]), and
+/// other programs write them under `exif:`.
+const GPS_PREFIX: &str = "exif:GPS";
+
+/// [`patch`] that also removes properties matching `dropped`, including attributes of nested
+/// elements, as a structure field written as an attribute is a value too.
+fn rewrite(
+    packet: &str,
+    edits: &[(Property, Option<Value>)],
+    dropped: impl Fn(&str) -> bool,
+) -> Option<(String, bool)> {
+    use quick_xml::events::{BytesEnd, BytesStart, Event};
+
+    let managed: Vec<&str> = edits.iter().map(|(property, _)| property.qname).collect();
+    let is_managed = |name: &str| managed.contains(&name) || dropped(name);
+
+    let mut reader = quick_xml::Reader::from_str(packet);
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    let mut described = false;
+    let mut other_content = false;
+    let mut skipping: Option<String> = None;
+
+    loop {
+        let event = reader.read_event().ok()?;
+        if matches!(event, Event::Eof) {
+            break;
+        }
+
+        if let Some(name) = &skipping {
+            if let Event::End(end) = &event
+                && end.name().as_ref() == name.as_str()
+            {
+                skipping = None;
+            }
+            continue;
+        }
+
+        // The bytes of `Empty` carry no trailing slash; only the event knows it is empty.
+        let (element, empty) = match &event {
+            Event::Start(element) => (Some(element), false),
+            Event::Empty(element) => (Some(element), true),
+            _ => (None, false),
+        };
+
+        match element.map(|element| element.name().as_ref().to_string()) {
+            Some(name) if is_managed(&name) => {
+                if !empty {
+                    skipping = Some(name);
+                }
+            }
+            Some(name) if name == "rdf:Description" => {
+                let source = match &event {
+                    Event::Start(element) | Event::Empty(element) => element,
+                    _ => break,
+                };
+                let mut patched = BytesStart::new("rdf:Description");
+                let mut declared: Vec<String> = Vec::new();
+
+                for attribute in source.attributes().flatten() {
+                    let key = attribute.key.as_ref().to_string();
+                    if is_managed(&key) {
+                        continue;
+                    }
+                    if let Some(prefix) = key.strip_prefix("xmlns:") {
+                        declared.push(prefix.to_string());
+                    } else if !is_skeleton_attribute(&key) {
+                        other_content = true;
+                    }
+                    patched.push_attribute(attribute);
+                }
+
+                let mut children: Vec<(&str, &Value)> = Vec::new();
+                if !described {
+                    for (property, value) in edits {
+                        let Some(value) = value else { continue };
+                        let prefix = property.qname.split(':').next().unwrap_or_default();
+                        if !declared.iter().any(|known| known == prefix) {
+                            patched.push_attribute((
+                                format!("xmlns:{prefix}").as_str(),
+                                property.namespace,
+                            ));
+                            declared.push(prefix.to_string());
+                        }
+                        match value {
+                            Value::Simple(text) => {
+                                patched.push_attribute((property.qname, text.as_str()));
+                            }
+                            _ => children.push((property.qname, value)),
+                        }
+                    }
+                    described = true;
+                }
+
+                // A self-closing element expands only if children appeared.
+                let expand = empty && !children.is_empty();
+                let event = if empty && !expand {
+                    Event::Empty(patched)
+                } else {
+                    Event::Start(patched)
+                };
+                writer.write_event(event).ok()?;
+                for (qname, value) in children {
+                    write_property(&mut writer, qname, value)?;
+                }
+                if expand {
+                    writer
+                        .write_event(Event::End(BytesEnd::new("rdf:Description")))
+                        .ok()?;
+                }
+            }
+            other => {
+                // Anything besides the packet skeleton is foreign content.
+                if let Some(name) = other
+                    && !matches!(name.as_str(), "x:xmpmeta" | "rdf:RDF")
+                {
+                    other_content = true;
+                }
+                let event = match event {
+                    Event::Start(element) => Event::Start(without_attributes(element, &dropped)),
+                    Event::Empty(element) => Event::Empty(without_attributes(element, &dropped)),
+                    event => event,
+                };
+                writer.write_event(event).ok()?;
+            }
+        }
+    }
+
+    // A packet cut off inside a removed value is not rewritten: a stub is worse than the original.
+    if !described || skipping.is_some() {
+        return None;
+    }
+
+    String::from_utf8(writer.into_inner())
+        .ok()
+        .map(|patched| (patched, other_content))
+}
+
+fn without_attributes<'a>(
+    element: quick_xml::events::BytesStart<'a>,
+    dropped: &impl Fn(&str) -> bool,
+) -> quick_xml::events::BytesStart<'a> {
+    let is_dropped =
+        |attribute: &quick_xml::events::attributes::Attribute| dropped(attribute.key.as_ref());
+    if !element
+        .attributes()
+        .flatten()
+        .any(|attribute| is_dropped(&attribute))
+    {
+        return element;
+    }
+    let name = element.name().as_ref().to_string();
+    let mut kept = quick_xml::events::BytesStart::new(name);
+    for attribute in element.attributes().flatten() {
+        if !is_dropped(&attribute) {
+            kept.push_attribute(attribute);
+        }
+    }
+    kept
+}
+
+/// Writes a value in element form: a language alternative or a list.
+fn write_property(
+    writer: &mut quick_xml::Writer<Vec<u8>>,
+    qname: &str,
+    value: &Value,
+) -> Option<()> {
+    use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+
+    let (container, items): (&str, Vec<&str>) = match value {
+        Value::Simple(_) => return Some(()),
+        Value::LangAlt(text) => ("rdf:Alt", vec![text.as_str()]),
+        Value::Seq(items) => ("rdf:Seq", items.iter().map(String::as_str).collect()),
+        Value::Bag(items) => ("rdf:Bag", items.iter().map(String::as_str).collect()),
+    };
+    if items.is_empty() {
+        return Some(());
+    }
+
+    writer
+        .write_event(Event::Start(BytesStart::new(qname)))
+        .ok()?;
+    writer
+        .write_event(Event::Start(BytesStart::new(container)))
+        .ok()?;
+    for item in items {
+        let mut li = BytesStart::new("rdf:li");
+        // Without `x-default`, `rdf:Alt` readers cannot tell which variant to take.
+        if matches!(value, Value::LangAlt(_)) {
+            li.push_attribute(("xml:lang", "x-default"));
+        }
+        writer.write_event(Event::Start(li)).ok()?;
+        writer.write_event(Event::Text(BytesText::new(item))).ok()?;
+        writer
+            .write_event(Event::End(BytesEnd::new("rdf:li")))
+            .ok()?;
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new(container)))
+        .ok()?;
+    writer.write_event(Event::End(BytesEnd::new(qname))).ok()?;
+    Some(())
+}
+
+/// A new packet for a file that has none.
+pub fn new_packet(edits: &[(Property, Option<Value>)]) -> String {
+    let mut attributes = String::new();
+    let mut declared: Vec<&str> = Vec::new();
+    let mut children = quick_xml::Writer::new(Vec::new());
+
+    for (property, value) in edits {
+        let Some(value) = value else { continue };
+        let prefix = property.qname.split(':').next().unwrap_or_default();
+        if !declared.contains(&prefix) {
+            attributes.push_str(&format!(" xmlns:{prefix}=\"{}\"", property.namespace));
+            declared.push(prefix);
+        }
+        match value {
+            Value::Simple(text) => {
+                let escaped = quick_xml::escape::escape(text.as_str());
+                attributes.push_str(&format!(" {}=\"{escaped}\"", property.qname));
+            }
+            // Only an in-memory write can fail here; the property is then skipped.
+            _ => {
+                let _ = write_property(&mut children, property.qname, value);
+            }
+        }
+    }
+
+    let body = String::from_utf8(children.into_inner()).unwrap_or_default();
+    let description = if body.is_empty() {
+        format!("<rdf:Description rdf:about=\"\"{attributes}/>")
+    } else {
+        format!("<rdf:Description rdf:about=\"\"{attributes}>{body}</rdf:Description>")
+    };
+
+    format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+{description}\
+</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>"
+    )
+}
+
+/// The packet with properties set, or `None` if there is nothing to write. A packet left empty
+/// after removals is ours and disappears with its last value.
+pub fn patched_packet(
+    existing: Option<&str>,
+    edits: &[(Property, Option<Value>)],
+) -> Option<String> {
+    let empty = edits.iter().all(|(_, value)| value.is_none());
+    match existing {
+        // A foreign packet that does not parse is written back unchanged.
+        Some(packet) => match patch(packet, edits) {
+            Some((_, false)) if empty => None,
+            Some((patched, _)) => Some(patched),
+            None => Some(packet.to_string()),
+        },
+        None if empty => None,
+        None => Some(new_packet(edits)),
+    }
+}
+
+/// `APP1` segment with XMP inside a JPEG.
+mod jpeg {
+    use super::*;
+
+    /// Segment header: the namespace URI and a NUL byte.
+    const HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+
+    /// Extended-part segment header, followed by the GUID (32 hex bytes), the full length of the
+    /// extended part and the piece offset, each length and offset four bytes, big-endian.
+    const EXTENSION_HEADER: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    const EXTENSION_PREAMBLE: usize = 32 + 4 + 4;
+
+    /// Longest packet in one segment: the two-byte segment length includes itself and the header.
+    const STANDARD_LIMIT: usize = 0xFFFF - 2 - HEADER.len();
+
+    /// Extended-part piece per segment. The specification advises "about 65400" and requires
+    /// readers to accept any size; the maximum is 65458.
+    const EXTENSION_CHUNK: usize = 65400;
+
+    /// Streaming read, as every gallery tile asks for the packet. Extended pieces are collected up
+    /// to the scan start because segment order is not fixed; an incomplete one is not merged.
+    pub(super) fn read_packet(path: &str) -> Option<String> {
+        let mut reader = crate::jpeg_segments::open(path)?;
+        let mut standard: Option<String> = None;
+        let mut pieces = Pieces::default();
+        while let Some((marker, length)) = crate::jpeg_segments::next_segment(&mut reader) {
+            if marker != 0xE1 || length <= HEADER.len() {
+                reader.seek_relative(length as i64).ok()?;
+                continue;
+            }
+            let mut payload = vec![0u8; length];
+            reader.read_exact(&mut payload).ok()?;
+            if let Some(packet) = payload.strip_prefix(HEADER) {
+                if standard.is_none() {
+                    let packet = String::from_utf8(packet.to_vec()).ok()?;
+                    if !packet.contains(extended::HAS_EXTENDED_XMP) {
+                        return Some(packet);
+                    }
+                    standard = Some(packet);
+                }
+            } else if let Some(piece) = payload.strip_prefix(EXTENSION_HEADER) {
+                pieces.add(piece);
+            }
+        }
+        let standard = standard?;
+        let merged = extended::guid(&standard)
+            .and_then(|guid| pieces.assemble(guid.as_bytes()))
+            .and_then(|extended| extended::merge(&standard, &extended));
+        Some(merged.unwrap_or(standard))
+    }
+
+    /// Extended-part pieces by GUID; which one is needed is known only from the standard part,
+    /// which may come after them.
+    #[derive(Default)]
+    struct Pieces {
+        found: HashMap<Vec<u8>, Extension>,
+        bytes: usize,
+    }
+
+    /// Declared extended-part length and its pieces with offsets.
+    struct Extension {
+        length: usize,
+        parts: Vec<(usize, Vec<u8>)>,
+    }
+
+    impl Pieces {
+        fn add(&mut self, piece: &[u8]) {
+            let Some((preamble, data)) = piece.split_at_checked(EXTENSION_PREAMBLE) else {
+                return;
+            };
+            let (guid, numbers) = preamble.split_at(32);
+            let number = |at: usize| {
+                u32::from_be_bytes([
+                    numbers[at],
+                    numbers[at + 1],
+                    numbers[at + 2],
+                    numbers[at + 3],
+                ]) as usize
+            };
+            let (length, offset) = (number(0), number(4));
+            if length > MAX_PACKET_BYTES || self.bytes + data.len() > MAX_PACKET_BYTES {
+                return;
+            }
+            self.bytes += data.len();
+            self.found
+                .entry(guid.to_vec())
+                .or_insert_with(|| Extension {
+                    length,
+                    parts: Vec::new(),
+                })
+                .parts
+                .push((offset, data.to_vec()));
+        }
+
+        /// The whole extended part if its pieces cover the declared length end to end, with no
+        /// gaps or overlaps.
+        fn assemble(&mut self, guid: &[u8]) -> Option<String> {
+            let Extension { length, mut parts } = self.found.remove(guid)?;
+            parts.sort_by_key(|(offset, _)| *offset);
+            let mut whole = Vec::with_capacity(length);
+            for (offset, data) in parts {
+                if offset != whole.len() {
+                    return None;
+                }
+                whole.extend_from_slice(&data);
+            }
+            (whole.len() == length)
+                .then_some(whole)
+                .and_then(|whole| String::from_utf8(whole).ok())
+        }
+    }
+
+    /// Replaces the packet (`None` removes it) and drops the old extended part. Segments are
+    /// parsed as in [`crate::jpeg_segments::in_memory`]; the rest is copied verbatim.
+    pub(super) fn write_with_packet(
+        input: &mut dyn BufRead,
+        _length: u64,
+        packet: Option<&str>,
+        out: &mut dyn Write,
+    ) -> CommandResult<()> {
+        let unwritten = write_head(input, packet, out)?;
+        write_image_bytes(out, &unwritten)?;
+        copy_rest(input, out)
+    }
+
+    /// The part of [`write_with_packet`] up to where segment parsing stopped. Returns the bytes
+    /// read but not written; `input` sits right after them and the caller copies the rest.
+    pub(super) fn write_head(
+        input: &mut dyn BufRead,
+        packet: Option<&str>,
+        out: &mut dyn Write,
+    ) -> CommandResult<Vec<u8>> {
+        let mut start = Vec::with_capacity(2);
+        if !read_into(input, 2, &mut start)? || start != [0xFF, 0xD8] {
+            return Err(CommandError::new(
+                ErrorCode::DecodeFailed,
+                "Not a JPEG file",
+            ));
+        }
+        let segments = packet.map(segments).transpose()?.unwrap_or_default();
+
+        write_image_bytes(out, &start)?;
+
+        let mut inserted = packet.is_none();
+        // Read but not yet written: the gap before a segment and its header (`FF`, marker, length).
+        let mut pending: Vec<u8> = Vec::new();
+        let mut payload: Vec<u8> = Vec::new();
+
+        loop {
+            if !read_into(input, 1, &mut pending)? || pending.last() != Some(&0xFF) {
+                break;
+            }
+            let marker = loop {
+                if !read_into(input, 1, &mut pending)? {
+                    break None;
+                }
+                if pending.last() != Some(&0xFF) {
+                    break pending.last().copied();
+                }
+            };
+            let Some(marker) = marker else {
+                break;
+            };
+            if (0xD0..=0xD9).contains(&marker) {
+                continue;
+            }
+            if !read_into(input, 2, &mut pending)? {
+                break;
+            }
+            let header_start = pending.len() - 4;
+            let length = usize::from(u16::from_be_bytes([
+                pending[header_start + 2],
+                pending[header_start + 3],
+            ]));
+            if marker == 0xDA || length < 2 {
+                break;
+            }
+            payload.clear();
+            if !read_into(input, length - 2, &mut payload)? {
+                pending.append(&mut payload);
+                break;
+            }
+
+            write_image_bytes(out, &pending[..header_start])?;
+
+            // Inserted after the leading APP0/APP1 (after EXIF, as the XMP specification requires).
+            if !inserted && !matches!(marker, 0xE0 | 0xE1) {
+                write_image_bytes(out, &segments)?;
+                inserted = true;
+            }
+
+            let is_xmp = marker == 0xE1
+                && (payload.starts_with(HEADER) || payload.starts_with(EXTENSION_HEADER));
+            if !is_xmp {
+                write_image_bytes(out, &pending[header_start..])?;
+                write_image_bytes(out, &payload)?;
+            }
+            pending.clear();
+        }
+
+        if !inserted {
+            write_image_bytes(out, &segments)?;
+        }
+        Ok(pending)
+    }
+
+    /// Packet segments: one if the packet fits, else the standard part followed by extended
+    /// segments ([`extended::split`]).
+    fn segments(packet: &str) -> CommandResult<Vec<u8>> {
+        let mut out = Vec::new();
+        if packet.is_empty() {
+            return Ok(out);
+        }
+        if packet.len() <= STANDARD_LIMIT {
+            push_segment(&mut out, &[HEADER, packet.as_bytes()]);
+            return Ok(out);
+        }
+        let too_large = || {
+            CommandError::new(
+                ErrorCode::ExifWriteFailed,
+                "XMP packet does not fit a JPEG segment",
+            )
+        };
+        let split = extended::split(packet, STANDARD_LIMIT).ok_or_else(too_large)?;
+        push_segment(&mut out, &[HEADER, split.standard.as_bytes()]);
+        if let Some((extended, guid)) = split.extended {
+            let length = u32::try_from(extended.len()).map_err(|_| too_large())?;
+            for (index, chunk) in extended.as_bytes().chunks(EXTENSION_CHUNK).enumerate() {
+                let offset = (index * EXTENSION_CHUNK) as u32;
+                push_segment(
+                    &mut out,
+                    &[
+                        EXTENSION_HEADER,
+                        guid.as_bytes(),
+                        &length.to_be_bytes(),
+                        &offset.to_be_bytes(),
+                        chunk,
+                    ],
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// An `APP1` segment from parts whose total length the caller has checked.
+    fn push_segment(out: &mut Vec<u8>, parts: &[&[u8]]) {
+        let length: usize = 2 + parts.iter().map(|part| part.len()).sum::<usize>();
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&(length as u16).to_be_bytes());
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+    }
+}
+
+/// `iTXt` chunk with XMP inside a PNG.
+mod png {
+    use super::*;
+
+    const KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
+    /// Compression flag, compression method, language and translated keyword: four zeros, so the
+    /// packet text is uncompressed and has no language.
+    const TEXT_PREFIX: &[u8] = &[0, 0, 0, 0];
+
+    /// Streaming read as for JPEG; the packet precedes the pixels.
+    pub(super) fn read_packet(path: &str) -> Option<String> {
+        let mut reader = BufReader::new(File::open(path).ok()?);
+        if !png_chunks::read_signature(&mut reader) {
+            return None;
+        }
+
+        loop {
+            let chunk = png_chunks::next_header(&mut reader)?;
+
+            // Readers stop at the first `IDAT`, and `IEND` ends the file; no packet can follow.
+            if &chunk.kind == b"IDAT" || &chunk.kind == b"IEND" {
+                return None;
+            }
+
+            let length = chunk.length as usize;
+            if &chunk.kind == b"iTXt" && length <= super::MAX_PACKET_BYTES {
+                let mut payload = vec![0u8; length];
+                reader.read_exact(&mut payload).ok()?;
+                if let Some(text) = payload
+                    .strip_prefix(KEYWORD)
+                    .and_then(|rest| rest.strip_prefix(TEXT_PREFIX))
+                {
+                    return String::from_utf8(text.to_vec()).ok();
+                }
+                png_chunks::skip_rest(&mut reader, 0).ok()?;
+            } else {
+                png_chunks::skip_rest(&mut reader, chunk.length).ok()?;
+            }
+        }
+    }
+
+    /// Replaces the packet (`None` removes it). Chunks are walked to the file end so an old packet
+    /// after `IDAT` does not survive; a chunk overrunning `length` starts a tail copied verbatim,
+    /// as in [`png_chunks::in_memory`].
+    pub(super) fn write_with_packet(
+        input: &mut dyn BufRead,
+        length: u64,
+        packet: Option<&str>,
+        out: &mut dyn Write,
+    ) -> CommandResult<()> {
+        let mut signature = Vec::with_capacity(png_chunks::SIGNATURE.len());
+        if !read_into(input, png_chunks::SIGNATURE.len(), &mut signature)?
+            || signature != png_chunks::SIGNATURE
+        {
+            return Err(CommandError::new(ErrorCode::DecodeFailed, "Not a PNG file"));
+        }
+        write_image_bytes(out, &signature)?;
+
+        let mut inserted = packet.is_none();
+        let mut position = signature.len() as u64;
+        // Chunk header plus just enough payload to recognize our packet by its keyword.
+        let mut head: Vec<u8> = Vec::new();
+
+        loop {
+            head.clear();
+            if !read_into(input, 8, &mut head)? {
+                break;
+            }
+            let kind = [head[4], head[5], head[6], head[7]];
+            let payload_length =
+                u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+            let end = position + 8 + payload_length + 4;
+            if end > length {
+                break;
+            }
+            position = end;
+
+            if !inserted && (&kind == b"IDAT" || &kind == b"IEND") {
+                append_chunk(out, packet.unwrap_or_default())?;
+                inserted = true;
+            }
+
+            let mut rest = payload_length + 4;
+            if &kind == b"iTXt" && payload_length >= KEYWORD.len() as u64 {
+                if !read_into(input, KEYWORD.len(), &mut head)? {
+                    return Err(CommandError::new(
+                        ErrorCode::Internal,
+                        "Image changed while it was being rewritten",
+                    ));
+                }
+                rest -= KEYWORD.len() as u64;
+                if head.ends_with(KEYWORD) {
+                    copy_exact(input, rest, &mut std::io::sink())?;
+                    continue;
+                }
+            }
+            write_image_bytes(out, &head)?;
+            copy_exact(input, rest, out)?;
+        }
+
+        if !inserted {
+            append_chunk(out, packet.unwrap_or_default())?;
+        }
+        write_image_bytes(out, &head)?;
+        copy_rest(input, out)
+    }
+
+    /// An `iTXt` chunk with the packet. Length and CRC are computed per part to avoid another
+    /// copy of the packet.
+    fn append_chunk(out: &mut dyn Write, packet: &str) -> CommandResult<()> {
+        if packet.is_empty() {
+            return Ok(());
+        }
+        let parts: [&[u8]; 3] = [KEYWORD, TEXT_PREFIX, packet.as_bytes()];
+        let length = u32::try_from(parts.iter().map(|part| part.len()).sum::<usize>())
+            .map_err(|_| CommandError::new(ErrorCode::EncodeFailed, "XMP packet is too large"))?;
+
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(b"iTXt");
+        write_image_bytes(out, &length.to_be_bytes())?;
+        write_image_bytes(out, b"iTXt")?;
+        for part in parts {
+            crc.update(part);
+            write_image_bytes(out, part)?;
+        }
+        write_image_bytes(out, &crc.finalize().to_be_bytes())
+    }
+}
+
+/// Publishes a rewritten file atomically, keeping the original's times, which the rename would
+/// replace with the temporary copy's.
+fn publish(
+    path: &str,
+    write: impl FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
+) -> CommandResult<()> {
+    let file_path = Path::new(path);
+    let times = crate::commands::exif::file_times(file_path);
+
+    write_file_atomic(file_path, Durability::Synced, write)?;
+
+    if let Some(times) = times {
+        crate::commands::exif::restore_file_times(file_path, times);
+    }
+    Ok(())
+}
+
+/// Packets shared with tests of code that carries a packet along with pixels.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// Number of events in the edit history of [`oversized_packet`].
+    pub(crate) const HISTORY_EVENTS: usize = 800;
+
+    /// A Lightroom-style packet three times a JPEG segment: Camera Raw settings, a thumbnail and
+    /// histories that belong in the extended part. The title and rating belong in the standard one.
+    pub(crate) fn oversized_packet() -> String {
+        let history: String = (0..HISTORY_EVENTS)
+            .map(|index| {
+                format!(
+                    "<rdf:li stEvt:action=\"saved\" stEvt:instanceID=\"xmp.iid:{index:032}\" \
+stEvt:when=\"2024-05-06T07:08:09+03:00\" \
+stEvt:softwareAgent=\"Adobe Photoshop Lightroom Classic 13.0 (Windows)\" stEvt:changed=\"/metadata\"/>\n"
+                )
+            })
+            .collect();
+        let thumbnail = "QUJD".repeat(7_500);
+        format!(
+            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 7.0\">\n\
+ <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+  <rdf:Description rdf:about=\"\"\n\
+    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\
+    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n\
+    xmlns:xmpGImg=\"http://ns.adobe.com/xap/1.0/g/img/\"\n\
+    xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"\n\
+    xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\"\n\
+    xmlns:stEvt=\"http://ns.adobe.com/xap/1.0/sType/ResourceEvent#\"\n\
+    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n\
+   crs:Version=\"16.0\" crs:Exposure2012=\"+0.50\" xmp:Rating=\"4\">\n\
+   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Закат</rdf:li></rdf:Alt></dc:title>\n\
+   <xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType=\"Resource\">\
+<xmpGImg:image>{thumbnail}</xmpGImg:image></rdf:li></rdf:Alt></xmp:Thumbnails>\n\
+   <photoshop:History>{}</photoshop:History>\n\
+   <xmpMM:History><rdf:Seq>\n{history}</rdf:Seq></xmpMM:History>\n\
+  </rdf:Description>\n\
+ </rdf:RDF>\n\
+</x:xmpmeta>\n\
+{}<?xpacket end=\"w\"?>",
+            "2024-05-06 Кадрирование, экспозиция +0.5. ".repeat(200),
+            " ".repeat(2048)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DC: &str = "http://purl.org/dc/elements/1.1/";
+    const XMP: &str = "http://ns.adobe.com/xap/1.0/";
+
+    const TITLE: Property = Property {
+        qname: "dc:title",
+        namespace: DC,
+    };
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: DC,
+    };
+    const RATING: Property = Property {
+        qname: "xmp:Rating",
+        namespace: XMP,
+    };
+
+    const DESCRIPTION: Property = Property {
+        qname: "dc:description",
+        namespace: DC,
+    };
+    const CREATOR: Property = Property {
+        qname: "dc:creator",
+        namespace: DC,
+    };
+
+    #[test]
+    fn both_forms_of_a_value_are_read() {
+        let packet = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmp:Rating=\"3\">\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Закат</rdf:li></rdf:Alt></dc:title>\
+</rdf:Description></rdf:RDF></x:xmpmeta>";
+
+        let properties = parse(packet);
+
+        assert_eq!(properties.text(RATING), Some("3"));
+        assert_eq!(properties.text(TITLE), Some("Закат"));
+    }
+
+    #[test]
+    fn a_list_keeps_all_of_its_items() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\">\
+<dc:subject><rdf:Bag><rdf:li>море</rdf:li><rdf:li>закат</rdf:li></rdf:Bag></dc:subject>\
+</rdf:Description></rdf:RDF>";
+
+        assert_eq!(parse(packet).list(SUBJECT), ["море", "закат"]);
+    }
+
+    #[test]
+    fn patching_replaces_a_value_in_both_forms() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+xmp:Rating=\"1\"><dc:title><rdf:Alt><rdf:li>Старый</rdf:li></rdf:Alt></dc:title>\
+</rdf:Description></rdf:RDF>";
+
+        let edits = [
+            (TITLE, Some(Value::LangAlt("Новый".into()))),
+            (RATING, Some(Value::Simple("5".into()))),
+        ];
+        let (patched, _) = patch(packet, &edits).expect("patch");
+
+        assert!(!patched.contains("Старый"));
+        let properties = parse(&patched);
+        assert_eq!(properties.text(TITLE), Some("Новый"));
+        assert_eq!(properties.text(RATING), Some("5"));
+    }
+
+    #[test]
+    fn a_self_closing_description_opens_up_for_children() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\"/></rdf:RDF>";
+
+        let edits = [(SUBJECT, Some(Value::Bag(vec!["лес".into()])))];
+        let (patched, _) = patch(packet, &edits).expect("patch");
+
+        assert_eq!(parse(&patched).list(SUBJECT), ["лес"]);
+    }
+
+    /// Coordinates appear in three forms: attribute, element and nested structure field.
+    #[test]
+    fn stripping_gps_drops_every_coordinate_and_keeps_the_rest() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" \
+xmp:Rating=\"3\" exif:GPSLatitude=\"31,0.0N\" exif:DateTimeOriginal=\"2024-05-06T07:08:09\">\
+<exif:GPSLongitude>35,0.0E</exif:GPSLongitude>\
+<Iptc4xmpExt:LocationCreated><rdf:Bag><rdf:li Iptc4xmpExt:City=\"Хайфа\" \
+exif:GPSAltitude=\"430/100\"/></rdf:Bag></Iptc4xmpExt:LocationCreated>\
+</rdf:Description></rdf:RDF>";
+
+        let stripped = without_gps(packet).expect("strip");
+
+        assert!(!stripped.contains("GPS"), "{stripped}");
+        assert!(stripped.contains("Хайфа"), "{stripped}");
+        let properties = parse(&stripped);
+        assert_eq!(properties.text(RATING), Some("3"));
+        assert_eq!(
+            properties.text(Property {
+                qname: "exif:DateTimeOriginal",
+                namespace: "http://ns.adobe.com/exif/1.0/",
+            }),
+            Some("2024-05-06T07:08:09")
+        );
+    }
+
+    /// Coordinates outside structures stay (a separate setting handles them) along with the
+    /// author's address, which is not the photo's place.
+    #[test]
+    fn stripping_place_names_drops_every_place_and_keeps_the_rest() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" \
+xmp:Rating=\"3\" photoshop:City=\"Хайфа\" photoshop:State=\"Хоф-ха-Кармель\" \
+Iptc4xmpCore:CountryCode=\"ISR\" exif:GPSLatitude=\"31,0.0N\">\
+<photoshop:Country>Израиль</photoshop:Country>\
+<Iptc4xmpCore:Location>Бахайские сады</Iptc4xmpCore:Location>\
+<Iptc4xmpCore:CreatorContactInfo Iptc4xmpCore:CiAdrCity=\"Тель-Авив\"/>\
+<Iptc4xmpExt:LocationCreated><rdf:Bag><rdf:li Iptc4xmpExt:Sublocation=\"Порт\" \
+exif:GPSAltitude=\"430/100\"/></rdf:Bag></Iptc4xmpExt:LocationCreated>\
+<Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li><Iptc4xmpExt:WorldRegion>Азия\
+</Iptc4xmpExt:WorldRegion></rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown>\
+</rdf:Description></rdf:RDF>";
+
+        let stripped = without_place_names(packet).expect("strip");
+
+        for place in [
+            "Хайфа",
+            "Хоф-ха-Кармель",
+            "ISR",
+            "Израиль",
+            "Бахайские сады",
+            "Порт",
+            "430/100",
+            "Азия",
+        ] {
+            assert!(!stripped.contains(place), "{place}: {stripped}");
+        }
+        assert!(stripped.contains("Тель-Авив"), "{stripped}");
+        let properties = parse(&stripped);
+        assert_eq!(properties.text(RATING), Some("3"));
+        assert_eq!(
+            properties.text(Property {
+                qname: "exif:GPSLatitude",
+                namespace: "http://ns.adobe.com/exif/1.0/",
+            }),
+            Some("31,0.0N")
+        );
+    }
+
+    #[test]
+    fn patching_keeps_foreign_properties() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+dc:creator=\"Автор\"><dc:description><rdf:Alt><rdf:li>Подпись</rdf:li></rdf:Alt>\
+</dc:description></rdf:Description></rdf:RDF>";
+
+        let edits = [(TITLE, Some(Value::LangAlt("Заголовок".into())))];
+        let (patched, other_content) = patch(packet, &edits).expect("patch");
+
+        assert!(other_content, "a foreign author is content, not skeleton");
+        let properties = parse(&patched);
+        assert_eq!(
+            properties.text(Property {
+                qname: "dc:creator",
+                namespace: DC
+            }),
+            Some("Автор")
+        );
+        assert_eq!(
+            properties.text(Property {
+                qname: "dc:description",
+                namespace: DC
+            }),
+            Some("Подпись")
+        );
+    }
+
+    #[test]
+    fn clearing_our_own_packet_drops_it() {
+        let packet = new_packet(&[(TITLE, Some(Value::LangAlt("Заголовок".into())))]);
+
+        assert_eq!(patched_packet(Some(&packet), &[(TITLE, None)]), None);
+    }
+
+    #[test]
+    fn clearing_leaves_a_foreign_packet_alone() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+dc:creator=\"Автор\"/></rdf:RDF>";
+
+        let patched = patched_packet(Some(packet), &[(TITLE, None)]).expect("packet stays");
+
+        assert_eq!(
+            parse(&patched).text(Property {
+                qname: "dc:creator",
+                namespace: DC
+            }),
+            Some("Автор")
+        );
+    }
+
+    #[test]
+    fn special_characters_survive_a_round_trip() {
+        let tricky = "<b>«ёж» & \"кот\"</b>";
+        let packet = new_packet(&[
+            (RATING, Some(Value::Simple(tricky.into()))),
+            (TITLE, Some(Value::LangAlt(tricky.into()))),
+        ]);
+
+        let properties = parse(&packet);
+        assert_eq!(properties.text(RATING), Some(tricky));
+        assert_eq!(properties.text(TITLE), Some(tricky));
+    }
+
+    /// Whether the packet parses to the end; quick-xml itself flags a mismatched closing tag.
+    fn is_well_formed(packet: &str) -> bool {
+        let mut reader = quick_xml::Reader::from_str(packet);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Name of the element containing the first element called `name`.
+    fn parent_of(packet: &str, name: &str) -> Option<String> {
+        use quick_xml::events::Event;
+
+        let mut reader = quick_xml::Reader::from_str(packet);
+        let mut open: Vec<String> = Vec::new();
+        loop {
+            let event = reader.read_event().ok()?;
+            let start = matches!(event, Event::Start(_));
+            match &event {
+                Event::Start(element) | Event::Empty(element) => {
+                    let current = element.name().as_ref().to_string();
+                    if current == name {
+                        return open.last().cloned();
+                    }
+                    if start {
+                        open.push(current);
+                    }
+                }
+                Event::End(_) => {
+                    open.pop();
+                }
+                Event::Eof => return None,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_structure_flattens_into_the_property_that_holds_it() {
+        const LOCATION: Property = Property {
+            qname: "Iptc4xmpExt:LocationCreated",
+            namespace: DC,
+        };
+        const CITY: Property = Property {
+            qname: "Iptc4xmpExt:City",
+            namespace: DC,
+        };
+
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\"><Iptc4xmpExt:LocationCreated><rdf:Bag><rdf:li>\
+<Iptc4xmpExt:City>Москва</Iptc4xmpExt:City></rdf:li></rdf:Bag>\
+</Iptc4xmpExt:LocationCreated></rdf:Description></rdf:RDF>";
+
+        let properties = parse(packet);
+
+        assert_eq!(properties.list(LOCATION), ["Москва"]);
+        assert!(properties.list(CITY).is_empty());
+    }
+
+    #[test]
+    fn skeleton_attributes_are_not_properties() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xml:lang=\"ru\" \
+xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Автор\"/></rdf:RDF>";
+
+        let properties = parse(packet);
+
+        assert_eq!(properties.text(CREATOR), Some("Автор"));
+        for qname in ["rdf:about", "xml:lang", "xmlns:dc"] {
+            assert!(
+                properties
+                    .list(Property {
+                        qname,
+                        namespace: DC
+                    })
+                    .is_empty(),
+                "{qname} is part of the record skeleton"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_value_is_dropped_with_all_of_its_items() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+<dc:subject><rdf:Bag><rdf:li>старое</rdf:li><rdf:li>прежнее</rdf:li></rdf:Bag></dc:subject>\
+<dc:description><rdf:Alt><rdf:li>Подпись</rdf:li></rdf:Alt></dc:description>\
+</rdf:Description></rdf:RDF>";
+
+        let edits = [(SUBJECT, Some(Value::Bag(vec!["новое".into()])))];
+        let (patched, _) = patch(packet, &edits).expect("patch");
+
+        assert!(
+            !patched.contains("старое"),
+            "the first old value is removed"
+        );
+        assert!(!patched.contains("прежнее"), "and the second one too");
+        assert!(is_well_formed(&patched));
+        let properties = parse(&patched);
+        assert_eq!(properties.list(SUBJECT), ["новое"]);
+        assert_eq!(
+            properties.text(DESCRIPTION),
+            Some("Подпись"),
+            "content after the removed value must survive"
+        );
+    }
+
+    #[test]
+    fn a_namespace_is_declared_once_and_only_when_missing() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"/></rdf:RDF>";
+
+        let edits = [
+            (TITLE, Some(Value::LangAlt("Заголовок".into()))),
+            (RATING, Some(Value::Simple("5".into()))),
+        ];
+        let (patched, _) = patch(packet, &edits).expect("patch");
+
+        assert_eq!(patched.matches("xmlns:dc=").count(), 1);
+        assert_eq!(patched.matches("xmlns:xmp=").count(), 1);
+        assert!(is_well_formed(&patched));
+    }
+
+    #[test]
+    fn a_value_is_written_inside_the_record() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\"/></rdf:RDF>";
+
+        let edits = [(SUBJECT, Some(Value::Bag(vec!["лес".into()])))];
+        let (patched, _) = patch(packet, &edits).expect("patch");
+
+        assert_eq!(
+            parent_of(&patched, "dc:subject").as_deref(),
+            Some("rdf:Description")
+        );
+        assert!(is_well_formed(&patched));
+    }
+
+    #[test]
+    fn a_record_with_a_body_is_not_closed_twice() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+<dc:description><rdf:Alt><rdf:li>Подпись</rdf:li></rdf:Alt></dc:description>\
+</rdf:Description></rdf:RDF>";
+
+        let edits = [(SUBJECT, Some(Value::Bag(vec!["лес".into()])))];
+        let (patched, _) = patch(packet, &edits).expect("patch");
+
+        assert!(is_well_formed(&patched));
+        let properties = parse(&patched);
+        assert_eq!(properties.list(SUBJECT), ["лес"]);
+        assert_eq!(properties.text(DESCRIPTION), Some("Подпись"));
+    }
+
+    #[test]
+    fn a_packet_cut_inside_a_value_is_left_alone() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+<dc:subject><rdf:Bag><rdf:li>обрыв";
+
+        let edits = [(SUBJECT, Some(Value::Bag(vec!["новое".into()])))];
+
+        assert_eq!(patch(packet, &edits), None);
+        assert_eq!(
+            patched_packet(Some(packet), &edits).as_deref(),
+            Some(packet)
+        );
+    }
+
+    #[test]
+    fn a_new_packet_declares_each_namespace_once() {
+        let packet = new_packet(&[
+            (TITLE, Some(Value::LangAlt("Заголовок".into()))),
+            (SUBJECT, Some(Value::Bag(vec!["лес".into()]))),
+            (RATING, Some(Value::Simple("5".into()))),
+        ]);
+
+        assert_eq!(packet.matches("xmlns:dc=").count(), 1);
+        assert_eq!(packet.matches("xmlns:xmp=").count(), 1);
+        assert!(is_well_formed(&packet));
+    }
+
+    #[test]
+    fn our_own_packet_survives_a_value_that_is_still_set() {
+        let packet = new_packet(&[(TITLE, Some(Value::LangAlt("Заголовок".into())))]);
+
+        let patched = patched_packet(
+            Some(&packet),
+            &[(TITLE, Some(Value::LangAlt("Новый".into())))],
+        )
+        .expect("the packet remains");
+
+        assert_eq!(parse(&patched).text(TITLE), Some("Новый"));
+    }
+
+    /// A JPEG segment: marker, length including its own two bytes, and payload.
+    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xFF, marker];
+        out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Spelled out separately from the module's own header so the test does not repeat the code.
+    const XMP_SEGMENT_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+
+    /// A JPEG with everything seen before pixels: JFIF `APP0`, fill bytes between segments, a
+    /// comment, the scan start with compressed data, and the end marker.
+    fn jpeg_file() -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        out.extend_from_slice(&segment(0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"));
+        out.extend_from_slice(&[0xFF, 0xFF]);
+        out.extend_from_slice(&segment(0xFE, b"comment long enough to look like a packet"));
+        out.extend_from_slice(&segment(0xDA, b"\x01\x01\0\0\0"));
+        out.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    /// A PNG chunk: length, type, payload and checksum.
+    fn chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut checked = kind.to_vec();
+        checked.extend_from_slice(payload);
+
+        let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&checked);
+        out.extend_from_slice(&crc32fast::hash(&checked).to_be_bytes());
+        out
+    }
+
+    const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    /// A PNG with a header, a foreign text chunk, two pixel chunks and the end chunk.
+    fn png_file() -> Vec<u8> {
+        let mut out = PNG_SIGNATURE.to_vec();
+        out.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        out.extend_from_slice(&chunk(
+            b"iTXt",
+            b"Description\0\0\0\0\0chunk of a foreign program",
+        ));
+        out.extend_from_slice(&chunk(b"IDAT", &[0x78, 0x9c, 0x63, 0x00]));
+        out.extend_from_slice(&chunk(b"IDAT", &[0x01, 0x00, 0x00]));
+        out.extend_from_slice(&chunk(b"IEND", &[]));
+        out
+    }
+
+    /// Each test needs its own `name`, because tests run in parallel.
+    fn write_temp(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join("rinva_xmp_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write the temporary file");
+        path
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(sidecar_path(&path.to_string_lossy()));
+    }
+
+    fn sample_packet() -> String {
+        new_packet(&[(TITLE, Some(Value::LangAlt("Закат".into())))])
+    }
+
+    #[test]
+    fn a_packet_goes_inside_the_container_it_belongs_to() {
+        let packet = sample_packet();
+
+        for (name, source, inside) in [
+            (
+                "jpeg.jpg",
+                jpeg_file(),
+                jpeg::read_packet as fn(&str) -> Option<String>,
+            ),
+            ("png.png", png_file(), png::read_packet),
+        ] {
+            let path = write_temp(name, &source);
+            let file = path.to_str().expect("path");
+
+            write_packet(&FileEdit::begin(file), Some(&packet)).expect("write the packet");
+
+            assert_eq!(inside(file).as_deref(), Some(packet.as_str()), "{name}");
+            assert!(
+                !sidecar_path(file).exists(),
+                "{name}: no sidecar is needed next to the container"
+            );
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn writing_and_clearing_leaves_the_file_byte_for_byte_the_same() {
+        let packet = sample_packet();
+        let mut jpeg_with_tail = jpeg_file();
+        // Cameras append their own data after the end marker.
+        jpeg_with_tail.extend_from_slice(b"tail");
+        let mut png_with_tail = png_file();
+        png_with_tail.extend_from_slice(b"tail");
+
+        for (name, source) in [
+            ("roundtrip.jpg", jpeg_with_tail),
+            ("roundtrip.png", png_with_tail),
+        ] {
+            let path = write_temp(name, &source);
+            let file = path.to_str().expect("path");
+
+            write_packet(&FileEdit::begin(file), Some(&packet)).expect("write the packet");
+            let written = std::fs::read(&path).expect("read the file");
+            write_packet(&FileEdit::begin(file), None).expect("remove the packet");
+
+            assert!(written.len() > source.len(), "{name}: the packet was added");
+            assert_eq!(
+                std::fs::read(&path).expect("read the file"),
+                source,
+                "{name}: removal restored the file to its original form"
+            );
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn a_single_fill_byte_before_exif_keeps_the_exif_segment_whole() {
+        let exif = segment(0xE1, b"Exif\0\0MM\0\x2a\0\0\0\x08");
+        let mut source = vec![0xFF, 0xD8, 0xFF];
+        source.extend_from_slice(&exif);
+        source.extend_from_slice(&jpeg_file()[2..]);
+
+        let written = rewrite_in_memory(&source, Some(&sample_packet()), jpeg::write_with_packet)
+            .expect("write the packet");
+        let segments: Vec<&[u8]> = crate::jpeg_segments::in_memory(&written)
+            .map(|(_, segment)| &written[segment])
+            .collect();
+
+        assert_eq!(segments.first(), Some(&exif.as_slice()));
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment[4..].starts_with(XMP_SEGMENT_HEADER)),
+            "the packet is written as a separate segment"
+        );
+        assert_eq!(
+            rewrite_in_memory(&written, None, jpeg::write_with_packet).expect("remove the packet"),
+            source,
+            "removal restored the file to its original form"
+        );
+    }
+
+    #[test]
+    fn a_second_write_replaces_the_packet_instead_of_adding_one() {
+        for (name, source, needle) in [
+            ("twice.jpg", jpeg_file(), XMP_SEGMENT_HEADER),
+            ("twice.png", png_file(), &b"XML:com.adobe.xmp\0"[..]),
+        ] {
+            let path = write_temp(name, &source);
+            let file = path.to_str().expect("path");
+
+            write_packet(&FileEdit::begin(file), Some(&sample_packet())).expect("write the packet");
+            write_packet(
+                &FileEdit::begin(file),
+                Some(&new_packet(&[(
+                    TITLE,
+                    Some(Value::LangAlt("Рассвет".into())),
+                )])),
+            )
+            .expect("rewrite the packet");
+
+            let data = std::fs::read(&path).expect("read the file");
+            let copies = data
+                .windows(needle.len())
+                .filter(|window| *window == needle)
+                .count();
+
+            assert_eq!(copies, 1, "{name}");
+            assert_eq!(
+                read_packet(file).map(|packet| parse(&packet).text(TITLE).map(str::to_string)),
+                Some(Some("Рассвет".to_string())),
+                "{name}"
+            );
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn the_written_png_chunk_carries_a_valid_crc() {
+        let packet = fixtures::oversized_packet();
+        let written = rewrite_in_memory(&png_file(), Some(&packet), png::write_with_packet)
+            .expect("write the packet");
+
+        let chunks: Vec<_> = png_chunks::in_memory(&written).collect();
+        assert_eq!(chunks.len(), 6, "exactly one chunk was added");
+        for chunk in chunks {
+            let crc_start = chunk.whole.end - 4;
+            let checked = &written[chunk.whole.start + 4..crc_start];
+            let stored = &written[crc_start..chunk.whole.end];
+            assert_eq!(
+                stored,
+                crc32fast::hash(checked).to_be_bytes(),
+                "{}",
+                String::from_utf8_lossy(&chunk.kind)
+            );
+        }
+        assert_eq!(read_packet_from_png(&written), Some(packet));
+    }
+
+    fn read_packet_from_png(bytes: &[u8]) -> Option<String> {
+        let path = write_temp("crc.png", bytes);
+        let packet = png::read_packet(path.to_str().expect("path"));
+        cleanup(&path);
+        packet
+    }
+
+    #[test]
+    fn a_foreign_text_chunk_survives_the_write() {
+        let path = write_temp("foreign_chunk.png", &png_file());
+        let file = path.to_str().expect("path");
+
+        write_packet(&FileEdit::begin(file), Some(&sample_packet())).expect("write the packet");
+        let data = std::fs::read(&path).expect("read the file");
+
+        assert!(
+            data.windows(11).any(|window| window == b"Description"),
+            "the foreign chunk is still in place"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn the_packet_is_written_before_the_pixels() {
+        let path = write_temp("before_pixels.png", &png_file());
+        let file = path.to_str().expect("path");
+
+        write_packet(&FileEdit::begin(file), Some(&sample_packet())).expect("write the packet");
+        let data = std::fs::read(&path).expect("read the file");
+        let position = |needle: &[u8]| {
+            data.windows(needle.len())
+                .position(|window| window == needle)
+                .expect("chunk is found")
+        };
+
+        assert!(position(b"XML:com.adobe.xmp\0") < position(b"IDAT"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_packet_after_the_pixels_is_not_read() {
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        bytes.extend_from_slice(&chunk(b"IDAT", &[0x78, 0x9c, 0x63, 0x00]));
+        let mut payload = b"XML:com.adobe.xmp\0".to_vec();
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        payload.extend_from_slice(sample_packet().as_bytes());
+        bytes.extend_from_slice(&chunk(b"iTXt", &payload));
+        bytes.extend_from_slice(&chunk(b"IEND", &[]));
+
+        let path = write_temp("after_pixels.png", &bytes);
+
+        assert_eq!(png::read_packet(path.to_str().expect("path")), None);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_rewrite_drops_a_packet_after_the_pixels_and_keeps_a_truncated_tail() {
+        let mut payload = b"XML:com.adobe.xmp\0".to_vec();
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        payload.extend_from_slice(sample_packet().as_bytes());
+        let truncated = &chunk(b"tEXt", b"Comment\0cut short")[..14];
+
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        bytes.extend_from_slice(&chunk(b"IDAT", &[0x78, 0x9c, 0x63, 0x00]));
+        bytes.extend_from_slice(&chunk(b"iTXt", &payload));
+        bytes.extend_from_slice(&chunk(b"IEND", &[]));
+        bytes.extend_from_slice(truncated);
+        let path = write_temp("rewrite_after_pixels.png", &bytes);
+        let file = path.to_str().expect("path");
+
+        let title = new_packet(&[(TITLE, Some(Value::LangAlt("Рассвет".into())))]);
+        write_packet(&FileEdit::begin(file), Some(&title)).expect("write the packet");
+        let data = std::fs::read(&path).expect("read the file");
+
+        let keyword = b"XML:com.adobe.xmp\0";
+        let copies = data
+            .windows(keyword.len())
+            .filter(|window| window == keyword)
+            .count();
+        assert_eq!(copies, 1);
+        assert_eq!(read_packet(file).as_deref(), Some(title.as_str()));
+        assert!(data.ends_with(truncated));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_chunk_beyond_the_limit_is_not_read() {
+        let mut payload = b"XML:com.adobe.xmp\0".to_vec();
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        payload.resize(MAX_PACKET_BYTES + 1, b' ');
+
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        bytes.extend_from_slice(&chunk(b"iTXt", &payload));
+        bytes.extend_from_slice(&chunk(b"IEND", &[]));
+        let path = write_temp("huge_chunk.png", &bytes);
+
+        assert_eq!(png::read_packet(path.to_str().expect("path")), None);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_packet_of_several_kilobytes_survives_the_round_trip() {
+        let long: Vec<String> = (0..400)
+            .map(|index| format!("ключевое слово {index}"))
+            .collect();
+        let packet = new_packet(&[(SUBJECT, Some(Value::Bag(long.clone())))]);
+        assert!(
+            packet.len() > 4096,
+            "the packet must be noticeably longer than the mutant limit"
+        );
+
+        for (name, source) in [("large.jpg", jpeg_file()), ("large.png", png_file())] {
+            let path = write_temp(name, &source);
+            let file = path.to_str().expect("path");
+
+            write_packet(&FileEdit::begin(file), Some(&packet)).expect("write the packet");
+            let read = read_packet(file).expect("packet is read");
+
+            assert_eq!(parse(&read).list(SUBJECT), long.as_slice(), "{name}");
+            cleanup(&path);
+        }
+    }
+
+    /// An empty XMP segment (header, no packet) does not shadow the real one, and the same header
+    /// inside a comment is plain text.
+    #[test]
+    fn only_a_real_xmp_segment_is_taken_for_the_packet() {
+        let packet = sample_packet();
+        let mut payload = XMP_SEGMENT_HEADER.to_vec();
+        payload.extend_from_slice(packet.as_bytes());
+        let mut comment = XMP_SEGMENT_HEADER.to_vec();
+        comment.extend_from_slice("<x:xmpmeta>чужой текст, а не пакет</x:xmpmeta>".as_bytes());
+
+        let mut bytes = vec![0xFF, 0xD8];
+        bytes.extend_from_slice(&segment(0xFE, &comment));
+        bytes.extend_from_slice(&segment(0xE1, XMP_SEGMENT_HEADER));
+        bytes.extend_from_slice(&segment(0xE1, &payload));
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        let path = write_temp("empty_xmp.jpg", &bytes);
+
+        assert_eq!(
+            jpeg::read_packet(path.to_str().expect("path")).as_deref(),
+            Some(packet.as_str())
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_packet_in_the_last_segment_is_removed_too() {
+        let mut payload = XMP_SEGMENT_HEADER.to_vec();
+        payload.extend_from_slice(sample_packet().as_bytes());
+
+        let mut source = vec![0xFF, 0xD8];
+        source.extend_from_slice(&segment(0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"));
+        let head = source.clone();
+        source.extend_from_slice(&segment(0xE1, &payload));
+        let path = write_temp("last_segment.jpg", &source);
+        let file = path.to_str().expect("path");
+
+        write_packet(&FileEdit::begin(file), None).expect("remove the packet");
+
+        assert_eq!(std::fs::read(&path).expect("read the file"), head);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_file_ending_on_a_marker_byte_is_not_read_past_its_end() {
+        let mut source = vec![0xFF, 0xD8];
+        source.extend_from_slice(&segment(0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"));
+        source.push(0xFF);
+        let path = write_temp("stray_marker.jpg", &source);
+        let file = path.to_str().expect("path");
+
+        write_packet(&FileEdit::begin(file), Some(&sample_packet())).expect("write the packet");
+        assert_eq!(read_packet(file).as_deref(), Some(sample_packet().as_str()));
+
+        write_packet(&FileEdit::begin(file), None).expect("remove the packet");
+        assert_eq!(std::fs::read(&path).expect("read the file"), source);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_container_it_claims_is_refused() {
+        let packet = sample_packet();
+
+        for (name, bytes) in [
+            ("empty.jpg", Vec::new()),
+            ("one_byte.jpg", vec![0xFF]),
+            ("wrong_first.jpg", vec![0x00, 0xD8, 0xFF, 0xD9]),
+            ("wrong_second.jpg", vec![0xFF, 0x00, 0xFF, 0xD9]),
+        ] {
+            let path = write_temp(name, &bytes);
+
+            assert!(
+                rewrite_file(
+                    path.to_str().expect("path"),
+                    Some(&packet),
+                    jpeg::write_with_packet
+                )
+                .is_err(),
+                "{name}"
+            );
+            cleanup(&path);
+        }
+
+        let path = write_temp("not_a_png.png", b"just some bytes, not a png at all");
+        assert!(
+            rewrite_file(
+                path.to_str().expect("path"),
+                Some(&packet),
+                png::write_with_packet
+            )
+            .is_err()
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn other_formats_get_a_sidecar_and_keep_the_original_intact() {
+        let source = b"II*\0not a real tiff, and it does not have to be";
+        let path = write_temp("sidecar.tiff", source);
+        let file = path.to_str().expect("path");
+        let packet = sample_packet();
+
+        write_packet(&FileEdit::begin(file), Some(&packet)).expect("write the sidecar");
+
+        assert_eq!(std::fs::read(&path).expect("read the file"), source);
+        assert_eq!(read_packet(file).as_deref(), Some(packet.as_str()));
+
+        write_packet(&FileEdit::begin(file), None).expect("remove the sidecar");
+
+        assert!(!sidecar_path(file).exists());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn clearing_a_missing_sidecar_is_not_an_error() {
+        let path = write_temp("no_sidecar.tiff", b"II*\0");
+
+        assert!(write_packet(&FileEdit::begin(path.to_str().expect("path")), None).is_ok());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_be_removed_is_reported() {
+        let path = write_temp("blocked.tiff", b"II*\0");
+        let file = path.to_str().expect("path");
+        // A directory in place of the sidecar cannot be removed as a file.
+        let sidecar = sidecar_path(file);
+        let _ = std::fs::remove_file(&sidecar);
+        std::fs::create_dir_all(&sidecar).expect("create a directory in place of the sidecar");
+
+        let refused = write_packet(&FileEdit::begin(file), None);
+
+        let _ = std::fs::remove_dir(&sidecar);
+        let _ = std::fs::remove_file(&path);
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn updating_a_png_keeps_foreign_properties() {
+        let foreign = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+dc:creator=\"Автор\"/></rdf:RDF>";
+        let path = write_temp("update.png", &png_file());
+        let file = path.to_str().expect("path");
+        write_packet(&FileEdit::begin(file), Some(foreign)).expect("write the foreign packet");
+
+        update(
+            &FileEdit::begin(file),
+            &[(TITLE, Some(Value::LangAlt("Заголовок".into())))],
+        )
+        .expect("edit");
+
+        let properties = parse(&read_packet(file).expect("packet is read"));
+        assert_eq!(properties.text(CREATOR), Some("Автор"));
+        assert_eq!(properties.text(TITLE), Some("Заголовок"));
+        cleanup(&path);
+    }
+
+    const EXTENSION_SEGMENT_HEADER: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+
+    const HAS_EXTENDED: Property = Property {
+        qname: "xmpNote:HasExtendedXMP",
+        namespace: "http://ns.adobe.com/xmp/note/",
+    };
+    const HISTORY_EVENT: Property = Property {
+        qname: "stEvt:instanceID",
+        namespace: "http://ns.adobe.com/xap/1.0/sType/ResourceEvent#",
+    };
+    const PHOTOSHOP_HISTORY: Property = Property {
+        qname: "photoshop:History",
+        namespace: "http://ns.adobe.com/photoshop/1.0/",
+    };
+    const CAMERA_RAW_VERSION: Property = Property {
+        qname: "crs:Version",
+        namespace: "http://ns.adobe.com/camera-raw-settings/1.0/",
+    };
+
+    /// XMP segment payloads in file order, without headers: standard parts and extended pieces.
+    fn xmp_segments(data: &[u8]) -> (Vec<&[u8]>, Vec<&[u8]>) {
+        let mut standard = Vec::new();
+        let mut extension = Vec::new();
+        for (marker, segment) in crate::jpeg_segments::in_memory(data) {
+            let payload = &data[segment.start + 4..segment.end];
+            if marker != 0xE1 {
+                continue;
+            }
+            if let Some(packet) = payload.strip_prefix(XMP_SEGMENT_HEADER) {
+                standard.push(packet);
+            } else if let Some(piece) = payload.strip_prefix(EXTENSION_SEGMENT_HEADER) {
+                extension.push(piece);
+            }
+        }
+        (standard, extension)
+    }
+
+    /// The standard part carries `xmpNote:HasExtendedXMP` equal to the uppercase-hex MD5 of the
+    /// extended part; its pieces share the GUID and full length and have contiguous offsets.
+    #[test]
+    fn a_packet_larger_than_a_segment_is_written_as_extended_xmp() {
+        let path = write_temp("extended.jpg", &jpeg_file());
+        let file = path.to_str().expect("path");
+
+        write_packet(&FileEdit::begin(file), Some(&fixtures::oversized_packet()))
+            .expect("write the packet");
+
+        let data = std::fs::read(&path).expect("read the file");
+        let (standard, pieces) = xmp_segments(&data);
+        let [standard] = standard[..] else {
+            panic!("expected a single main part: {}", standard.len());
+        };
+        let standard = parse(std::str::from_utf8(standard).expect("UTF-8"));
+        let guid = standard
+            .text(HAS_EXTENDED)
+            .expect("reference to the extended part");
+        assert!(
+            pieces.len() >= 2,
+            "the extended part is longer than one segment"
+        );
+        let mut whole = Vec::new();
+        let mut lengths = Vec::new();
+        for piece in &pieces {
+            assert_eq!(&piece[..32], guid.as_bytes());
+            lengths.push(u32::from_be_bytes(piece[32..36].try_into().expect("length")) as usize);
+            let offset = u32::from_be_bytes(piece[36..40].try_into().expect("offset"));
+            assert_eq!(offset as usize, whole.len());
+            whole.extend_from_slice(&piece[40..]);
+        }
+        assert!(lengths.iter().all(|length| *length == whole.len()));
+        let md5: String = {
+            use md5::Digest as _;
+            md5::Md5::digest(&whole)
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect()
+        };
+        assert_eq!(guid, md5);
+        assert_eq!(standard.text(TITLE), Some("Закат"));
+        assert_eq!(standard.text(RATING), Some("4"));
+        assert!(standard.list(HISTORY_EVENT).is_empty());
+        assert!(standard.list(PHOTOSHOP_HISTORY).is_empty());
+        assert!(standard.list(CAMERA_RAW_VERSION).is_empty());
+
+        let merged = parse(&read_packet(file).expect("packet is read"));
+        assert_eq!(merged.text(TITLE), Some("Закат"));
+        assert_eq!(merged.text(CAMERA_RAW_VERSION), Some("16.0"));
+        assert!(merged.text(PHOTOSHOP_HISTORY).is_some());
+        assert_eq!(merged.list(HISTORY_EVENT).len(), fixtures::HISTORY_EVENTS);
+        assert!(merged.list(HAS_EXTENDED).is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn rewriting_an_extended_packet_leaves_no_old_pieces() {
+        let path = write_temp("extended_twice.jpg", &jpeg_file());
+        let file = path.to_str().expect("path");
+        write_packet(&FileEdit::begin(file), Some(&fixtures::oversized_packet()))
+            .expect("write the packet");
+        let before = std::fs::read(&path).expect("read the file");
+        let written = xmp_segments(&before).1.len();
+
+        update(
+            &FileEdit::begin(file),
+            &[(TITLE, Some(Value::LangAlt("Рассвет".into())))],
+        )
+        .expect("edit");
+
+        let data = std::fs::read(&path).expect("read the file");
+        let (standard, pieces) = xmp_segments(&data);
+        assert_eq!(standard.len(), 1);
+        let guid = parse(std::str::from_utf8(standard[0]).expect("UTF-8"))
+            .text(HAS_EXTENDED)
+            .map(str::to_string)
+            .expect("reference to the extended part");
+        assert_eq!(pieces.len(), written);
+        assert!(pieces.iter().all(|piece| &piece[..32] == guid.as_bytes()));
+        let merged = parse(&read_packet(file).expect("packet is read"));
+        assert_eq!(merged.text(TITLE), Some("Рассвет"));
+        assert_eq!(merged.list(HISTORY_EVENT).len(), fixtures::HISTORY_EVENTS);
+
+        write_packet(&FileEdit::begin(file), Some(&sample_packet())).expect("rewrite the packet");
+
+        let after = std::fs::read(&path).expect("read the file");
+        let (standard, pieces) = xmp_segments(&after);
+        assert_eq!(standard.len(), 1);
+        assert!(pieces.is_empty());
+        cleanup(&path);
+    }
+
+    /// Pieces with a foreign GUID, belonging to another standard part, are not merged.
+    #[test]
+    fn extended_pieces_are_assembled_in_any_order() {
+        let path = write_temp("extended_order.jpg", &jpeg_file());
+        let file = path.to_str().expect("path");
+        write_packet(&FileEdit::begin(file), Some(&fixtures::oversized_packet()))
+            .expect("write the packet");
+        let expected = read_packet(file).expect("packet is read");
+        let data = std::fs::read(&path).expect("read the file");
+        let (standard, pieces) = xmp_segments(&data);
+
+        let mut foreign = pieces[0].to_vec();
+        foreign[..32].copy_from_slice(&[b'F'; 32]);
+        let mut shuffled = vec![0xFF, 0xD8];
+        for piece in pieces.iter().rev().chain([&&foreign[..]]) {
+            shuffled.extend_from_slice(&segment(0xE1, &[EXTENSION_SEGMENT_HEADER, piece].concat()));
+        }
+        shuffled.extend_from_slice(&segment(0xE1, &[XMP_SEGMENT_HEADER, standard[0]].concat()));
+        shuffled.extend_from_slice(&jpeg_file()[2..]);
+        let shuffled_path = write_temp("extended_shuffled.jpg", &shuffled);
+
+        assert_eq!(
+            read_packet(shuffled_path.to_str().expect("path")),
+            Some(expected)
+        );
+        cleanup(&path);
+        cleanup(&shuffled_path);
+    }
+}

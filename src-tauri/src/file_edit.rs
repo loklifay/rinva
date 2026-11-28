@@ -1,0 +1,256 @@
+//! Edits of one file, one at a time.
+//!
+//! A metadata edit is a cycle: read the file, change its own field, publish a full copy. Atomic
+//! publication through [`crate::atomic_write::TempFile`] does not protect against two overlapping
+//! cycles: the last copy erases the first one's field. For JPEG a rating is also written twice,
+//! to EXIF and to XMP.
+//!
+//! So the whole cycle runs under [`FileEdit`], and functions that publish metadata take it
+//! instead of a path. Saving pixels over a file and name operations ([`FileEditSet`]) share the
+//! same queue. Serialization applies within the process only.
+
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::utils::path_compare_key;
+use parking_lot::{Condvar, Mutex};
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::Path;
+use std::sync::LazyLock;
+
+/// Keys of paths being edited right now.
+static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Wakes all waiters when an edit finishes; concurrent edits are few.
+static FINISHED: Condvar = Condvar::new();
+
+/// Edit-queue key, equal for all spellings of a file: built from the canonicalized parent (as
+/// [`crate::utils::resolve_output_path`] does), since the file may not exist yet.
+fn edit_key(path: &Path) -> String {
+    let canonical = path
+        .parent()
+        .zip(path.file_name())
+        .and_then(|(parent, name)| {
+            crate::utils::canonicalize_normalized(parent)
+                .ok()
+                .map(|parent| parent.join(name))
+        });
+    path_compare_key(canonical.as_deref().unwrap_or(path))
+}
+
+/// A held file edit. Another edit of the same file (by [`edit_key`]) waits until this one is
+/// dropped.
+#[must_use = "the edit ends on drop, so without binding it to a variable it would not protect the cycle"]
+pub struct FileEdit {
+    path: String,
+    key: String,
+}
+
+impl FileEdit {
+    /// Waits for other edits of the file, then takes it. Blocks; use only on blocking threads and
+    /// the rayon pool. Not reentrant: nested steps take the held edit as a parameter.
+    pub fn begin(path: &str) -> FileEdit {
+        let key = edit_key(Path::new(path));
+        let mut active = ACTIVE.lock();
+        while active.contains(&key) {
+            FINISHED.wait(&mut active);
+        }
+        active.insert(key.clone());
+        FileEdit {
+            path: path.to_string(),
+            key,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl Drop for FileEdit {
+    fn drop(&mut self) {
+        ACTIVE.lock().remove(&self.key);
+        FINISHED.notify_all();
+    }
+}
+
+/// Edit of several paths at once, for rename, move and delete. Paths are taken together to avoid
+/// deadlock between `A -> B` and `B -> A`.
+#[must_use = "the edit ends on drop, so without binding it to a variable it would not protect the operation"]
+pub struct FileEditSet {
+    keys: Vec<String>,
+}
+
+impl FileEditSet {
+    /// Takes all paths of the set. Same rules as [`FileEdit::begin`]: blocks the thread and is
+    /// not reentrant.
+    pub fn begin<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> FileEditSet {
+        let mut keys: Vec<String> = paths
+            .into_iter()
+            .map(|path| edit_key(path.as_ref()))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let mut active = ACTIVE.lock();
+        while keys.iter().any(|key| active.contains(key)) {
+            FINISHED.wait(&mut active);
+        }
+        active.extend(keys.iter().cloned());
+        FileEditSet { keys }
+    }
+}
+
+impl Drop for FileEditSet {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock();
+        for key in &self.keys {
+            active.remove(key);
+        }
+        drop(active);
+        FINISHED.notify_all();
+    }
+}
+
+/// Content hash for edits that read long before writing; checked under a held [`FileEdit`] by
+/// [`ContentRevision::ensure_current`]. A hash because rating writes keep the modification time.
+pub(crate) struct ContentRevision {
+    key: String,
+    hash: u64,
+}
+
+impl ContentRevision {
+    /// Taken before reading pixels, so a race gives a spurious refusal, never a missed change.
+    pub(crate) fn read(path: &str) -> CommandResult<Self> {
+        Ok(Self {
+            key: edit_key(Path::new(path)),
+            hash: content_hash(Path::new(path))?,
+        })
+    }
+
+    /// Fails with `FileChanged` if `edit` targets the same file and its content differs.
+    pub(crate) fn ensure_current(&self, edit: &FileEdit) -> CommandResult<()> {
+        if edit.key != self.key || content_hash(Path::new(edit.path()))? == self.hash {
+            return Ok(());
+        }
+        let name = Path::new(edit.path()).file_name().map_or_else(
+            || edit.path().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Err(CommandError::new(
+            ErrorCode::FileChanged,
+            format!("{} changed while it was being processed", edit.path()),
+        )
+        .with("name", name))
+    }
+}
+
+fn content_hash(path: &Path) -> CommandResult<u64> {
+    let mut file = std::fs::File::open(path).context("Failed to open the source")?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .context("Failed to read the source")?;
+        if read == 0 {
+            return Ok(hasher.digest());
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_second_edit_of_the_same_file_waits_for_the_first() {
+        let first = FileEdit::begin("C:/photos/file_edit_same.jpg");
+        let same_file = if cfg!(windows) {
+            "c:\\PHOTOS\\file_edit_same.JPG"
+        } else {
+            "C:/photos/file_edit_same.jpg"
+        };
+
+        let (started, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _second = FileEdit::begin(same_file);
+                started.send(()).expect("send");
+            });
+
+            let _other = FileEdit::begin("C:/photos/file_edit_other.jpg");
+            assert!(
+                waiting.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the second edit must not start while the first one runs"
+            );
+            drop(first);
+            waiting
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the second edit must start after the first one ends");
+        });
+    }
+
+    /// A junction, not a symlink: it can be created without administrator rights.
+    #[cfg(windows)]
+    #[test]
+    fn an_edit_through_a_junction_waits_for_an_edit_of_its_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("photos");
+        std::fs::create_dir(&target).expect("create target");
+        let link = dir.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        let first = FileEdit::begin(&target.join("photo.jpg").to_string_lossy());
+        let through_link = link.join("photo.jpg").to_string_lossy().into_owned();
+
+        let (started, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _second = FileEdit::begin(&through_link);
+                started.send(()).expect("send");
+            });
+            assert!(
+                waiting.recv_timeout(Duration::from_millis(200)).is_err(),
+                "an edit through a junction must not start while an edit of its target runs"
+            );
+            drop(first);
+            waiting
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the second edit must start after the first one ends");
+        });
+    }
+
+    #[test]
+    fn a_set_waits_for_an_edit_of_any_of_its_paths() {
+        let edit = FileEdit::begin("C:/photos/file_edit_set_b.jpg");
+
+        let (started, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _set = FileEditSet::begin([
+                    "C:/photos/file_edit_set_a.jpg",
+                    "C:/photos/file_edit_set_b.jpg",
+                ]);
+                started.send(()).expect("send");
+            });
+            assert!(
+                waiting.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the set must not start while one of its paths is busy"
+            );
+            drop(edit);
+            waiting
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the set must start after the edit ends");
+        });
+    }
+}

@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  # Called from release.yml so a tag is never published without CI.
+  workflow_call:
+
+jobs:
+  check-frontend:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm lint
+
+      - run: pnpm format:check
+
+      - run: pnpm check
+
+      - run: pnpm test:unit
+
+      - run: pnpm build
+
+  check-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            src-tauri
+            src-tauri/onnx-plugin
+
+      - run: cargo fmt -- --check
+        working-directory: src-tauri
+
+      # Without `--locked` cargo rewrites Cargo.lock and checks a different graph than the release.
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: src-tauri
+
+      - run: cargo test --locked
+        working-directory: src-tauri
+
+  check-onnx-plugin:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri/onnx-plugin
+
+      - run: cargo fmt -- --check
+        working-directory: src-tauri/onnx-plugin
+
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: src-tauri/onnx-plugin
+
+      - run: cargo test --locked
+        working-directory: src-tauri/onnx-plugin
+
+  # No separate deny/audit: its dependencies (resvg, windows) are in the main crate's graph.
+  check-svg-thumbnailer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri/svg-thumbnailer
+
+      - run: cargo fmt -- --check
+        working-directory: src-tauri/svg-thumbnailer
+
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: src-tauri/svg-thumbnailer
+
+      - run: cargo test --locked
+        working-directory: src-tauri/svg-thumbnailer
+
+  # Blocking: licenses and sources change only with dependency edits.
+  # Advisories appear independently, so they live in `security-audit`.
+  dependency-policy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+
+      - run: cargo deny --locked check bans licenses sources
+        working-directory: src-tauri
+
+      - run: cargo deny --locked check --config ../deny.toml bans licenses sources
+        working-directory: src-tauri/onnx-plugin
+
+  security-audit:
+    runs-on: windows-latest
+    # Non-blocking: a new RUSTSEC or npm advisory must not stop a release.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --prod
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+        with:
+          tool: cargo-audit
+
+      - run: cargo audit
+        working-directory: src-tauri
+
+      - run: cargo audit
+        working-directory: src-tauri/onnx-plugin
+
+      - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+
+      - run: cargo deny --locked check advisories
+        working-directory: src-tauri
+
+      - run: cargo deny --locked check --config ../deny.toml advisories
+        working-directory: src-tauri/onnx-plugin

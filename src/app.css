@@ -1,0 +1,550 @@
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+:root {
+    --bg-primary: #ffffff;
+    --bg-primary-rgb: 255, 255, 255;
+    --bg-secondary: #f5f5f5;
+    --bg-tertiary: #ebebeb;
+    --text-primary: #1a1a1a;
+    --text-secondary: #666666;
+    /* 4.6:1 on --bg-primary, the AA threshold. */
+    --text-muted: #757575;
+    --accent: #1a1a1a;
+    /* Must match --accent. */
+    --accent-rgb: 26, 26, 26;
+    --accent-hover: #333333;
+    --accent-text: #ffffff;
+    --border: #e0e0e0;
+    --shadow: rgba(0, 0, 0, 0.1);
+
+    /* Elevation is set by offset and blur, the theme only by alpha.
+       --shadow-hairline is the second layer of dark designer panels: a light top edge. */
+    --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.15);
+    --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.2);
+    --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.25);
+    --shadow-xl: 0 20px 60px rgba(0, 0, 0, 0.3);
+    --shadow-hairline: inset 0 0.5px 0 rgba(255, 255, 255, 0.04);
+
+    --danger: #dc2626;
+    --danger-hover: #b91c1c;
+    /* Fill under white text; --danger is also a text color, and the dark theme splits the roles. */
+    --danger-surface: #dc2626;
+    --danger-surface-hover: #b91c1c;
+    /* Text and icon colors, darkened to the AA threshold on white. */
+    --success: #15803d;
+    --warning: #b45309;
+
+    /* Control edge, 3:1 per WCAG 1.4.11; --border is only a divider. */
+    --border-strong: #949494;
+
+    --checker-light: #ffffff;
+    --checker-dark: #cccccc;
+
+    /* Settings window: background, group card, item well. No borders, so adjacent steps must
+       differ in tone in both themes. */
+    --pane-bg: #f3f3f4;
+    --pane-card: #ffffff;
+    --pane-card-hover: #f7f7f8;
+    --pane-well: #ececee;
+    --pane-well-hover: #e1e1e4;
+
+    /* --modal-edge keeps the near-black dark-theme window from merging into the scrim. */
+    --modal-bg: var(--bg-primary);
+    --modal-divider: var(--border);
+    --modal-edge: transparent;
+    --modal-well: var(--bg-tertiary);
+    --modal-well-hover: var(--bg-secondary);
+    --modal-raised: var(--bg-primary);
+    /* Read-only list (name preview), deeper than field wells. */
+    --modal-sunken: var(--bg-tertiary);
+
+    /* Not themed: a label is recognized by color, matching Bridge and Lightroom. */
+    --label-red: #e0524a;
+    --label-yellow: #e0b83a;
+    --label-green: #4caf50;
+    --label-blue: #4a90e0;
+    --label-purple: #9b59b6;
+
+    --fullscreen-bg: 255, 255, 255;
+    --fullscreen-text: #1a1a1a;
+    --fullscreen-text-muted: rgba(0, 0, 0, 0.6);
+    --fullscreen-panel-bg: rgba(255, 255, 255, 0.95);
+    --fullscreen-panel-border: rgba(0, 0, 0, 0.1);
+
+    /* A white halo is invisible on the light theme, so this is a soft shadow. */
+    --glow: rgba(0, 0, 0, 0.55);
+    --glow-danger: #e81123;
+}
+
+/* Surfaces that are dark in both themes (modal scrim, slideshow, designer panels, loupe,
+   context menu): themed tokens do not fit them, so these values live outside [data-theme].
+   An owner declares only what is missing here, not copies of the steps. */
+:root {
+    /* Alpha, not gray, to suit backdrops of any density. --on-dark-idle (3.5:1) is the 1.4.11
+       threshold for a resting glyph; labels use --on-dark-muted (4.6:1) or above. */
+    --on-dark-strong: #ffffff;
+    --on-dark: rgba(255, 255, 255, 0.9);
+    /* Opaque: translucent text over an image shimmers on tooltips and toasts. */
+    --on-dark-body: #f0f0f0;
+    --on-dark-secondary: rgba(255, 255, 255, 0.7);
+    --on-dark-muted: rgba(255, 255, 255, 0.55);
+    --on-dark-idle: rgba(255, 255, 255, 0.4);
+    --on-dark-dim: rgba(255, 255, 255, 0.25);
+
+    --on-dark-surface: rgba(20, 20, 20, 0.9);
+    /* Separate from alpha: panels with configurable opacity change only the alpha. */
+    --on-dark-panel-rgb: 10, 10, 10;
+    --on-dark-panel: rgba(var(--on-dark-panel-rgb), 0.95);
+    --on-dark-tooltip: rgba(15, 15, 15, 0.92);
+
+    /* The scene behind a modal stays readable, the frame under a plate is faintly visible, and
+       under strong it is hidden. */
+    --on-dark-scrim-soft: rgba(0, 0, 0, 0.5);
+    --on-dark-scrim: rgba(0, 0, 0, 0.7);
+    --on-dark-scrim-strong: rgba(0, 0, 0, 0.92);
+
+    /* A prominence ladder, not a state ladder: a quiet element rests on fill and rises to
+       -hover; a loud one starts at -hover and goes to -active. */
+    --on-dark-fill: rgba(255, 255, 255, 0.06);
+    --on-dark-fill-hover: rgba(255, 255, 255, 0.12);
+    --on-dark-fill-active: rgba(255, 255, 255, 0.2);
+
+    /* Same ladder; white with alpha, as a gray edge would darken a translucent panel. */
+    --on-dark-border-soft: rgba(255, 255, 255, 0.06);
+    --on-dark-border: rgba(255, 255, 255, 0.12);
+    --on-dark-border-strong: rgba(255, 255, 255, 0.2);
+    --on-dark-border-bright: rgba(255, 255, 255, 0.35);
+
+    --on-dark-track: rgba(255, 255, 255, 0.2);
+    --on-dark-progress: rgba(255, 255, 255, 0.9);
+
+    /* Same hues as --toast-*, but they mark selection, deletion and copying, not outcomes. */
+    --on-dark-accent: #3b82f6;
+    --on-dark-accent-border: rgba(59, 130, 246, 0.5);
+    --on-dark-accent-fill: rgba(59, 130, 246, 0.15);
+    --on-dark-danger: #ef4444;
+    --on-dark-danger-fill: rgba(239, 68, 68, 0.15);
+    --on-dark-danger-fill-hover: rgba(239, 68, 68, 0.25);
+    --on-dark-success: #22c55e;
+    --on-dark-success-fill: rgba(34, 197, 94, 0.2);
+    --on-dark-success-fill-hover: rgba(34, 197, 94, 0.3);
+
+    --on-dark-checker-light: #3a3a3a;
+    --on-dark-checker-dark: #2a2a2a;
+
+    /* Highlight on a translucent theme-following surface: gray darkens a white backdrop and
+       lightens a black one. */
+    --overlay-hover: rgba(128, 128, 128, 0.2);
+
+    --toast-info: #3b82f6;
+    --toast-info-icon: #60a5fa;
+    --toast-success: #22c55e;
+    --toast-success-icon: #4ade80;
+    --toast-warning: #eab308;
+    --toast-warning-icon: #facc15;
+    --toast-error: #ef4444;
+    --toast-error-icon: #f87171;
+}
+
+[data-theme='dark'] {
+    --bg-primary: #1a1a1a;
+    --bg-primary-rgb: 26, 26, 26;
+    --bg-secondary: #242424;
+    --bg-tertiary: #2e2e2e;
+    --text-primary: #ffffff;
+    --text-secondary: #a0a0a0;
+    --text-muted: #8a8a8a;
+    --accent: #ffffff;
+    --accent-rgb: 255, 255, 255;
+    --accent-hover: #e0e0e0;
+    --accent-text: #1a1a1a;
+    --border: #3a3a3a;
+    --shadow: rgba(0, 0, 0, 0.3);
+
+    --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.4);
+    --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.5);
+    --shadow-xl: 0 20px 60px rgba(0, 0, 0, 0.6);
+
+    --danger: #ef4444;
+    --danger-hover: #dc2626;
+    /* Not lightened with --danger: white on #ef4444 is only 3.76:1. */
+    --danger-surface: #dc2626;
+    --danger-surface-hover: #b91c1c;
+    --success: #22c55e;
+    --warning: #f59e0b;
+
+    --border-strong: #666666;
+
+    --checker-light: #3a3a3a;
+    --checker-dark: #2a2a2a;
+
+    /* Near-black like --on-dark-panel, so settings are not a light patch on dark panels. */
+    --pane-bg: #0c0c0c;
+    --pane-card: #151515;
+    --pane-card-hover: #1b1b1b;
+    --pane-well: #202020;
+    --pane-well-hover: #2a2a2a;
+
+    --modal-bg: #0c0c0c;
+    --modal-divider: #1c1c1c;
+    --modal-edge: rgba(255, 255, 255, 0.07);
+    --modal-well: #171717;
+    --modal-well-hover: #212121;
+    --modal-raised: #2a2a2a;
+    --modal-sunken: #050505;
+
+    --fullscreen-bg: 0, 0, 0;
+    --fullscreen-text: #ffffff;
+    --fullscreen-text-muted: rgba(255, 255, 255, 0.6);
+    --fullscreen-panel-bg: rgba(0, 0, 0, 0.85);
+    --fullscreen-panel-border: rgba(255, 255, 255, 0.1);
+
+    --glow: rgba(255, 255, 255, 0.9);
+    --glow-danger: #ff4d4f;
+}
+
+:root {
+    --window-opacity: 1;
+
+    /* In px, not rem: a dense desktop UI does not scale with the system font size. Markup has
+       no off-scale values; a new value first becomes a step. */
+    --space-3xs: 2px;
+    --space-2xs: 4px;
+    --space-xs: 6px;
+    --space-sm: 8px;
+    --space-md: 12px;
+    --space-lg: 16px;
+    --space-xl: 24px;
+    --space-2xl: 32px;
+    --space-3xl: 48px;
+
+    --radius-xs: 2px;
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
+    --radius-xl: 12px;
+    --radius-2xl: 16px;
+    --radius-round: 50%;
+    --radius-pill: 9999px;
+
+    /* Font sizes in rem, so the system font scale applies. */
+    --font-3xs: 0.5625rem;
+    --font-2xs: 0.625rem;
+    --font-xs: 0.6875rem;
+    --font-sm: 0.75rem;
+    --font-md: 0.8125rem;
+    --font-lg: 0.875rem;
+    --font-xl: 1rem;
+    --font-2xl: 1.25rem;
+
+    --weight-medium: 500;
+    --weight-semibold: 600;
+    --weight-bold: 700;
+
+    --duration-instant: 0.05s;
+    --duration-fast: 0.1s;
+    --duration-base: 0.15s;
+    --duration-slow: 0.2s;
+    --duration-slower: 0.3s;
+
+    --z-drag-selection: 9999;
+    --z-titlebar: 10000;
+    --z-minimap: 10000;
+    --z-floating: 10001;
+    /* Bottom control bar height and top offset under the window title; floating panels use it. */
+    --chrome-bar-height: 52px;
+    /* Corner under the window buttons; anything over the title strip stays to its left.
+       Size depends on `data-window-controls` on the root. */
+    --window-controls-reserve: 104px;
+
+    --z-controls: 10002;
+    --z-sidebar: 10003;
+    --z-sort-menu: 10004;
+    --z-viewer-tool: 10010;
+    --z-context-menu: 10100;
+    --z-gallery-preview: 10200;
+    --z-compare: 50000;
+    --z-modal: 100000;
+    --z-toast: 100001;
+    --z-window-controls: 100001;
+    /* Above the window buttons: the slideshow covers the whole screen. */
+    --z-fullscreen-surface: 100002;
+    /* The menu opens from fullscreen surfaces and the designer, so it must sit above them. */
+    --z-unified-context-menu: 100003;
+    --z-designer-picker: 100004;
+    --z-tooltip: 100005;
+}
+
+:root[data-window-controls='large'] {
+    --window-controls-reserve: 138px;
+}
+
+:root[data-window-controls='hidden'] {
+    --window-controls-reserve: var(--space-sm);
+}
+
+/* A dark surface covers the window; the near-black glyphs of the light theme would vanish. */
+:root[data-chrome-surface='dark'] {
+    --fullscreen-text: var(--on-dark-strong);
+    --fullscreen-text-muted: var(--on-dark-secondary);
+    --glow: rgba(255, 255, 255, 0.9);
+}
+
+html,
+body {
+    height: 100%;
+    overflow: hidden;
+    transform: translateZ(0);
+    backface-visibility: hidden;
+}
+
+body {
+    font-family:
+        -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell,
+        'Open Sans', 'Helvetica Neue', sans-serif;
+    font-size: var(--font-lg);
+    line-height: 1.5;
+    color: var(--text-primary);
+    background: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    contain: layout style;
+}
+
+:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* Focus ring for keyboard focus only: after a hotkey, `:focus-visible` would outline a
+   mouse-clicked button. `!important` overrides component rings of equal specificity. */
+:root[data-focus-source='pointer'] :focus-visible {
+    outline: none !important;
+}
+
+::selection {
+    background: rgba(var(--accent-rgb), 0.3);
+    color: inherit;
+}
+
+::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+::-webkit-scrollbar-track {
+    background: var(--bg-secondary);
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--text-secondary);
+    border-radius: var(--radius-sm);
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: var(--text-primary);
+}
+
+/* Shared rotation: Svelte hashes only `@keyframes` declared in the component itself. */
+@keyframes rinva-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+/* 24×24 hit area per WCAG 2.5.8 with a smaller visible size. */
+.hit-24 {
+    position: relative;
+}
+
+.hit-24::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 24px;
+    height: 24px;
+    transform: translate(-50%, -50%);
+}
+
+/* The underline takes the field text color, so it works in both themes and on dark panels;
+   where the theme accent is not visible, the surface sets `--underline-focus`. */
+.underline-field {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 16%, transparent);
+    transition: box-shadow var(--duration-base);
+}
+
+.underline-field:hover {
+    box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 36%, transparent);
+}
+
+.underline-field:focus,
+.underline-field:focus-within {
+    outline: none;
+    box-shadow: inset 0 -2px 0 var(--underline-focus, var(--accent));
+}
+
+.floating-surface {
+    background: var(--fullscreen-panel-bg);
+    border: 1px solid var(--fullscreen-panel-border);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-md);
+    backdrop-filter: blur(10px);
+    color: var(--fullscreen-text);
+}
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+/* A text-colored backing reads on light and dark surfaces; --checkbox-accent and
+   --checkbox-mark set the mark color. `:where` zeroes specificity so owner sizes win. */
+:where(input[type='checkbox'], input[type='radio']) {
+    appearance: none;
+    position: relative;
+    display: inline-grid;
+    place-content: center;
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    margin: 0;
+    border-radius: 5px;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, currentColor 32%, transparent);
+    cursor: pointer;
+    transition:
+        background-color var(--duration-base),
+        box-shadow var(--duration-base);
+}
+
+:where(input[type='radio']) {
+    border-radius: var(--radius-round);
+}
+
+:where(input[type='checkbox'], input[type='radio']):hover:not(:disabled) {
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, currentColor 55%, transparent);
+}
+
+:where(input[type='checkbox'], input[type='radio']):checked {
+    background: var(--checkbox-accent, var(--accent));
+    box-shadow: none;
+}
+
+:where(input[type='checkbox'], input[type='radio']):disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+:where(input[type='checkbox'])::before {
+    content: '';
+    width: 10px;
+    height: 10px;
+    background: var(--checkbox-mark, var(--accent-text));
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.5 5.2 4 7.6 8.6 2.4' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+        center / contain no-repeat;
+    transform: scale(0);
+    transition: transform var(--duration-slow) cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:where(input[type='radio'])::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-round);
+    background: var(--checkbox-mark, var(--accent-text));
+    transform: scale(0);
+    transition: transform var(--duration-slow) cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:where(input[type='checkbox'], input[type='radio']):checked::before {
+    transform: scale(1);
+}
+
+/* The native arrow block stays: its top half increments and its bottom half decrements, so it
+   spans the field height and the drawn glyph is only a mask. */
+input::-webkit-inner-spin-button {
+    appearance: none;
+    align-self: stretch;
+    width: 12px;
+    margin: 0 0 0 var(--space-2xs);
+    background: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 16'%3E%3Cpath d='M2.5 6 5 3.5 7.5 6M2.5 10 5 12.5 7.5 10' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+        center / 10px 16px no-repeat;
+    opacity: 0.3;
+    cursor: pointer;
+    transition: opacity var(--duration-base);
+}
+
+input:hover::-webkit-inner-spin-button,
+input:focus::-webkit-inner-spin-button {
+    opacity: 0.75;
+}
+
+input:disabled::-webkit-inner-spin-button {
+    opacity: 0.15;
+}
+
+input::-webkit-calendar-picker-indicator {
+    width: 14px;
+    height: 14px;
+    padding: 0;
+    background: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='3' width='12' height='11' rx='2' fill='none' stroke='black' stroke-width='1.4'/%3E%3Cpath d='M2 6.5h12M5.5 1.5v3M10.5 1.5v3' stroke='black' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E")
+        center / contain no-repeat;
+    opacity: 0.45;
+    cursor: pointer;
+    transition: opacity var(--duration-base);
+}
+
+input:hover::-webkit-calendar-picker-indicator {
+    opacity: 0.85;
+}
+
+/* Not on the root: a dark `color-scheme` there paints the transparent window background black. */
+[data-theme='dark'] input {
+    color-scheme: dark;
+}
+
+/* A theme change reveals as a circle with a hard edge, without cross-fading. */
+::view-transition-old(root),
+::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    /* Not zero: modals and toasts are removed on transitionend/animationend. */
+    *,
+    *::before,
+    *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        scroll-behavior: auto !important;
+    }
+
+    /* A stopped spinner looks like a hang, and small in-place rotation does not trigger
+       vestibular reactions. */
+    [class*='spinner'] {
+        animation-duration: 0.8s !important;
+        animation-iteration-count: infinite !important;
+    }
+}

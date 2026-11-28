@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Rinva — designer visual test page</title>
+        <!-- The app.css reduced-motion rule leaves transitions 0.01 ms long, so a screenshot
+             could land on their first frame. -->
+        <style>
+            *,
+            *::before,
+            *::after {
+                transition: none !important;
+                animation: none !important;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="app"></div>
+        <script type="module" src="./harness.ts"></script>
+    </body>
+</html>

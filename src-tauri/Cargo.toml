@@ -1,0 +1,236 @@
+[package]
+name = "rinva"
+version = "2026.11.6"
+description = "Modern image viewer"
+license = "EUPL-1.2"
+authors = ["loklifay"]
+repository = "https://github.com/loklifay/rinva"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+
+[lib]
+name = "rinva_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-window-state = "2"
+
+# Default features are off: they pull rustls with ring (own crypto instead of schannel) and
+# `zip`, which pulls `tar` for archive updates; the artifact here is an NSIS installer.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Default features are off: `default-formats` pulls dds, exr, ff, hdr, pnm, qoi, tga and the
+# avif encoder, none of which are in SUPPORTED_EXTENSIONS. LTO cannot strip them because
+# ImageFormat reaches write_to as a runtime value.
+# The `rayon` feature is omitted: in `image` 0.25 it does not parallelize decoding.
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "bmp",
+    "ico",
+    "webp",
+    "tiff",
+] }
+webpx = { version = "0.4", features = ["animation"] }
+jxl-oxide = { version = "0.12", features = ["image"] }
+fast_image_resize = { version = "6", features = ["image"] }
+# usvg comes from the `resvg::usvg` re-export so the graph has one usvg version.
+resvg = "0.50"
+# 0.6.2 fixes GHSA-53gf-vqf6-qvp8: revisiting a parsed IFD grew memory cubically.
+kamadak-exif = "0.6.2"
+little_exif = "0.6"
+# Inflates the EXIF that `little_exif` stores in a PNG `zTXt` chunk; same version as
+# `little_exif` and `png`.
+miniz_oxide = "0.8"
+# Capture-date calendar: shifts EXIF values and converts file modification times to local time
+# with DST. Already pulled by `tauri` via `cookie`; `local-offset` adds no Windows dependencies.
+time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }
+
+# XMP packet parsing and editing (`marks.rs`, `metadata.rs`). Matches the version that `plist`
+# (via `tauri-utils`) and the `little_exif` fork use, so the binary has one XML parser.
+quick-xml = "0.42"
+# PNG chunk CRC-32; already in the graph through the `png` decoder.
+crc32fast = "1"
+# The designer timelapse writes only the changed rectangle per frame; `image` writes whole
+# GIF frames and no APNG. Same versions as `image` already uses.
+gif = "0.14"
+png = "0.18"
+# Palette for timelapse GIF frames. 2.x although `image` and `gif` use 1.1: 1.x
+# `NeuQuant::index_of` skips palette entry 0 and uses a composite training sampling step.
+# Costs a second, dependency-free copy of the crate.
+color_quant = "2"
+
+# The COM apartment must match the MTA that windows_thumbnail/windows_wic initialize on Tokio
+# blocking threads, or trash panics instead of returning an error.
+# 5.3 reports a shell refusal as an HRESULT (`Error::Os`), which `error.rs` classifies on.
+trash = { version = "5.3", default-features = false, features = ["coinit_multithreaded", "chrono"] }
+walkdir = "2"
+directories = "6"
+natord = "1.0"
+notify = { version = "9", default-features = false }
+
+rayon = "1.11"
+parking_lot = "0.13"
+
+sha2 = "0.11"
+# `io::Write` for hashers; `digest` 0.11 moved the adapter to a separate crate.
+digest-io = "0.1"
+# IPTC IIM block digest for `photoshop:LegacyIPTCDigest`; Adobe and ExifTool use MD5.
+md-5 = "0.11"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# Raster-to-SVG tracing (parameters and SVG assembly in `trace.rs`). `vtracer` is avoided:
+# it pulls `image` 0.23 with all formats and `clap` 2, 23 extra crates.
+visioncortex = "0.9"
+
+# Designer project container (`.rinva`) and ZIP/CBZ archive viewing.
+# Default features are off: projects are written Stored (layers are already PNG).
+# `deflate-flate2` reads foreign archives; full `deflate` adds the zopfli compressor.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros"] }
+tokio-util = "0.7"
+
+thiserror = "2"
+
+base64 = "0.23"
+libloading = "0.9"
+
+# Default features are off: `default-tls` pulls rustls + aws-lc-rs (C and assembly), `http2`
+# pulls h2, `charset` pulls encoding_rs tables. native-tls is schannel on Windows.
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "multipart",
+    "stream",
+    "native-tls",
+    "system-proxy",
+] }
+futures-util = "0.3"
+
+fs2 = "0.4"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+redb = "5"
+
+
+[target.'cfg(windows)'.dependencies]
+# `monitor` watches clipboard changes (`WM_CLIPBOARDUPDATE`) without a message window or `unsafe`.
+clipboard-win = { version = "5", features = ["monitor"] }
+windows = { version = "0.62", features = [
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    # Subclass and extended style of the main window (window_native).
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+    # explorer_sort: VARIANT fields and shell automation (IShellWindows.Item).
+    "Win32_System_Ole",
+    "Win32_Security_Cryptography",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_Xps",
+    "Win32_System_Registry",
+    # Events for watching the theme registry key (system_theme).
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    # Sleep inhibition during slideshows (keep_awake).
+    "Win32_System_Power",
+    # Exe module handle for loading window icons from resources (app_icon).
+    "Win32_System_LibraryLoader",
+    # Physical memory size (project surface budget) and process peak memory in the
+    # thumbnail decode benchmark.
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+] }
+
+
+# Test relaxations are in clippy.toml.
+[lints.clippy]
+# Release builds use `panic = "abort"`, so a panic on any thread kills the process.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+# `unreachable` stays off: the `#[tauri::command]` expansion generates it on every command.
+
+# The release build uses the `windows` subsystem and has no console; diagnostics go through tracing.
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+undocumented_unsafe_blocks = "deny"
+
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+cast_ptr_alignment = "deny"
+mem_forget = "deny"
+
+# Forks with app-specific patches, described in `vendor/README.md`.
+[patch.crates-io]
+jxl-oxide = { path = "vendor/jxl-oxide" }
+jxl-jbr = { path = "vendor/jxl-jbr" }
+little_exif = { path = "vendor/little_exif" }
+
+[dev-dependencies]
+tempfile = "3"
+insta = { version = "1.49", features = ["json"] }
+# Without default features there is no `rusty-fork` (a process fork per failing case) or `rand/std`.
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+
+
+# Line tables only: backtraces keep functions and lines; a full `rinva_lib` PDB reaches 743 MB.
+[profile.dev]
+incremental = true
+opt-level = 0
+debug = "line-tables-only"
+
+# Decoders at opt-level 0 open large files several times slower.
+[profile.dev.package."*"]
+opt-level = 2
+
+
+[profile.test]
+opt-level = 1
+
+
+# With fat LTO the final codegen level comes from the root crate; per-package opt-level
+# affects only the pre-LTO stage. Measured by `profile_probe_resize_and_encode`:
+#
+#   opt-level    resize+JPEG 8x(3000x2000)   rinva.exe
+#   "z"          319 ms                      17.9 MB
+#   3            106 ms                      21.2 MB
+[profile.release]
+opt-level = "z"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.release.package.rinva]
+opt-level = 3
+
+
+# Tests on an optimized build. `cargo test --release` with `panic = "abort"` builds `rinva_lib`
+# twice into one `librinva_lib.rlib`, so integration tests see mismatched types.
+[profile.release-tests]
+inherits = "release"
+panic = "unwind"

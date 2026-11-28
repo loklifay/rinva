@@ -1,0 +1,8 @@
+---
+source: tests/lineart.rs
+expression: "scene.show(&coverage, &RINGS)"
+---
+       
+ ##### 
+ #@@@# 
+ #####

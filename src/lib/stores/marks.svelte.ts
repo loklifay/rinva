@@ -1,0 +1,247 @@
+import { logError } from '#lib/services/diagnostics.js';
+import { untrack } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
+import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
+import { errorText } from '#lib/errors.js';
+import { coalesceFrame } from '#lib/frameThrottle.js';
+import {
+    getMarks,
+    getMarksBatch,
+    setMarks,
+    NO_MARKS,
+    type MarkLabel,
+    type Marks
+} from '#lib/services/tauri/index.js';
+import { toast } from './toast.svelte';
+import { t } from '#lib/i18n/index.js';
+import { get } from 'svelte/store';
+
+/** Paths per call, so tiles fill in as they are read. */
+const BATCH_SIZE = 200;
+
+/**
+ * Ratings and color labels of the open folder, for sorting and filtering the gallery.
+ * The folder is read on first access to marks, not on open.
+ */
+function createMarksStore() {
+    const entries = new SvelteMap<string, Marks>();
+    /** Signal for one-off rating sorts; label changes do not touch it. */
+    let ratingRevision = $state(0);
+
+    /**
+     * `untrack` keeps a mutator called from `$effect` (e.g. [reset]) from depending on its
+     * own write, which ends in `effect_update_depth_exceeded`.
+     */
+    function bumpRevision() {
+        ratingRevision = untrack(() => ratingRevision) + 1;
+    }
+
+    /** Chunk signals coalesce per frame; each one triggers a sort pass over the folder. */
+    const bumpForBatch = coalesceFrame(bumpRevision, undefined);
+
+    /** Stores marks; `true` when the rating that drives the order changed. */
+    function put(path: string, marks: Marks): boolean {
+        const before = (entries.get(path) ?? NO_MARKS).rating;
+        entries.set(path, marks);
+        return marks.rating !== before;
+    }
+
+    function drop(path: string): boolean {
+        const before = (entries.get(path) ?? NO_MARKS).rating;
+        entries.delete(path);
+        return before !== NO_MARKS.rating;
+    }
+
+    let loadingDirectory: string | null = null;
+    let requestId: number | null = null;
+    /**
+     * The latest folder list; a running pass picks up later paths. The list is stored as is
+     * because `loadDirectory` is called every frame.
+     */
+    let latestImages: readonly { path: string }[] = [];
+    let loadGeneration = 0;
+
+    /**
+     * Per-file write queue: last edit number, last accepted value and chain tail. Survives
+     * a reset.
+     */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal queue, not read by markup
+    const writes = new Map<
+        string,
+        { latest: number; written: Marks | undefined; tail: Promise<void> }
+    >();
+
+    /** Edit clock: a read does not overwrite an edit made after it started. */
+    let editClock = 0;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal marks, not read by markup
+    const editedAt = new Map<string, number>();
+
+    /** A read cancelled in the backend returns empty marks, which must not overwrite loaded ones. */
+    function isFresh(path: string, generation: number, startedAt: number) {
+        return generation === loadGeneration && (editedAt.get(path) ?? 0) <= startedAt;
+    }
+
+    async function loadPaths(paths: string[], generation: number) {
+        for (let at = 0; at < paths.length; at += BATCH_SIZE) {
+            if (generation !== loadGeneration) return;
+            const chunk = paths.slice(at, at + BATCH_SIZE);
+            const id = nextBatchId();
+            const startedAt = editClock;
+            requestId = id;
+            let results: Marks[];
+            try {
+                results = await getMarksBatch(id, chunk);
+            } finally {
+                if (requestId === id) requestId = null;
+            }
+            if (generation !== loadGeneration) return;
+            let ratingsChanged = false;
+            chunk.forEach((path, index) => {
+                if (isFresh(path, generation, startedAt)) {
+                    ratingsChanged = put(path, results[index] ?? NO_MARKS) || ratingsChanged;
+                }
+            });
+            if (ratingsChanged) bumpForBatch.push(undefined);
+        }
+    }
+
+    return {
+        /** Marks of a file; empty until read. */
+        of(path: string): Marks {
+            return entries.get(path) ?? NO_MARKS;
+        },
+
+        get ratingRevision() {
+            return ratingRevision;
+        },
+
+        /**
+         * Keyed on paths without read marks, not the folder name: the first call often sees
+         * a still-streaming, empty listing.
+         */
+        async loadDirectory(directory: string | null, images: { path: string }[]) {
+            if (!directory) return;
+            latestImages = images;
+
+            if (loadingDirectory === directory) return;
+            if (requestId !== null) cancelBatch(requestId);
+
+            const generation = ++loadGeneration;
+            loadingDirectory = directory;
+            try {
+                for (;;) {
+                    if (generation !== loadGeneration) return;
+                    const pending: string[] = [];
+                    for (const { path } of latestImages) if (!entries.has(path)) pending.push(path);
+                    if (pending.length === 0) break;
+                    await loadPaths(pending, generation);
+                }
+            } catch (e) {
+                logError('Failed to read marks', e);
+            } finally {
+                if (generation === loadGeneration) loadingDirectory = null;
+            }
+        },
+
+        /** Marks of a single file, for the viewer, where the folder is not read. */
+        async ensure(path: string) {
+            if (entries.has(path)) return;
+            const generation = loadGeneration;
+            const startedAt = editClock;
+            let marks: Marks;
+            try {
+                marks = await getMarks(path);
+            } catch (e) {
+                logError('Failed to read marks', e);
+                marks = NO_MARKS;
+            }
+            if (!isFresh(path, generation, startedAt)) return;
+            if (put(path, marks)) bumpRevision();
+        },
+
+        /**
+         * Updates the in-memory value at once; only a failure of the latest edit reverts it
+         * to the last written value. Writes per file run strictly in order.
+         */
+        apply(path: string, marks: Marks): Promise<void> {
+            const queue = writes.get(path) ?? {
+                latest: 0,
+                written: entries.get(path),
+                tail: Promise.resolve()
+            };
+            writes.set(path, queue);
+            const revisionOfWrite = ++queue.latest;
+            const generation = loadGeneration;
+            editedAt.set(path, ++editClock);
+            if (put(path, marks)) bumpRevision();
+
+            const isLatest = () => queue.latest === revisionOfWrite;
+            queue.tail = queue.tail.then(async () => {
+                try {
+                    await setMarks(path, marks);
+                    queue.written = marks;
+                } catch (e) {
+                    if (isLatest() && generation === loadGeneration) {
+                        const ratingRestored = queue.written
+                            ? put(path, queue.written)
+                            : drop(path);
+                        if (ratingRestored) bumpRevision();
+                    }
+                    toast.error(get(t)('toast.marksFailed', { values: { error: errorText(e) } }));
+                } finally {
+                    if (isLatest()) writes.delete(path);
+                }
+            });
+            return queue.tail;
+        },
+
+        /** Sets the rating as is, without toggling; for digit keys. */
+        applyRating(path: string, rating: number) {
+            return this.editKnown(path, (current) => ({ ...current, rating }));
+        },
+
+        /** Pressing the same star again clears the rating, as in Bridge and Lightroom. */
+        setRating(path: string, rating: number) {
+            return this.editKnown(path, (current) => ({
+                ...current,
+                rating: current.rating === rating ? 0 : rating
+            }));
+        },
+
+        setLabel(path: string, label: MarkLabel | null) {
+            return this.editKnown(path, (current) => ({
+                ...current,
+                label: current.label === label ? null : label
+            }));
+        },
+
+        /**
+         * Rating and label are written together, so unread marks are read first to avoid
+         * erasing the file's label.
+         */
+        editKnown(path: string, edit: (current: Marks) => Marks): Promise<void> {
+            const known = entries.get(path);
+            if (known) return this.apply(path, edit(known));
+            return this.ensure(path).then(() => this.apply(path, edit(this.of(path))));
+        },
+
+        /** The file was renamed, deleted or rewritten; its marks are reread immediately. */
+        refresh(path: string) {
+            if (drop(path)) bumpRevision();
+            return this.ensure(path);
+        },
+
+        reset() {
+            if (requestId !== null) cancelBatch(requestId);
+            requestId = null;
+            loadingDirectory = null;
+            latestImages = [];
+            loadGeneration++;
+            editedAt.clear();
+            entries.clear();
+            bumpRevision();
+        }
+    };
+}
+
+export const marksStore = createMarksStore();

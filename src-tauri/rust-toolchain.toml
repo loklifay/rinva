@@ -1,0 +1,4 @@
+[toolchain]
+channel = "1.100"
+# cargo-llvm-cov needs llvm-tools-preview.
+components = ["clippy", "rustfmt", "llvm-tools-preview"]

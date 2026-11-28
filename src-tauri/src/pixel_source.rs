@@ -1,0 +1,785 @@
+//! Source for commands that write new pixels: resize, convert, "save as" with re-encoding,
+//! background removal.
+//!
+//! Pixels arrive rotated per EXIF, as the viewer shows them, so dialog sizes and rotation angles
+//! refer to the visible frame. Container metadata is captured in the same parse and carried into
+//! the result so replacing pixels does not erase ratings, captions, capture date or color profile.
+//!
+//! | Metadata | JPEG | PNG | TIFF | other |
+//! |----------|------|-----|------|-------|
+//! | ICC | yes | yes | yes | no |
+//! | EXIF | yes | yes | no | no |
+//! | XMP | yes | yes | no | no |
+//!
+//! These are the containers whose `image` crate encoders accept metadata, and the two that
+//! [`crate::xmp`] can write an XMP packet into. IPTC IIM (`APP13`) is not carried: the encoder
+//! does not write it and captions are stored in XMP.
+
+use crate::error::{CommandError, CommandResult, ErrorContext};
+use crate::utils::{
+    ext_of, is_raw_format, limited_reader, raw_developed_image, raw_embedded_image,
+    try_decode_with_formats,
+};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::codecs::tiff::TiffEncoder;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat};
+use std::io::{Cursor, Write};
+
+/// Frame rotated per EXIF and the metadata that must survive writing it.
+pub(crate) struct PixelSource {
+    pub(crate) image: DynamicImage,
+    pub(crate) metadata: CarriedMetadata,
+}
+
+/// Source metadata adjusted for the rotated frame: orientation tags are reset and the EXIF
+/// thumbnail, which shows the old frame, is dropped.
+#[derive(Default)]
+pub(crate) struct CarriedMetadata {
+    icc: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    xmp: Option<String>,
+}
+
+/// Reads the source. Files the `image` crate cannot parse itself (see
+/// [`try_decode_with_formats`]) and RAW frames ([`raw_frame`]) come without metadata.
+pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
+    if is_raw_format(&ext_of(path)) {
+        return Ok(PixelSource {
+            image: raw_frame(path)?,
+            metadata: CarriedMetadata::default(),
+        });
+    }
+    if let Ok(reader) = limited_reader(path)
+        && let Ok(mut decoder) = reader.into_decoder()
+    {
+        let (orientation, metadata) = carried_by(path, &mut decoder);
+        if let Ok(mut image) = DynamicImage::from_decoder(decoder) {
+            image.apply_orientation(orientation);
+            return Ok(PixelSource { image, metadata });
+        }
+    }
+    Ok(PixelSource {
+        image: try_decode_with_formats(path)?,
+        metadata: CarriedMetadata::default(),
+    })
+}
+
+/// Source metadata only, without decoding pixels, for designer output already rotated per EXIF.
+/// Same limits as [`read`].
+pub(crate) fn read_metadata(path: &str) -> CarriedMetadata {
+    if is_raw_format(&ext_of(path)) {
+        return CarriedMetadata::default();
+    }
+    let Ok(reader) = limited_reader(path) else {
+        return CarriedMetadata::default();
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return CarriedMetadata::default();
+    };
+    carried_by(path, &mut decoder).1
+}
+
+/// RAW frame the viewer shows: the embedded preview when large enough, otherwise the developed
+/// sensor. Both are rotated per [`crate::raw_preview::orientation`].
+pub(crate) fn raw_frame(path: &str) -> CommandResult<DynamicImage> {
+    if let Some(image) = raw_embedded_image(path)
+        && image.width().max(image.height()) >= crate::raw_preview::USABLE_PREVIEW_SIDE
+    {
+        return Ok(match image {
+            DynamicImage::ImageRgb8(_) => image,
+            other => DynamicImage::ImageRgb8(other.to_rgb8()),
+        });
+    }
+
+    raw_developed_image(path)
+}
+
+/// The XMP packet comes from [`crate::xmp`] and only falls back to the decoder, which for JPEG
+/// returns the main part without the extended one.
+fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, CarriedMetadata) {
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let exif = decoder.exif_metadata().ok().flatten();
+    let xmp = crate::xmp::read_embedded(path).or_else(|| {
+        decoder
+            .xmp_metadata()
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    });
+    (
+        orientation,
+        CarriedMetadata {
+            icc,
+            exif: exif.map(upright_exif),
+            xmp: xmp.map(|packet| upright_xmp(packet, orientation)),
+        },
+    )
+}
+
+/// Frame `frame` of the file. Only frame zero carries metadata, since the EXIF of a multi-frame
+/// file describes the whole file and cannot be attributed to a single page or animation frame.
+pub(crate) fn read_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
+    if frame == 0 {
+        return read(path);
+    }
+    Ok(PixelSource {
+        image: crate::frames::extract_frame(path, frame)?,
+        metadata: CarriedMetadata::default(),
+    })
+}
+
+fn upright_exif(mut chunk: Vec<u8>) -> Vec<u8> {
+    let _ = Orientation::remove_from_exif_chunk(&mut chunk);
+    if let Some(length) = ExifBlock::new(&mut chunk).and_then(|mut block| block.drop_thumbnail()) {
+        chunk.truncate(length);
+    }
+    chunk
+}
+
+fn exif_without_gps(mut chunk: Vec<u8>) -> Option<Vec<u8>> {
+    ExifBlock::new(&mut chunk)?.drop_gps()?;
+    Some(chunk)
+}
+
+/// A packet that fails to parse is kept as is; erasing it for one tag would lose the rest.
+fn upright_xmp(packet: String, orientation: Orientation) -> String {
+    if orientation == Orientation::NoTransforms {
+        return packet;
+    }
+    match crate::xmp::patch(&packet, &[(crate::xmp::TIFF_ORIENTATION, None)]) {
+        Some((patched, _)) => patched,
+        None => packet,
+    }
+}
+
+impl CarriedMetadata {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.icc.is_none() && self.exif.is_none() && self.xmp.is_none()
+    }
+
+    /// Metadata without the profile, for pixels already converted to sRGB.
+    pub(crate) fn without_profile(self) -> Self {
+        Self { icc: None, ..self }
+    }
+
+    /// Metadata without capture coordinates. An EXIF block or XMP packet that fails to parse is
+    /// dropped whole, since it may still hold coordinates.
+    pub(crate) fn without_gps(self) -> Self {
+        Self {
+            exif: self.exif.and_then(exif_without_gps),
+            xmp: self.xmp.and_then(|packet| crate::xmp::without_gps(&packet)),
+            ..self
+        }
+    }
+
+    /// Metadata without place names, which live only in XMP. A packet that fails to parse is
+    /// dropped whole, as in [`Self::without_gps`].
+    pub(crate) fn without_place_names(self) -> Self {
+        Self {
+            xmp: self
+                .xmp
+                .and_then(|packet| crate::xmp::without_place_names(&packet)),
+            ..self
+        }
+    }
+
+    /// Hands ICC and EXIF to the encoder of a `width`×`height` frame; an encoder that rejects them
+    /// goes without.
+    fn hand_to<E: ImageEncoder>(&self, encoder: &mut E, width: u32, height: u32) {
+        if let Some(icc) = &self.icc {
+            let _ = encoder.set_icc_profile(icc.clone());
+        }
+        if let Some(exif) = &self.exif {
+            let mut exif = exif.clone();
+            if let Some(mut block) = ExifBlock::new(&mut exif) {
+                let _ = block.set_pixel_dimensions(width, height);
+            }
+            let _ = encoder.set_exif_metadata(exif);
+        }
+    }
+
+    /// Encodes the frame as `format` with default encoder settings and writes it with the
+    /// metadata; formats without room for metadata are written without it.
+    pub(crate) fn encode(
+        &self,
+        image: &DynamicImage,
+        format: ImageFormat,
+        writer: &mut impl Write,
+    ) -> CommandResult<()> {
+        let encoder = match format {
+            ImageFormat::Jpeg => MetadataEncoder::Jpeg { quality: None },
+            ImageFormat::Png => MetadataEncoder::Png {
+                compression: CompressionType::default(),
+                filter: FilterType::default(),
+            },
+            ImageFormat::Tiff => MetadataEncoder::Tiff,
+            _ => {
+                let mut encoded = Cursor::new(Vec::new());
+                image
+                    .write_to(&mut encoded, format)
+                    .map_err(|e| CommandError::from(e).context("Failed to save image"))?;
+                return writer
+                    .write_all(encoded.get_ref())
+                    .context("Failed to write image");
+            }
+        };
+        self.encode_with(image, encoder, writer)
+    }
+
+    /// Encodes the frame with a configured encoder: ICC and EXIF go to the encoder, the XMP packet
+    /// is inserted afterwards. TIFF always encodes in memory because its encoder needs to seek.
+    pub(crate) fn encode_with(
+        &self,
+        image: &DynamicImage,
+        encoder: MetadataEncoder,
+        writer: &mut impl Write,
+    ) -> CommandResult<()> {
+        let save_failed = |e| CommandError::from(e).context("Failed to save image");
+        if self.xmp.is_none()
+            && let Some(written) = self.encode_sequential(image, encoder, &mut *writer)
+        {
+            return written.map_err(save_failed);
+        }
+
+        let mut encoded = Cursor::new(Vec::new());
+        let written = self
+            .encode_sequential(image, encoder, &mut encoded)
+            .unwrap_or_else(|| {
+                let mut tiff = TiffEncoder::new(&mut encoded);
+                self.hand_to(&mut tiff, image.width(), image.height());
+                image.write_with_encoder(tiff)
+            });
+        written.map_err(save_failed)?;
+        let encoded = encoded.into_inner();
+        let bytes = match &self.xmp {
+            Some(packet) => crate::xmp::embed_packet(encoder.format(), encoded, packet)?,
+            None => encoded,
+        };
+        writer.write_all(&bytes).context("Failed to write image")
+    }
+
+    /// Encodes with encoders that write sequentially; `None` if the encoder needs to seek
+    /// ([`MetadataEncoder::Tiff`]).
+    fn encode_sequential(
+        &self,
+        image: &DynamicImage,
+        encoder: MetadataEncoder,
+        out: impl Write,
+    ) -> Option<image::ImageResult<()>> {
+        let (width, height) = (image.width(), image.height());
+        match encoder {
+            MetadataEncoder::Jpeg { quality } => {
+                let mut encoder = match quality {
+                    Some(quality) => JpegEncoder::new_with_quality(out, quality),
+                    None => JpegEncoder::new(out),
+                };
+                self.hand_to(&mut encoder, width, height);
+                Some(image.write_with_encoder(encoder))
+            }
+            MetadataEncoder::Png {
+                compression,
+                filter,
+            } => {
+                let mut encoder = PngEncoder::new_with_quality(out, compression, filter);
+                self.hand_to(&mut encoder, width, height);
+                Some(image.write_with_encoder(encoder))
+            }
+            MetadataEncoder::Tiff => None,
+        }
+    }
+}
+
+/// PNG encoder for transient frames (designer output, viewer render cache) that favors speed over
+/// size: the default adaptive filter tries five filters per row, which takes seconds at 24 MP.
+pub(crate) fn transient_png_encoder<W: Write>(writer: W) -> PngEncoder<W> {
+    PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter)
+}
+
+/// WebP frame side limit.
+pub(crate) const WEBP_MAX_SIDE: u32 = 16383;
+
+/// Static lossy WebP with `quality` clamped to 1..=100. Animation is encoded separately, frame by
+/// frame.
+pub(crate) fn encode_lossy_webp<S: webpx::Stop>(
+    image: &DynamicImage,
+    quality: u8,
+    stop: S,
+) -> CommandResult<Vec<u8>> {
+    encode_static_webp(image, stop, |encoder| {
+        encoder.quality(f32::from(quality.clamp(1, 100)))
+    })
+}
+
+pub(crate) fn encode_lossless_webp<S: webpx::Stop>(
+    image: &DynamicImage,
+    stop: S,
+) -> CommandResult<Vec<u8>> {
+    encode_static_webp(image, stop, |encoder| encoder.lossless(true))
+}
+
+fn encode_static_webp<S: webpx::Stop>(
+    image: &DynamicImage,
+    stop: S,
+    configure: impl FnOnce(webpx::Encoder<'_>) -> webpx::Encoder<'_>,
+) -> CommandResult<Vec<u8>> {
+    let rgba = match image {
+        DynamicImage::ImageRgba8(rgba) => std::borrow::Cow::Borrowed(rgba),
+        other => std::borrow::Cow::Owned(other.to_rgba8()),
+    };
+    configure(webpx::Encoder::new_rgba(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+    ))
+    .encode(stop)
+    .context("Failed to encode WebP")
+}
+
+/// Encoder of a container that holds metadata (see the module table).
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataEncoder {
+    /// `None` uses the quality of [`JpegEncoder::new`].
+    Jpeg {
+        quality: Option<u8>,
+    },
+    Png {
+        compression: CompressionType,
+        filter: FilterType,
+    },
+    Tiff,
+}
+
+impl MetadataEncoder {
+    fn format(self) -> ImageFormat {
+        match self {
+            Self::Jpeg { .. } => ImageFormat::Jpeg,
+            Self::Png { .. } => ImageFormat::Png,
+            Self::Tiff => ImageFormat::Tiff,
+        }
+    }
+}
+
+/// Raw EXIF block, a TIFF header and its directories as the decoder returns it. Values are edited
+/// in place and the block is never rebuilt, so all offsets stay valid.
+struct ExifBlock<'a> {
+    data: &'a mut [u8],
+    little_endian: bool,
+}
+
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_GPS_IFD: u16 = 0x8825;
+const TAG_PIXEL_X_DIMENSION: u16 = 0xA002;
+const TAG_PIXEL_Y_DIMENSION: u16 = 0xA003;
+const TAG_STRIP_OFFSETS: u16 = 0x0111;
+const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
+const TAG_JPEG_INTERCHANGE_FORMAT: u16 = 0x0201;
+const TAG_JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 0x0202;
+const TIFF_HEADER_SIZE: usize = 8;
+const TYPE_SHORT: u16 = 3;
+const TYPE_LONG: u16 = 4;
+const ENTRY_SIZE: usize = 12;
+
+impl<'a> ExifBlock<'a> {
+    fn new(data: &'a mut [u8]) -> Option<Self> {
+        let little_endian = match data.get(..4)? {
+            [0x49, 0x49, 42, 0] => true,
+            [0x4D, 0x4D, 0, 42] => false,
+            _ => return None,
+        };
+        Some(Self {
+            data,
+            little_endian,
+        })
+    }
+
+    fn u16_at(&self, at: usize) -> Option<u16> {
+        let &[a, b] = self.data.get(at..at.checked_add(2)?)? else {
+            return None;
+        };
+        Some(if self.little_endian {
+            u16::from_le_bytes([a, b])
+        } else {
+            u16::from_be_bytes([a, b])
+        })
+    }
+
+    fn u32_at(&self, at: usize) -> Option<u32> {
+        let &[a, b, c, d] = self.data.get(at..at.checked_add(4)?)? else {
+            return None;
+        };
+        Some(if self.little_endian {
+            u32::from_le_bytes([a, b, c, d])
+        } else {
+            u32::from_be_bytes([a, b, c, d])
+        })
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) -> Option<()> {
+        self.data
+            .get_mut(at..at.checked_add(bytes.len())?)?
+            .copy_from_slice(bytes);
+        Some(())
+    }
+
+    fn put_u16(&mut self, at: usize, value: u16) -> Option<()> {
+        let bytes = if self.little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        self.put(at, &bytes)
+    }
+
+    fn put_u32(&mut self, at: usize, value: u32) -> Option<()> {
+        let bytes = if self.little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        self.put(at, &bytes)
+    }
+
+    fn first_ifd(&self) -> Option<usize> {
+        usize::try_from(self.u32_at(4)?).ok()
+    }
+
+    /// Offset of the `tag` entry in the directory at offset `ifd`.
+    fn entry(&self, ifd: usize, tag: u16) -> Option<usize> {
+        let count = usize::from(self.u16_at(ifd)?);
+        (0..count)
+            .map(|index| ifd + 2 + index * ENTRY_SIZE)
+            .find(|&entry| self.u16_at(entry) == Some(tag))
+    }
+
+    /// Unlinks the thumbnail directory and zeroes it and the thumbnail bytes. Returns the length
+    /// the block can be cut to when the thumbnail was at the very end.
+    fn drop_thumbnail(&mut self) -> Option<usize> {
+        let ifd = self.first_ifd()?;
+        let count = usize::from(self.u16_at(ifd)?);
+        let link = ifd.checked_add(2 + count * ENTRY_SIZE)?;
+        let thumbnail = usize::try_from(self.u32_at(link)?).ok()?;
+        self.put_u32(link, 0)?;
+        if thumbnail == 0 {
+            return Some(self.data.len());
+        }
+        let mut length = self.data.len();
+        for (offsets, lengths) in [
+            (
+                TAG_JPEG_INTERCHANGE_FORMAT,
+                TAG_JPEG_INTERCHANGE_FORMAT_LENGTH,
+            ),
+            (TAG_STRIP_OFFSETS, TAG_STRIP_BYTE_COUNTS),
+        ] {
+            let (Some(offsets), Some(lengths)) = (
+                self.entry(thumbnail, offsets)
+                    .and_then(|entry| self.values(entry)),
+                self.entry(thumbnail, lengths)
+                    .and_then(|entry| self.values(entry)),
+            ) else {
+                continue;
+            };
+            for (start, size) in offsets.into_iter().zip(lengths) {
+                let end = start.saturating_add(size).min(self.data.len());
+                if start >= TIFF_HEADER_SIZE
+                    && let Some(bytes) = self.data.get_mut(start..end)
+                {
+                    bytes.fill(0);
+                    if end == length {
+                        length = start;
+                    }
+                }
+            }
+        }
+        self.erase_directory(thumbnail)?;
+        Some(length)
+    }
+
+    /// Numbers of a SHORT or LONG entry, stored inline or as an array at its offset.
+    fn values(&self, entry: usize) -> Option<Vec<usize>> {
+        let size = match self.u16_at(entry + 2)? {
+            TYPE_SHORT => 2,
+            TYPE_LONG => 4,
+            _ => return None,
+        };
+        let count = usize::try_from(self.u32_at(entry + 4)?).ok()?;
+        let start = if count.checked_mul(size)? <= 4 {
+            entry + 8
+        } else {
+            usize::try_from(self.u32_at(entry + 8)?).ok()?
+        };
+        (0..count)
+            .map(|index| {
+                let at = start.checked_add(index * size)?;
+                if size == 2 {
+                    self.u16_at(at).map(usize::from)
+                } else {
+                    usize::try_from(self.u32_at(at)?).ok()
+                }
+            })
+            .collect()
+    }
+
+    /// Updates `PixelXDimension` and `PixelYDimension` if present, so they do not keep the
+    /// source size after a resize.
+    fn set_pixel_dimensions(&mut self, width: u32, height: u32) -> Option<()> {
+        let pointer = self.entry(self.first_ifd()?, TAG_EXIF_IFD)?;
+        let exif_ifd = usize::try_from(self.u32_at(pointer + 8)?).ok()?;
+        for (tag, value) in [
+            (TAG_PIXEL_X_DIMENSION, width),
+            (TAG_PIXEL_Y_DIMENSION, height),
+        ] {
+            let Some(entry) = self.entry(exif_ifd, tag) else {
+                continue;
+            };
+            if self.u32_at(entry + 4) != Some(1) {
+                continue;
+            }
+            match self.u16_at(entry + 2) {
+                Some(TYPE_SHORT) => {
+                    if let Ok(value) = u16::try_from(value) {
+                        self.put_u16(entry + 8, value)?;
+                    }
+                }
+                Some(TYPE_LONG) => self.put_u32(entry + 8, value)?,
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
+    /// Unlinks the GPS directory and zeroes it and its values, as the block is not rebuilt.
+    /// `None` if the block does not parse and may still hold coordinates.
+    fn drop_gps(&mut self) -> Option<()> {
+        let ifd = self.first_ifd()?;
+        let count = usize::from(self.u16_at(ifd)?);
+        let entries_end = ifd.checked_add(2 + count * ENTRY_SIZE)?;
+        self.u32_at(entries_end)?;
+        let Some(pointer) = self.entry(ifd, TAG_GPS_IFD) else {
+            return Some(());
+        };
+        self.erase_directory(usize::try_from(self.u32_at(pointer + 8)?).ok()?)?;
+        let tail_end = entries_end + 4;
+        self.data
+            .copy_within(pointer + ENTRY_SIZE..tail_end, pointer);
+        self.data.get_mut(tail_end - ENTRY_SIZE..tail_end)?.fill(0);
+        self.put_u16(ifd, u16::try_from(count - 1).ok()?)
+    }
+
+    /// Zeroes the directory at offset `ifd` and the values its entries store out of line.
+    fn erase_directory(&mut self, ifd: usize) -> Option<()> {
+        let count = usize::from(self.u16_at(ifd)?);
+        let entries_end = ifd.checked_add(2 + count * ENTRY_SIZE)?;
+        self.data.get(ifd..entries_end)?;
+        for entry in (0..count).map(|index| ifd + 2 + index * ENTRY_SIZE) {
+            let size = type_size(self.u16_at(entry + 2)?)?
+                .checked_mul(usize::try_from(self.u32_at(entry + 4)?).ok()?)?;
+            if size > 4 {
+                let at = usize::try_from(self.u32_at(entry + 8)?).ok()?;
+                self.data.get_mut(at..at.checked_add(size)?)?.fill(0);
+            }
+        }
+        let end = entries_end.saturating_add(4).min(self.data.len());
+        self.data.get_mut(ifd..end)?.fill(0);
+        Some(())
+    }
+}
+
+/// Bytes per value of a TIFF entry type; `None` for an unknown type, whose value extent is unknown.
+fn type_size(kind: u16) -> Option<usize> {
+    match kind {
+        1 | 2 | 6 | 7 => Some(1),
+        3 | 8 => Some(2),
+        4 | 9 | 11 | 13 => Some(4),
+        5 | 10 | 12 => Some(8),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Little-endian EXIF block: orientation 6 and an EXIF subdirectory with 40×20 dimensions, and
+    /// a second directory standing in for a thumbnail.
+    fn sample_exif() -> Vec<u8> {
+        let mut data = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
+        // First directory at offset 8: two entries and a link to the next.
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&0x0112u16.to_le_bytes());
+        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[6, 0, 0, 0]);
+        data.extend_from_slice(&TAG_EXIF_IFD.to_le_bytes());
+        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&38u32.to_le_bytes());
+        data.extend_from_slice(&68u32.to_le_bytes());
+        // EXIF subdirectory at offset 38.
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&TAG_PIXEL_X_DIMENSION.to_le_bytes());
+        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[40, 0, 0, 0]);
+        data.extend_from_slice(&TAG_PIXEL_Y_DIMENSION.to_le_bytes());
+        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&20u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // Second directory at offset 68, empty but linked.
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data
+    }
+
+    /// EXIF block with a GPS directory at bytes 50..92 whose latitude is three out-of-line
+    /// fractions at offset 68; the EXIF subdirectory is at 92 and the second directory at 110.
+    fn exif_with_gps() -> Vec<u8> {
+        let mut data = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
+        data.extend_from_slice(&3u16.to_le_bytes());
+        data.extend_from_slice(&0x0112u16.to_le_bytes());
+        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[6, 0, 0, 0]);
+        data.extend_from_slice(&TAG_GPS_IFD.to_le_bytes());
+        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&50u32.to_le_bytes());
+        data.extend_from_slice(&TAG_EXIF_IFD.to_le_bytes());
+        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&92u32.to_le_bytes());
+        data.extend_from_slice(&110u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&0x0002u16.to_le_bytes());
+        data.extend_from_slice(&5u16.to_le_bytes());
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&68u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        for value in [31u32, 1, 0, 1, 0, 1] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&TAG_PIXEL_X_DIMENSION.to_le_bytes());
+        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[40, 0, 0, 0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data
+    }
+
+    /// EXIF block with a JPEG thumbnail: its directory is bytes 26..56, the thumbnail six bytes
+    /// from 56, and `trailer` follows.
+    fn exif_with_thumbnail(trailer: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&0x0112u16.to_le_bytes());
+        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[6, 0, 0, 0]);
+        data.extend_from_slice(&26u32.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [
+            (TAG_JPEG_INTERCHANGE_FORMAT, 56u32),
+            (TAG_JPEG_INTERCHANGE_FORMAT_LENGTH, 6),
+        ] {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&TYPE_LONG.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xD9]);
+        data.extend_from_slice(trailer);
+        data
+    }
+
+    /// A thumbnail at the end of the block is cut off; in the middle it is zeroed so later
+    /// offsets stay valid.
+    #[test]
+    fn dropping_the_thumbnail_erases_its_directory_and_bytes() {
+        let tail = upright_exif(exif_with_thumbnail(&[]));
+        assert_eq!(tail.len(), 56);
+        assert!(tail[26..].iter().all(|&byte| byte == 0));
+
+        let middle = upright_exif(exif_with_thumbnail(&[7, 7]));
+        assert_eq!(middle.len(), 64);
+        assert!(middle[26..62].iter().all(|&byte| byte == 0));
+        assert_eq!(middle[62..], [7, 7]);
+        let mut middle = middle;
+        let block = ExifBlock::new(&mut middle).expect("block");
+        assert_eq!(block.u32_at(8 + 2 + ENTRY_SIZE), Some(0));
+    }
+
+    #[test]
+    fn dropping_gps_erases_the_directory_and_keeps_the_other_entries() {
+        let mut chunk = exif_with_gps();
+        ExifBlock::new(&mut chunk)
+            .expect("block")
+            .drop_gps()
+            .expect("drop gps");
+
+        assert!(chunk[50..92].iter().all(|&byte| byte == 0));
+        assert_eq!(
+            Orientation::from_exif_chunk(&chunk),
+            Some(Orientation::Rotate90)
+        );
+        let block = ExifBlock::new(&mut chunk).expect("block");
+        assert_eq!(block.u16_at(8), Some(2));
+        assert_eq!(block.entry(8, TAG_GPS_IFD), None);
+        let exif_ifd = block.entry(8, TAG_EXIF_IFD).expect("exif entry");
+        assert_eq!(block.u32_at(exif_ifd + 8), Some(92));
+        assert_eq!(block.u32_at(8 + 2 + 2 * ENTRY_SIZE), Some(110));
+    }
+
+    #[test]
+    fn an_upright_block_has_no_rotation_and_no_thumbnail() {
+        let chunk = upright_exif(sample_exif());
+
+        assert_eq!(
+            Orientation::from_exif_chunk(&chunk),
+            Some(Orientation::NoTransforms)
+        );
+        let mut chunk = chunk;
+        let block = ExifBlock::new(&mut chunk).expect("block");
+        assert_eq!(block.u32_at(8 + 2 + 2 * ENTRY_SIZE), Some(0));
+    }
+
+    #[test]
+    fn pixel_dimensions_follow_the_new_frame_in_both_entry_types() {
+        let mut chunk = sample_exif();
+        ExifBlock::new(&mut chunk)
+            .expect("block")
+            .set_pixel_dimensions(320, 70000)
+            .expect("dimensions");
+
+        let block = ExifBlock::new(&mut chunk).expect("block");
+        let x = block.entry(38, TAG_PIXEL_X_DIMENSION).expect("x entry");
+        let y = block.entry(38, TAG_PIXEL_Y_DIMENSION).expect("y entry");
+        assert_eq!(block.u16_at(x + 8), Some(320));
+        assert_eq!(block.u32_at(y + 8), Some(70000));
+    }
+
+    #[test]
+    fn a_truncated_block_does_not_panic() {
+        let full = sample_exif();
+        for length in 0..full.len() {
+            let mut chunk = upright_exif(full[..length].to_vec());
+            if let Some(mut block) = ExifBlock::new(&mut chunk) {
+                let _ = block.set_pixel_dimensions(1, 1);
+            }
+        }
+        let with_gps = exif_with_gps();
+        for length in 0..with_gps.len() {
+            let _ = exif_without_gps(with_gps[..length].to_vec());
+        }
+        let with_thumbnail = exif_with_thumbnail(&[]);
+        for length in 0..with_thumbnail.len() {
+            let _ = upright_exif(with_thumbnail[..length].to_vec());
+        }
+    }
+}
