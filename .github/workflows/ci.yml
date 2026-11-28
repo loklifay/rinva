@@ -3,10 +3,26 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - ".github/screenshots/**"
+      - ".github/icons/**"
+      - ".github/logo-*.png"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - ".github/screenshots/**"
+      - ".github/icons/**"
+      - ".github/logo-*.png"
+      - ".github/ISSUE_TEMPLATE/**"
   # Called from release.yml so a tag is never published without CI.
   workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check-frontend:
@@ -113,11 +129,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
 
       - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+        with:
+          tool: cargo-deny@0.22.1
 
       - run: cargo deny --locked check bans licenses sources
         working-directory: src-tauri
 
-      - run: cargo deny --locked check --config ../deny.toml bans licenses sources
+      - run: cargo deny --locked --config ../deny.toml check bans licenses sources
         working-directory: src-tauri/onnx-plugin
 
   security-audit:
@@ -150,9 +168,11 @@ jobs:
         working-directory: src-tauri/onnx-plugin
 
       - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+        with:
+          tool: cargo-deny@0.22.1
 
       - run: cargo deny --locked check advisories
         working-directory: src-tauri
 
-      - run: cargo deny --locked check --config ../deny.toml advisories
+      - run: cargo deny --locked --config ../deny.toml check advisories
         working-directory: src-tauri/onnx-plugin
