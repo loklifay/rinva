@@ -19,6 +19,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
   # Called from release.yml so a tag is never published without CI.
   workflow_call:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
