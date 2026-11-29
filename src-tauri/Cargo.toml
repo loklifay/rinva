@@ -1,6 +1,6 @@
 [package]
 name = "rinva"
-version = "2026.11.6"
+version = "2026.11.29"
 description = "Modern image viewer"
 license = "EUPL-1.2"
 authors = ["loklifay"]

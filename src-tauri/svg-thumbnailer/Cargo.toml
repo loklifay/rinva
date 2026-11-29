@@ -1,6 +1,6 @@
 [package]
 name = "rinva-svg-thumb"
-version = "2026.11.6"
+version = "2026.11.29"
 edition = "2024"
 rust-version = "1.100"
 description = "SVG thumbnail provider (Windows shell extension) for Rinva image viewer"
