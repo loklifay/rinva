@@ -94,6 +94,7 @@ expression: "AppSettings::default()"
     ],
     "copyWebpOnlySmaller": true,
     "copyWebpAdvanced": false,
+    "cutWithSidecars": true,
     "showRatings": true,
     "showLabels": true,
     "checkUpdatesOnStartup": true
@@ -113,6 +114,7 @@ expression: "AppSettings::default()"
     "copyAsFile": "Ctrl+Alt+C",
     "copyPath": "Ctrl+Shift+C",
     "crop": "X",
+    "cutFile": "Ctrl+X",
     "delete": "Delete",
     "designer": "D",
     "duplicateFile": "Ctrl+Shift+D",

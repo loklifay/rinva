@@ -117,6 +117,8 @@ export interface BehaviorSettings {
     copyWebpOnlySmaller: boolean;
     /** Extensions are listed one by one instead of by group. */
     copyWebpAdvanced: boolean;
+    /** A cut also hands Explorer the XMP sidecars, so they move with the image. */
+    cutWithSidecars: boolean;
     /** Rating stars on tiles and above the name, sort key, filter. */
     showRatings: boolean;
     /** Color label dot on tiles, circles above the name, filter. */
@@ -266,6 +268,7 @@ export interface ShortcutSettings {
     saveAs: string;
     copy: string;
     copyAsFile: string;
+    cutFile: string;
     paste: string;
     duplicateFile: string;
     delete: string;
@@ -663,6 +666,7 @@ export const defaultSettings: AppSettings = {
         ],
         copyWebpOnlySmaller: true,
         copyWebpAdvanced: false,
+        cutWithSidecars: true,
         showRatings: true,
         showLabels: true,
         checkUpdatesOnStartup: true
@@ -690,6 +694,7 @@ export const defaultSettings: AppSettings = {
         saveAs: 'Ctrl+S',
         copy: 'Ctrl+C',
         copyAsFile: 'Ctrl+Alt+C',
+        cutFile: 'Ctrl+X',
         paste: 'Ctrl+V',
         duplicateFile: 'Ctrl+Shift+D',
         delete: 'Delete',

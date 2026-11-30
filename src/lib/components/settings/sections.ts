@@ -81,7 +81,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     {
         tab: 'behavior',
         key: 'settings.copying',
-        keywords: ['settings.anonymizeCopyName', 'settings.copyFormat']
+        keywords: ['settings.anonymizeCopyName', 'settings.copyFormat', 'settings.cutWithSidecars']
     },
     {
         tab: 'behavior',

@@ -17,6 +17,7 @@ vi.mock('#lib/services/file-actions.js', () => ({
     copyFileWithToast: vi.fn(),
     copyImageWithToast: vi.fn(),
     copyPathWithToast: vi.fn(),
+    cutFilesWithToast: vi.fn(),
     openWithChooserReporting: vi.fn(),
     revealInExplorerReporting: vi.fn()
 }));
@@ -51,6 +52,7 @@ function viewerActions(readOnly: boolean): ViewerMenuActions {
         onOpenFolder: noop,
         onCopy: noop,
         onCopyAsFile: noop,
+        onCutFile: noop,
         onTrashHistory: noop,
         onCopyPath: noop,
         onSave: noop,
@@ -72,8 +74,8 @@ function viewerActions(readOnly: boolean): ViewerMenuActions {
 
 /** An archive page lives in the extraction cache and the backend rejects any modification. */
 describe('menu of a read-only file', () => {
-    it('in the gallery delete, duplicate, move and operation entries disappear while copying out remains', () => {
-        const writes = ['delete', 'duplicate', 'moveTo', 'applyAction'];
+    it('in the gallery delete, cut, duplicate, move and operation entries disappear while copying out remains', () => {
+        const writes = ['delete', 'cutFile', 'duplicate', 'moveTo', 'applyAction'];
         const editable = ids(buildGalleryFileMenu({ path: 'C:\\p\\a.png', onDelete: () => {} }));
         const readOnly = ids(
             buildGalleryFileMenu({ path: 'C:\\p\\a.png', onDelete: () => {}, readOnly: true })
@@ -97,13 +99,13 @@ describe('menu of a read-only file', () => {
         ]);
     });
 
-    it('in the viewer save-over and delete entries disappear', () => {
+    it('in the viewer save-over, cut and delete entries disappear', () => {
+        const writes = ['save', 'cutFile', 'delete'];
         const editable = ids(buildViewerMenu('image', viewerActions(false)));
         const readOnly = ids(buildViewerMenu('image', viewerActions(true)));
 
-        expect(editable).toContain('save');
-        expect(editable).toContain('delete');
-        expect(readOnly).toEqual(editable.filter((id) => id !== 'save' && id !== 'delete'));
+        expect(editable).toEqual(expect.arrayContaining(writes));
+        expect(readOnly).toEqual(editable.filter((id) => !writes.includes(id)));
         // "Save as" writes to a user-chosen location, so it stays.
         expect(readOnly).toContain('saveAs');
     });

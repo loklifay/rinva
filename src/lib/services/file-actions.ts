@@ -9,6 +9,7 @@ import {
     copyFileToClipboard,
     copyImageToClipboard,
     copyToClipboard,
+    cutFilesToClipboard,
     openInExplorer,
     openWithChooser
 } from '#lib/services/tauri/index.js';
@@ -38,6 +39,17 @@ export function copyFileWithToast(path: string): Promise<void> {
         'toast.copiedFileToClipboard',
         'toast.copyFailed'
     );
+}
+
+/** Cuts the files for pasting in Explorer, which moves them. */
+export async function cutFilesWithToast(paths: readonly string[]): Promise<void> {
+    const translate = get(t);
+    try {
+        await cutFilesToClipboard(paths);
+        toast.success(translate('toast.filesCut', { values: { count: paths.length } }));
+    } catch (e) {
+        toast.error(`${translate('toast.cutFailed')}: ${errorText(e)}`);
+    }
 }
 
 export function copyPathWithToast(path: string): Promise<void> {

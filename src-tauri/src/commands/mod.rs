@@ -49,10 +49,11 @@ pub use exif::{
 };
 pub use file_ops::{
     batch_rename, clipboard_has_image, convert_image, copy_file, copy_file_to_clipboard,
-    copy_image_to_clipboard, copy_png_to_clipboard, duplicate_file, get_file_dates, get_frame_info,
-    get_frame_preview, get_svg_info, is_directory, move_file, open_clipboard_image,
-    open_in_explorer, open_url, open_with_chooser, open_with_default, read_clipboard_image,
-    rename_file, resize_image, save_image_as, set_file_dates, suggest_free_name, trace_to_svg,
+    copy_image_to_clipboard, copy_png_to_clipboard, cut_files_to_clipboard, duplicate_file,
+    get_file_dates, get_frame_info, get_frame_preview, get_svg_info, is_directory, move_file,
+    open_clipboard_image, open_in_explorer, open_url, open_with_chooser, open_with_default,
+    read_clipboard_image, rename_file, resize_image, save_image_as, set_file_dates,
+    suggest_free_name, trace_to_svg,
 };
 pub use image::{
     crop_image, get_color_profile, get_pixel_color, load_image, load_image_frame,

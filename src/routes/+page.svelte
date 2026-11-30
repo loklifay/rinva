@@ -445,6 +445,7 @@
             onOpenFolder: handleChangeFolder,
             onCopy: () => keyboardManagerRef?.handleCopy(),
             onCopyAsFile: () => keyboardManagerRef?.handleCopyAsFile(),
+            onCutFile: () => keyboardManagerRef?.handleCutFile(),
             onTrashHistory: openTrashHistory,
             onCopyPath: async () => {
                 const currentImage = galleryStore.currentImage;

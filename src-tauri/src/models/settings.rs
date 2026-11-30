@@ -1873,6 +1873,9 @@ pub struct BehaviorSettings {
     /// Shows extensions one by one instead of groups.
     #[serde(default)]
     pub copy_webp_advanced: bool,
+    /// A cut also lists the image's XMP sidecars, so Explorer moves them along.
+    #[serde(default = "default_true")]
+    pub cut_with_sidecars: bool,
     #[serde(default = "default_true")]
     pub show_ratings: bool,
     #[serde(default = "default_true")]
@@ -1904,6 +1907,7 @@ impl Default for BehaviorSettings {
             copy_webp_formats: default_copy_webp_formats(),
             copy_webp_only_smaller: true,
             copy_webp_advanced: false,
+            cut_with_sidecars: true,
             show_ratings: true,
             show_labels: true,
             check_updates_on_startup: true,
@@ -2232,6 +2236,7 @@ fn default_shortcuts() -> HashMap<String, String> {
     shortcuts.insert("saveAs".to_string(), "Ctrl+S".to_string());
     shortcuts.insert("copy".to_string(), "Ctrl+C".to_string());
     shortcuts.insert("copyAsFile".to_string(), "Ctrl+Alt+C".to_string());
+    shortcuts.insert("cutFile".to_string(), "Ctrl+X".to_string());
     shortcuts.insert("paste".to_string(), "Ctrl+V".to_string());
     shortcuts.insert("duplicateFile".to_string(), "Ctrl+Shift+D".to_string());
     shortcuts.insert("delete".to_string(), "Delete".to_string());

@@ -35,6 +35,7 @@ export const VIEWER_SHORTCUT_GROUPS: ShortcutGroup<keyof ShortcutSettings>[] = [
             'saveAs',
             'copy',
             'copyAsFile',
+            'cutFile',
             'copyPath',
             'paste',
             'duplicateFile',

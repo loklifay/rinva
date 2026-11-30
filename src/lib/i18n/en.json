@@ -50,6 +50,7 @@
         "invertColors": "Invert colors",
         "switchToGallery": "Switch view: Gallery",
         "copyAsFile": "Copy as file",
+        "cutFile": "Cut",
         "duplicate": "Duplicate",
         "copyTo": "Copy to…",
         "moveTo": "Move to…",
@@ -189,6 +190,8 @@
         "copyWebpAdvanced": "By extension",
         "copyWebpOnlySmaller": "Only if the file gets smaller",
         "copyWebpOnlySmallerDesc": "If WebP comes out no smaller than the original, the original is copied",
+        "cutWithSidecars": "Cut together with XMP",
+        "cutWithSidecarsDesc": "If an XMP file with ratings and captions sits next to the image, Explorer moves it along with the image",
         "copyWebpGroup": {
             "lossless": "PNG and lossless",
             "heic": "HEIC and JPEG XL",
@@ -558,6 +561,8 @@
         "modelListFailed": "Failed to load model list",
         "imageCroppedToCopy": "Cropped and saved as {name}",
         "copiedFileToClipboard": "File copied to clipboard",
+        "filesCut": "Cut {count, plural, one {# file} other {# files}}. Paste in Explorer to move",
+        "cutFailed": "Failed to cut",
         "fitMode": "Fit: {mode}",
         "deleting": "Moving to Recycle Bin…",
         "cropping": "Cropping…",
@@ -775,6 +780,7 @@
         "compare": "Compare images",
         "slideshow": "Slideshow",
         "copyAsFile": "Copy as file",
+        "cutFile": "Cut file",
         "duplicateFile": "Duplicate file",
         "fitMode": "Fit mode",
         "paste": "Paste from clipboard"

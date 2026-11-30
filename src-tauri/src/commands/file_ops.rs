@@ -956,24 +956,25 @@ fn cf_dibv5(img: &image::RgbaImage) -> Vec<u8> {
 }
 
 #[cfg(target_os = "windows")]
-/// CF_HDROP: a DROPFILES structure with a one-path UTF-16 list ending in two nulls. `fWide = 1`
-/// is required, or the receiver reads the path as ANSI.
-fn cf_hdrop(path: &str) -> Vec<u8> {
+/// CF_HDROP: a DROPFILES structure with a UTF-16 list of null-terminated paths and one more null
+/// at the end. `fWide = 1` is required, or the receiver reads the paths as ANSI.
+fn cf_hdrop<P: AsRef<std::ffi::OsStr>>(paths: &[P]) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
 
     const DROPFILES_SIZE: u32 = 20;
-    let path_wide: Vec<u16> = std::ffi::OsStr::new(path)
-        .encode_wide()
-        .chain([0, 0])
+    let list_wide: Vec<u16> = paths
+        .iter()
+        .flat_map(|path| path.as_ref().encode_wide().chain([0]))
+        .chain([0])
         .collect();
 
-    let mut out = Vec::with_capacity(DROPFILES_SIZE as usize + path_wide.len() * 2);
+    let mut out = Vec::with_capacity(DROPFILES_SIZE as usize + list_wide.len() * 2);
     out.extend_from_slice(&DROPFILES_SIZE.to_le_bytes()); // pFiles
     out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
     out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
     out.extend_from_slice(&0u32.to_le_bytes()); // fNC
     out.extend_from_slice(&1u32.to_le_bytes()); // fWide
-    for word in path_wide {
+    for word in list_wide {
         out.extend_from_slice(&word.to_le_bytes());
     }
     out
@@ -1022,7 +1023,7 @@ fn write_image_to_clipboard(rgba: &image::RgbaImage, file: Option<&str>) -> Comm
         .context("Failed to write CF_DIBV5 to clipboard")?;
     raw::set_without_clear(formats::CF_DIB, &dib).context("Failed to write CF_DIB to clipboard")?;
     if let Some(file) = file {
-        raw::set_without_clear(formats::CF_HDROP, &cf_hdrop(file))
+        raw::set_without_clear(formats::CF_HDROP, &cf_hdrop(&[file]))
             .context("Failed to write CF_HDROP to clipboard")?;
     }
     Ok(())
@@ -1115,12 +1116,74 @@ pub async fn copy_file_to_clipboard(path: String) -> CommandResult<()> {
 
         let _clip = Clipboard::new_attempts(10).context("Failed to open clipboard")?;
         formats::RawData(formats::CF_HDROP)
-            .write_clipboard(&cf_hdrop(&path))
+            .write_clipboard(&cf_hdrop(&[&path]))
             .context("Failed to write to clipboard")?;
         Ok(())
     })
     .await
     .context("Task join error")?
+}
+
+/// The files a cut hands to Explorer, which moves only what is listed: each image, then its
+/// sidecars when `with_sidecars` is set. Cache copies are refused ([`crate::read_only`]).
+pub fn files_to_cut(paths: &[String], with_sidecars: bool) -> CommandResult<Vec<PathBuf>> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        crate::read_only::deny_write(path)?;
+        files.push(PathBuf::from(path));
+        if with_sidecars {
+            files.extend(
+                crate::xmp::companions(path)
+                    .into_iter()
+                    .map(|(sidecar, _)| sidecar),
+            );
+        }
+    }
+    Ok(files)
+}
+
+/// Puts the files on the clipboard as cut: Explorer moves them on paste. The originals are listed
+/// regardless of the copy settings, which would substitute a temporary copy.
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
+    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+        use clipboard_win::{Clipboard, formats, raw};
+
+        /// `DROPEFFECT_MOVE` under `CFSTR_PREFERREDDROPEFFECT`: what makes a paste a move.
+        const DROPEFFECT_MOVE: u32 = 2;
+
+        let with_sidecars = crate::commands::settings::load_settings_sync()
+            .behavior
+            .cut_with_sidecars;
+        let files = files_to_cut(&paths, with_sidecars)?;
+        if files.is_empty() {
+            return Err("No files to cut".into());
+        }
+        let drop_effect = raw::register_format("Preferred DropEffect")
+            .ok_or("Failed to register the Preferred DropEffect clipboard format")?;
+
+        let _clip = Clipboard::new_attempts(10).context("Failed to open clipboard")?;
+        // `raw::set` clears the clipboard on every call and would erase the file list.
+        raw::empty().context("Failed to empty clipboard")?;
+        raw::set_without_clear(formats::CF_HDROP, &cf_hdrop(&files))
+            .context("Failed to write CF_HDROP to clipboard")?;
+        raw::set_without_clear(drop_effect.get(), &DROPEFFECT_MOVE.to_le_bytes())
+            .context("Failed to write the drop effect to clipboard")?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Cutting relies on Explorer's move-on-paste convention, which exists on Windows only.
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
+    let _ = paths;
+    Err(CommandError::new(
+        ErrorCode::ClipboardUnsupported,
+        "Cutting files to the clipboard is implemented on Windows only",
+    ))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2047,8 +2110,8 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn cf_hdrop_lists_one_wide_path() {
-        let hdrop = cf_hdrop("C:\\ф.webp");
+    fn cf_hdrop_lists_wide_paths() {
+        let hdrop = cf_hdrop(&["C:\\ф.webp", "C:\\ф.webp.xmp"]);
         assert_eq!(u32::from_le_bytes(hdrop[0..4].try_into().unwrap()), 20);
         assert_eq!(
             u32::from_le_bytes(hdrop[16..20].try_into().unwrap()),
@@ -2061,8 +2124,14 @@ mod tests {
             .iter()
             .map(|&bytes| u16::from_le_bytes(bytes))
             .collect();
-        let expected: Vec<u16> = "C:\\ф.webp".encode_utf16().chain([0, 0]).collect();
-        assert_eq!(path, expected, "the list ends with two zeros");
+        let expected: Vec<u16> = "C:\\ф.webp\0C:\\ф.webp.xmp"
+            .encode_utf16()
+            .chain([0, 0])
+            .collect();
+        assert_eq!(
+            path, expected,
+            "paths are separated by a zero and the list ends with two zeros"
+        );
     }
 
     #[cfg(target_os = "windows")]

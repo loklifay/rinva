@@ -140,6 +140,7 @@ pub fn run() {
             copy_file_to_clipboard,
             copy_image_to_clipboard,
             copy_png_to_clipboard,
+            cut_files_to_clipboard,
             read_clipboard_image,
             open_clipboard_image,
             clipboard_has_image,

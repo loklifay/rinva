@@ -218,6 +218,13 @@
             <CopyWebpFormats />
         </div>
     {/if}
+
+    <Switch
+        label={$t('settings.cutWithSidecars')}
+        description={$t('settings.cutWithSidecarsDesc')}
+        checked={settingsStore.state.behavior.cutWithSidecars}
+        onchange={(value) => settingsStore.updateBehavior({ cutWithSidecars: value })}
+    />
 </SettingsSection>
 
 <SettingsSection title={$t('settings.marks')} icon="star">

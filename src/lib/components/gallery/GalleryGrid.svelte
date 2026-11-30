@@ -17,6 +17,7 @@
         cancelAllThumbnails
     } from '#lib/services/thumbnail-loader.js';
     import { duplicateFiles } from '#lib/services/file-transfer.svelte.js';
+    import { cutFilesWithToast } from '#lib/services/file-actions.js';
     import { requestActionBatch } from '#lib/services/action-batch.svelte.js';
     import { SvelteSet } from 'svelte/reactivity';
     import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
@@ -635,6 +636,11 @@
             e.stopPropagation();
             const targets = commandTargets(selectedImages, shown.paths, focusedPath);
             if (targets.length > 0 && !galleryStore.readOnly) void duplicateFiles(targets);
+        } else if (matchesShortcut(e, settingsStore.state.shortcuts.cutFile)) {
+            e.preventDefault();
+            e.stopPropagation();
+            const targets = commandTargets(selectedImages, shown.paths, focusedPath);
+            if (targets.length > 0 && !galleryStore.readOnly) void cutFilesWithToast(targets);
         } else if (
             (key === 'Enter' || key === ' ') &&
             !(e.target instanceof Element && e.target.closest('.group-header'))

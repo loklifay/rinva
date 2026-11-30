@@ -75,6 +75,7 @@ type PlainBehaviorSettings = Pick<
     | 'copyWebpFormats'
     | 'copyWebpOnlySmaller'
     | 'copyWebpAdvanced'
+    | 'cutWithSidecars'
     | 'showRatings'
     | 'showLabels'
     | 'checkUpdatesOnStartup'

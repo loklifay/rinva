@@ -182,6 +182,11 @@ export async function copyFileToClipboard(path: string): Promise<void> {
     return await invoke('copy_file_to_clipboard', { path });
 }
 
+/** Puts the files on the clipboard as cut: pasting in Explorer moves them. */
+export async function cutFilesToClipboard(paths: readonly string[]): Promise<void> {
+    return await invoke('cut_files_to_clipboard', { paths });
+}
+
 /**
  * Puts the pixels on the clipboard, for pasting into editors and messengers.
  * {@link copyFileToClipboard} puts the file reference that Explorer expects.

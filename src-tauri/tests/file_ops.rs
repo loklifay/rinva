@@ -1676,3 +1676,60 @@ async fn resizing_keeps_sixteen_bits_per_channel() {
     assert_eq!(result.color(), image::ColorType::Rgb16);
     assert_eq!(result.dimensions(), (8, 8));
 }
+
+/// Explorer moves only the listed files, so a sidecar missing from the cut stays behind with
+/// the ratings and captions.
+#[test]
+fn a_cut_lists_each_image_with_its_sidecars_when_asked() {
+    use rinva_lib::commands::file_ops::files_to_cut;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let scan = dir.path().join("scan.bmp");
+    std::fs::write(&scan, b"bmp bytes").expect("write scan");
+    std::fs::write(dir.path().join("scan.bmp.xmp"), b"marks").expect("write own sidecar");
+    let raw = dir.path().join("IMG_0001.nef");
+    std::fs::write(&raw, b"raw bytes").expect("write raw");
+    std::fs::write(dir.path().join("IMG_0001.xmp"), b"marks").expect("write base name sidecar");
+    let plain = dir.path().join("plain.png");
+    std::fs::write(&plain, b"png bytes").expect("write plain");
+    let paths = [&scan, &raw, &plain].map(|path| path.to_string_lossy().to_string());
+
+    let names = |with_sidecars| -> Vec<String> {
+        files_to_cut(&paths, with_sidecars)
+            .expect("files to cut")
+            .iter()
+            .map(|file| {
+                file.file_name()
+                    .expect("file name")
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        names(true),
+        [
+            "scan.bmp",
+            "scan.bmp.xmp",
+            "IMG_0001.nef",
+            "IMG_0001.xmp",
+            "plain.png"
+        ]
+    );
+    assert_eq!(names(false), ["scan.bmp", "IMG_0001.nef", "plain.png"]);
+}
+
+/// Explorer would move the cached snapshot and leave nothing of the cut where the user sees it.
+#[test]
+fn a_cut_of_a_clipboard_snapshot_is_refused() {
+    use rinva_lib::commands::file_ops::files_to_cut;
+    use rinva_lib::error::ErrorCode;
+
+    let root = rinva_lib::app_dirs::data_local_dir().expect("data directory");
+    let snapshot = root.join("clipboard").join("0123456789abcdef.png");
+
+    let error = files_to_cut(&[snapshot.to_string_lossy().to_string()], true)
+        .expect_err("a snapshot must not be cut");
+    assert_eq!(error.code(), ErrorCode::ClipboardReadOnly);
+}

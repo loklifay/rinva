@@ -13,6 +13,7 @@ export interface ViewerMenuActions {
     onOpenFolder?: () => void;
     onCopy: () => void;
     onCopyAsFile: () => void;
+    onCutFile: () => void;
     onTrashHistory: () => void;
     onCopyPath: () => void;
     /** Opens the clipboard image; without it the item is absent. */
@@ -35,8 +36,8 @@ export interface ViewerMenuActions {
     /** The open file; without it, items that need the file itself (wallpaper) are omitted. */
     path?: string;
     /**
-     * The file cannot be modified (an archive page or clipboard image): Save and Delete would
-     * touch a copy in the app cache.
+     * The file cannot be modified (an archive page or clipboard image): Save, Cut and Delete
+     * would touch a copy in the app cache.
      */
     readOnly?: boolean;
 }
@@ -81,6 +82,17 @@ export function buildViewerMenu(
                 shortcut: 'copyAsFile',
                 action: actions.onCopyAsFile
             },
+            ...(editable
+                ? ([
+                      {
+                          id: 'cutFile',
+                          label: translate('contextMenu.cutFile'),
+                          icon: 'cut',
+                          shortcut: 'cutFile',
+                          action: actions.onCutFile
+                      }
+                  ] as ContextMenuEntry[])
+                : []),
             {
                 id: 'trashHistory',
                 label: translate('trash.restoreTitle'),

@@ -50,6 +50,7 @@
         "invertColors": "Инвертировать цвета",
         "switchToGallery": "Сменить вид: Галерея",
         "copyAsFile": "Копировать как файл",
+        "cutFile": "Вырезать",
         "duplicate": "Дублировать",
         "copyTo": "Копировать в…",
         "moveTo": "Переместить в…",
@@ -189,6 +190,8 @@
         "copyWebpAdvanced": "По расширениям",
         "copyWebpOnlySmaller": "Только если файл станет меньше",
         "copyWebpOnlySmallerDesc": "Если WebP получился не меньше оригинала, копируется оригинал",
+        "cutWithSidecars": "Вырезать вместе с XMP",
+        "cutWithSidecarsDesc": "Если рядом с изображением лежит XMP-файл с оценками и подписями, Проводник переместит его вместе с изображением",
         "copyWebpGroup": {
             "lossless": "PNG и без потерь",
             "heic": "HEIC и JPEG XL",
@@ -558,6 +561,8 @@
         "modelListFailed": "Не удалось загрузить список моделей",
         "imageCroppedToCopy": "Обрезано и сохранено как {name}",
         "copiedFileToClipboard": "Файл скопирован в буфер обмена",
+        "filesCut": "Вырезано {count, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}. Вставьте в Проводнике, чтобы переместить",
+        "cutFailed": "Не удалось вырезать",
         "fitMode": "Вписывание: {mode}",
         "deleting": "Удаление в корзину…",
         "cropping": "Обрезка…",
@@ -775,6 +780,7 @@
         "compare": "Сравнение изображений",
         "slideshow": "Слайдшоу",
         "copyAsFile": "Скопировать как файл",
+        "cutFile": "Вырезать файл",
         "duplicateFile": "Дублировать файл",
         "fitMode": "Режим вписывания",
         "paste": "Вставить из буфера обмена"

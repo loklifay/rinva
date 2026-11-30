@@ -36,6 +36,7 @@ export const VIEWER_SHORTCUT_ICONS: Record<keyof ShortcutSettings, IconName> = {
     saveAs: 'saveAs',
     copy: 'copy',
     copyAsFile: 'file',
+    cutFile: 'cut',
     copyPath: 'copyPath',
     paste: 'paste',
     duplicateFile: 'duplicate',

@@ -5,6 +5,7 @@ import {
     copyFileWithToast,
     copyImageWithToast,
     copyPathWithToast,
+    cutFilesWithToast,
     openWithChooserReporting,
     revealInExplorerReporting
 } from '#lib/services/file-actions.js';
@@ -30,8 +31,8 @@ export interface GalleryMenuActions {
      */
     readOnly?: boolean;
     /**
-     * Files for "Duplicate", "Copy to..." and "Move to...": the selection when the clicked file
-     * is part of it. Defaults to `path` alone.
+     * Files for "Cut", "Duplicate", "Copy to..." and "Move to...": the selection when the clicked
+     * file is part of it. Defaults to `path` alone.
      */
     targets?: readonly string[];
 }
@@ -103,6 +104,17 @@ export function buildGalleryFileMenu(actions: GalleryMenuActions): ContextMenuEn
             shortcut: 'copyAsFile',
             action: () => copyFileWithToast(path)
         },
+        ...(actions.readOnly
+            ? []
+            : ([
+                  {
+                      id: 'cutFile',
+                      label: translate('contextMenu.cutFile'),
+                      icon: 'cut',
+                      shortcut: 'cutFile',
+                      action: () => void cutFilesWithToast(targets)
+                  }
+              ] as ContextMenuEntry[])),
         {
             id: 'copyPath',
             label: translate('contextMenu.copyAsPath'),

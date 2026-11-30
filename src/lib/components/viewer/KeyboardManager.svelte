@@ -25,6 +25,7 @@
         copyFileWithToast,
         copyImageWithToast,
         copyPathWithToast,
+        cutFilesWithToast,
         openWithChooserReporting,
         revealInExplorerReporting
     } from '#lib/services/file-actions.js';
@@ -177,6 +178,13 @@
     }
 
     /** Same rule as [`handleDelete`]. */
+    async function handleCutFile() {
+        if (settingsStore.state.viewMode === 'gallery' || galleryStore.readOnly) return;
+        const currentImage = galleryStore.currentImage;
+        if (currentImage) await cutFilesWithToast([currentImage.path]);
+    }
+
+    /** Same rule as [`handleDelete`]. */
     async function handleDuplicate() {
         if (settingsStore.state.viewMode === 'gallery' || galleryStore.readOnly) return;
         const currentImage = galleryStore.currentImage;
@@ -278,6 +286,7 @@
         saveAs: handleSaveAs,
         copy: handleCopy,
         copyAsFile: handleCopyAsFile,
+        cutFile: handleCutFile,
         paste: () => openFromClipboard(),
         duplicateFile: handleDuplicate,
         delete: handleDelete,
@@ -341,6 +350,7 @@
         handleSaveAs,
         handleCopy,
         handleCopyAsFile,
+        handleCutFile,
         handleOpenInExplorer,
         handleOpenWith,
         handleRestoreLast,
