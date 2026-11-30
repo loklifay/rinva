@@ -435,6 +435,18 @@ describe('deferred settings saving', () => {
         expect(written.behavior.showRatings).toBe(false);
     });
 
+    it('a failed .svg provider registration turns the setting back off', async () => {
+        setSvgExplorerThumbnailsMock.mockRejectedValueOnce('rinva_svg_thumb.dll not found');
+
+        settingsStore.setSvgExplorerThumbnails(true);
+        await settingsStore.flush();
+        await vi.runAllTimersAsync();
+
+        expect(settingsStore.state.window.svgExplorerThumbnails).toBe(false);
+        const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+        expect(written.window.svgExplorerThumbnails).toBe(false);
+    });
+
     it('export writes a change still waiting for the autosave', async () => {
         settingsStore.setSlideshowInterval(3000);
 

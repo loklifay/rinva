@@ -551,6 +551,8 @@
         "backgroundRemovalFailed": "Failed to remove background",
         "settingsSaveFailed": "Failed to save settings",
         "settingsResetFailed": "Failed to reset settings",
+        "svgThumbnailsEnableFailed": "Could not turn on SVG thumbnails in Explorer",
+        "svgThumbnailsDisableFailed": "Could not turn off SVG thumbnails in Explorer",
         "unsupportedFormat": "Unsupported file format: .{ext}",
         "directoryLoadFailed": "Failed to load folder",
         "fileLoadFailed": "Failed to load file",

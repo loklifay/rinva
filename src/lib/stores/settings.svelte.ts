@@ -224,10 +224,21 @@ function createSettingsStore() {
         });
     }
 
-    /** The backend checks the registry at startup; this runs only on a value change. */
+    /**
+     * The backend checks the registry at startup. This runs only on a value change. On failure
+     * the setting returns to the registration that is in effect.
+     */
     function syncSvgExplorerThumbnails(enabled: boolean) {
         setSvgExplorerThumbnailsApi(enabled).catch((e) => {
             logError('Failed to toggle SVG Explorer thumbnails', e);
+            toast.error(
+                get(t)(
+                    enabled ? 'toast.svgThumbnailsEnableFailed' : 'toast.svgThumbnailsDisableFailed'
+                )
+            );
+            if (state.window.svgExplorerThumbnails !== enabled) return;
+            state.window.svgExplorerThumbnails = !enabled;
+            debouncedSave();
         });
     }
 
