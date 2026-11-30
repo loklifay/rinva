@@ -45,6 +45,17 @@ vi.mock('#lib/services/tauri/index.js', async (original) => ({
         new Promise<void>((resolve) => dateWrites.push({ path, created, resolve }))
 }));
 
+/** Deletions held by the test until it resolves them. */
+let deletions: ((deleted: boolean) => void)[] = [];
+
+vi.mock('#lib/services/file-actions.js', async (original) => ({
+    ...(await original<typeof import('#lib/services/file-actions.js')>()),
+    deleteImageToTrashWithToast: () =>
+        new Promise<boolean>((resolve) => {
+            deletions.push(resolve);
+        })
+}));
+
 function entry(path: string): ImageEntry {
     return {
         path,
@@ -195,5 +206,80 @@ describe('file dates in the preview', () => {
 
         expect(dateButton('details.created')).toBeUndefined();
         expect(dateButton('details.modified')).toBeUndefined();
+    });
+});
+
+describe('deleting from the preview', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+    const onClose = vi.fn();
+
+    beforeEach(() => {
+        target = document.createElement('div');
+        document.body.append(target);
+        deletions = [];
+        onClose.mockClear();
+        galleryStore.state.images = [entry('C:/photos/a.jpg'), entry('C:/photos/b.jpg')];
+        galleryStore.state.currentIndex = 0;
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+    });
+
+    function render() {
+        instance = mount(GalleryPreview, {
+            target,
+            props: {
+                get image() {
+                    return galleryStore.state.images[galleryStore.state.currentIndex];
+                },
+                onClose
+            }
+        });
+        flushSync();
+    }
+
+    async function finishDeletion() {
+        deletions.forEach((resolve) => resolve(true));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    function clickDelete() {
+        target.querySelector<HTMLButtonElement>('.preview-delete-btn')?.click();
+    }
+
+    it('closes the preview of the deleted file', async () => {
+        render();
+        clickDelete();
+
+        await finishDeletion();
+
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('a deletion that ends after moving to another file leaves its preview open', async () => {
+        render();
+        clickDelete();
+
+        galleryStore.state.currentIndex = 1;
+        flushSync();
+        await finishDeletion();
+
+        expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it('a deletion that ends after its preview closed does not close the next one', async () => {
+        render();
+        clickDelete();
+        if (instance) unmount(instance);
+        instance = undefined;
+
+        await finishDeletion();
+
+        expect(onClose).not.toHaveBeenCalled();
     });
 });

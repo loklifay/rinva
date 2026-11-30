@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onDestroy } from 'svelte';
     import { Button, CloseButton, Icon } from '#lib/components/ui/index.js';
     import FileDateRow from '#lib/components/sidebar/FileDateRow.svelte';
     import { contextMenuStore, type ContextMenuEntry } from '#lib/stores/contextMenu.svelte.js';
@@ -96,10 +97,17 @@
         contextMenuStore.open(e.clientX, e.clientY, buildContextMenuItems(), 'preview');
     }
 
+    let destroyed = false;
+    onDestroy(() => {
+        destroyed = true;
+    });
+
+    /** Closes only this preview of this file: it may have been closed or moved on meanwhile. */
     async function handleDelete() {
-        if (!(await deleteImageToTrashWithToast(image.path))) return;
-        onDelete?.(image.path);
-        onClose();
+        const path = image.path;
+        if (!(await deleteImageToTrashWithToast(path))) return;
+        onDelete?.(path);
+        if (!destroyed && image.path === path) onClose();
     }
 </script>
 
