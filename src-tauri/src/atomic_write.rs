@@ -215,7 +215,15 @@ impl TempFile {
         &self.path
     }
 
+    /// Refuses a link at `dest`: the rename would replace the link with a separate file and leave
+    /// its target unchanged. Renaming a link itself goes through other paths.
     pub(crate) fn commit(mut self, dest: &Path) -> CommandResult<()> {
+        if std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(CommandError::new(
+                ErrorCode::PathNotAllowed,
+                format!("{} is a link, its target is not rewritten", dest.display()),
+            ));
+        }
         std::fs::rename(&self.path, dest)
             .map_err(|e| CommandError::from(e).context("Failed to finalize output"))?;
         self.committed = true;
@@ -398,6 +406,34 @@ mod tests {
             !dest.exists(),
             "on failure the destination must not appear at all"
         );
+        assert!(tmp_leftovers(dir.path()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_file_atomic_refuses_to_replace_a_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("photo.png");
+        std::fs::write(&target, b"original").expect("write target");
+        let link = dir.path().join("link.png");
+        std::os::windows::fs::symlink_file(&target, &link).expect("create a file symlink");
+
+        let result = write_file_atomic(&link, Durability::Buffered, |writer| {
+            writer.write_all(b"rewritten").map_err(Into::into)
+        });
+
+        assert_eq!(
+            result.map_err(|error| error.code()),
+            Err(ErrorCode::PathNotAllowed)
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the link must stay a link"
+        );
+        assert_eq!(std::fs::read(&target).expect("read target"), b"original");
         assert!(tmp_leftovers(dir.path()).is_empty());
     }
 
