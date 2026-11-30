@@ -1,5 +1,4 @@
 <script lang="ts">
-    import { onDestroy } from 'svelte';
     import { listen } from '@tauri-apps/api/event';
     import { locale, t } from '#lib/i18n/index.js';
     import { Button, Modal } from '#lib/components/ui/index.js';
@@ -25,8 +24,6 @@
     let installError = $state<string | null>(null);
     let downloaded = $state(0);
     let total = $state<number | null>(null);
-    let unlistenProgress: (() => void) | null = null;
-    let unlistenInstall: (() => void) | null = null;
 
     let status = $derived(updateStore.status);
 
@@ -58,17 +55,20 @@
         total = null;
         installing = true;
 
+        // Scoped to this attempt, so a retry after a failure does not add a second set.
+        const unlisteners: Array<() => void> = [];
         try {
-            unlistenProgress = await listen<UpdateDownloadProgress>(
-                'update-download-progress',
-                (event) => {
+            unlisteners.push(
+                await listen<UpdateDownloadProgress>('update-download-progress', (event) => {
                     downloaded = event.payload.downloaded;
                     total = event.payload.total;
-                }
+                })
             );
-            unlistenInstall = await listen('update-install-started', () => {
-                installStarted = true;
-            });
+            unlisteners.push(
+                await listen('update-install-started', () => {
+                    installStarted = true;
+                })
+            );
 
             // Does not return on success: the app exits to run the installer.
             await installUpdate();
@@ -77,13 +77,10 @@
             installError = errorText(e);
             installing = false;
             installStarted = false;
+        } finally {
+            for (const unlisten of unlisteners) unlisten();
         }
     }
-
-    onDestroy(() => {
-        unlistenProgress?.();
-        unlistenInstall?.();
-    });
 </script>
 
 <Modal

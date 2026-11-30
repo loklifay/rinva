@@ -83,4 +83,28 @@ describe('installing an update', () => {
 
         await vi.waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
     });
+
+    it('a failed attempt removes its progress listeners', async () => {
+        prepareAppExit.mockResolvedValue(true);
+        const unlisteners: Array<ReturnType<typeof vi.fn>> = [];
+        listen.mockImplementation(async () => {
+            const unlisten = vi.fn();
+            unlisteners.push(unlisten);
+            return unlisten;
+        });
+        installUpdate.mockRejectedValue(new Error('network'));
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const install = render();
+
+        install.click();
+        await vi.waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+        install.click();
+        await vi.waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(2));
+
+        await vi.waitFor(() => expect(unlisteners).toHaveLength(4));
+        await vi.waitFor(() =>
+            unlisteners.forEach((unlisten) => expect(unlisten).toHaveBeenCalledTimes(1))
+        );
+        consoleError.mockRestore();
+    });
 });
