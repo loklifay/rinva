@@ -142,6 +142,47 @@ async fn a_rename_waits_for_an_edit_of_the_file() {
     assert!(dir.path().join("renamed.jpg").exists());
 }
 
+/// A metadata publish restores the file times it read before the write, so dates set during it
+/// would be undone.
+#[tokio::test(flavor = "multi_thread")]
+async fn setting_file_dates_waits_for_an_edit_of_the_file() {
+    use rinva_lib::commands::file_ops::set_file_dates;
+    use rinva_lib::file_edit::FileEdit;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = sample_jpeg(dir.path());
+    let modified_before = std::fs::metadata(&path)
+        .expect("metadata")
+        .modified()
+        .expect("modified time");
+
+    let edit = FileEdit::begin(&path);
+    let dates = tokio::spawn(set_file_dates(path.clone(), None, Some(1_000_000_000)));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let modified_meanwhile = std::fs::metadata(&path)
+        .expect("metadata")
+        .modified()
+        .expect("modified time");
+    assert!(
+        !dates.is_finished() && modified_meanwhile == modified_before,
+        "file dates must not change while an edit is in progress"
+    );
+
+    drop(edit);
+    dates
+        .await
+        .expect("dates task")
+        .expect("after the edit ends the dates must be set");
+    let modified_after = std::fs::metadata(&path)
+        .expect("metadata")
+        .modified()
+        .expect("modified time");
+    assert_eq!(
+        modified_after,
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+    );
+}
+
 /// A sidecar published by an edit while the rename waited moves with the image; a plan made
 /// before the wait would not know it and leave it, with its rating, under the old name.
 #[tokio::test(flavor = "multi_thread")]

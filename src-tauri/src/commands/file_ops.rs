@@ -635,16 +635,19 @@ pub async fn set_file_dates(
     modified: Option<u64>,
 ) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || set_file_times_sync(Path::new(&path), created, modified))
-        .await??;
+    tokio::task::spawn_blocking(move || {
+        set_file_times_sync(&FileEdit::begin(&path), created, modified)
+    })
+    .await??;
 
     Ok(())
 }
 
-/// Also used by the EXIF writer to keep creation time across its temporary copy.
+/// Takes the held edit: a metadata publish restores the times it read before, so a change
+/// outside the queue would be undone. Also keeps creation time across the EXIF writer's copy.
 #[cfg(target_os = "windows")]
 pub(crate) fn set_file_times_sync(
-    path: &Path,
+    edit: &FileEdit,
     created: Option<u64>,
     modified: Option<u64>,
 ) -> CommandResult<()> {
@@ -653,6 +656,7 @@ pub(crate) fn set_file_times_sync(
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::SetFileTime;
 
+    let path = Path::new(edit.path());
     let _own = crate::own_writes::begin([path]);
     // FILE_FLAG_BACKUP_SEMANTICS is required to open a handle on a directory.
     let file = OpenOptions::new()
@@ -697,6 +701,7 @@ pub async fn set_file_dates(
             return Ok(());
         };
 
+        let _edit = FileEdit::begin(&path);
         let _own = crate::own_writes::begin([&path]);
         let times = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
         std::fs::set_times(&path, times).context("Failed to set file times")?;

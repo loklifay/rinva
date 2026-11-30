@@ -234,16 +234,16 @@ pub(crate) fn file_times(path: &std::path::Path) -> Option<FileTimes> {
 
 /// Restores the file times captured before the file was replaced. A no-op outside Windows, where
 /// the set-times command does not exist either.
-pub(crate) fn restore_file_times(path: &std::path::Path, times: FileTimes) {
+pub(crate) fn restore_file_times(edit: &FileEdit, times: FileTimes) {
     #[cfg(target_os = "windows")]
     {
         let (created, modified) = times;
-        if let Err(e) = crate::commands::file_ops::set_file_times_sync(path, created, modified) {
-            tracing::warn!("file times of {} not restored: {e}", path.display());
+        if let Err(e) = crate::commands::file_ops::set_file_times_sync(edit, created, modified) {
+            tracing::warn!("file times of {} not restored: {e}", edit.path());
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (path, times);
+    let _ = (edit, times);
 }
 
 /// Denominator of the seconds in a coordinate: 1/10000 of a second, about 3 mm of latitude.
@@ -440,7 +440,7 @@ fn write_metadata_from(
     tmp.commit(file_path)?;
 
     if let Some(times) = original_times {
-        restore_file_times(file_path, times);
+        restore_file_times(edit, times);
     }
 
     Ok(())

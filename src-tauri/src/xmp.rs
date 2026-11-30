@@ -274,8 +274,8 @@ fn sidecar_shows_through(path: &str) -> bool {
 pub fn write_packet(edit: &FileEdit, packet: Option<&str>) -> CommandResult<()> {
     let path = edit.path();
     match ext_of(path).as_str() {
-        "jpg" | "jpeg" => rewrite_file(path, packet, jpeg::write_with_packet),
-        "png" => rewrite_file(path, packet, png::write_with_packet),
+        "jpg" | "jpeg" => rewrite_file(edit, packet, jpeg::write_with_packet),
+        "png" => rewrite_file(edit, packet, png::write_with_packet),
         _ => {
             let sidecar = sidecar_path(path);
             match packet {
@@ -316,10 +316,10 @@ pub(crate) fn embed_packet(
 /// the full source length, letting PNG spot a truncated chunk before copying it.
 type Rewrite = fn(&mut dyn BufRead, u64, Option<&str>, &mut dyn Write) -> CommandResult<()>;
 
-fn rewrite_file(path: &str, packet: Option<&str>, rewrite: Rewrite) -> CommandResult<()> {
-    let (mut reader, length) = open_source(path)?;
+fn rewrite_file(edit: &FileEdit, packet: Option<&str>, rewrite: Rewrite) -> CommandResult<()> {
+    let (mut reader, length) = open_source(edit.path())?;
     // The source moves into the closure so it closes before the swap; open, it blocks the rename.
-    publish(path, move |writer| {
+    publish(edit, move |writer| {
         rewrite(&mut reader, length, packet, writer)
     })
 }
@@ -393,7 +393,7 @@ pub fn update_jpeg_with(
     let path = edit.path();
     let packet = next_packet(path, edits);
     let (mut reader, _length) = open_source(path)?;
-    publish(path, move |writer| {
+    publish(edit, move |writer| {
         let mut head = Vec::new();
         let unwritten = jpeg::write_head(&mut reader, packet.as_deref(), &mut head)?;
         head.extend_from_slice(&unwritten);
@@ -1239,16 +1239,16 @@ mod png {
 /// Publishes a rewritten file atomically, keeping the original's times, which the rename would
 /// replace with the temporary copy's.
 fn publish(
-    path: &str,
+    edit: &FileEdit,
     write: impl FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
 ) -> CommandResult<()> {
-    let file_path = Path::new(path);
+    let file_path = Path::new(edit.path());
     let times = crate::commands::exif::file_times(file_path);
 
     write_file_atomic(file_path, Durability::Synced, write)?;
 
     if let Some(times) = times {
-        crate::commands::exif::restore_file_times(file_path, times);
+        crate::commands::exif::restore_file_times(edit, times);
     }
     Ok(())
 }
@@ -2122,7 +2122,7 @@ xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Автор\"/></rdf:R
 
             assert!(
                 rewrite_file(
-                    path.to_str().expect("path"),
+                    &FileEdit::begin(path.to_str().expect("path")),
                     Some(&packet),
                     jpeg::write_with_packet
                 )
@@ -2135,7 +2135,7 @@ xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Автор\"/></rdf:R
         let path = write_temp("not_a_png.png", b"just some bytes, not a png at all");
         assert!(
             rewrite_file(
-                path.to_str().expect("path"),
+                &FileEdit::begin(path.to_str().expect("path")),
                 Some(&packet),
                 png::write_with_packet
             )
