@@ -132,7 +132,7 @@ describe('imageStore', () => {
             expect(imageStore.state.rotation).toBe(90);
         });
 
-        it('force re-reads the file and resets the view', async () => {
+        it('force re-reads the file and keeps the view of a frame of the same size', async () => {
             mockLoadImage.mockResolvedValue({
                 data: 'data',
                 width: 100,
@@ -142,11 +142,39 @@ describe('imageStore', () => {
 
             await imageStore.load('C:\test.png');
             imageStore.state.zoom = 4;
+            imageStore.state.panX = 30;
+            imageStore.state.panY = -20;
 
             await imageStore.load('C:\test.png', { force: true });
 
             expect(mockLoadImage).toHaveBeenCalledTimes(2);
+            expect(imageStore.state.zoom).toBe(4);
+            expect(imageStore.state.panX).toBe(30);
+            expect(imageStore.state.panY).toBe(-20);
+        });
+
+        it('force fits a frame whose size changed', async () => {
+            mockLoadImage.mockResolvedValueOnce({
+                data: 'data',
+                width: 100,
+                height: 100,
+                format: 'png'
+            });
+            mockLoadImage.mockResolvedValueOnce({
+                data: 'cropped',
+                width: 60,
+                height: 100,
+                format: 'png'
+            });
+
+            await imageStore.load('C:\test.png');
+            imageStore.state.zoom = 4;
+            imageStore.state.panX = 30;
+
+            await imageStore.load('C:\test.png', { force: true });
+
             expect(imageStore.state.zoom).toBe(1);
+            expect(imageStore.state.panX).toBe(0);
         });
 
         it('after a failure the same file can be requested again', async () => {

@@ -12,7 +12,7 @@ import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
 import { createContentRevisions } from '#lib/services/content-revisions.js';
 import { settingsStore } from './settings.svelte';
 import { errorText, isCancelled } from '#lib/errors.js';
-import { fittedSize } from '#lib/components/viewer/fit.js';
+import { fittedSize, type Size } from '#lib/components/viewer/fit.js';
 import { viewAfterNavigation } from '#lib/components/viewer/navigationView.js';
 import { folderOf } from '#lib/paths.js';
 
@@ -348,14 +348,13 @@ function createImageStore() {
     }
 
     /**
-     * The view policy from settings applies only when browsing within a folder; another
-     * folder or a reload of the same file fits the frame. The fitted size is computed here,
-     * not taken from the canvas measurement.
+     * The view policy applies only when browsing within a folder. A reload keeps the view
+     * while the shown size is the same, and fits it otherwise.
      */
     function applyNavigationView(
         previousPath: string | null,
         path: string,
-        previous: Parameters<typeof viewAfterNavigation>[1]
+        previous: Parameters<typeof viewAfterNavigation>[1] & { image: Size }
     ) {
         const image = { width: state.width, height: state.height };
         const displayed = fittedSize(state.fitMode, image, {
@@ -368,12 +367,18 @@ function createImageStore() {
             displayedHeight: displayed.height
         };
 
+        const replacedInPlace =
+            previousPath === path &&
+            previous.image.width === image.width &&
+            previous.image.height === image.height;
         const navigating =
             previousPath !== null &&
             previousPath !== path &&
             folderOf(previousPath) === folderOf(path);
         const policy = navigating ? settingsStore.state.behavior.zoomOnNavigate : 'fit';
-        const view = viewAfterNavigation(policy, previous, { image, displayed });
+        const view = replacedInPlace
+            ? previous.view
+            : viewAfterNavigation(policy, previous, { image, displayed });
 
         state.zoom = clampZoom(view.zoom);
         state.panX = view.panX;
@@ -553,7 +558,9 @@ function createImageStore() {
                 if (revisionOf(path) === revision) remember(path, result);
 
                 const previousPath = state.path;
+                // The shown size, after transforms: saving bakes them into the file and resets them.
                 const previous = {
+                    image: { width: state.width, height: state.height },
                     view: { zoom: state.zoom, panX: state.panX, panY: state.panY },
                     displayed: { width: viewport.displayedWidth, height: viewport.displayedHeight }
                 };
