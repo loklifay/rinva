@@ -4,7 +4,7 @@ import { toast } from '#lib/stores/toast.svelte.js';
 import { errorText } from '#lib/errors.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { withFileName } from '#lib/paths.js';
-import { deleteToTrash, restoreDeletedPaths } from '#lib/services/trash.js';
+import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
 import {
     copyFileToClipboard,
     copyImageToClipboard,
@@ -76,7 +76,7 @@ export async function deleteImageToTrashWithToast(path: string): Promise<boolean
             action: {
                 icon: 'undo',
                 label: translate('actions.undo'),
-                run: () => restoreDeletedPaths([info.originalPath])
+                run: () => restoreDeleted([info])
             }
         });
         return true;

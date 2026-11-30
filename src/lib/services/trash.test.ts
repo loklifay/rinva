@@ -3,7 +3,9 @@ import { addMessages, init } from 'svelte-i18n';
 import en from '#lib/i18n/en.json';
 
 vi.mock('#lib/services/tauri/index.js', () => ({
-    restoreFromTrash: vi.fn(async (path: string) => [{ path: `${path}.xmp`, error: 'locked' }])
+    restoreFromTrash: vi.fn(async ({ originalPath }: { originalPath: string }) => [
+        { path: `${originalPath}.xmp`, error: 'locked' }
+    ])
 }));
 
 vi.mock('#lib/services/thumbnail-cache.js', () => ({ discardThumbUrl: vi.fn() }));
@@ -22,7 +24,7 @@ vi.mock('#lib/stores/toast.svelte.js', () => ({
     }
 }));
 
-import { restoreDeletedPaths } from './trash';
+import { restoreDeleted } from './trash';
 
 describe('restoring a batch from the trash', () => {
     beforeAll(() => {
@@ -31,9 +33,13 @@ describe('restoring a batch from the trash', () => {
     });
 
     it('companions that did not come back with their images produce one warning per batch', async () => {
-        const paths = ['a', 'b', 'c', 'd', 'e'].map((name) => `C:\\photos\\${name}.jpg`);
+        const deletions = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
+            originalPath: `C:\\photos\\${name}.jpg`,
+            startedAt: 1,
+            deletedAt: 2
+        }));
 
-        await restoreDeletedPaths(paths);
+        await restoreDeleted(deletions);
 
         expect(warnings).toEqual([
             'Sidecar files could not be restored: a.jpg.xmp, b.jpg.xmp, c.jpg.xmp and 2 more files'

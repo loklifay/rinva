@@ -17,20 +17,35 @@ import { askConflict, type ConflictOperation } from '#lib/stores/conflict.svelte
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { toast } from '#lib/stores/toast.svelte.js';
-import { trashStore } from '#lib/stores/trash.svelte.js';
+import { trashStore, type DeletionRef } from '#lib/stores/trash.svelte.js';
 import { fileNameOf, joinPath, samePath, withFileName } from '#lib/paths.js';
 import { runTransfer, type TransferDeps, type TransferDone, type TransferStep } from './transfer';
 
 export type TransferMode = 'copy' | 'move';
 
-/** A replaced file goes to the trash so an accidental "Replace" is recoverable. */
-export function replacedFiles(batch?: SidecarWarnings): Pick<TransferDeps, 'trash' | 'restore'> {
+/**
+ * Replaced files go to the trash. Each path keeps a stack of deletions, since it can be replaced
+ * more than once in a batch and restores run newest first.
+ */
+export function replacedFiles(batch?: SidecarWarnings): ReplacedFiles {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- not rendered
+    const deletions = new Map<string, DeletionRef[]>();
     return {
         trash: async (target) => {
-            await deleteToTrash(target, { batch });
+            const deletion = await deleteToTrash(target, { batch });
+            deletions.set(target, [...(deletions.get(target) ?? []), deletion]);
         },
-        restore: (target) => trashStore.restoreItem(target, batch)
+        restore: async (target, restoreBatch = batch) => {
+            const deletion = deletions.get(target)?.at(-1);
+            if (!deletion) throw new Error(`No deletion of ${target} to restore`);
+            await trashStore.restoreItem(deletion, restoreBatch);
+            deletions.get(target)?.pop();
+        }
     };
+}
+
+interface ReplacedFiles extends Pick<TransferDeps, 'trash'> {
+    restore(target: string, batch?: SidecarWarnings): Promise<void>;
 }
 
 /**
@@ -42,7 +57,8 @@ export function replacedFiles(batch?: SidecarWarnings): Pick<TransferDeps, 'tras
 async function undoTransfer(
     done: readonly TransferDone[],
     mode: TransferMode,
-    revisions: ReadonlyMap<string, FileRevision>
+    revisions: ReadonlyMap<string, FileRevision>,
+    replaced: ReplacedFiles
 ): Promise<void> {
     const sidecarWarnings = new SidecarWarnings();
     const trashOptions = { withPreview: false, batch: sidecarWarnings };
@@ -61,7 +77,7 @@ async function undoTransfer(
                 await deleteToTrash(item.target, { ...trashOptions, expected: revision });
             }
             for (const path of [...item.replaced].reverse()) {
-                await trashStore.restoreItem(path, sidecarWarnings);
+                await replaced.restore(path, sidecarWarnings);
             }
         }
         toast.info(get(t)('toast.undone'));
@@ -98,6 +114,7 @@ export async function transferFiles(
     const sidecarWarnings = new SidecarWarnings();
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by the undo action
     const revisions = new Map<string, FileRevision>();
+    const replaced = replacedFiles(sidecarWarnings);
     let outcome;
     try {
         outcome = await runTransfer(steps, {
@@ -116,7 +133,7 @@ export async function transferFiles(
                 return copy.path;
             },
             suggestName: suggestFreeName,
-            ...replacedFiles(sidecarWarnings),
+            ...replaced,
             ask: askConflict,
             stopped: () => run.cancelled,
             onProgress: (done) => {
@@ -136,7 +153,7 @@ export async function transferFiles(
             action: {
                 icon: 'undo',
                 label: translate('actions.undo'),
-                run: () => undoTransfer(done, mode, revisions)
+                run: () => undoTransfer(done, mode, revisions, replaced)
             }
         });
     }

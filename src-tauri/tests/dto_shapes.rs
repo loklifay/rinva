@@ -42,6 +42,7 @@ fn dto_shapes_snapshot() {
         original_path: "C:\\photos\\a.jpg".into(),
         name: "a.jpg".into(),
         thumbnail: "blob:thumb".into(),
+        started_at: 4,
         deleted_at: 5,
         size: 6,
     };

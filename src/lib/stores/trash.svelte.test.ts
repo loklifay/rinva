@@ -24,8 +24,10 @@ describe('trashStore.restoreItem', () => {
             )
             .mockResolvedValueOnce([]);
 
-        const first = trashStore.restoreItem('C:\\photos\\a.jpg');
-        const second = trashStore.restoreItem('C:\\photos\\b.jpg');
+        const a = { originalPath: 'C:\\photos\\a.jpg', startedAt: 1, deletedAt: 2 };
+        const b = { originalPath: 'C:\\photos\\b.jpg', startedAt: 3, deletedAt: 4 };
+        const first = trashStore.restoreItem(a);
+        const second = trashStore.restoreItem(b);
         await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(restoreFromTrash).toHaveBeenCalledTimes(1);
@@ -34,10 +36,7 @@ describe('trashStore.restoreItem', () => {
         finishFirst();
         await Promise.all([first, second]);
 
-        expect(vi.mocked(restoreFromTrash).mock.calls).toEqual([
-            ['C:\\photos\\a.jpg'],
-            ['C:\\photos\\b.jpg']
-        ]);
+        expect(vi.mocked(restoreFromTrash).mock.calls).toEqual([[a], [b]]);
         expect(trashStore.restoring).toBe(false);
     });
 });

@@ -38,6 +38,7 @@ vi.mock('#lib/services/trash.js', () => ({
     deleteToTrash: vi.fn(async (path: string, options?: { expected?: string }) => {
         trashed.push(path);
         trashedVersions.push(options?.expected);
+        return { originalPath: path, startedAt: trashed.length, deletedAt: trashed.length };
     })
 }));
 
@@ -172,5 +173,19 @@ describe('rolling back a copy that replaced a file', () => {
 
         expect(trashed).toEqual(['C:\\photos\\photo.png', 'C:\\photos\\photo (2).png']);
         expect(warnings).toEqual(['fileTransfer.sidecarLeftBehind']);
+    });
+
+    it('restores the deletion of the replaced file, not a later one of its path', async () => {
+        answer = { action: 'replace', applyToAll: false };
+        movedSidecarFailures = [];
+        const { trashStore } = await import('#lib/stores/trash.svelte.js');
+        vi.mocked(trashStore.restoreItem).mockClear();
+
+        await transferFiles(['D:\\camera\\photo.png'], 'C:\\photos', 'copy');
+        await successes[0].options?.action?.run();
+
+        expect(vi.mocked(trashStore.restoreItem).mock.calls.map(([deletion]) => deletion)).toEqual([
+            { originalPath: 'C:\\photos\\photo.png', startedAt: 1, deletedAt: 1 }
+        ]);
     });
 });

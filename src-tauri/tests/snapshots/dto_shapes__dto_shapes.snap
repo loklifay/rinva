@@ -43,6 +43,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "name": "a.jpg",
     "originalPath": "C:\\photos\\a.jpg",
     "size": 6,
+    "startedAt": 4,
     "thumbnail": "blob:thumb"
   },
   "DuplicateGroup": {
@@ -158,6 +159,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
       "name": "a.jpg",
       "originalPath": "C:\\photos\\a.jpg",
       "size": 6,
+      "startedAt": 4,
       "thumbnail": "blob:thumb"
     },
     "sidecarFailures": [

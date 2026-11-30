@@ -5,7 +5,8 @@
     import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
     import { overlayStore, overlayLayer } from '#lib/stores/overlay.svelte.js';
     import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
-    import { deleteToTrash, restoreDeletedPaths } from '#lib/services/trash.js';
+    import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
+    import type { DeletionRef } from '#lib/stores/trash.svelte.js';
     import { requestActionBatch } from '#lib/services/action-batch.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { BatchRun } from '#lib/services/batch-run.svelte.js';
@@ -274,7 +275,7 @@
             if (!confirmed) return;
         }
 
-        const deleted: string[] = [];
+        const deleted: DeletionRef[] = [];
         const sidecarWarnings = new SidecarWarnings();
 
         deleteRun.start(pathsToDelete.length, $t('toast.deleting'));
@@ -288,7 +289,7 @@
                         batch: sidecarWarnings
                     });
                     galleryStore.removeImage(path);
-                    deleted.push(info.originalPath);
+                    deleted.push(info);
                 } catch {
                     deleteRun.failed++;
                 }
@@ -304,7 +305,7 @@
                 action: {
                     icon: 'undo',
                     label: $t('actions.undo'),
-                    run: () => restoreDeletedPaths(deleted)
+                    run: () => restoreDeleted(deleted)
                 }
             });
         }

@@ -82,6 +82,7 @@ const samples: Record<string, unknown> = {
         originalPath: '',
         name: '',
         thumbnail: '',
+        startedAt: 0,
         deletedAt: 0,
         size: 0
     } satisfies DeletedImageInfo,
@@ -170,7 +171,7 @@ const samples: Record<string, unknown> = {
     } satisfies FileFailure,
 
     TrashOutcome: {
-        item: { originalPath: '', name: '', thumbnail: '', deletedAt: 0, size: 0 },
+        item: { originalPath: '', name: '', thumbnail: '', startedAt: 0, deletedAt: 0, size: 0 },
         sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
     } satisfies TrashOutcome,
 

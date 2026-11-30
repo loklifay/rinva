@@ -39,7 +39,7 @@ vi.mock('#lib/services/trash.js', () => ({
         trashed.push(path);
         return { originalPath: path };
     },
-    restoreDeletedPaths: vi.fn()
+    restoreDeleted: vi.fn()
 }));
 
 const confirmed = vi.fn(() => Promise.resolve(true));

@@ -12,7 +12,7 @@
     import { marksStore } from '#lib/stores/marks.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { designerSession } from '#lib/stores/designerSession.svelte.js';
-    import { trashStore } from '#lib/stores/trash.svelte.js';
+    import { trashStore, type DeletionRef } from '#lib/stores/trash.svelte.js';
     import { uiScale } from '#lib/stores/uiScale.svelte.js';
     import { interfaceZoom } from '#lib/interfaceScale.js';
     import { clipboardStore } from '#lib/stores/clipboard.svelte.js';
@@ -28,7 +28,7 @@
         setWindowFullscreen,
         toggleWindowMaximize
     } from '#lib/services/tauri/index.js';
-    import { deleteToTrash, restoreDeletedPaths } from '#lib/services/trash.js';
+    import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
     import { BusyIndicator } from '#lib/components/ui/index.js';
     import { historyStore } from '#lib/stores/history.svelte.js';
     import type GalleryViewComponent from '#lib/components/gallery/GalleryView.svelte';
@@ -196,7 +196,7 @@
         }
     }
 
-    async function performDelete(path: string): Promise<string> {
+    async function performDelete(path: string): Promise<DeletionRef> {
         const info = await deleteToTrash(path);
 
         galleryStore.removeImage(path);
@@ -207,7 +207,7 @@
             imageStore.clear();
         }
 
-        return info.originalPath;
+        return info;
     }
 
     async function handleDelete() {
@@ -217,14 +217,15 @@
         busy = { label: $t('toast.deleting') };
         try {
             const path = currentImage.path;
-            const originalPath = await performDelete(path);
+            // Redo deletes anew, and the next undo restores that deletion.
+            let deletion = await performDelete(path);
 
             const historyId = historyStore.push({
                 type: 'delete',
-                undo: () => restoreDeletedPaths([originalPath]),
+                undo: () => restoreDeleted([deletion]),
                 redo: async () => {
                     try {
-                        await performDelete(path);
+                        deletion = await performDelete(path);
                     } catch (e) {
                         toast.error(`${$t('toast.deleteFailed')}: ${errorText(e)}`);
                         throw e;

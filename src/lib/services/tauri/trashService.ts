@@ -6,9 +6,14 @@ export interface DeletedImageInfo {
     originalPath: string;
     name: string;
     thumbnail: string;
+    /** Second the deletion started. With `deletedAt` it identifies its recycle bin entry. */
+    startedAt: number;
     deletedAt: number;
     size: number;
 }
+
+/** Which deletion to restore: a later deletion of the same path is not restored in its place. */
+export type DeletionRef = Pick<DeletedImageInfo, 'originalPath' | 'startedAt' | 'deletedAt'>;
 
 /** Result of deleting or restoring an image; `sidecarFailures` are sidecars that did not follow it. */
 export interface TrashOutcome {
@@ -38,9 +43,15 @@ export async function restoreLastDeleted(): Promise<TrashOutcome> {
     return await invoke<TrashOutcome>('restore_last_deleted');
 }
 
-/** Returns the sidecars that were not restored. */
-export async function restoreFromTrash(originalPath: string): Promise<FileFailure[]> {
-    return await invoke<FileFailure[]>('restore_from_trash', { originalPath });
+/**
+ * Returns the sidecars that were not restored. Fails with `trash.nothingToRestore` when this
+ * deletion has left the recycle bin.
+ */
+export async function restoreFromTrash(deletion: DeletionRef): Promise<FileFailure[]> {
+    const { originalPath, startedAt, deletedAt } = deletion;
+    return await invoke<FileFailure[]>('restore_from_trash', {
+        deletion: { originalPath, startedAt, deletedAt }
+    });
 }
 
 /** The whole deletion history; it persists across restarts. */

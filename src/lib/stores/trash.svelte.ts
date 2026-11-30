@@ -5,11 +5,21 @@ import {
     restoreFromTrash,
     restoreLastDeleted,
     type DeletedImageInfo,
+    type DeletionRef,
     type FileRevision
 } from '#lib/services/tauri/index.js';
 import { warnSidecarFailures, type SidecarWarnings } from '#lib/services/sidecar-warnings.js';
+import { samePath } from '#lib/paths.js';
 
-export type { DeletedImageInfo };
+export type { DeletedImageInfo, DeletionRef };
+
+function isSameDeletion(a: DeletionRef, b: DeletionRef): boolean {
+    return (
+        a.startedAt === b.startedAt &&
+        a.deletedAt === b.deletedAt &&
+        samePath(a.originalPath, b.originalPath)
+    );
+}
 
 /**
  * All trash deletions and restores go through this store, which reports sidecar failures.
@@ -73,18 +83,17 @@ function createTrashStore() {
             return enqueueRestore(async () => {
                 if (!items.length) return null;
 
-                const lastItem = items[items.length - 1];
-                const { sidecarFailures } = await restoreLastDeleted();
-                items = items.filter((i) => i.originalPath !== lastItem.originalPath);
+                const { item, sidecarFailures } = await restoreLastDeleted();
+                items = items.filter((i) => !isSameDeletion(i, item));
                 warnSidecarFailures('notRestored', sidecarFailures);
-                return lastItem;
+                return item;
             });
         },
 
-        restoreItem(originalPath: string, batch?: SidecarWarnings): Promise<void> {
+        restoreItem(deletion: DeletionRef, batch?: SidecarWarnings): Promise<void> {
             return enqueueRestore(async () => {
-                const sidecarFailures = await restoreFromTrash(originalPath);
-                items = items.filter((i) => i.originalPath !== originalPath);
+                const sidecarFailures = await restoreFromTrash(deletion);
+                items = items.filter((i) => !isSameDeletion(i, deletion));
                 warnSidecarFailures('notRestored', sidecarFailures, batch);
             });
         },

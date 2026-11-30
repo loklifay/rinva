@@ -6,7 +6,7 @@ import { t } from '#lib/i18n/index.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { toast } from '#lib/stores/toast.svelte.js';
-import { trashStore, type DeletedImageInfo } from '#lib/stores/trash.svelte.js';
+import { trashStore, type DeletedImageInfo, type DeletionRef } from '#lib/stores/trash.svelte.js';
 import { get } from 'svelte/store';
 
 /** The trash preview is stored as a data: URL because a blob URL dies on WebView reload. */
@@ -53,11 +53,11 @@ export async function deleteToTrash(
  * A failure is shown here and rethrown so the undo history does not treat a failed
  * restore as success.
  */
-export async function restoreDeletedPaths(paths: string[]): Promise<void> {
+export async function restoreDeleted(deletions: readonly DeletionRef[]): Promise<void> {
     const sidecarWarnings = new SidecarWarnings();
     try {
-        for (const path of paths) {
-            await trashStore.restoreItem(path, sidecarWarnings);
+        for (const deletion of deletions) {
+            await trashStore.restoreItem(deletion, sidecarWarnings);
         }
         await galleryStore.syncDirectory();
     } catch (e) {

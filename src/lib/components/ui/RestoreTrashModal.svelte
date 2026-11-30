@@ -18,7 +18,7 @@
 
     async function handleRestore(item: DeletedImageInfo) {
         try {
-            await trashStore.restoreItem(item.originalPath);
+            await trashStore.restoreItem(item);
             toast.success($t('trash.restored'));
 
             await galleryStore.syncDirectory();

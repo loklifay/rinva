@@ -18,8 +18,45 @@ pub struct DeletedImageInfo {
     pub original_path: String,
     pub name: String,
     pub thumbnail: String,
+    /// Second the deletion started. With `deleted_at` it bounds the recycle bin entry of this
+    /// deletion, so a later deletion of the same path is not restored in its place.
+    pub started_at: u64,
+    /// Second the deletion ended, after its sidecars.
     pub deleted_at: u64,
     pub size: u64,
+}
+
+/// Which deletion to restore: its path and the seconds bounding it ([`DeletedImageInfo`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletionRef {
+    pub original_path: String,
+    pub started_at: u64,
+    pub deleted_at: u64,
+}
+
+impl DeletionRef {
+    fn of(info: &DeletedImageInfo) -> Self {
+        Self {
+            original_path: info.original_path.clone(),
+            started_at: info.started_at,
+            deleted_at: info.deleted_at,
+        }
+    }
+
+    fn is(&self, info: &DeletedImageInfo) -> bool {
+        self.started_at == info.started_at
+            && self.deleted_at == info.deleted_at
+            && path_compare_key(Path::new(&self.original_path))
+                == path_compare_key(Path::new(&info.original_path))
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -45,7 +82,7 @@ pub async fn delete_with_restore_info(
 
     let path_clone = path.clone();
 
-    let (name, size, trashed) = tokio::task::spawn_blocking(move || {
+    let (name, size, started_at, trashed) = tokio::task::spawn_blocking(move || {
         let path_obj = Path::new(&path_clone);
         let name = path_obj
             .file_name()
@@ -54,23 +91,22 @@ pub async fn delete_with_restore_info(
             .to_string();
         let size = std::fs::metadata(&path_clone).map(|m| m.len()).unwrap_or(0);
 
+        let started_at = unix_now();
         let trashed = trash_image_with(&path_clone, expected.as_ref(), |target| {
             trash::delete(target)
         })?;
-        Ok::<_, CommandError>((name, size, trashed))
+        Ok::<_, CommandError>((name, size, started_at, trashed))
     })
     .await
     .context("Task failed")??;
 
-    // Taken after the sidecars are trashed: restore uses it as the upper bound of the window.
     let info = DeletedImageInfo {
         original_path: path,
         name,
         thumbnail,
-        deleted_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
+        started_at,
+        // Taken after the sidecars are trashed: restore uses it as the upper bound of the window.
+        deleted_at: unix_now(),
         size,
     };
 
@@ -163,12 +199,18 @@ fn trash_companion(
     })
 }
 
-/// The most recent deletion with this original path.
-fn newest_deleted<'a>(items: &'a [TrashItem], path: &Path) -> Option<&'a TrashItem> {
-    let key = path_compare_key(path);
+/// The recycle bin entry of this deletion: its path, deleted within its seconds. A later deletion
+/// of the same path, from Explorer or of a newer file, is someone else's.
+fn deletion_in_trash<'a>(items: &'a [TrashItem], deletion: &DeletionRef) -> Option<&'a TrashItem> {
+    let key = path_compare_key(Path::new(&deletion.original_path));
+    let started_at = i64::try_from(deletion.started_at).ok()?;
+    let deleted_at = i64::try_from(deletion.deleted_at).ok()?;
     items
         .iter()
-        .filter(|item| path_compare_key(&item.original_path()) == key)
+        .filter(|item| {
+            path_compare_key(&item.original_path()) == key
+                && (started_at..=deleted_at).contains(&item.time_deleted)
+        })
         .max_by_key(|item| item.time_deleted)
 }
 
@@ -242,46 +284,47 @@ pub fn get_deleted_items(state: tauri::State<'_, DeletedItemsState>) -> Vec<Dele
         .collect()
 }
 
-fn remove_from_history(state: &tauri::State<'_, DeletedItemsState>, original_path: &str) {
-    let key = path_compare_key(Path::new(original_path));
-    let mut items = state.0.write();
-    items.retain(|i| path_compare_key(Path::new(&i.info.original_path)) != key);
+fn remove_from_history(state: &tauri::State<'_, DeletedItemsState>, deletion: &DeletionRef) {
+    state.0.write().retain(|i| !deletion.is(&i.info));
 }
 
-/// Sidecars and end time of the latest recorded deletion of this path.
+/// Sidecars and end time of this deletion, if the history still holds it.
 fn recorded_deletion(
     state: &tauri::State<'_, DeletedItemsState>,
-    original_path: &str,
+    deletion: &DeletionRef,
 ) -> Option<(Vec<PathBuf>, i64)> {
-    let key = path_compare_key(Path::new(original_path));
     let items = state.0.read();
-    let deletion = items
-        .iter()
-        .rfind(|i| path_compare_key(Path::new(&i.info.original_path)) == key)?;
+    let recorded = items.iter().find(|i| deletion.is(&i.info))?;
     Some((
-        deletion.companions.clone(),
-        i64::try_from(deletion.info.deleted_at).ok()?,
+        recorded.companions.clone(),
+        i64::try_from(recorded.info.deleted_at).ok()?,
     ))
 }
 
-/// Returns the sidecars that failed to restore with the image.
+/// Restores exactly this deletion with its sidecars, or refuses with `NothingToRestore` when
+/// its entry has left the recycle bin. Returns the sidecars that failed to restore.
 #[tauri::command]
 pub async fn restore_from_trash(
     state: tauri::State<'_, DeletedItemsState>,
-    original_path: String,
+    deletion: DeletionRef,
 ) -> CommandResult<Vec<FileFailure>> {
-    let original_path_clone = original_path.clone();
-    let recorded = recorded_deletion(&state, &original_path);
+    let recorded = recorded_deletion(&state, &deletion);
+    let wanted = deletion.clone();
 
     let sidecar_failures = tokio::task::spawn_blocking(move || {
         let items = trash::os_limited::list().context("Failed to list trash")?;
 
-        let item = newest_deleted(&items, Path::new(&original_path_clone))
-            .ok_or_else(|| "File not found in trash".to_string())?;
-        // A deletion after the recorded end is foreign, e.g. from Explorer.
+        let item = deletion_in_trash(&items, &wanted).ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::NothingToRestore,
+                format!(
+                    "The deletion of {} is no longer in the recycle bin",
+                    wanted.original_path
+                ),
+            )
+        })?;
         let known = recorded
             .as_ref()
-            .filter(|(_, finished_at)| item.time_deleted <= *finished_at)
             .map(|(companions, finished_at)| KnownDeletion {
                 companions,
                 finished_at: *finished_at,
@@ -308,7 +351,7 @@ pub async fn restore_from_trash(
     .await
     .context("Task failed")??;
 
-    remove_from_history(&state, &original_path);
+    remove_from_history(&state, &deletion);
     Ok(sidecar_failures)
 }
 
@@ -323,7 +366,7 @@ pub async fn restore_last_deleted(
 
     match last_item {
         Some(item) => {
-            let sidecar_failures = restore_from_trash(state, item.original_path.clone()).await?;
+            let sidecar_failures = restore_from_trash(state, DeletionRef::of(&item)).await?;
             Ok(TrashOutcome {
                 item,
                 sidecar_failures,
@@ -355,6 +398,30 @@ mod tests {
         }
     }
 
+    fn deletion(path: &str, started_at: u64, deleted_at: u64) -> DeletionRef {
+        DeletionRef {
+            original_path: path.to_string(),
+            started_at,
+            deleted_at,
+        }
+    }
+
+    #[test]
+    fn a_later_deletion_of_the_same_path_is_not_restored_in_place_of_this_one() {
+        let own = deletion("C:\\photos\\IMG.png", 899, 901);
+        let items = [
+            deleted("C:\\photos\\IMG.png", 900),
+            deleted("C:\\photos\\IMG.png", 950),
+        ];
+
+        let main = deletion_in_trash(&items, &own).expect("own entry");
+        assert_eq!(main.time_deleted, 900);
+        assert!(
+            deletion_in_trash(&items[1..], &own).is_none(),
+            "with its own entry gone, a newer deletion must not be taken instead"
+        );
+    }
+
     #[test]
     fn only_the_sidecar_deleted_with_the_image_is_its_companion() {
         let items = [
@@ -365,7 +432,8 @@ mod tests {
             deleted("C:\\photos\\other.nef.xmp", 900),
         ];
 
-        let main = newest_deleted(&items, Path::new("c:/photos/img.NEF")).expect("image");
+        let main =
+            deletion_in_trash(&items, &deletion("c:/photos/img.NEF", 900, 901)).expect("image");
         assert_eq!(main.time_deleted, 900);
         let companions = companions_of(&items, main, None);
         assert_eq!(
@@ -390,7 +458,8 @@ mod tests {
             deleted("C:\\photos\\IMG.nef", 900),
         ];
 
-        let main = newest_deleted(&items, Path::new("C:\\photos\\IMG.nef")).expect("image");
+        let main =
+            deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 900)).expect("image");
         assert!(companions_of(&items, main, None).is_empty());
     }
 
@@ -402,7 +471,8 @@ mod tests {
             deleted("C:\\photos\\IMG.xmp", 901),
             deleted("C:\\photos\\IMG.nef.xmp", 920),
         ];
-        let main = newest_deleted(&items, Path::new("C:\\photos\\IMG.nef")).expect("image");
+        let main =
+            deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 906)).expect("image");
         let trashed = [PathBuf::from("C:\\photos\\IMG.nef.xmp")];
         let known = KnownDeletion {
             companions: &trashed,
@@ -428,7 +498,8 @@ mod tests {
             deleted("C:\\photos\\IMG.xmp", 901),
         ];
 
-        let main = newest_deleted(&items, Path::new("C:\\photos\\IMG.nef")).expect("image");
+        let main =
+            deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 901)).expect("image");
         let mut restored: Vec<_> = companions_of(&items, main, None)
             .iter()
             .map(|item| item.original_path())
