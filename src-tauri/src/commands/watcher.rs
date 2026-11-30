@@ -260,7 +260,9 @@ impl DebouncedEmitter {
             let mut coalescer = self.coalescer.lock();
             for (path, change) in changes(event) {
                 if matches!(self.target, Target::Directory(_)) && change != Change::Touched {
-                    if let Some(parent) = path.parent() {
+                    if crate::xmp::changes_stem_counts(&path)
+                        && let Some(parent) = path.parent()
+                    {
                         crate::xmp::forget_stem_counts(parent);
                     }
                     crate::xmp::forget_stem_counts(&path);

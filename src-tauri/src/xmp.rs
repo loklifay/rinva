@@ -169,8 +169,8 @@ type StemCounts = HashMap<String, usize>;
 /// Counts for one directory, listed by whoever needs them first.
 type StemCell = Arc<OnceLock<Option<StemCounts>>>;
 
-/// Stem counts for directories under the gallery watcher, kept across batches. The watcher drops
-/// a directory's counts on any change ([`forget_stem_counts`]), the app's own writes included.
+/// Stem counts of watched gallery directories, dropped when an image name in one changes
+/// ([`changes_stem_counts`]), the app's own writes included.
 #[derive(Default)]
 struct WatchedStems {
     roots: Vec<PathBuf>,
@@ -202,6 +202,14 @@ pub(crate) fn watch_stem_counts(roots: Vec<PathBuf>, recursive: bool) {
 /// The watcher is gone: changes are invisible, so counts must not outlive a batch.
 pub(crate) fn unwatch_stem_counts() {
     *WATCHED_STEMS.lock() = WatchedStems::default();
+}
+
+/// Whether `path` appearing or disappearing can change the image counts of its directory. Sidecars
+/// cannot, nor can a temporary sibling of an atomic write: no image shares its stem.
+pub(crate) fn changes_stem_counts(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| image_stem(Path::new(name)).is_some())
+        && !crate::atomic_write::is_own_temp_sibling(path)
 }
 
 /// Something in the directory appeared, disappeared or was renamed.
@@ -1686,6 +1694,25 @@ xmp:Rating=\"1\"><dc:title><rdf:Alt><rdf:li>Старый</rdf:li></rdf:Alt></dc:
 
         let (cleared, _) = patch(packet, &[(TITLE, None)]).expect("patch");
         assert!(parse(&cleared).list(TITLE).is_empty(), "{cleared}");
+    }
+
+    /// A rating write publishes a sidecar or a whole image through a temporary sibling. Neither
+    /// the sidecar nor the sibling changes which images share a stem.
+    #[test]
+    fn only_image_names_change_stem_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("IMG_0001.jpg");
+        let temp = crate::atomic_write::TempFile::beside(
+            &image,
+            crate::atomic_write::TempExtension::SameAsDestination,
+        )
+        .expect("temp file");
+
+        assert!(changes_stem_counts(&image));
+        assert!(changes_stem_counts(&dir.path().join("IMG_0001.NEF")));
+        assert!(!changes_stem_counts(&dir.path().join("IMG_0001.xmp")));
+        assert!(!changes_stem_counts(&dir.path().join("IMG_0001.jpg.xmp")));
+        assert!(!changes_stem_counts(temp.path()));
     }
 
     #[test]
