@@ -126,7 +126,11 @@ fn corrupt_file_is_preserved_next_to_the_defaults() {
     let loaded = load_settings_at(&path);
 
     assert_eq!(loaded.version, AppSettings::default().version);
-    assert!(!path.exists(), "the corrupted file must be renamed");
+    assert_eq!(
+        std::fs::read(&path).expect("read settings"),
+        b"{ this is not json",
+        "a reader must not move the file: a writer may have replaced it after the read"
+    );
     assert_eq!(
         std::fs::read(path.with_extension("json.bak")).expect("read backup"),
         b"{ this is not json"

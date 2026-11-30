@@ -23,35 +23,42 @@ pub fn load_settings_sync() -> AppSettings {
     }
 }
 
-/// Takes the path as a parameter so tests do not touch the real profile.
+/// Takes the path as a parameter so tests do not touch the real profile. Never modifies `path`:
+/// reading takes no lock, so a writer may have already replaced the file that was read.
 pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
-    if !path.exists() {
-        return AppSettings::default();
-    }
-
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppSettings::default(),
         Err(e) => {
             tracing::error!("Failed to read settings, using defaults: {}", e);
             return AppSettings::default();
         }
     };
 
-    match serde_json::from_str(&content) {
+    match serde_json::from_slice(&content) {
         Ok(settings) => settings,
         Err(e) => {
             tracing::error!("Settings file is corrupt, using defaults: {}", e);
-            // Keep the corrupt file: the next save would overwrite it with defaults.
-            let backup = path.with_extension("json.bak");
-            if let Err(e) = fs::rename(path, &backup) {
-                tracing::error!(
-                    "Failed to preserve corrupt settings at {}: {}",
-                    backup.display(),
-                    e
-                );
-            }
+            // The next save overwrites the only copy of the corrupt file.
+            preserve_copy(&path.with_extension("json.bak"), &content);
             AppSettings::default()
         }
+    }
+}
+
+/// Copies the bytes that were read, not the file on disk, so the copy matches what was parsed.
+fn preserve_copy(backup: &std::path::Path, content: &[u8]) {
+    let written = crate::atomic_write::write_file_atomic(
+        backup,
+        crate::atomic_write::Durability::Synced,
+        |writer| {
+            writer
+                .write_all(content)
+                .map_err(|e| CommandError::from(e).context("Failed to write settings backup"))
+        },
+    );
+    if let Err(e) = written {
+        tracing::error!("Failed to preserve settings at {}: {}", backup.display(), e);
     }
 }
 
