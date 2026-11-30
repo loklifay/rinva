@@ -512,6 +512,21 @@ function createGalleryStore() {
         return null;
     }
 
+    /**
+     * The entry that takes the place of a vanished one at `index`: the nearest browsable entry
+     * forward, then backward. Without any, the clamped index.
+     */
+    function successorAt(index: number): number {
+        const images = state.images;
+        for (let forward = index; forward < images.length; forward += 1) {
+            if (passesFilter(images[forward])) return forward;
+        }
+        for (let backward = Math.min(index, images.length) - 1; backward >= 0; backward -= 1) {
+            if (passesFilter(images[backward])) return backward;
+        }
+        return Math.min(index, Math.max(0, images.length - 1));
+    }
+
     type Navigation = {
         source: ImageEntry[];
         filter: TypeFilter;
@@ -648,10 +663,7 @@ function createGalleryStore() {
         const nextIndex = currentPath
             ? nextImages.findIndex((img) => img.path === currentPath)
             : -1;
-        state.currentIndex =
-            nextIndex >= 0
-                ? nextIndex
-                : Math.min(previousIndex, Math.max(0, nextImages.length - 1));
+        state.currentIndex = nextIndex >= 0 ? nextIndex : successorAt(previousIndex);
 
         if (hasNewFiles) void store.refreshNameRanks(opId);
     }
@@ -1566,9 +1578,8 @@ function createGalleryStore() {
                 state.images = state.images.filter((_, i) => i !== index);
                 state.totalCount = state.images.length;
 
-                if (state.currentIndex >= state.images.length) {
-                    state.currentIndex = Math.max(0, state.images.length - 1);
-                }
+                if (index < state.currentIndex) state.currentIndex -= 1;
+                else if (index === state.currentIndex) state.currentIndex = successorAt(index);
             }
         },
 

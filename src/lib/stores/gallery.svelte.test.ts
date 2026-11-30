@@ -331,16 +331,45 @@ describe('galleryStore', () => {
             expect(galleryStore.state.totalCount).toBe(4);
         });
 
-        it('adjusts currentIndex when removed image is before current', () => {
+        it('keeps the current file when an image before it is removed', () => {
             galleryStore.state.currentIndex = 3;
             galleryStore.removeImage('C:\\test\\a.png');
-            expect(galleryStore.state.currentIndex).toBe(3);
+            expect(galleryStore.state.currentIndex).toBe(2);
+            expect(galleryStore.currentImage?.name).toBe('d.webp');
         });
 
         it('clamps currentIndex when removing last image', () => {
             galleryStore.state.currentIndex = 4;
             galleryStore.removeImage('C:\\test\\e.bmp');
             expect(galleryStore.state.currentIndex).toBe(3);
+        });
+
+        describe('an archive next to the removed image is skipped', () => {
+            const archive = {
+                ...sampleImages[0],
+                path: 'C:\\test\\vol1.cbz',
+                name: 'vol1.cbz',
+                extension: 'cbz',
+                isArchive: true
+            };
+
+            it('moving forward', () => {
+                galleryStore.state.images = [sampleImages[0], archive, sampleImages[1]];
+                galleryStore.state.currentIndex = 0;
+
+                galleryStore.removeImage('C:\\test\\a.png');
+
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+
+            it('moving back from the end', () => {
+                galleryStore.state.images = [sampleImages[0], archive, sampleImages[1]];
+                galleryStore.state.currentIndex = 2;
+
+                galleryStore.removeImage('C:\\test\\b.jpg');
+
+                expect(galleryStore.currentImage?.name).toBe('a.png');
+            });
         });
 
         it('no-op for non-existent path', () => {
@@ -406,6 +435,25 @@ describe('galleryStore', () => {
 
             await galleryStore.syncDirectory();
 
+            expect(galleryStore.currentImage?.name).toBe('d.webp');
+        });
+
+        it('skips an archive taking the freed position', async () => {
+            const archive = {
+                ...sampleImages[2],
+                path: 'C:\\test\\czz.cbz',
+                name: 'czz.cbz',
+                extension: 'cbz',
+                isArchive: true
+            };
+            await mockListing([...sampleImages, archive]);
+            await galleryStore.syncDirectory();
+            galleryStore.state.currentIndex = 2;
+            await mockListing([...sampleImages.filter((img) => img.name !== 'c.gif'), archive]);
+
+            await galleryStore.syncDirectory();
+
+            expect(galleryStore.state.images[2].name).toBe('czz.cbz');
             expect(galleryStore.currentImage?.name).toBe('d.webp');
         });
 
