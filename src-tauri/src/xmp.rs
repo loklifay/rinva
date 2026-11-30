@@ -379,7 +379,7 @@ pub(crate) const TIFF_ORIENTATION: Property = Property {
 /// Reads the packet, sets properties and stores it back; the only write path for ratings and
 /// descriptive fields.
 pub fn update(edit: &FileEdit, edits: &[(Property, Option<Value>)]) -> CommandResult<()> {
-    write_packet(edit, next_packet(edit.path(), edits).as_deref())
+    write_packet(edit, next_packet(edit.path(), edits)?.as_deref())
 }
 
 /// [`update`] for a JPEG whose other segments change in the same publish; `rewrite` gets the head
@@ -391,7 +391,7 @@ pub fn update_jpeg_with(
     rewrite: impl FnOnce(&[u8], &mut dyn Write) -> CommandResult<()>,
 ) -> CommandResult<()> {
     let path = edit.path();
-    let packet = next_packet(path, edits);
+    let packet = next_packet(path, edits)?;
     let (mut reader, _length) = open_source(path)?;
     publish(edit, move |writer| {
         let mut head = Vec::new();
@@ -408,9 +408,37 @@ fn write_image_bytes(writer: &mut (impl Write + ?Sized), bytes: &[u8]) -> Comman
         .map_err(|e| CommandError::from(e).context("Failed to write image"))
 }
 
-fn next_packet(path: &str, edits: &[(Property, Option<Value>)]) -> Option<String> {
-    patched_packet(read_packet(path).as_deref(), edits)
-        .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[])))
+fn next_packet(path: &str, edits: &[(Property, Option<Value>)]) -> CommandResult<Option<String>> {
+    let existing = match embedded_for_edit(path)? {
+        Embedded::Packet(packet) => Some(packet),
+        Embedded::Absent => read_sidecar(path),
+        Embedded::Unreadable => {
+            return Err(CommandError::new(
+                ErrorCode::ExifReadFailed,
+                format!("The XMP packet of {path} cannot be read, so it is left untouched"),
+            ));
+        }
+    };
+    Ok(patched_packet(existing.as_deref(), edits)
+        .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[]))))
+}
+
+/// A container's packet as an edit sees it. The writer drops every old packet it recognizes, so
+/// a packet it would drop but the edit cannot read makes the edit unsafe.
+enum Embedded {
+    Absent,
+    Packet(String),
+    Unreadable,
+}
+
+/// The packet the writer replaces, found by the writer's own rules: unlike [`read_embedded`],
+/// a PNG is walked to its end and an oversized packet counts as present.
+fn embedded_for_edit(path: &str) -> CommandResult<Embedded> {
+    match ext_of(path).as_str() {
+        "jpg" | "jpeg" => Ok(jpeg::read(path)),
+        "png" => png::read_for_edit(path),
+        _ => Ok(Embedded::Absent),
+    }
 }
 
 /// `<file name>.xmp`, the Adobe convention: the extension is appended, so `snapshot.jpg` and
@@ -871,9 +899,21 @@ mod jpeg {
     /// readers to accept any size; the maximum is 65458.
     const EXTENSION_CHUNK: usize = 65400;
 
+    pub(super) fn read_packet(path: &str) -> Option<String> {
+        match read(path) {
+            Embedded::Packet(packet) => Some(packet),
+            Embedded::Absent | Embedded::Unreadable => None,
+        }
+    }
+
+    /// A standard part that is not UTF-8 is unreadable: the writer still drops its segment.
+    pub(super) fn read(path: &str) -> Embedded {
+        scan(path).unwrap_or(Embedded::Absent)
+    }
+
     /// Streaming read, as every gallery tile asks for the packet. Extended pieces are collected up
     /// to the scan start because segment order is not fixed; an incomplete one is not merged.
-    pub(super) fn read_packet(path: &str) -> Option<String> {
+    fn scan(path: &str) -> Option<Embedded> {
         let mut reader = crate::jpeg_segments::open(path)?;
         let mut standard: Option<String> = None;
         let mut pieces = Pieces::default();
@@ -886,9 +926,11 @@ mod jpeg {
             reader.read_exact(&mut payload).ok()?;
             if let Some(packet) = payload.strip_prefix(HEADER) {
                 if standard.is_none() {
-                    let packet = String::from_utf8(packet.to_vec()).ok()?;
+                    let Ok(packet) = String::from_utf8(packet.to_vec()) else {
+                        return Some(Embedded::Unreadable);
+                    };
                     if !packet.contains(extended::HAS_EXTENDED_XMP) {
-                        return Some(packet);
+                        return Some(Embedded::Packet(packet));
                     }
                     standard = Some(packet);
                 }
@@ -900,7 +942,7 @@ mod jpeg {
         let merged = extended::guid(&standard)
             .and_then(|guid| pieces.assemble(guid.as_bytes()))
             .and_then(|extended| extended::merge(&standard, &extended));
-        Some(merged.unwrap_or(standard))
+        Some(Embedded::Packet(merged.unwrap_or(standard)))
     }
 
     /// Extended-part pieces by GUID; which one is needed is known only from the standard part,
@@ -1146,6 +1188,56 @@ mod png {
                 png_chunks::skip_rest(&mut reader, chunk.length).ok()?;
             }
         }
+    }
+
+    /// The packet [`write_with_packet`] would drop, matched by keyword alone as it does. A second
+    /// packet, one over the read limit or one not stored as plain UTF-8 text is unreadable.
+    pub(super) fn read_for_edit(path: &str) -> CommandResult<Embedded> {
+        let (mut reader, length) = open_source(path)?;
+        if !png_chunks::read_signature(&mut reader) {
+            return Ok(Embedded::Absent);
+        }
+
+        let mut found = Embedded::Absent;
+        let mut position = png_chunks::SIGNATURE.len() as u64;
+        while let Some(chunk) = png_chunks::next_header(&mut reader) {
+            let end = position + 8 + u64::from(chunk.length) + 4;
+            // The writer copies a chunk overrunning the file verbatim, so it keeps such a packet.
+            if end > length {
+                break;
+            }
+            position = end;
+
+            let mut consumed = 0;
+            if &chunk.kind == b"iTXt" && chunk.length as usize >= KEYWORD.len() {
+                let mut keyword = [0u8; KEYWORD.len()];
+                reader
+                    .read_exact(&mut keyword)
+                    .context("Failed to read image")?;
+                consumed = KEYWORD.len() as u32;
+                if keyword == KEYWORD {
+                    let length = chunk.length as usize;
+                    if !matches!(found, Embedded::Absent) || length > super::MAX_PACKET_BYTES {
+                        return Ok(Embedded::Unreadable);
+                    }
+                    let mut payload = vec![0u8; length - KEYWORD.len()];
+                    reader
+                        .read_exact(&mut payload)
+                        .context("Failed to read image")?;
+                    consumed = chunk.length;
+                    found = match payload
+                        .strip_prefix(TEXT_PREFIX)
+                        .map(|text| String::from_utf8(text.to_vec()))
+                    {
+                        Some(Ok(packet)) => Embedded::Packet(packet),
+                        Some(Err(_)) | None => return Ok(Embedded::Unreadable),
+                    };
+                }
+            }
+            png_chunks::skip_rest(&mut reader, chunk.length - consumed)
+                .context("Failed to read image")?;
+        }
+        Ok(found)
     }
 
     /// Replaces the packet (`None` removes it). Chunks are walked to the file end so an old packet
@@ -2008,6 +2100,108 @@ xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Автор\"/></rdf:R
         assert_eq!(copies, 1);
         assert_eq!(read_packet(file).as_deref(), Some(title.as_str()));
         assert!(data.ends_with(truncated));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn an_edit_keeps_the_rest_of_a_packet_after_the_pixels() {
+        let foreign = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+dc:creator=\"Автор\"/></rdf:RDF>";
+        let mut payload = b"XML:com.adobe.xmp\0".to_vec();
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        payload.extend_from_slice(foreign.as_bytes());
+
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        bytes.extend_from_slice(&chunk(b"IDAT", &[0x78, 0x9c, 0x63, 0x00]));
+        bytes.extend_from_slice(&chunk(b"iTXt", &payload));
+        bytes.extend_from_slice(&chunk(b"IEND", &[]));
+        let path = write_temp("edit_after_pixels.png", &bytes);
+        let file = path.to_str().expect("path");
+
+        update(
+            &FileEdit::begin(file),
+            &[(TITLE, Some(Value::LangAlt("Заголовок".into())))],
+        )
+        .expect("edit");
+
+        let properties = parse(&read_packet(file).expect("packet is read"));
+        assert_eq!(properties.text(CREATOR), Some("Автор"));
+        assert_eq!(properties.text(TITLE), Some("Заголовок"));
+        cleanup(&path);
+    }
+
+    /// The writer drops every packet chunk by its keyword, so an edit that cannot read the old
+    /// packet must not replace it.
+    #[test]
+    fn an_edit_refuses_a_png_packet_it_cannot_read() {
+        let packet_chunk = |prefix: &[u8], text: &[u8]| {
+            let mut payload = b"XML:com.adobe.xmp\0".to_vec();
+            payload.extend_from_slice(prefix);
+            payload.extend_from_slice(text);
+            chunk(b"iTXt", &payload)
+        };
+        let oversized = packet_chunk(&[0, 0, 0, 0], &vec![b' '; MAX_PACKET_BYTES]);
+        let compressed = packet_chunk(&[1, 0, 0, 0], b"x\x9c\x03\x00");
+        let not_utf8 = packet_chunk(&[0, 0, 0, 0], b"<x:xmpmeta>\xff</x:xmpmeta>");
+        let readable = packet_chunk(&[0, 0, 0, 0], sample_packet().as_bytes());
+
+        for (name, chunks) in [
+            ("oversized.png", vec![oversized]),
+            ("compressed.png", vec![compressed]),
+            ("not_utf8.png", vec![not_utf8]),
+            ("two_packets.png", vec![readable.clone(), readable]),
+        ] {
+            let mut bytes = PNG_SIGNATURE.to_vec();
+            bytes.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+            bytes.extend_from_slice(&chunk(b"IDAT", &[0x78, 0x9c, 0x63, 0x00]));
+            for packet in chunks {
+                bytes.extend_from_slice(&packet);
+            }
+            bytes.extend_from_slice(&chunk(b"IEND", &[]));
+            let path = write_temp(name, &bytes);
+            let file = path.to_str().expect("path");
+
+            let refused = update(
+                &FileEdit::begin(file),
+                &[(RATING, Some(Value::Simple("5".into())))],
+            );
+
+            assert_eq!(
+                refused.map_err(|error| error.code()),
+                Err(ErrorCode::ExifReadFailed),
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("read the file"),
+                bytes,
+                "{name}"
+            );
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn an_edit_refuses_a_jpeg_packet_that_is_not_utf8() {
+        let mut payload = XMP_SEGMENT_HEADER.to_vec();
+        payload.extend_from_slice(b"<x:xmpmeta>\xff</x:xmpmeta>");
+        let mut bytes = vec![0xFF, 0xD8];
+        bytes.extend_from_slice(&segment(0xE1, &payload));
+        bytes.extend_from_slice(&jpeg_file()[2..]);
+        let path = write_temp("not_utf8.jpg", &bytes);
+        let file = path.to_str().expect("path");
+
+        let refused = update(
+            &FileEdit::begin(file),
+            &[(RATING, Some(Value::Simple("5".into())))],
+        );
+
+        assert_eq!(
+            refused.map_err(|error| error.code()),
+            Err(ErrorCode::ExifReadFailed)
+        );
+        assert_eq!(std::fs::read(&path).expect("read the file"), bytes);
         cleanup(&path);
     }
 
