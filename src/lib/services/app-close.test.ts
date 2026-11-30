@@ -1,5 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { designerStore } from '#lib/stores/designer.svelte.js';
 import { createAppClose, type AppCloseDeps } from './app-close';
+import { registerDesignerLeave } from './designer-leave';
 
 vi.mock('#lib/i18n/index.js', () => ({
     t: {
@@ -11,16 +13,29 @@ vi.mock('#lib/i18n/index.js', () => ({
 }));
 
 function closer(overrides: Partial<AppCloseDeps> = {}) {
-    const window = { hide: vi.fn(async () => {}), close: vi.fn(async () => {}) };
-    const appClose = createAppClose({
+    const window = {
+        hide: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+        show: vi.fn(async () => {})
+    };
+    const deps = {
         window,
         quit: vi.fn(async () => {}),
         flushSettings: vi.fn(async () => {}),
         residentTrayActive: async () => false,
+        acknowledgeQuit: vi.fn(async (_request: number) => {}),
         ...overrides
-    });
-    return { window, appClose, event: { preventDefault: vi.fn() } };
+    };
+    return { ...deps, appClose: createAppClose(deps), event: { preventDefault: vi.fn() } };
 }
+
+let unregister: (() => void) | null = null;
+
+afterEach(() => {
+    unregister?.();
+    unregister = null;
+    designerStore.deactivate();
+});
 
 describe('closing the window in resident mode', () => {
     it('the window hides while the tray icon can bring it back', async () => {
@@ -49,5 +64,45 @@ describe('closing the window in resident mode', () => {
         await appClose.onCloseRequested(event);
 
         expect(window.close).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('quitting from the tray', () => {
+    it('the request is acknowledged before the user is asked, and a refusal keeps the app', async () => {
+        designerStore.activate('', 8, 8);
+        designerStore.markUnsaved();
+        const { window, quit, acknowledgeQuit, appClose } = closer();
+        unregister = registerDesignerLeave(async () => {
+            expect(acknowledgeQuit).toHaveBeenCalledWith(7);
+            expect(window.show).toHaveBeenCalledTimes(1);
+            return false;
+        });
+
+        await appClose.onQuit(7);
+
+        expect(acknowledgeQuit).toHaveBeenCalledTimes(1);
+        expect(quit).not.toHaveBeenCalled();
+    });
+
+    it('without unsaved edits the hidden window is not shown', async () => {
+        const { window, quit, flushSettings, appClose } = closer();
+
+        await appClose.onQuit(1);
+
+        expect(window.show).not.toHaveBeenCalled();
+        expect(flushSettings).toHaveBeenCalledTimes(1);
+        expect(quit).toHaveBeenCalledTimes(1);
+    });
+
+    it('a failed acknowledgment does not stop the quit', async () => {
+        const { quit, appClose } = closer({
+            acknowledgeQuit: () => Promise.reject(new Error('ipc'))
+        });
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        await appClose.onQuit(1);
+
+        expect(quit).toHaveBeenCalledTimes(1);
+        consoleError.mockRestore();
     });
 });

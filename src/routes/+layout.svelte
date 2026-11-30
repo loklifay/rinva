@@ -13,7 +13,13 @@
     import { logError } from '#lib/services/diagnostics.js';
     import { errorText } from '#lib/errors.js';
     import { getBoot, takeBootFile } from '#lib/boot.js';
-    import { quitApp, residentTrayActive, takeOpenFiles } from '#lib/services/tauri/index.js';
+    import {
+        acknowledgeQuit,
+        quitApp,
+        residentTrayActive,
+        showMainWindow,
+        takeOpenFiles
+    } from '#lib/services/tauri/index.js';
     import { initFocusSource } from '#lib/services/focus-source.js';
     import { onOwnWrites } from '#lib/services/own-writes.js';
     import { createListeners } from '#lib/services/listeners.js';
@@ -135,11 +141,13 @@
         const appClose = createAppClose({
             window: {
                 hide: () => getCurrentWindow().hide(),
-                close: () => getCurrentWindow().close()
+                close: () => getCurrentWindow().close(),
+                show: showMainWindow
             },
             quit: quitApp,
             flushSettings: () => settingsStore.flush(),
-            residentTrayActive
+            residentTrayActive,
+            acknowledgeQuit
         });
 
         const failedToListen = (event: string) => (error: unknown) =>
@@ -187,7 +195,7 @@
                 failedToListen('close-requested')
             );
             await listeners.add(
-                () => listen('app-quit', appClose.onQuit),
+                () => listen<number>('app-quit', (event) => appClose.onQuit(event.payload)),
                 failedToListen('app-quit')
             );
         };

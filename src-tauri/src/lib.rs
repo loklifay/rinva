@@ -218,6 +218,8 @@ pub fn run() {
             open_requests::take_open_files,
             resident::set_resident_mode,
             resident::resident_tray_active,
+            resident::acknowledge_quit,
+            resident::show_main_window,
             resident::quit_app,
             app_icon::set_app_icon,
             keep_awake::keep_awake_start,
@@ -249,6 +251,7 @@ pub fn run() {
         .manage(startup::MainWindowShown::default())
         .manage(open_requests::OpenRequests::default())
         .manage(resident::TrayState::default())
+        .manage(resident::QuitRequests::default())
         .manage(app_icon::AppIconState::default())
         .manage(keep_awake::KeepAwakeState::default())
         .manage(wallpaper::WallpaperState::default())

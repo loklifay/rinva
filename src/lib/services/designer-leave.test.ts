@@ -77,12 +77,17 @@ describe('closing the window with unsaved edits', () => {
     beforeEach(unsavedDocument);
 
     function closer() {
-        const window = { hide: vi.fn(async () => {}), close: vi.fn(async () => {}) };
+        const window = {
+            hide: vi.fn(async () => {}),
+            close: vi.fn(async () => {}),
+            show: vi.fn(async () => {})
+        };
         const appClose = createAppClose({
             window,
             quit: vi.fn(async () => {}),
             flushSettings: vi.fn(async () => {}),
-            residentTrayActive: async () => false
+            residentTrayActive: async () => false,
+            acknowledgeQuit: vi.fn(async () => {})
         });
         return { window, appClose, event: { preventDefault: vi.fn() } };
     }

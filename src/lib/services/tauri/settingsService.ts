@@ -52,6 +52,16 @@ export async function quitApp(): Promise<void> {
     return await invoke('quit_app');
 }
 
+/** Received tray quit requests do not end the process by the backend's timeout. */
+export async function acknowledgeQuit(request: number): Promise<void> {
+    return await invoke('acknowledge_quit', { request });
+}
+
+/** Also brings the window back from the tray to the monitor under the cursor. */
+export async function showMainWindow(): Promise<void> {
+    return await invoke('show_main_window');
+}
+
 /**
  * .svg thumbnails in Explorer: registers or unregisters the COM DLL in the user registry.
  * A no-op outside Windows.

@@ -32,16 +32,52 @@ fn show_window(app: &AppHandle) {
     }
 }
 
-/// Asks the frontend to flush unsaved settings and quit; exits after 2 s if the webview is silent.
+/// Numbers tray quit requests, so an acknowledgment of an earlier request does not cover a later one.
+#[derive(Default)]
+pub struct QuitRequests {
+    issued: AtomicU64,
+    acknowledged: AtomicU64,
+}
+
+impl QuitRequests {
+    fn issue(&self) -> u64 {
+        self.issued.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn acknowledge(&self, request: u64) {
+        self.acknowledged.fetch_max(request, Ordering::SeqCst);
+    }
+
+    fn is_acknowledged(&self, request: u64) -> bool {
+        self.acknowledged.load(Ordering::SeqCst) >= request
+    }
+}
+
+/// Asks the frontend to settle unsaved work and quit. Exits after 2 s only if the webview has
+/// not acknowledged the request: after that the user's answer decides, and it may be a refusal.
 fn request_quit(app: &AppHandle) {
+    let request = app.state::<QuitRequests>().issue();
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("app-quit", ());
+        let _ = window.emit("app-quit", request);
     }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        handle.exit(0);
+        if !handle.state::<QuitRequests>().is_acknowledged(request) {
+            handle.exit(0);
+        }
     });
+}
+
+#[tauri::command]
+pub fn acknowledge_quit(requests: tauri::State<'_, QuitRequests>, request: u64) {
+    requests.acknowledge(request);
+}
+
+/// For a question that must be answered before quitting while the window is hidden in the tray.
+#[tauri::command]
+pub fn show_main_window(app: AppHandle) {
+    show_window(&app);
 }
 
 /// Registered once on the app builder: Tauri keeps the handlers of a tray builder for the life
@@ -122,4 +158,33 @@ pub fn resident_tray_active(state: tauri::State<'_, TrayState>) -> bool {
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acknowledged_request_does_not_cover_a_later_one() {
+        let requests = QuitRequests::default();
+        let first = requests.issue();
+        let second = requests.issue();
+
+        requests.acknowledge(first);
+
+        assert!(requests.is_acknowledged(first));
+        assert!(!requests.is_acknowledged(second));
+    }
+
+    #[test]
+    fn late_acknowledgment_of_an_earlier_request_keeps_the_later_one() {
+        let requests = QuitRequests::default();
+        let first = requests.issue();
+        let second = requests.issue();
+
+        requests.acknowledge(second);
+        requests.acknowledge(first);
+
+        assert!(requests.is_acknowledged(second));
+    }
 }

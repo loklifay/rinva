@@ -1,10 +1,13 @@
+import { designerSession } from '#lib/stores/designerSession.svelte.js';
 import { mayLeaveDesignerDocument } from './designer-leave.js';
 
 export interface AppCloseDeps {
-    window: { hide(): Promise<void>; close(): Promise<void> };
+    window: { hide(): Promise<void>; close(): Promise<void>; show(): Promise<void> };
     quit(): Promise<void>;
     flushSettings(): Promise<void>;
     residentTrayActive(): Promise<boolean>;
+    /** Stops the backend's fallback exit for a tray quit request. */
+    acknowledgeQuit(request: number): Promise<void>;
 }
 
 /**
@@ -28,7 +31,15 @@ export function createAppClose(deps: AppCloseDeps) {
             await deps.window.close();
         },
 
-        async onQuit(): Promise<void> {
+        /** `request` comes from the tray. Its acknowledgment leaves the decision to the user. */
+        async onQuit(request: number): Promise<void> {
+            try {
+                await deps.acknowledgeQuit(request);
+            } catch (e) {
+                console.error('Failed to acknowledge the quit request:', e);
+            }
+            // In resident mode the window may be hidden, and the question must be visible.
+            if (designerSession.hasUnsavedChanges) await deps.window.show();
             if (!(await mayLeaveDesignerDocument())) return;
             await deps.flushSettings();
             confirmed = true;
