@@ -35,7 +35,7 @@ pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
         }
     };
 
-    match serde_json::from_slice(&content) {
+    match parse_settings(&content) {
         Ok(settings) => settings,
         Err(e) => {
             tracing::error!("Settings file is corrupt, using defaults: {}", e);
@@ -43,6 +43,29 @@ pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
             preserve_copy(&path.with_extension("json.bak"), &content);
             AppSettings::default()
         }
+    }
+}
+
+/// Moves fields of old revisions that deserialization would drop, then parses the result.
+pub fn parse_settings(content: &[u8]) -> serde_json::Result<AppSettings> {
+    let mut raw: serde_json::Value = serde_json::from_slice(content)?;
+    split_legacy_background(&mut raw);
+    serde_json::from_value(raw)
+}
+
+/// Revision 1 had a single `appearance.transparentBackground` for both window modes.
+fn split_legacy_background(raw: &mut serde_json::Value) {
+    let Some(appearance) = raw
+        .get_mut("appearance")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(legacy) = appearance.remove("transparentBackground") else {
+        return;
+    };
+    for key in ["windowedBackground", "fullscreenBackground"] {
+        appearance.entry(key).or_insert_with(|| legacy.clone());
     }
 }
 
@@ -151,8 +174,7 @@ pub async fn import_settings(source_path: String) -> CommandResult<AppSettings> 
     })
     .await??;
 
-    let settings: AppSettings =
-        serde_json::from_str(&content).context("Failed to parse settings")?;
+    let settings = parse_settings(content.as_bytes()).context("Failed to parse settings")?;
 
     save_settings(settings.clone()).await?;
     Ok(settings)

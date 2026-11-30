@@ -115,32 +115,16 @@ function migrateToRevision3(settings: AppSettings): boolean {
     return true;
 }
 
-/** One background splits into windowed and fullscreen; F11 splits into two actions. */
+/**
+ * F11 splits into two actions. The old "fullscreen" binding maximized the window, so it moves
+ * to maximize. The background of this revision is split by the Rust parser.
+ */
 function migrateToRevision2(settings: AppSettings): boolean {
-    let changed = false;
-
-    const appearanceRaw = settings.appearance as unknown as Record<string, unknown>;
-    const oldBg = appearanceRaw.transparentBackground as BackgroundSettings | undefined;
-    if (oldBg) {
-        if (!settings.appearance.windowedBackground) {
-            settings.appearance.windowedBackground = { type: oldBg.type, color: oldBg.color };
-        }
-        if (!settings.appearance.fullscreenBackground) {
-            settings.appearance.fullscreenBackground = { type: oldBg.type, color: oldBg.color };
-        }
-        delete appearanceRaw.transparentBackground;
-        changed = true;
-    }
-
-    // The old "fullscreen" binding maximized the window, so it moves to maximize.
     const shortcutsRaw = settings.shortcuts as unknown as Record<string, string>;
-    if (shortcutsRaw.maximize === undefined) {
-        shortcutsRaw.maximize = shortcutsRaw.fullscreen ?? defaultSettings.shortcuts.maximize;
-        shortcutsRaw.fullscreen = defaultSettings.shortcuts.fullscreen;
-        changed = true;
-    }
-
-    return changed;
+    if (shortcutsRaw.maximize !== undefined) return false;
+    shortcutsRaw.maximize = shortcutsRaw.fullscreen ?? defaultSettings.shortcuts.maximize;
+    shortcutsRaw.fullscreen = defaultSettings.shortcuts.fullscreen;
+    return true;
 }
 
 function migrate(settings: AppSettings): boolean {

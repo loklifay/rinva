@@ -1,6 +1,6 @@
 //! Parsing of `settings.json` as the application sees it.
 
-use rinva_lib::commands::settings::{load_settings_at, write_settings_at};
+use rinva_lib::commands::settings::{load_settings_at, parse_settings, write_settings_at};
 use rinva_lib::models::{AppSettings, LocalModelType, SortBy, Theme};
 
 /// An unknown enum value arrives when the app is rolled back a version; without
@@ -164,6 +164,42 @@ fn renamed_start_maximized_reads_the_old_key() {
     let settings: AppSettings = serde_json::from_str(json).expect("parsing an old key");
 
     assert!(settings.window.start_maximized);
+}
+
+/// The struct has no field for the old background, so deserialization alone would drop it.
+#[test]
+fn single_background_of_revision_1_reaches_both_window_modes() {
+    let json = br##"{
+        "version": "1",
+        "appearance": { "transparentBackground": { "type": "color", "color": "#123456" } }
+    }"##;
+
+    let settings = parse_settings(json).expect("parsing a revision 1 file");
+    let written = serde_json::to_value(&settings).expect("writing settings");
+
+    assert_eq!(
+        written["appearance"]["windowedBackground"],
+        serde_json::json!({ "type": "color", "color": "#123456" })
+    );
+    assert_eq!(
+        written["appearance"]["fullscreenBackground"],
+        serde_json::json!({ "type": "color", "color": "#123456" })
+    );
+}
+
+#[test]
+fn split_background_is_not_overwritten_by_the_old_one() {
+    let json = br##"{
+        "appearance": {
+            "transparentBackground": { "type": "color", "color": "#123456" },
+            "windowedBackground": { "type": "color", "color": "#abcdef" }
+        }
+    }"##;
+
+    let settings = parse_settings(json).expect("parsing a partly migrated file");
+
+    assert_eq!(settings.appearance.windowed_background.color, "#abcdef");
+    assert_eq!(settings.appearance.fullscreen_background.color, "#123456");
 }
 
 /// Without the alias `#[serde(other)]` would silently switch the choice to RMBG 1.4.
