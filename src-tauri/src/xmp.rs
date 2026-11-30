@@ -464,8 +464,8 @@ pub struct Property {
 pub enum Value {
     /// A plain string: `photoshop:City`, `xmp:Rating`.
     Simple(String),
-    /// Language-tagged text (an `rdf:Alt` with one `x-default` `rdf:li`): `dc:title`,
-    /// `dc:description`, `dc:rights`.
+    /// The `x-default` text of a language alternative (`rdf:Alt`), whose other languages a patch
+    /// keeps: `dc:title`, `dc:description`, `dc:rights`. Removal drops every language.
     LangAlt(String),
     /// Ordered list (`rdf:Seq`): `dc:creator`, where author order matters.
     Seq(Vec<String>),
@@ -688,7 +688,7 @@ fn rewrite(
                     patched.push_attribute(attribute);
                 }
 
-                let mut children: Vec<(&str, &Value)> = Vec::new();
+                let mut children: Vec<(&str, &Value, Vec<Translation>)> = Vec::new();
                 if !described {
                     for (property, value) in edits {
                         let Some(value) = value else { continue };
@@ -704,7 +704,14 @@ fn rewrite(
                             Value::Simple(text) => {
                                 patched.push_attribute((property.qname, text.as_str()));
                             }
-                            _ => children.push((property.qname, value)),
+                            Value::LangAlt(_) => children.push((
+                                property.qname,
+                                value,
+                                translations(packet, property.qname),
+                            )),
+                            Value::Seq(_) | Value::Bag(_) => {
+                                children.push((property.qname, value, Vec::new()));
+                            }
                         }
                     }
                     described = true;
@@ -718,8 +725,8 @@ fn rewrite(
                     Event::Start(patched)
                 };
                 writer.write_event(event).ok()?;
-                for (qname, value) in children {
-                    write_property(&mut writer, qname, value)?;
+                for (qname, value, translations) in children {
+                    write_property(&mut writer, qname, value, &translations)?;
                 }
                 if expand {
                     writer
@@ -754,6 +761,78 @@ fn rewrite(
         .map(|patched| (patched, other_content))
 }
 
+/// Language and text of one entry of a language alternative.
+type Translation = (String, String);
+
+/// Entries of the language alternative `qname` other than `x-default`. An edit replaces only the
+/// default text, so translations made in other programs survive it.
+fn translations(packet: &str, qname: &str) -> Vec<Translation> {
+    use quick_xml::events::Event;
+
+    /// Depth of `rdf:li` below the property: property, `rdf:Alt`, `rdf:li`.
+    const ITEM_DEPTH: usize = 2;
+
+    let mut reader = quick_xml::Reader::from_str(packet);
+    let mut found = Vec::new();
+    // Depth below the property element, `None` outside it.
+    let mut inside: Option<usize> = None;
+    let mut item: Option<Translation> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                if let Some(depth) = inside.as_mut() {
+                    *depth += 1;
+                    if *depth == ITEM_DEPTH && element.name().as_ref() == "rdf:li" {
+                        item = element
+                            .attributes()
+                            .flatten()
+                            .find(|attribute| attribute.key.as_ref() == "xml:lang")
+                            .and_then(|attribute| {
+                                attribute
+                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()
+                                    .map(std::borrow::Cow::into_owned)
+                            })
+                            .map(|language| (language, String::new()));
+                    }
+                } else if element.name().as_ref() == qname {
+                    inside = Some(0);
+                }
+            }
+            Ok(Event::Text(chunk)) => {
+                if let Some((_, text)) = item.as_mut() {
+                    text.push_str(chunk.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if let Some((_, text)) = item.as_mut()
+                    && let Ok(resolved) =
+                        quick_xml::escape::unescape(&format!("&{};", reference.as_ref()))
+                {
+                    text.push_str(&resolved);
+                }
+            }
+            Ok(Event::End(_)) => match inside {
+                Some(0) => inside = None,
+                Some(depth) => {
+                    if depth == ITEM_DEPTH
+                        && let Some((language, text)) = item.take()
+                        && !language.eq_ignore_ascii_case("x-default")
+                    {
+                        found.push((language, text));
+                    }
+                    inside = Some(depth - 1);
+                }
+                None => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    found
+}
+
 fn without_attributes<'a>(
     element: quick_xml::events::BytesStart<'a>,
     dropped: &impl Fn(&str) -> bool,
@@ -777,19 +856,34 @@ fn without_attributes<'a>(
     kept
 }
 
-/// Writes a value in element form: a language alternative or a list.
+/// Writes a value in element form: a language alternative or a list. `translations` follow the
+/// `x-default` text of a language alternative.
 fn write_property(
     writer: &mut quick_xml::Writer<Vec<u8>>,
     qname: &str,
     value: &Value,
+    translations: &[Translation],
 ) -> Option<()> {
     use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
-    let (container, items): (&str, Vec<&str>) = match value {
+    fn list(items: &[String]) -> Vec<(Option<&str>, &str)> {
+        items.iter().map(|item| (None, item.as_str())).collect()
+    }
+    let (container, items): (&str, Vec<(Option<&str>, &str)>) = match value {
         Value::Simple(_) => return Some(()),
-        Value::LangAlt(text) => ("rdf:Alt", vec![text.as_str()]),
-        Value::Seq(items) => ("rdf:Seq", items.iter().map(String::as_str).collect()),
-        Value::Bag(items) => ("rdf:Bag", items.iter().map(String::as_str).collect()),
+        // Without `x-default`, `rdf:Alt` readers cannot tell which variant to take.
+        Value::LangAlt(text) => (
+            "rdf:Alt",
+            std::iter::once((Some("x-default"), text.as_str()))
+                .chain(
+                    translations
+                        .iter()
+                        .map(|(language, text)| (Some(language.as_str()), text.as_str())),
+                )
+                .collect(),
+        ),
+        Value::Seq(items) => ("rdf:Seq", list(items)),
+        Value::Bag(items) => ("rdf:Bag", list(items)),
     };
     if items.is_empty() {
         return Some(());
@@ -801,11 +895,10 @@ fn write_property(
     writer
         .write_event(Event::Start(BytesStart::new(container)))
         .ok()?;
-    for item in items {
+    for (language, item) in items {
         let mut li = BytesStart::new("rdf:li");
-        // Without `x-default`, `rdf:Alt` readers cannot tell which variant to take.
-        if matches!(value, Value::LangAlt(_)) {
-            li.push_attribute(("xml:lang", "x-default"));
+        if let Some(language) = language {
+            li.push_attribute(("xml:lang", language));
         }
         writer.write_event(Event::Start(li)).ok()?;
         writer.write_event(Event::Text(BytesText::new(item))).ok()?;
@@ -840,7 +933,7 @@ pub fn new_packet(edits: &[(Property, Option<Value>)]) -> String {
             }
             // Only an in-memory write can fail here; the property is then skipped.
             _ => {
-                let _ = write_property(&mut children, property.qname, value);
+                let _ = write_property(&mut children, property.qname, value, &[]);
             }
         }
     }
@@ -1462,6 +1555,31 @@ xmp:Rating=\"1\"><dc:title><rdf:Alt><rdf:li>Старый</rdf:li></rdf:Alt></dc:
         let properties = parse(&patched);
         assert_eq!(properties.text(TITLE), Some("Новый"));
         assert_eq!(properties.text(RATING), Some("5"));
+    }
+
+    /// Clearing the field drops the translations too: otherwise one of them would be read back as
+    /// the cleared value.
+    #[test]
+    fn patching_a_language_alternative_keeps_its_translations() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Старый</rdf:li>\
+<rdf:li xml:lang=\"en-US\">Sunset &amp; sea</rdf:li><rdf:li xml:lang=\"de\">Abend</rdf:li>\
+</rdf:Alt></dc:title></rdf:Description></rdf:RDF>";
+
+        let (patched, _) =
+            patch(packet, &[(TITLE, Some(Value::LangAlt("Новый".into())))]).expect("patch");
+
+        assert!(is_well_formed(&patched));
+        assert!(!patched.contains("Старый"), "{patched}");
+        assert_eq!(
+            parse(&patched).list(TITLE),
+            ["Новый", "Sunset & sea", "Abend"]
+        );
+        assert!(patched.contains("xml:lang=\"en-US\""), "{patched}");
+
+        let (cleared, _) = patch(packet, &[(TITLE, None)]).expect("patch");
+        assert!(parse(&cleared).list(TITLE).is_empty(), "{cleared}");
     }
 
     #[test]
