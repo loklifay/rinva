@@ -132,6 +132,10 @@ pub async fn write_settings_at(
 
 fn write_settings_file(path: &std::path::Path, settings: &AppSettings) -> CommandResult<()> {
     let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
+    write_settings_content(path, &content)
+}
+
+fn write_settings_content(path: &std::path::Path, content: &str) -> CommandResult<()> {
     crate::atomic_write::write_file_atomic(
         path,
         crate::atomic_write::Durability::Synced,
@@ -160,33 +164,46 @@ pub async fn reset_settings() -> CommandResult<AppSettings> {
 static SETTINGS_RMW_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Settings JSON is a few KiB. The cap rejects unrelated huge files on import.
+pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
 /// Takes the frontend's settings: the file on disk may still lack its pending autosave.
 #[tauri::command]
 pub async fn export_settings(dest_path: String, settings: AppSettings) -> CommandResult<()> {
     tokio::task::spawn_blocking(move || {
-        let dest = crate::utils::resolve_output_path(&dest_path)?;
-        write_settings_file(&dest, &settings)
+        export_settings_at(&crate::utils::resolve_output_path(&dest_path)?, &settings)
     })
     .await?
 }
 
+/// Refuses settings that [`import_settings`] would reject for their size.
+pub fn export_settings_at(dest: &std::path::Path, settings: &AppSettings) -> CommandResult<()> {
+    let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
+    let size = content.len() as u64;
+    if size > MAX_SETTINGS_BYTES {
+        return Err(settings_too_large(size));
+    }
+    write_settings_content(dest, &content)
+}
+
+fn settings_too_large(size: u64) -> CommandError {
+    CommandError::new(
+        ErrorCode::FileTooLarge,
+        format!("Settings file is {size} bytes (max {MAX_SETTINGS_BYTES})"),
+    )
+    .with("sizeBytes", size.to_string())
+    .with("maxBytes", MAX_SETTINGS_BYTES.to_string())
+}
+
 #[tauri::command]
 pub async fn import_settings(source_path: String) -> CommandResult<AppSettings> {
-    // Settings JSON is a few KiB; the cap rejects unrelated huge files.
-    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
-
     let content = tokio::task::spawn_blocking(move || -> CommandResult<String> {
         let source = crate::utils::resolve_output_path(&source_path)?;
         let size = fs::metadata(&source)
             .context("Failed to read settings file")?
             .len();
         if size > MAX_SETTINGS_BYTES {
-            return Err(CommandError::new(
-                ErrorCode::FileTooLarge,
-                format!("Settings file is {size} bytes (max {MAX_SETTINGS_BYTES})"),
-            )
-            .with("sizeBytes", size.to_string())
-            .with("maxBytes", MAX_SETTINGS_BYTES.to_string()));
+            return Err(settings_too_large(size));
         }
         fs::read_to_string(&source).context("Failed to read settings file")
     })

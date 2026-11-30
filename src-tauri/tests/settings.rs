@@ -350,3 +350,37 @@ fn oversized_actions_file_is_refused_before_reading() {
 
     assert_eq!(error.code(), ErrorCode::FileTooLarge);
 }
+
+#[test]
+fn actions_set_too_large_to_load_is_not_written() {
+    use rinva_lib::commands::action_sets::{MAX_ACTIONS_FILE_BYTES, save_actions_file_at};
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("huge.rinva-actions");
+    let padding = "x".repeat(usize::try_from(MAX_ACTIONS_FILE_BYTES).expect("fits usize"));
+    let contents = serde_json::json!({ "format": "rinva-actions", "padding": padding });
+
+    let error = save_actions_file_at(&path.to_string_lossy(), &contents).expect_err("too large");
+
+    assert_eq!(error.code(), ErrorCode::FileTooLarge);
+    assert!(!path.exists());
+}
+
+#[test]
+fn settings_too_large_to_import_are_not_exported() {
+    use rinva_lib::commands::settings::{MAX_SETTINGS_BYTES, export_settings_at};
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("rinva-settings.json");
+    let mut settings = AppSettings::default();
+    let folder = "D:/photos/".repeat(1024);
+    let count = usize::try_from(MAX_SETTINGS_BYTES).expect("fits usize") / folder.len() + 1;
+    settings.recent_folders = vec![folder; count];
+
+    let error = export_settings_at(&path, &settings).expect_err("too large");
+
+    assert_eq!(error.code(), ErrorCode::FileTooLarge);
+    assert!(!path.exists());
+}
