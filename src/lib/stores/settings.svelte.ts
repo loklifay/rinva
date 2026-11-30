@@ -49,6 +49,7 @@ import {
     saveSettings as saveSettingsApi,
     resetSettings as resetSettingsApi,
     exportSettings as exportSettingsApi,
+    importSettings as importSettingsApi,
     setResidentMode as setResidentModeApi,
     setAppIcon as setAppIconApi,
     setSvgExplorerThumbnails as setSvgExplorerThumbnailsApi,
@@ -341,27 +342,48 @@ function createSettingsStore() {
         root.style.setProperty('--accent-rgb', derived.accentRgb);
     }
 
+    /** Makes settings read from Rust current: migrates them and applies what lives in markup. */
+    function adopt(settings: AppSettings) {
+        const fromNewerBuild = revisionOf(settings.version) > SETTINGS_REVISION;
+
+        let needsSave = migrate(settings);
+
+        if (sanitizeToolbar(settings.toolbar)) needsSave = true;
+        if (syncShortcutMap(settings)) needsSave = true;
+        // Any save drops the fields this build does not know, so only a user's change writes.
+        if (fromNewerBuild) needsSave = false;
+
+        state = settings;
+        loaded = true;
+        applyTheme(state.appearance.theme);
+        syncAppIcon(state.appearance.appIcon);
+
+        if (needsSave) {
+            debouncedSave();
+        }
+    }
+
+    /**
+     * For commands that write the settings file in Rust and return the result. The pending
+     * autosave is dropped, and queued saves run after the result is adopted.
+     */
+    function replaceFromBackend(write: () => Promise<AppSettings>): Promise<void> {
+        if (saveTimeout) {
+            clearTimeout(saveTimeout);
+            saveTimeout = null;
+        }
+        const replaced = writeQueue.then(async () => {
+            const settings = await write();
+            chosenViewMode = null;
+            adopt(settings);
+        });
+        writeQueue = replaced.catch(() => {});
+        return replaced;
+    }
+
     async function load() {
         try {
-            // The startup payload is handed out once; after an import `load()` reads the file.
-            const settings = takeBootSettings() ?? (await loadSettingsApi());
-            const fromNewerBuild = revisionOf(settings.version) > SETTINGS_REVISION;
-
-            let needsSave = migrate(settings);
-
-            if (sanitizeToolbar(settings.toolbar)) needsSave = true;
-            if (syncShortcutMap(settings)) needsSave = true;
-            // Any save drops the fields this build does not know, so only a user's change writes.
-            if (fromNewerBuild) needsSave = false;
-
-            state = settings;
-            loaded = true;
-            applyTheme(state.appearance.theme);
-            syncAppIcon(state.appearance.appIcon);
-
-            if (needsSave) {
-                debouncedSave();
-            }
+            adopt(takeBootSettings() ?? (await loadSettingsApi()));
         } catch (e) {
             logError('Failed to load settings', e);
             state = structuredClone(defaultSettings);
@@ -384,9 +406,13 @@ function createSettingsStore() {
 
         load,
 
-        /** The backend checks the .svg thumbnail provider only at startup; after an import the frontend does. */
-        async applyImported() {
-            await load();
+        /**
+         * Rejects when the file cannot be imported. The backend checks the .svg thumbnail
+         * provider only at startup, so after an import the frontend does.
+         */
+        async importFrom(path: string): Promise<void> {
+            await replaceFromBackend(() => importSettingsApi(path));
+            await applyLanguage();
             syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
         },
 
@@ -425,14 +451,10 @@ function createSettingsStore() {
 
         async reset() {
             try {
-                const settings = await resetSettingsApi();
-                chosenViewMode = null;
-                state = settings;
-                applyTheme(state.appearance.theme);
+                await replaceFromBackend(resetSettingsApi);
                 // The tray and thumbnail provider live outside markup and are removed explicitly.
                 void applyLanguage();
                 syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
-                syncAppIcon(state.appearance.appIcon);
             } catch (e) {
                 logError('Failed to reset settings', e);
                 toast.error(get(t)('toast.settingsResetFailed'));

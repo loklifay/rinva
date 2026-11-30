@@ -31,7 +31,6 @@
     import { motionDuration } from '#lib/motion.js';
     import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog';
     import { confirm } from '#lib/stores/confirm.svelte.js';
-    import { importSettings } from '#lib/services/tauri/settingsService.js';
     import { toast } from '#lib/stores/toast.svelte.js';
 
     interface Props {
@@ -138,8 +137,7 @@
                     icon: 'upload'
                 });
                 if (!confirmed) return;
-                await importSettings(path as string);
-                await settingsStore.applyImported();
+                await settingsStore.importFrom(path as string);
                 toast.success($t('settings.importSuccess'));
             }
         } catch (e) {

@@ -5,6 +5,7 @@ const loadSettingsMock = vi.fn().mockResolvedValue({});
 const saveSettingsMock = vi.fn().mockResolvedValue(undefined);
 const setSvgExplorerThumbnailsMock = vi.fn().mockResolvedValue(undefined);
 const exportSettingsMock = vi.fn().mockResolvedValue(undefined);
+const importSettingsMock = vi.fn();
 
 /** Order in which the locale and the tray menu reach the outside world. */
 const languageCalls: string[] = [];
@@ -14,6 +15,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     saveSettings: (...args: unknown[]) => saveSettingsMock(...args),
     resetSettings: vi.fn().mockResolvedValue({}),
     exportSettings: (...args: unknown[]) => exportSettingsMock(...args),
+    importSettings: (...args: unknown[]) => importSettingsMock(...args),
     encryptSecret: vi.fn((v: string) => Promise.resolve(v)),
     setResidentMode: vi.fn(async (enabled: boolean) => {
         languageCalls.push(`tray:${enabled}`);
@@ -232,10 +234,10 @@ describe('settingsStore', () => {
             const imported = structuredClone(defaultSettings);
             imported.appearance.language = 'ru';
             imported.window.svgExplorerThumbnails = true;
-            loadSettingsMock.mockResolvedValueOnce(imported);
+            importSettingsMock.mockResolvedValueOnce(imported);
             setSvgExplorerThumbnailsMock.mockClear();
 
-            await settingsStore.applyImported();
+            await settingsStore.importFrom('D:/backup.json');
 
             expect(languageCalls).toEqual(['locale:ru', 'tray:false']);
             expect(setSvgExplorerThumbnailsMock).toHaveBeenCalledWith(true);
@@ -440,6 +442,71 @@ describe('deferred settings saving', () => {
         const [path, exported] = exportSettingsMock.mock.calls.at(-1) as [string, AppSettings];
         expect(path).toBe('D:/backup.json');
         expect(exported.slideshow.interval).toBe(3000);
+    });
+
+    describe('import', () => {
+        beforeEach(() => {
+            vi.stubGlobal('matchMedia', () => ({ matches: false }));
+            saveSettingsMock.mockClear();
+            importSettingsMock.mockClear();
+        });
+
+        afterEach(() => {
+            vi.unstubAllGlobals();
+        });
+
+        async function importedWith(change: (settings: AppSettings) => void) {
+            const { defaultSettings } = await import('#lib/types/index.js');
+            const imported = structuredClone(defaultSettings);
+            change(imported);
+            importSettingsMock.mockResolvedValueOnce(imported);
+        }
+
+        it('a pending autosave does not overwrite the imported settings', async () => {
+            await importedWith((settings) => (settings.slideshow.interval = 7000));
+            settingsStore.setSlideshowInterval(3000);
+
+            await settingsStore.importFrom('D:/backup.json');
+            await vi.runAllTimersAsync();
+
+            expect(settingsStore.state.slideshow.interval).toBe(7000);
+            expect(saveSettingsMock).not.toHaveBeenCalled();
+        });
+
+        it('the import waits for a save already in progress', async () => {
+            await importedWith((settings) => (settings.slideshow.interval = 7000));
+            let finishSave = () => {};
+            saveSettingsMock.mockImplementationOnce(
+                () => new Promise<void>((resolve) => (finishSave = resolve))
+            );
+            settingsStore.setSlideshowInterval(3000);
+            await vi.advanceTimersByTimeAsync(1000);
+
+            const importing = settingsStore.importFrom('D:/backup.json');
+            settingsStore.setGalleryScale(150);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(importSettingsMock).not.toHaveBeenCalled();
+
+            finishSave();
+            await importing;
+            await settingsStore.flush();
+
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.slideshow.interval).toBe(7000);
+        });
+
+        it('the mode of a file opened by association does not replace the imported mode', async () => {
+            await importedWith((settings) => (settings.viewMode = 'viewer'));
+            settingsStore.setViewMode('gallery');
+            settingsStore.showViewerForOpenedFile();
+
+            await settingsStore.importFrom('D:/backup.json');
+            settingsStore.setGalleryScale(150);
+            await settingsStore.flush();
+
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.viewMode).toBe('viewer');
+        });
     });
 });
 
