@@ -370,6 +370,15 @@ describe('galleryStore', () => {
 
                 expect(galleryStore.currentImage?.name).toBe('a.png');
             });
+
+            it('leaving no image to show when only archives remain', () => {
+                galleryStore.state.images = [archive, sampleImages[0]];
+                galleryStore.state.currentIndex = 1;
+
+                galleryStore.removeImage('C:\\test\\a.png');
+
+                expect(galleryStore.currentImage).toBeNull();
+            });
         });
 
         it('no-op for non-existent path', () => {

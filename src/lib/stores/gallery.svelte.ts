@@ -1038,9 +1038,11 @@ function createGalleryStore() {
             return state;
         },
 
+        /** Never an archive: the viewer cannot show one, so it stays empty instead. */
         get currentImage(): ImageEntry | null {
             if (state.pendingPath !== null) return null;
-            return state.images[state.currentIndex] ?? null;
+            const image = state.images[state.currentIndex];
+            return image && !image.isArchive ? image : null;
         },
 
         /** An edit would go to the copy in the app cache. */
