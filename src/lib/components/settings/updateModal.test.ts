@@ -1,0 +1,86 @@
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import UpdateModal from './UpdateModal.svelte';
+
+// Before imports: `svelte/motion` queries matchMedia on load and jsdom lacks it.
+vi.hoisted(() => {
+    Object.defineProperty(globalThis, 'matchMedia', {
+        writable: true,
+        value: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
+    });
+});
+
+const { prepareAppExit, flushSettings, installUpdate, listen } = vi.hoisted(() => ({
+    prepareAppExit: vi.fn(),
+    flushSettings: vi.fn(async () => {}),
+    installUpdate: vi.fn(),
+    listen: vi.fn()
+}));
+
+vi.mock('#lib/i18n/index.js', () => {
+    const store = <T>(value: T) => ({
+        subscribe: (cb: (v: T) => void) => {
+            cb(value);
+            return () => {};
+        }
+    });
+    return { t: store((key: string) => key), locale: store('en') };
+});
+
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
+vi.mock('#lib/services/app-close.js', () => ({ prepareAppExit }));
+vi.mock('#lib/stores/settings.svelte.js', () => ({ settingsStore: { flush: flushSettings } }));
+vi.mock('#lib/services/tauri/updateService.js', () => ({ installUpdate }));
+vi.mock('#lib/stores/update.svelte.js', () => ({
+    updateStore: {
+        status: { kind: 'available', version: '2.0.0', currentVersion: '1.0.0', notes: null },
+        check: vi.fn()
+    }
+}));
+
+describe('installing an update', () => {
+    let instance: Record<string, unknown> | undefined;
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        vi.clearAllMocks();
+    });
+
+    function render() {
+        const target = document.createElement('div');
+        document.body.append(target);
+        instance = mount(UpdateModal, { target, props: { open: true } });
+        flushSync();
+        const install = [...document.body.querySelectorAll('button')].find(
+            (button) => button.textContent?.trim() === 'update.install'
+        );
+        if (!install) throw new Error('no install button');
+        return install;
+    }
+
+    it('a refusal to leave the designer document cancels the installation', async () => {
+        prepareAppExit.mockResolvedValue(false);
+
+        render().click();
+        await vi.waitFor(() => expect(prepareAppExit).toHaveBeenCalled());
+
+        expect(installUpdate).not.toHaveBeenCalled();
+    });
+
+    it('pending settings are written before the installer ends the process', async () => {
+        prepareAppExit.mockImplementation(async (flush: () => Promise<void>) => {
+            await flush();
+            return true;
+        });
+        listen.mockResolvedValue(() => {});
+        installUpdate.mockImplementation(async () => {
+            expect(flushSettings).toHaveBeenCalled();
+        });
+
+        render().click();
+
+        await vi.waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+    });
+});

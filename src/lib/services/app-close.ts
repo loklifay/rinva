@@ -11,6 +11,16 @@ export interface AppCloseDeps {
 }
 
 /**
+ * Settles what ending the process would lose: unsaved designer edits and pending settings
+ * writes. `false` means the user chose to stay.
+ */
+export async function prepareAppExit(flushSettings: () => Promise<void>): Promise<boolean> {
+    if (!(await mayLeaveDesignerDocument())) return false;
+    await flushSettings();
+    return true;
+}
+
+/**
  * Window close and quit. An approved close fires the event again. Resident mode hides the window
  * to keep WebView2 warm, but only while its tray icon exists.
  */
@@ -21,8 +31,7 @@ export function createAppClose(deps: AppCloseDeps) {
         async onCloseRequested(event: { preventDefault(): void }): Promise<void> {
             if (confirmed) return;
             event.preventDefault();
-            if (!(await mayLeaveDesignerDocument())) return;
-            await deps.flushSettings();
+            if (!(await prepareAppExit(deps.flushSettings))) return;
             if (await deps.residentTrayActive().catch(() => false)) {
                 await deps.window.hide();
                 return;
@@ -40,8 +49,7 @@ export function createAppClose(deps: AppCloseDeps) {
             }
             // In resident mode the window may be hidden, and the question must be visible.
             if (designerSession.hasUnsavedChanges) await deps.window.show();
-            if (!(await mayLeaveDesignerDocument())) return;
-            await deps.flushSettings();
+            if (!(await prepareAppExit(deps.flushSettings))) return;
             confirmed = true;
             await deps.quit();
         }

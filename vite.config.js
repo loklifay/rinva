@@ -39,6 +39,7 @@ const DOM_TESTS = [
     'src/lib/components/settings/backgroundRemovalTab.test.ts',
     'src/lib/components/settings/batchProgress.test.ts',
     'src/lib/components/settings/licensesModal.test.ts',
+    'src/lib/components/settings/updateModal.test.ts',
     'src/lib/components/sidebar/exifPanel.test.ts',
     'src/lib/components/sidebar/metadataEditor.test.ts',
     'src/lib/components/slideshow/slideshow.test.ts',

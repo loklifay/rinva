@@ -8,6 +8,8 @@
         installUpdate,
         type UpdateDownloadProgress
     } from '#lib/services/tauri/updateService.js';
+    import { prepareAppExit } from '#lib/services/app-close.js';
+    import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { updateStore } from '#lib/stores/update.svelte.js';
     import { APP_VERSION } from '#lib/version.js';
     import { formatFileSize } from '#lib/utils.js';
@@ -48,6 +50,8 @@
     });
 
     async function install() {
+        // On success the installer ends the process without the usual close path.
+        if (!(await prepareAppExit(() => settingsStore.flush()))) return;
         installError = null;
         installStarted = false;
         downloaded = 0;
