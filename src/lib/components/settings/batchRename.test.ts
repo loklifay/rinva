@@ -91,3 +91,31 @@ describe('rename template tags', () => {
         expect(field.value).toBe('{name}_{date}.{ext}');
     });
 });
+
+describe('rename template expansion', () => {
+    let instance: Record<string, unknown> | undefined;
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+    });
+
+    it('keeps replacement patterns and tags that are part of the file name', () => {
+        const target = document.createElement('div');
+        document.body.append(target);
+        instance = mount(BatchRenameModal, {
+            target,
+            props: {
+                open: true,
+                selectedPaths: ['D:\\Photos\\price$&.jpg', 'D:\\Photos\\{num}{ext}.jpg']
+            }
+        });
+        flushSync();
+
+        const renamed = Array.from(document.querySelectorAll('.preview-new')).map(
+            (item) => item.textContent
+        );
+        expect(renamed).toEqual(['price$&_001.jpg', '{num}{ext}_002.jpg']);
+    });
+});

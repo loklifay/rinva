@@ -48,11 +48,9 @@
         const now = new Date();
         const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
-        return pat
-            .replace(/\{name\}/g, name)
-            .replace(/\{ext\}/g, ext)
-            .replace(/\{num\}/g, num)
-            .replace(/\{date\}/g, date);
+        const values: Record<string, string> = { name, ext, num, date };
+        // A callback keeps `$&` and tags inside the file name literal.
+        return pat.replace(/\{(name|ext|num|date)\}/g, (_tag, key: string) => values[key]);
     }
 
     let countersValid = $derived(
