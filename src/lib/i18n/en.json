@@ -460,6 +460,7 @@
             "noFreeName": "Could not pick a free file name",
             "tooLarge": "The file is too large: {sizeBytes}, limit is {maxBytes}",
             "changed": "“{name}” changed while it was being processed — run the operation again",
+            "outdated": "“{name}” was replaced or edited since then and was left as is",
             "nameEmpty": "Name cannot be empty"
         },
         "image": {
@@ -1050,6 +1051,7 @@
         "deleteSelected": "Delete selected",
         "deletedCount": "Deleted {count, plural, one {# file} other {# files}}",
         "deletedPartial": "Deleted {deleted, plural, one {# file} other {# files}}; {failed, plural, one {# file} other {# files}} could not be deleted and {failed, plural, one {remains} other {remain}}",
+        "outdated": "{count, plural, one {# file was} other {# files were}} replaced or edited after the search and left on disk. Search again to check {count, plural, one {it} other {them}}",
         "deleting": "Deleting…",
         "wipedWarning": "Every copy is selected in {count, plural, one {# group} other {# groups}} — nothing of {count, plural, one {that picture} other {those pictures}} will remain.",
         "viewer": {

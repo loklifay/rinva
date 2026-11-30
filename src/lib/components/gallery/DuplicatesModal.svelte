@@ -294,11 +294,14 @@
     async function deleteSelected() {
         deleting = true;
         try {
-            const { deleted, failed } = await duplicatesStore.deleteSelected();
+            const { deleted, failed, outdated } = await duplicatesStore.deleteSelected();
             if (failed > 0) {
                 toast.warning($t('duplicates.deletedPartial', { values: { deleted, failed } }));
-            } else {
+            } else if (deleted > 0) {
                 toast.success($t('duplicates.deletedCount', { values: { count: deleted } }));
+            }
+            if (outdated > 0) {
+                toast.warning($t('duplicates.outdated', { values: { count: outdated } }));
             }
             try {
                 await galleryStore.syncDirectory();

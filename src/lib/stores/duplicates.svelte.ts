@@ -285,13 +285,22 @@ function createDuplicatesStore() {
             return selectedForDeletion.has(path);
         },
 
-        /** Only actually deleted files leave the view; a locked file stays listed. */
-        async deleteSelected(): Promise<{ deleted: number; failed: number }> {
-            const paths = Array.from(selectedForDeletion);
-            const outcome = await deleteDuplicates(paths);
+        /**
+         * Deleted files leave the view and a locked file stays listed. A file replaced or edited
+         * since the scan is left on disk but leaves the view too: its match no longer holds.
+         */
+        async deleteSelected(): Promise<{ deleted: number; failed: number; outdated: number }> {
+            const copies = groups
+                .flatMap((group) => group.images)
+                .filter((img) => selectedForDeletion.has(img.path))
+                .map(({ path, revision }) => ({ path, revision }));
+            const outcome = await deleteDuplicates(copies);
             warnSidecarFailures('notTrashed', outcome.sidecarFailures);
             const failed = new Set(outcome.failed);
-            const removed = new Set(paths.filter((path) => !failed.has(path)));
+            const outdated = new Set(outcome.outdated);
+            const removed = new Set(
+                copies.map(({ path }) => path).filter((path) => !failed.has(path))
+            );
 
             for (const group of groups) {
                 for (const img of group.images) {
@@ -312,7 +321,11 @@ function createDuplicatesStore() {
                 .map(markBestImage);
 
             clearSelection();
-            return { deleted: removed.size, failed: failed.size };
+            return {
+                deleted: removed.size - outdated.size,
+                failed: failed.size,
+                outdated: outdated.size
+            };
         },
 
         clear() {

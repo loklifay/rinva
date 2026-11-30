@@ -7,6 +7,7 @@
 
 use crate::commands::cancel::BatchCancelState;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileRevision;
 use crate::models::settings::DuplicateHashMethod;
 use crate::utils::{ext_of, is_supported_extension};
 use image::DynamicImage;
@@ -138,6 +139,8 @@ pub struct DuplicateImage {
     pub width: u32,
     pub height: u32,
     pub is_best: bool,
+    /// The version the scan compared, taken before reading. Deletion refuses any other.
+    pub revision: FileRevision,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +223,7 @@ struct FileEntry {
     name: String,
     size: u64,
     modified: u64,
+    revision: FileRevision,
 }
 
 struct HashedImage {
@@ -362,7 +366,8 @@ fn check_image_file(path: &Path, min_file_size: u64) -> Option<FileEntry> {
         return None;
     }
 
-    let metadata = std::fs::metadata(path).ok()?;
+    let file = FileRevision::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if metadata.len() < min_file_size {
         return None;
     }
@@ -372,6 +377,7 @@ fn check_image_file(path: &Path, min_file_size: u64) -> Option<FileEntry> {
         name: path.file_name()?.to_str()?.to_string(),
         size: metadata.len(),
         modified: crate::utils::modified_unix_secs(&metadata),
+        revision: FileRevision::of_file(&file).ok()?,
     })
 }
 
@@ -895,6 +901,7 @@ fn push_group_with_dimensions(
                 width,
                 height,
                 is_best: false,
+                revision: files[index].revision,
             }
         })
         .collect();
@@ -1068,24 +1075,40 @@ pub struct DeleteDuplicatesOutcome {
     /// Copies that could not be deleted, for example files locked by another process; the window
     /// keeps them in the list.
     pub failed: Vec<String>,
+    /// Copies replaced or edited since the scan, left in place: the scan result no longer holds
+    /// for them.
+    pub outdated: Vec<String>,
     /// Sidecars of deleted copies that stayed in place.
     pub sidecar_failures: Vec<crate::commands::batch::FileFailure>,
+}
+
+/// A copy chosen for deletion and the version the scan saw ([`DuplicateImage::revision`]).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DuplicateCopy {
+    pub path: String,
+    pub revision: FileRevision,
 }
 
 /// Moves the selected copies to the trash and returns the paths that could not be deleted, plus
 /// the sidecars that did not follow the deleted copies.
 #[tauri::command]
-pub async fn delete_duplicates(paths: Vec<String>) -> CommandResult<DeleteDuplicatesOutcome> {
-    for path in &paths {
-        crate::read_only::deny_write(path)?;
+pub async fn delete_duplicates(
+    copies: Vec<DuplicateCopy>,
+) -> CommandResult<DeleteDuplicatesOutcome> {
+    for copy in &copies {
+        crate::read_only::deny_write(&copy.path)?;
     }
 
     tokio::task::spawn_blocking(move || {
         let mut outcome = DeleteDuplicatesOutcome::default();
 
-        for path in paths {
-            match crate::commands::trash_restore::trash_image(&path) {
+        for DuplicateCopy { path, revision } in copies {
+            match crate::commands::trash_restore::trash_image(&path, Some(&revision)) {
                 Ok(sidecar_failures) => outcome.sidecar_failures.extend(sidecar_failures),
+                Err(e) if e.code() == ErrorCode::FileOutdated => {
+                    tracing::warn!("Not deleting {path}: it changed after the scan");
+                    outcome.outdated.push(path);
+                }
                 Err(e) => {
                     tracing::warn!("Failed to delete {}: {}", path, e);
                     outcome.failed.push(path);
@@ -1458,7 +1481,12 @@ mod tests {
             name: path.to_string(),
             size,
             modified: 0,
+            revision: any_revision(),
         }
+    }
+
+    fn any_revision() -> FileRevision {
+        FileRevision::try_from("0.0.0.0".to_string()).expect("revision")
     }
 
     #[test]
@@ -1517,6 +1545,7 @@ mod tests {
             width: w,
             height: h,
             is_best: false,
+            revision: any_revision(),
         }
     }
 

@@ -1,5 +1,6 @@
 use crate::commands::batch::FileFailure;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileRevision;
 use crate::utils::path_compare_key;
 use crate::xmp::SidecarNaming;
 use parking_lot::RwLock;
@@ -51,7 +52,7 @@ pub async fn delete_with_restore_info(
             .to_string();
         let size = std::fs::metadata(&path_clone).map(|m| m.len()).unwrap_or(0);
 
-        let trashed = trash_image_with(&path_clone, |target| trash::delete(target))?;
+        let trashed = trash_image_with(&path_clone, None, |target| trash::delete(target))?;
         Ok::<_, CommandError>((name, size, trashed))
     })
     .await
@@ -97,9 +98,13 @@ pub struct TrashOutcome {
 }
 
 /// Returns the sidecars left in place ([`trash_companion`]). Runs under the file edit queue
-/// ([`crate::file_edit::FileEdit`]) so an earlier edit cannot publish the file back.
-pub(crate) fn trash_image(path: &str) -> CommandResult<Vec<FileFailure>> {
-    Ok(trash_image_with(path, |target| trash::delete(target))?.failures)
+/// ([`crate::file_edit::FileEdit`]) so an earlier edit cannot publish the file back. With
+/// `expected`, another version of the file is refused before anything is trashed.
+pub(crate) fn trash_image(
+    path: &str,
+    expected: Option<&FileRevision>,
+) -> CommandResult<Vec<FileFailure>> {
+    Ok(trash_image_with(path, expected, |target| trash::delete(target))?.failures)
 }
 
 /// Result of [`trash_image_with`]: sidecars trashed after the image and those left in place.
@@ -113,9 +118,13 @@ struct Trashed {
 /// strictly after it; [`companions_of`] relies on that order.
 fn trash_image_with(
     path: &str,
+    expected: Option<&FileRevision>,
     delete: impl Fn(&Path) -> Result<(), trash::Error>,
 ) -> CommandResult<Trashed> {
     let _edit = crate::file_edit::FileEdit::begin(path);
+    if let Some(expected) = expected {
+        expected.ensure_current(Path::new(path))?;
+    }
     let _own = crate::own_writes::begin([path]);
     let companions = crate::xmp::companions(path);
     delete(Path::new(path)).context("Failed to delete")?;
@@ -445,16 +454,36 @@ mod tests {
 
         let shared = dir.path().join("IMG.jpg");
         std::fs::write(&shared, b"jpeg").expect("write second owner");
-        trash_image_with(&shared.to_string_lossy(), remove).expect("trash shared");
+        trash_image_with(&shared.to_string_lossy(), None, remove).expect("trash shared");
         assert!(sidecar.exists(), "the shared sidecar must remain");
 
-        let trashed = trash_image_with(&raw.to_string_lossy(), remove).expect("trash raw");
+        let trashed = trash_image_with(&raw.to_string_lossy(), None, remove).expect("trash raw");
         assert_eq!(trashed.companions, std::slice::from_ref(&sidecar));
         assert!(!raw.exists());
         assert!(
             !sidecar.exists(),
             "the sidecar of the only image must go with it"
         );
+    }
+
+    #[test]
+    fn trashing_refuses_a_file_edited_since_its_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("photo.png");
+        std::fs::write(&image, b"pixels").expect("write image");
+        let revision = FileRevision::of(&image).expect("revision");
+        std::fs::write(&image, b"other pixels").expect("edit image");
+
+        let error = trash_image_with(&image.to_string_lossy(), Some(&revision), |target| {
+            std::fs::remove_file(target).map_err(|error| trash::Error::Unknown {
+                description: error.to_string(),
+            })
+        })
+        .err()
+        .expect("an edited file must not be trashed");
+
+        assert_eq!(error.code(), ErrorCode::FileOutdated);
+        assert!(image.exists(), "the edited file must stay in place");
     }
 
     #[test]
@@ -465,7 +494,7 @@ mod tests {
         let sidecar = dir.path().join("photo.png.xmp");
         std::fs::write(&sidecar, b"marks").expect("write sidecar");
 
-        let trashed = trash_image_with(&image.to_string_lossy(), |target| {
+        let trashed = trash_image_with(&image.to_string_lossy(), None, |target| {
             if target == sidecar {
                 return Err(trash::Error::CouldNotAccess {
                     target: target.to_string_lossy().into_owned(),

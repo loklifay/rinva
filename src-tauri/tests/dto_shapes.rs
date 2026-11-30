@@ -11,6 +11,7 @@ use rinva_lib::commands::file_ops::FileDates;
 use rinva_lib::commands::trash_restore::{DeletedImageInfo, TrashOutcome};
 use rinva_lib::date_taken::{DateChange, DatePreview};
 use rinva_lib::error::{CommandError, ErrorCode};
+use rinva_lib::file_edit::FileRevision;
 use rinva_lib::frames::{FrameInfo, FrameKind};
 use rinva_lib::metadata::{ListEdit, Metadata as ImageMetadata, MetadataPatch};
 use rinva_lib::models::settings::DuplicateHashMethod;
@@ -55,6 +56,7 @@ fn dto_shapes_snapshot() {
             width: 9,
             height: 10,
             is_best: true,
+            revision: FileRevision::try_from("1.2.3.4".to_string()).expect("revision"),
         }],
         match_type: "exact".into(),
         similarity: 100,
@@ -120,6 +122,7 @@ fn dto_shapes_snapshot() {
 
     let delete_duplicates_outcome = DeleteDuplicatesOutcome {
         failed: vec!["C:\\photos\\b.jpg".into()],
+        outdated: vec!["C:\\photos\\c.jpg".into()],
         sidecar_failures: vec![file_failure.clone()],
     };
 

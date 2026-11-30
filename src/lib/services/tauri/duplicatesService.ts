@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { DuplicateHashMethod } from '#lib/types/index.js';
+import type { FileRevision } from './fileService';
 import type { FileFailure } from './metadataService';
 
 /** Candidate file as sent by the backend; previews are requested separately. */
@@ -12,6 +13,8 @@ export interface DuplicateImage {
     width: number;
     height: number;
     isBest: boolean;
+    /** The version the scan compared. Deletion refuses a file replaced or edited since. */
+    revision: FileRevision;
 }
 
 /** `pixels` means the decoded rasters are identical, so the copy is safe to delete unreviewed. */
@@ -53,10 +56,14 @@ export async function scanDuplicates(
 export interface DeleteDuplicatesOutcome {
     /** Copies that could not be deleted; empty when all were deleted. */
     failed: string[];
+    /** Copies replaced or edited since the scan, left in place. */
+    outdated: string[];
     /** Sidecars of deleted copies that were left in place. */
     sidecarFailures: FileFailure[];
 }
 
-export async function deleteDuplicates(paths: string[]): Promise<DeleteDuplicatesOutcome> {
-    return await invoke<DeleteDuplicatesOutcome>('delete_duplicates', { paths });
+export async function deleteDuplicates(
+    copies: Pick<DuplicateImage, 'path' | 'revision'>[]
+): Promise<DeleteDuplicatesOutcome> {
+    return await invoke<DeleteDuplicatesOutcome>('delete_duplicates', { copies });
 }

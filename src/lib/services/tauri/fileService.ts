@@ -3,6 +3,12 @@ import { reportOwnWrites } from '#lib/services/own-writes.js';
 import type { GroupBy, ImageEntry, SortBy, SortOrder } from '#lib/types/index.js';
 import type { FileFailure } from './metadataService';
 
+/**
+ * Opaque file version from the backend (file index, length, write time). A command given one
+ * refuses with `file.outdated` if the file at the path is no longer that version.
+ */
+export type FileRevision = string;
+
 /** `recursive` includes files of all subfolders except hidden folders and links. */
 export async function listImages(directory: string, recursive: boolean): Promise<ImageEntry[]> {
     return await invoke<ImageEntry[]>('list_images', { directory, recursive });

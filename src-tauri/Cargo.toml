@@ -130,6 +130,8 @@ redb = "5"
 [target.'cfg(windows)'.dependencies]
 # `monitor` watches clipboard changes (`WM_CLIPBOARDUPDATE`) without a message window or `unsafe`.
 clipboard-win = { version = "5", features = ["monitor"] }
+# File index and volume serial (`FileRevision`) without `unsafe`, already in the graph via walkdir.
+winapi-util = "0.1"
 windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

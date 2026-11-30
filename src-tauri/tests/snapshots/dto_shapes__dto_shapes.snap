@@ -22,6 +22,9 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "failed": [
       "C:\\photos\\b.jpg"
     ],
+    "outdated": [
+      "C:\\photos\\c.jpg"
+    ],
     "sidecarFailures": [
       {
         "error": {
@@ -51,6 +54,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
         "modified": 17,
         "name": "a.jpg",
         "path": "C:\\photos\\a.jpg",
+        "revision": "1.2.3.4",
         "size": 8,
         "width": 9
       }

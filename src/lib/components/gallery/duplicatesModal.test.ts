@@ -57,6 +57,8 @@ vi.mock('#lib/stores/gallery.svelte.js', () => ({
 /** A sweep that never finishes, to test the window while it runs. */
 let releaseScan: ((groups?: unknown[]) => void) | null = null;
 const deleteDuplicates = vi.fn();
+/** Revisions the backend no longer finds on disk. */
+const changedSinceScan = new Set<string>();
 vi.mock('@tauri-apps/api/core', () => ({
     convertFileSrc: (path: string) => path,
     invoke: (command: string, args: Record<string, unknown>) => {
@@ -66,8 +68,15 @@ vi.mock('@tauri-apps/api/core', () => ({
             });
         }
         if (command === 'delete_duplicates') {
-            deleteDuplicates(args.paths);
-            return Promise.resolve({ failed: [], sidecarFailures: [] });
+            const copies = args.copies as { path: string; revision: string }[];
+            deleteDuplicates(copies.map(({ path }) => path));
+            return Promise.resolve({
+                failed: [],
+                outdated: copies
+                    .filter(({ revision }) => changedSinceScan.has(revision))
+                    .map(({ path }) => path),
+                sidecarFailures: []
+            });
         }
         if (command === 'load_image') {
             return Promise.resolve({ data: `blob:${args.path}`, width: 400, height: 300 });
@@ -87,7 +96,8 @@ function image(name: string, isBest = false) {
         modified: 0,
         width: 400,
         height: 300,
-        isBest
+        isBest,
+        revision: `rev:C:/photos/${name}`
     };
 }
 
@@ -108,6 +118,7 @@ describe('duplicate search window', () => {
     beforeEach(() => {
         cancelBatch.mockClear();
         deleteDuplicates.mockClear();
+        changedSinceScan.clear();
         releaseScan = null;
         vi.spyOn(console, 'error').mockImplementation(() => {});
     });
@@ -264,6 +275,22 @@ describe('duplicate search window', () => {
             'C:/photos/b.jpg',
             'C:/photos/d.png',
             'C:/photos/e.png'
+        ]);
+    });
+
+    it('a copy changed since the scan leaves the results without counting as deleted', async () => {
+        await scanWithResults();
+        changedSinceScan.add('rev:C:/photos/d.png');
+        duplicatesStore.toggleSelection('C:/photos/b.jpg');
+        duplicatesStore.toggleSelection('C:/photos/d.png');
+
+        const outcome = await duplicatesStore.deleteSelected();
+
+        expect(deleteDuplicates.mock.calls[0][0]).toEqual(['C:/photos/b.jpg', 'C:/photos/d.png']);
+        expect(outcome).toEqual({ deleted: 1, failed: 0, outdated: 1 });
+        expect(duplicatesStore.groups.flatMap((g) => g.images.map((img) => img.name))).toEqual([
+            'c.png',
+            'e.png'
         ]);
     });
 

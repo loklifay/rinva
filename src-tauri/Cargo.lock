@@ -4210,6 +4210,7 @@ dependencies = [
  "visioncortex",
  "walkdir",
  "webpx",
+ "winapi-util",
  "windows",
  "xxhash-rust",
  "zip",

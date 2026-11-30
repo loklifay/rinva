@@ -144,6 +144,114 @@ impl ContentRevision {
     }
 }
 
+/// File version handed to a later step (undo, deleting a scanned duplicate), opaque over IPC.
+/// The file index tells a replacement apart, length and write time an edit in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct FileRevision {
+    volume: u64,
+    index: u64,
+    length: u64,
+    modified: u64,
+}
+
+impl FileRevision {
+    pub fn of(path: &Path) -> CommandResult<Self> {
+        let file = Self::open(path).context("Failed to open the file")?;
+        Self::of_file(&file)
+    }
+
+    /// Opens a handle that reads only attributes: with access 0 this works even for a file another
+    /// process holds without sharing.
+    pub(crate) fn open(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0);
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(path)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn of_file(file: &std::fs::File) -> CommandResult<Self> {
+        let information =
+            winapi_util::file::information(file).context("Failed to read the file identity")?;
+        Ok(Self {
+            volume: information.volume_serial_number(),
+            index: information.file_index(),
+            length: information.file_size(),
+            modified: information.last_write_time().unwrap_or(0),
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn of_file(file: &std::fs::File) -> CommandResult<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file
+            .metadata()
+            .context("Failed to read the file identity")?;
+        Ok(Self {
+            volume: metadata.dev(),
+            index: metadata.ino(),
+            length: metadata.len(),
+            modified: u64::try_from(metadata.mtime())
+                .unwrap_or(0)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(u64::try_from(metadata.mtime_nsec()).unwrap_or(0)),
+        })
+    }
+
+    /// Fails with `FileOutdated` if `path` is another file or version now. Call under the held
+    /// edit of `path`, so the check and the operation see the same file.
+    pub(crate) fn ensure_current(&self, path: &Path) -> CommandResult<()> {
+        if Self::of(path)? == *self {
+            return Ok(());
+        }
+        let name = path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Err(CommandError::new(
+            ErrorCode::FileOutdated,
+            format!("{} is no longer the expected version", path.display()),
+        )
+        .with("name", name))
+    }
+}
+
+impl From<FileRevision> for String {
+    fn from(revision: FileRevision) -> Self {
+        let FileRevision {
+            volume,
+            index,
+            length,
+            modified,
+        } = revision;
+        format!("{volume:x}.{index:x}.{length:x}.{modified:x}")
+    }
+}
+
+impl TryFrom<String> for FileRevision {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let parts: Vec<u64> = text
+            .split('.')
+            .map(|part| u64::from_str_radix(part, 16))
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("Malformed file revision {text:?}: {error}"))?;
+        match parts.as_slice() {
+            &[volume, index, length, modified] => Ok(Self {
+                volume,
+                index,
+                length,
+                modified,
+            }),
+            _ => Err(format!("Malformed file revision {text:?}")),
+        }
+    }
+}
+
 fn content_hash(path: &Path) -> CommandResult<u64> {
     let mut file = std::fs::File::open(path).context("Failed to open the source")?;
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -228,6 +336,41 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the second edit must start after the first one ends");
         });
+    }
+
+    #[test]
+    fn a_revision_holds_for_a_renamed_file_and_refuses_its_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = dir.path().join("photo.jpg");
+        std::fs::write(&original, b"pixels").expect("write original");
+        let revision = FileRevision::of(&original).expect("revision");
+        let moved = dir.path().join("moved.jpg");
+        std::fs::rename(&original, &moved).expect("move");
+        revision
+            .ensure_current(&moved)
+            .expect("the moved file is the same version");
+
+        let replacement = dir.path().join("replacement.jpg");
+        std::fs::write(&replacement, b"pixels").expect("write replacement");
+        std::fs::rename(&replacement, &moved).expect("replace");
+
+        let error = revision
+            .ensure_current(&moved)
+            .expect_err("a same-sized replacement is another file");
+        assert_eq!(error.code(), ErrorCode::FileOutdated);
+    }
+
+    #[test]
+    fn a_revision_crosses_ipc_as_a_string() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, b"pixels").expect("write");
+        let revision = FileRevision::of(&path).expect("revision");
+
+        let json = serde_json::to_value(revision).expect("serialize");
+        assert!(json.is_string(), "{json} must be a string");
+        let back: FileRevision = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back, revision);
     }
 
     #[test]

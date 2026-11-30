@@ -460,6 +460,7 @@
             "noFreeName": "Не удалось подобрать свободное имя файла",
             "tooLarge": "Файл слишком большой: {sizeBytes} при пределе {maxBytes}",
             "changed": "«{name}» изменился, пока шла обработка, — повторите операцию",
+            "outdated": "«{name}» с тех пор заменён или изменён и оставлен как есть",
             "nameEmpty": "Имя не может быть пустым"
         },
         "image": {
@@ -1096,6 +1097,7 @@
         "deleteSelected": "Удалить выбранные",
         "deletedCount": "Удалено {count, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}",
         "deletedPartial": "Удалено {deleted, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}; {failed, plural, one {# файл} few {# файла} many {# файлов} other {# файла}} не удалось удалить, {failed, plural, one {он остался} few {они остались} many {они остались} other {они остались}}",
+        "outdated": "{count, plural, one {# файл заменён или изменён} few {# файла заменены или изменены} many {# файлов заменены или изменены} other {# файла заменены или изменены}} после поиска и {count, plural, one {оставлен} other {оставлены}} на диске. Повторите поиск, чтобы проверить {count, plural, one {его} other {их}}",
         "deleting": "Удаление…",
         "wipedWarning": "{count, plural, one {В # группе} few {В # группах} many {В # группах} other {В # группах}} отмечены все копии — от {count, plural, one {этого снимка} few {этих снимков} many {этих снимков} other {этих снимков}} не останется ничего.",
         "viewer": {

@@ -96,7 +96,8 @@ const samples: Record<string, unknown> = {
                 modified: 0,
                 width: 0,
                 height: 0,
-                isBest: false
+                isBest: false,
+                revision: ''
             }
         ],
         matchType: 'exact',
@@ -175,6 +176,7 @@ const samples: Record<string, unknown> = {
 
     DeleteDuplicatesOutcome: {
         failed: [''],
+        outdated: [''],
         sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
     } satisfies DeleteDuplicatesOutcome,
 

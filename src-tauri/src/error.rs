@@ -23,6 +23,8 @@ pub enum ErrorCode {
     FileTooLarge,
     /// The file changed between reading the source and writing the result over it.
     FileChanged,
+    /// The file is no longer the version an undo or a duplicate scan saw: it was replaced or edited.
+    FileOutdated,
 
     UnsupportedFormat,
     DecodeFailed,
@@ -106,6 +108,7 @@ impl ErrorCode {
             Self::NoFreeName => "file.noFreeName",
             Self::FileTooLarge => "file.tooLarge",
             Self::FileChanged => "file.changed",
+            Self::FileOutdated => "file.outdated",
             Self::UnsupportedFormat => "image.unsupportedFormat",
             Self::DecodeFailed => "image.decodeFailed",
             Self::EncodeFailed => "image.encodeFailed",
@@ -149,7 +152,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -161,6 +164,7 @@ impl ErrorCode {
         Self::NoFreeName,
         Self::FileTooLarge,
         Self::FileChanged,
+        Self::FileOutdated,
         Self::UnsupportedFormat,
         Self::DecodeFailed,
         Self::EncodeFailed,
