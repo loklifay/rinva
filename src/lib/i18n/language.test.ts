@@ -2,16 +2,42 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 let navigatorLanguage: string | null = 'ru-RU';
 
+const localeSet = vi.hoisted(() => vi.fn());
+const russianDictionary = vi.hoisted(() => {
+    let release = () => {};
+    const loaded = new Promise<void>((resolve) => (release = resolve));
+    return { loaded, release };
+});
+
 vi.mock('svelte-i18n', () => ({
     getLocaleFromNavigator: () => navigatorLanguage,
     init: () => {},
     addMessages: () => {},
-    locale: { subscribe: () => () => {}, set: () => {} },
+    locale: { subscribe: () => () => {}, set: localeSet },
     locales: { subscribe: () => () => {} },
     t: { subscribe: () => () => {} }
 }));
 
-const { resolveLanguage } = await import('./index');
+vi.mock('./ru.json', async () => {
+    await russianDictionary.loaded;
+    return { default: {} };
+});
+
+vi.mock('./en.json', () => ({ default: {} }));
+
+const { resolveLanguage, setLocale } = await import('./index');
+
+describe('switching the language', () => {
+    it('a dictionary that finishes loading late does not override a later choice', async () => {
+        const toRussian = setLocale('ru');
+        await expect(setLocale('en')).resolves.toBe(true);
+
+        russianDictionary.release();
+
+        await expect(toRussian).resolves.toBe(false);
+        expect(localeSet.mock.calls).toEqual([['en']]);
+    });
+});
 
 describe('interface language from the setting', () => {
     beforeEach(() => {

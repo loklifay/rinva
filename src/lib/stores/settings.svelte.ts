@@ -208,12 +208,13 @@ function createSettingsStore() {
      * change because native menu labels are read from the dictionary at creation.
      */
     async function applyLanguage() {
+        let applied = true;
         try {
-            await setLocale(state.appearance.language);
+            applied = await setLocale(state.appearance.language);
         } catch (e) {
             logError('Failed to apply language', e);
         }
-        syncResidentMode(state.window.residentMode);
+        if (applied) syncResidentMode(state.window.residentMode);
     }
 
     /** Repeating the same value changes nothing; this runs on every load. */

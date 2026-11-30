@@ -60,11 +60,19 @@ export async function initI18n(languageSetting?: string): Promise<void> {
     if (lang !== FALLBACK) void ensureDictionary(FALLBACK);
 }
 
-/** Accepts a setting value: a language code or `system`. */
-export async function setLocale(languageSetting: string): Promise<void> {
+let latestLocaleRequest = 0;
+
+/**
+ * Accepts a setting value: a language code or `system`. Resolves to `false` when a later call
+ * superseded this one while its dictionary was loading, and the locale was left to that call.
+ */
+export async function setLocale(languageSetting: string): Promise<boolean> {
+    const request = ++latestLocaleRequest;
     const next = resolveLanguage(languageSetting);
     await ensureDictionary(next);
+    if (request !== latestLocaleRequest) return false;
     locale.set(next);
+    return true;
 }
 
 export { t, locale, locales } from 'svelte-i18n';

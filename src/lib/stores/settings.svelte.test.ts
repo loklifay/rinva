@@ -37,6 +37,7 @@ vi.mock('#lib/i18n/index.js', () => ({
     },
     setLocale: vi.fn(async (language: string) => {
         languageCalls.push(`locale:${language}`);
+        return true;
     })
 }));
 
