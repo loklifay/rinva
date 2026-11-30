@@ -32,7 +32,11 @@ pub(super) fn guid(standard: &str) -> Option<String> {
 /// Merges both parts into one packet: the reference is dropped and the extended
 /// `rdf:Description`s go to the end of the standard `rdf:RDF`, as the specification requires.
 pub(super) fn merge(standard: &str, extended: &str) -> Option<String> {
-    let (base, _) = super::rewrite(standard, &[], |name| name == HAS_EXTENDED_XMP)?;
+    let reference = super::Property {
+        qname: HAS_EXTENDED_XMP,
+        namespace: XMP_NOTE_NAMESPACE,
+    };
+    let (base, _) = super::rewrite(standard, &[], |name| name.is(reference))?;
     let tree = Tree::parse(extended)?;
     let close = base.rfind("</rdf:RDF>")?;
     let mut merged = String::with_capacity(base.len() + extended.len());

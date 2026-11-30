@@ -18,6 +18,7 @@ use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
 use crate::png_chunks;
 use crate::utils::{ext_of, is_supported_extension};
+use quick_xml::name::{LocalName, NamespaceResolver, QName, ResolveResult};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -588,52 +589,140 @@ pub fn patch(packet: &str, edits: &[(Property, Option<Value>)]) -> Option<(Strin
     rewrite(packet, edits, |_| false)
 }
 
-/// The packet without every `exif:GPS*` at any depth, nested structure fields included. `None` if
-/// parsing failed and coordinates may remain.
+/// The packet without every EXIF `GPS*` property at any depth, nested structure fields included.
+/// `None` if parsing failed and coordinates may remain.
 pub(crate) fn without_gps(packet: &str) -> Option<String> {
-    if !packet.contains(GPS_PREFIX) {
+    if !packet.contains(GPS_LOCAL_PREFIX) {
         return Some(packet.to_string());
     }
-    rewrite(packet, &[], |name| name.starts_with(GPS_PREFIX)).map(|(patched, _)| patched)
+    rewrite(packet, &[], |name| {
+        name.is_in(EXIF_NAMESPACE, "exif", |local| {
+            local.starts_with(GPS_LOCAL_PREFIX)
+        })
+    })
+    .map(|(patched, _)| patched)
 }
 
 /// The packet without IPTC place names: Core fields and the Extension "location created" and
 /// "location shown" structures. The author's contact address stays. `None` if parsing failed.
 pub(crate) fn without_place_names(packet: &str) -> Option<String> {
-    if !PLACE_PROPERTIES.iter().any(|name| packet.contains(name)) {
+    let local = |property: &Property| {
+        property
+            .qname
+            .split_once(':')
+            .map_or("", |(_, local)| local)
+    };
+    if !PLACE_PROPERTIES
+        .iter()
+        .any(|property| packet.contains(local(property)))
+    {
         return Some(packet.to_string());
     }
-    rewrite(packet, &[], |name| PLACE_PROPERTIES.contains(&name)).map(|(patched, _)| patched)
+    rewrite(packet, &[], |name| {
+        PLACE_PROPERTIES.iter().any(|property| name.is(*property))
+    })
+    .map(|(patched, _)| patched)
 }
 
-/// Prefixes are the ones Photoshop and other programs write, as with [`GPS_PREFIX`].
-const PLACE_PROPERTIES: [&str; 7] = [
-    "photoshop:City",
-    "photoshop:State",
-    "photoshop:Country",
-    "Iptc4xmpCore:Location",
-    "Iptc4xmpCore:CountryCode",
-    "Iptc4xmpExt:LocationCreated",
-    "Iptc4xmpExt:LocationShown",
+const PHOTOSHOP_NAMESPACE: &str = "http://ns.adobe.com/photoshop/1.0/";
+const IPTC_CORE_NAMESPACE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+const IPTC_EXTENSION_NAMESPACE: &str = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+const EXIF_NAMESPACE: &str = "http://ns.adobe.com/exif/1.0/";
+
+const PLACE_PROPERTIES: [Property; 7] = [
+    Property {
+        qname: "photoshop:City",
+        namespace: PHOTOSHOP_NAMESPACE,
+    },
+    Property {
+        qname: "photoshop:State",
+        namespace: PHOTOSHOP_NAMESPACE,
+    },
+    Property {
+        qname: "photoshop:Country",
+        namespace: PHOTOSHOP_NAMESPACE,
+    },
+    Property {
+        qname: "Iptc4xmpCore:Location",
+        namespace: IPTC_CORE_NAMESPACE,
+    },
+    Property {
+        qname: "Iptc4xmpCore:CountryCode",
+        namespace: IPTC_CORE_NAMESPACE,
+    },
+    Property {
+        qname: "Iptc4xmpExt:LocationCreated",
+        namespace: IPTC_EXTENSION_NAMESPACE,
+    },
+    Property {
+        qname: "Iptc4xmpExt:LocationShown",
+        namespace: IPTC_EXTENSION_NAMESPACE,
+    },
 ];
 
-/// GPS properties live in the EXIF namespace; the prefix is part of the name ([`Property`]), and
-/// other programs write them under `exif:`.
-const GPS_PREFIX: &str = "exif:GPS";
+/// Local names of the EXIF GPS properties start with it.
+const GPS_LOCAL_PREFIX: &str = "GPS";
+
+/// A name in the packet with its prefix resolved. Any prefix may be bound to a namespace, so a
+/// property is matched by namespace URI and local name. An undeclared prefix is compared literally.
+struct PacketName<'a> {
+    namespace: Option<&'a str>,
+    local: &'a str,
+    qualified: &'a str,
+}
+
+impl<'a> PacketName<'a> {
+    fn element(resolver: &'a NamespaceResolver, name: QName<'a>) -> Self {
+        Self::new(resolver.resolve_element(name), name)
+    }
+
+    fn attribute(resolver: &'a NamespaceResolver, name: QName<'a>) -> Self {
+        Self::new(resolver.resolve_attribute(name), name)
+    }
+
+    fn new((namespace, local): (ResolveResult<'a>, LocalName<'a>), qualified: QName<'a>) -> Self {
+        Self {
+            namespace: match namespace {
+                ResolveResult::Bound(namespace) => Some(namespace.into_inner()),
+                ResolveResult::Unbound | ResolveResult::Unknown(_) => None,
+            },
+            local: local.into_inner(),
+            qualified: qualified.into_inner(),
+        }
+    }
+
+    /// Whether the name is in `namespace` with a local part passing `local`. An undeclared prefix
+    /// matches only `prefix`, the one other programs write for the namespace.
+    fn is_in(&self, namespace: &str, prefix: &str, local: impl Fn(&str) -> bool) -> bool {
+        match self.namespace {
+            Some(bound) => bound == namespace && local(self.local),
+            None => self
+                .qualified
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(local),
+        }
+    }
+
+    fn is(&self, property: Property) -> bool {
+        let (prefix, local) = property.qname.split_once(':').unwrap_or_default();
+        self.is_in(property.namespace, prefix, |name| name == local)
+    }
+}
 
 /// [`patch`] that also removes properties matching `dropped`, including attributes of nested
 /// elements, as a structure field written as an attribute is a value too.
 fn rewrite(
     packet: &str,
     edits: &[(Property, Option<Value>)],
-    dropped: impl Fn(&str) -> bool,
+    dropped: impl Fn(&PacketName) -> bool,
 ) -> Option<(String, bool)> {
     use quick_xml::events::{BytesEnd, BytesStart, Event};
 
     let managed: Vec<&str> = edits.iter().map(|(property, _)| property.qname).collect();
-    let is_managed = |name: &str| managed.contains(&name) || dropped(name);
+    let is_managed = |name: &PacketName| managed.contains(&name.qualified) || dropped(name);
 
-    let mut reader = quick_xml::Reader::from_str(packet);
+    let mut reader = quick_xml::NsReader::from_str(packet);
     let mut writer = quick_xml::Writer::new(Vec::new());
     let mut described = false;
     let mut other_content = false;
@@ -661,8 +750,11 @@ fn rewrite(
             _ => (None, false),
         };
 
+        let managed_element = element.is_some_and(|element| {
+            is_managed(&PacketName::element(reader.resolver(), element.name()))
+        });
         match element.map(|element| element.name().as_ref().to_string()) {
-            Some(name) if is_managed(&name) => {
+            Some(name) if managed_element => {
                 if !empty {
                     skipping = Some(name);
                 }
@@ -677,7 +769,7 @@ fn rewrite(
 
                 for attribute in source.attributes().flatten() {
                     let key = attribute.key.as_ref().to_string();
-                    if is_managed(&key) {
+                    if is_managed(&PacketName::attribute(reader.resolver(), attribute.key)) {
                         continue;
                     }
                     if let Some(prefix) = key.strip_prefix("xmlns:") {
@@ -741,9 +833,14 @@ fn rewrite(
                 {
                     other_content = true;
                 }
+                let resolver = reader.resolver();
                 let event = match event {
-                    Event::Start(element) => Event::Start(without_attributes(element, &dropped)),
-                    Event::Empty(element) => Event::Empty(without_attributes(element, &dropped)),
+                    Event::Start(element) => {
+                        Event::Start(without_attributes(element, resolver, &dropped))
+                    }
+                    Event::Empty(element) => {
+                        Event::Empty(without_attributes(element, resolver, &dropped))
+                    }
                     event => event,
                 };
                 writer.write_event(event).ok()?;
@@ -835,10 +932,12 @@ fn translations(packet: &str, qname: &str) -> Vec<Translation> {
 
 fn without_attributes<'a>(
     element: quick_xml::events::BytesStart<'a>,
-    dropped: &impl Fn(&str) -> bool,
+    resolver: &NamespaceResolver,
+    dropped: &impl Fn(&PacketName) -> bool,
 ) -> quick_xml::events::BytesStart<'a> {
-    let is_dropped =
-        |attribute: &quick_xml::events::attributes::Attribute| dropped(attribute.key.as_ref());
+    let is_dropped = |attribute: &quick_xml::events::attributes::Attribute| {
+        dropped(&PacketName::attribute(resolver, attribute.key))
+    };
     if !element
         .attributes()
         .flatten()
@@ -1617,6 +1716,42 @@ exif:GPSAltitude=\"430/100\"/></rdf:Bag></Iptc4xmpExt:LocationCreated>\
             }),
             Some("2024-05-06T07:08:09")
         );
+    }
+
+    /// Any prefix may name the EXIF namespace, including one declared on a nested element, while
+    /// an `exif:` prefix bound to another namespace is not EXIF.
+    #[test]
+    fn stripping_gps_finds_coordinates_under_any_prefix() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:e=\"http://ns.adobe.com/exif/1.0/\" \
+xmlns:exif=\"http://example.com/not-exif/\" e:GPSLatitude=\"31,0.0N\" exif:GPSNote=\"чужое\">\
+<e:GPSLongitude>35,0.0E</e:GPSLongitude>\
+<Iptc4xmpExt:LocationCreated><rdf:Bag><rdf:li xmlns:g=\"http://ns.adobe.com/exif/1.0/\" \
+g:GPSAltitude=\"430/100\"><g:GPSAltitudeRef>0</g:GPSAltitudeRef></rdf:li></rdf:Bag>\
+</Iptc4xmpExt:LocationCreated></rdf:Description></rdf:RDF>";
+
+        let stripped = without_gps(packet).expect("strip");
+
+        for coordinate in ["31,0.0N", "35,0.0E", "430/100", "GPSAltitudeRef"] {
+            assert!(!stripped.contains(coordinate), "{coordinate}: {stripped}");
+        }
+        assert!(stripped.contains("чужое"), "{stripped}");
+        assert!(is_well_formed(&stripped));
+    }
+
+    #[test]
+    fn stripping_place_names_finds_them_under_any_prefix() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:ps=\"http://ns.adobe.com/photoshop/1.0/\" \
+xmlns:ext=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\" ps:City=\"Хайфа\" xmp:Rating=\"3\">\
+<ext:LocationShown><rdf:Bag><rdf:li ext:Sublocation=\"Порт\"/></rdf:Bag></ext:LocationShown>\
+</rdf:Description></rdf:RDF>";
+
+        let stripped = without_place_names(packet).expect("strip");
+
+        assert!(!stripped.contains("Хайфа"), "{stripped}");
+        assert!(!stripped.contains("Порт"), "{stripped}");
+        assert_eq!(parse(&stripped).text(RATING), Some("3"));
     }
 
     /// Coordinates outside structures stay (a separate setting handles them) along with the
