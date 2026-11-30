@@ -4,6 +4,7 @@ import type { AppSettings } from '#lib/types/index.js';
 const loadSettingsMock = vi.fn().mockResolvedValue({});
 const saveSettingsMock = vi.fn().mockResolvedValue(undefined);
 const setSvgExplorerThumbnailsMock = vi.fn().mockResolvedValue(undefined);
+const exportSettingsMock = vi.fn().mockResolvedValue(undefined);
 
 /** Order in which the locale and the tray menu reach the outside world. */
 const languageCalls: string[] = [];
@@ -12,6 +13,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     loadSettings: (...args: unknown[]) => loadSettingsMock(...args),
     saveSettings: (...args: unknown[]) => saveSettingsMock(...args),
     resetSettings: vi.fn().mockResolvedValue({}),
+    exportSettings: (...args: unknown[]) => exportSettingsMock(...args),
     encryptSecret: vi.fn((v: string) => Promise.resolve(v)),
     setResidentMode: vi.fn(async (enabled: boolean) => {
         languageCalls.push(`tray:${enabled}`);
@@ -428,6 +430,16 @@ describe('deferred settings saving', () => {
         expect(behavior.loopGallery).toBe(loop);
         const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
         expect(written.behavior.showRatings).toBe(false);
+    });
+
+    it('export writes a change still waiting for the autosave', async () => {
+        settingsStore.setSlideshowInterval(3000);
+
+        await settingsStore.exportTo('D:/backup.json');
+
+        const [path, exported] = exportSettingsMock.mock.calls.at(-1) as [string, AppSettings];
+        expect(path).toBe('D:/backup.json');
+        expect(exported.slideshow.interval).toBe(3000);
     });
 });
 

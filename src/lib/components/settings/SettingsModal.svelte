@@ -31,7 +31,7 @@
     import { motionDuration } from '#lib/motion.js';
     import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog';
     import { confirm } from '#lib/stores/confirm.svelte.js';
-    import { exportSettings, importSettings } from '#lib/services/tauri/settingsService.js';
+    import { importSettings } from '#lib/services/tauri/settingsService.js';
     import { toast } from '#lib/stores/toast.svelte.js';
 
     interface Props {
@@ -115,7 +115,7 @@
                 filters: [{ name: 'JSON', extensions: ['json'] }]
             });
             if (path) {
-                await exportSettings(path);
+                await settingsStore.exportTo(path);
                 toast.success($t('settings.exportSuccess'));
             }
         } catch (e) {

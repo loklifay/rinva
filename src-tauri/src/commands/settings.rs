@@ -160,10 +160,9 @@ pub async fn reset_settings() -> CommandResult<AppSettings> {
 static SETTINGS_RMW_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Takes the frontend's settings: the file on disk may still lack its pending autosave.
 #[tauri::command]
-pub async fn export_settings(dest_path: String) -> CommandResult<()> {
-    let settings = load_settings().await?;
-
+pub async fn export_settings(dest_path: String, settings: AppSettings) -> CommandResult<()> {
     tokio::task::spawn_blocking(move || {
         let dest = crate::utils::resolve_output_path(&dest_path)?;
         write_settings_file(&dest, &settings)

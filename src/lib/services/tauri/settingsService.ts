@@ -55,8 +55,8 @@ export async function setSvgExplorerThumbnails(enabled: boolean): Promise<void> 
     return await invoke('set_svg_explorer_thumbnails', { enabled });
 }
 
-export async function exportSettings(destPath: string): Promise<void> {
-    return await invoke('export_settings', { destPath });
+export async function exportSettings(destPath: string, settings: AppSettings): Promise<void> {
+    return await invoke('export_settings', { destPath, settings });
 }
 
 export async function importSettings(sourcePath: string): Promise<AppSettings> {

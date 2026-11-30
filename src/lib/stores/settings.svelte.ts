@@ -48,6 +48,7 @@ import {
     loadSettings as loadSettingsApi,
     saveSettings as saveSettingsApi,
     resetSettings as resetSettingsApi,
+    exportSettings as exportSettingsApi,
     setResidentMode as setResidentModeApi,
     setAppIcon as setAppIconApi,
     setSvgExplorerThumbnails as setSvgExplorerThumbnailsApi,
@@ -387,6 +388,11 @@ function createSettingsStore() {
         async applyImported() {
             await load();
             syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
+        },
+
+        /** Writes what the user sees, including changes still waiting for the autosave. */
+        async exportTo(path: string): Promise<void> {
+            await exportSettingsApi(path, snapshotForSave(state));
         },
 
         async save() {
