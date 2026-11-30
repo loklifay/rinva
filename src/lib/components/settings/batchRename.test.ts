@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { batchRename } from '#lib/services/tauri/index.js';
 import BatchRenameModal from './BatchRenameModal.svelte';
 
 vi.hoisted(() => {
@@ -117,5 +118,76 @@ describe('rename template expansion', () => {
             (item) => item.textContent
         );
         expect(renamed).toEqual(['price$&_001.jpg', '{num}{ext}_002.jpg']);
+    });
+});
+
+describe('undoing a batch rename', () => {
+    let instance: Record<string, unknown> | undefined;
+
+    beforeEach(() => {
+        vi.mocked(batchRename).mockReset();
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+    });
+
+    const SWAPPED = [
+        {
+            old_path: 'D:\\Photos\\1.jpg',
+            new_path: 'D:\\Photos\\2.jpg',
+            success: true,
+            error: null
+        },
+        { old_path: 'D:\\Photos\\2.jpg', new_path: 'D:\\Photos\\1.jpg', success: true, error: null }
+    ];
+
+    function button(label: string): HTMLButtonElement | undefined {
+        return Array.from(document.querySelectorAll('button')).find((found) =>
+            found.textContent?.includes(label)
+        );
+    }
+
+    async function renameSwapped() {
+        const target = document.createElement('div');
+        document.body.append(target);
+        instance = mount(BatchRenameModal, {
+            target,
+            props: { open: true, selectedPaths: ['D:\\Photos\\1.jpg', 'D:\\Photos\\2.jpg'] }
+        });
+        flushSync();
+        vi.mocked(batchRename).mockResolvedValueOnce(SWAPPED);
+        button('batch.rename')?.click();
+        await vi.waitFor(() => expect(button('batch.undoRename')).toBeDefined());
+    }
+
+    it('restores swapped names in one batch', async () => {
+        await renameSwapped();
+        vi.mocked(batchRename).mockResolvedValueOnce(SWAPPED);
+
+        button('batch.undoRename')?.click();
+
+        await vi.waitFor(() => expect(button('batch.undoRename')).toBeUndefined());
+        expect(vi.mocked(batchRename).mock.calls[1]).toEqual([
+            [
+                { path: 'D:\\Photos\\2.jpg', new_name: '1.jpg' },
+                { path: 'D:\\Photos\\1.jpg', new_name: '2.jpg' }
+            ]
+        ]);
+    });
+
+    it('keeps the undo available when it fails', async () => {
+        await renameSwapped();
+        vi.mocked(batchRename).mockResolvedValueOnce(
+            SWAPPED.map((result) => ({ ...result, success: false, error: 'busy' }))
+        );
+
+        button('batch.undoRename')?.click();
+
+        await vi.waitFor(() => expect(batchRename).toHaveBeenCalledTimes(2));
+        flushSync();
+        expect(button('batch.undoRename')).toBeDefined();
     });
 });

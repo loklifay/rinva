@@ -1,7 +1,7 @@
 <script lang="ts">
     import { t } from '#lib/i18n/index.js';
     import { Modal, Button } from '#lib/components/ui/index.js';
-    import { batchRename, moveFile, type BatchRenameEntry } from '#lib/services/tauri/index.js';
+    import { batchRename, type BatchRenameEntry } from '#lib/services/tauri/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { fileNameOf, pathKey, withFileName } from '#lib/paths.js';
     import { SvelteSet } from 'svelte/reactivity';
@@ -28,7 +28,6 @@
     let counterPadding = $state(3);
     let loading = $state(false);
     let lastResults = $state<{ oldPath: string; newPath: string }[]>([]);
-    let cancelled = false;
 
     function buildNewName(
         filePath: string,
@@ -90,7 +89,6 @@
 
     async function handleRename() {
         if (!countersValid || hasCollisions) return;
-        cancelled = false;
         loading = true;
         lastResults = [];
         let successCount = 0;
@@ -125,24 +123,33 @@
         if (lastResults.length === 0) open = false;
     }
 
+    /**
+     * Sends the inverse permutation as one batch: a swap of names cannot be undone file by file,
+     * since every old name is taken. A failed undo keeps the results for another attempt.
+     */
     async function handleUndo() {
         if (lastResults.length === 0) return;
-        cancelled = false;
-        let restored = 0;
-        for (const { oldPath, newPath } of lastResults.reverse()) {
-            if (cancelled) break;
-            try {
-                await moveFile(newPath, oldPath);
-                restored++;
-            } catch (e) {
-                console.error(`Batch rename undo failed for ${newPath} -> ${oldPath}:`, e);
-            }
+        const entries: BatchRenameEntry[] = lastResults.map(({ oldPath, newPath }) => ({
+            path: newPath,
+            new_name: fileNameOf(oldPath)
+        }));
+        loading = true;
+        let results;
+        try {
+            results = await batchRename(entries);
+        } finally {
+            loading = false;
+        }
+
+        const failure = results.find((r) => !r.success);
+        if (failure) {
+            console.error('Batch rename undo failed:', failure.error);
+            toast.error($t('batch.renameFailed', { values: { count: entries.length } }));
+            return;
         }
         lastResults = [];
-        if (restored > 0) {
-            toast.success($t('batch.renameComplete', { values: { count: restored } }));
-            onComplete?.();
-        }
+        toast.success($t('batch.renameComplete', { values: { count: entries.length } }));
+        onComplete?.();
     }
 </script>
 
@@ -248,15 +255,7 @@
                 {$t('batch.undoRename')}
             </Button>
         {/if}
-        <Button
-            variant="secondary"
-            disabled={loading}
-            onclick={() => {
-                cancelled = true;
-                open = false;
-            }}
-            icon="close"
-        >
+        <Button variant="secondary" disabled={loading} onclick={() => (open = false)} icon="close">
             {lastResults.length > 0 ? $t('common.close') : $t('common.cancel')}
         </Button>
         <Button
