@@ -1369,16 +1369,17 @@ pub async fn save_image_as(
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
-        let edit = edit_destination(&dest_path)?;
+        let destination = ChosenDestination::claim(&dest_path, ExistingDestination::Replace)?;
 
         if save_jpeg_losslessly(
             &source_path,
-            &edit,
+            destination.edit(),
             rotation,
             flip_horizontal,
             flip_vertical,
             invert,
         )? {
+            destination.commit();
             return Ok(());
         }
 
@@ -1390,7 +1391,8 @@ pub async fn save_image_as(
 
         let final_img = without_unsupported_alpha(img, format, || Ok(WHITE))?;
 
-        save_image_with_metadata(&final_img, &edit, format, &metadata)?;
+        save_image_with_metadata(&final_img, destination.edit(), format, &metadata)?;
+        destination.commit();
         Ok::<_, CommandError>(())
     })
     .await??;
@@ -1451,7 +1453,7 @@ pub async fn resize_image(
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
-        let edit = edit_destination(&dest_path)?;
+        let destination = ChosenDestination::claim(&dest_path, ExistingDestination::Replace)?;
 
         // The sizes are for the frame already rotated by EXIF.
         let PixelSource { image, metadata } = crate::pixel_source::read(&source_path)?;
@@ -1477,7 +1479,8 @@ pub async fn resize_image(
         let format = get_format_from_path(&dest_path)?;
         let final_img = without_unsupported_alpha(resized, format, || Ok(WHITE))?;
 
-        save_image_with_metadata(&final_img, &edit, format, &metadata)?;
+        save_image_with_metadata(&final_img, destination.edit(), format, &metadata)?;
+        destination.commit();
         Ok(())
     })
     .await?
@@ -1686,7 +1689,8 @@ pub async fn open_in_explorer(path: String) -> CommandResult<()> {
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ExistingDestination {
-    /// Replace: the user already agreed in the system save dialog.
+    /// Replace a file present when the write starts: the system save dialog asked about it. A
+    /// file created after that is refused like with `Refuse`.
     Replace,
     /// Fail with `FileExists`, leaving the file alone ([`ReservedPath`] closes the race).
     Refuse,
@@ -1802,19 +1806,16 @@ pub async fn convert_image_cancellable(
         let dest_path = resolve_output_path(&options.dest_path)?
             .to_string_lossy()
             .to_string();
-        let edit = edit_destination(&dest_path)?;
-        let reserved = options.existing.reserve(&edit)?;
+        let destination = ChosenDestination::claim(&dest_path, options.existing)?;
         let source_ext = ext_of(&source_path);
 
         if source_ext == "gif" && format == "webp" && options.frame.is_none() {
             let quality = options.quality.unwrap_or(80).clamp(1, 100) as f32;
             let encoded = encode_gif_to_animated_webp(&source_path, quality, &stop)?;
-            write_image_atomic(&edit, |writer| {
+            write_image_atomic(destination.edit(), |writer| {
                 writer.write_all(&encoded).context("Failed to write output")
             })?;
-            if let Some(reserved) = reserved {
-                reserved.commit();
-            }
+            destination.commit();
             return Ok(());
         }
 
@@ -1845,7 +1846,7 @@ pub async fn convert_image_cancellable(
                 .map_err(CommandError::from)
         })?;
 
-        write_image_atomic(&edit, |writer| {
+        write_image_atomic(destination.edit(), |writer| {
             match target_format {
                 ImageFormat::Jpeg => metadata.encode_with(
                     &final_img,
@@ -1888,9 +1889,7 @@ pub async fn convert_image_cancellable(
             }
             Ok(())
         })?;
-        if let Some(reserved) = reserved {
-            reserved.commit();
-        }
+        destination.commit();
         Ok(())
     })
     .await??;
@@ -1917,12 +1916,40 @@ pub(crate) fn edit_destination(path: &str) -> CommandResult<FileEdit> {
 }
 
 impl ExistingDestination {
-    /// Reserves the destination name when a taken name is a refusal. The destination edit is
-    /// already held ([`edit_destination`]) and unclaimed sidecars are checked.
-    pub(crate) fn reserve(self, edit: &FileEdit) -> CommandResult<Option<ReservedPath>> {
-        match self {
-            Self::Replace => Ok(None),
-            Self::Refuse => ReservedPath::claim(PathBuf::from(edit.path())).map(Some),
+    /// Reserves the destination name unless a file to replace is already there. A replacement
+    /// covers only a file present when the write starts, the one the save dialog asked about.
+    fn reserve(self, edit: &FileEdit) -> CommandResult<Option<ReservedPath>> {
+        let path = Path::new(edit.path());
+        if self == Self::Replace && path.exists() {
+            return Ok(None);
+        }
+        ReservedPath::claim(path.to_path_buf()).map(Some)
+    }
+}
+
+/// A destination name under a held [`FileEdit`], reserved per [`ExistingDestination`]. Dropped
+/// without [`ChosenDestination::commit`], it removes its placeholder.
+pub(crate) struct ChosenDestination {
+    // Declared first so the placeholder goes before the edit is released.
+    reserved: Option<ReservedPath>,
+    edit: FileEdit,
+}
+
+impl ChosenDestination {
+    pub(crate) fn claim(path: &str, existing: ExistingDestination) -> CommandResult<Self> {
+        let edit = edit_destination(path)?;
+        let reserved = existing.reserve(&edit)?;
+        Ok(Self { reserved, edit })
+    }
+
+    pub(crate) fn edit(&self) -> &FileEdit {
+        &self.edit
+    }
+
+    /// The result is published under the name.
+    pub(crate) fn commit(self) {
+        if let Some(reserved) = self.reserved {
+            reserved.commit();
         }
     }
 }
@@ -1994,7 +2021,8 @@ pub(crate) async fn trace_to_svg_cancellable(
 
     tokio::task::spawn_blocking(move || {
         let safe_dest = resolve_output_path(&options.dest_path)?;
-        let edit = edit_destination(&safe_dest.to_string_lossy())?;
+        let destination =
+            ChosenDestination::claim(&safe_dest.to_string_lossy(), ExistingDestination::Replace)?;
 
         let color_mode = match options.color_mode.as_deref() {
             Some("binary") => ColorMode::Binary,
@@ -2030,10 +2058,12 @@ pub(crate) async fn trace_to_svg_cancellable(
 
         let svg = crate::trace::trace(source, &config, &token)?;
 
-        write_image_atomic(&edit, |writer| {
+        write_image_atomic(destination.edit(), |writer| {
             write!(writer, "{svg}")
                 .map_err(|e| CommandError::from(e).context("Failed to write SVG"))
-        })
+        })?;
+        destination.commit();
+        Ok::<_, CommandError>(())
     })
     .await??;
     Ok(())
@@ -2459,6 +2489,26 @@ mod tests {
         );
     }
 
+    /// The save dialog asked only about a file present when it closed, so a free name is reserved
+    /// against another program saving there before the result is published.
+    #[test]
+    fn a_replacing_write_reserves_a_name_that_was_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let free = dir.path().join("free.png");
+
+        let destination =
+            ChosenDestination::claim(&free.to_string_lossy(), ExistingDestination::Replace)
+                .expect("claim");
+
+        assert_eq!(
+            File::create_new(&free).map_err(|error| error.kind()).err(),
+            Some(std::io::ErrorKind::AlreadyExists),
+            "another program must not create the file before the result is published"
+        );
+        drop(destination);
+        assert!(!free.exists(), "an unpublished reservation must not stay");
+    }
+
     /// The source name is freed while the file waits under its staging name, and another program
     /// may take it before a failed rename is rolled back.
     #[test]
@@ -2478,7 +2528,7 @@ mod tests {
             0,
         );
 
-        assert_eq!(stranded, [staging.clone()]);
+        assert_eq!(stranded, std::slice::from_ref(&staging));
         assert_eq!(
             std::fs::read(&source).expect("read source"),
             b"created meanwhile"

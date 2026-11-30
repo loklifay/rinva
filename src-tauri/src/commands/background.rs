@@ -2,6 +2,7 @@
 //! (remove.bg, carve.photos).
 
 use crate::commands::cancel::BatchCancelState;
+use crate::commands::file_ops::{ChosenDestination, ExistingDestination};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::ContentRevision;
 use crate::models::image_info::ImageData;
@@ -625,7 +626,7 @@ impl ProviderChoice {
 async fn cache_result_png(
     rgba: image::RgbaImage,
     metadata: CarriedMetadata,
-    output: Option<(String, ContentRevision)>,
+    output: Option<(String, ContentRevision, ExistingDestination)>,
 ) -> CommandResult<String> {
     tokio::task::spawn_blocking(move || -> CommandResult<String> {
         let mut png_bytes = Vec::new();
@@ -637,15 +638,16 @@ async fn cache_result_png(
             )
             .context("Failed to encode result")?;
 
-        if let Some((out_path, source_revision)) = output {
+        if let Some((out_path, source_revision, existing)) = output {
             let dest = crate::utils::resolve_output_path(&out_path)?;
-            let edit = crate::commands::file_ops::edit_destination(&dest.to_string_lossy())?;
-            source_revision.ensure_current(&edit)?;
-            crate::commands::file_ops::write_image_atomic(&edit, |writer| {
+            let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
+            source_revision.ensure_current(destination.edit())?;
+            crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
                 writer
                     .write_all(&png_bytes)
                     .map_err(|e| CommandError::from(e).context("Failed to save image"))
             })?;
+            destination.commit();
         }
 
         crate::commands::image::save_bytes_to_cache(
@@ -696,17 +698,21 @@ pub async fn remove_background_with(
 ) -> CommandResult<ImageData> {
     let writes_result = output_path.is_some();
     let early_destination = output_path.clone();
-    let (source, revision) = tokio::task::spawn_blocking(move || {
+    let (source, revision, existing) = tokio::task::spawn_blocking(move || {
+        let mut existing = ExistingDestination::Refuse;
         if let Some(destination) = early_destination {
-            crate::commands::file_ops::refuse_unclaimed_sidecar(
-                &crate::utils::resolve_output_path(&destination)?,
-            )?;
+            let destination = crate::utils::resolve_output_path(&destination)?;
+            crate::commands::file_ops::refuse_unclaimed_sidecar(&destination)?;
+            // The save dialog asked about this file; one created during the request is refused.
+            if destination.exists() {
+                existing = ExistingDestination::Replace;
+            }
         }
         let revision = writes_result
             .then(|| ContentRevision::read(&path))
             .transpose()?;
         let source = crate::pixel_source::read(&path).context("Failed to open image")?;
-        Ok::<_, CommandError>((source, revision))
+        Ok::<_, CommandError>((source, revision, existing))
     })
     .await
     .context("Task failed")??;
@@ -715,7 +721,10 @@ pub async fn remove_background_with(
 
     let result_rgba = provider(image).await?;
 
-    let asset_marker = cache_result_png(result_rgba, metadata, output_path.zip(revision)).await?;
+    let output = output_path
+        .zip(revision)
+        .map(|(out_path, revision)| (out_path, revision, existing));
+    let asset_marker = cache_result_png(result_rgba, metadata, output).await?;
 
     Ok(ImageData {
         data: asset_marker,

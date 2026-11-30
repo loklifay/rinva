@@ -6,7 +6,8 @@ export interface ConvertOptions {
     destPath: string;
     /**
      * When `destPath` already exists: `replace` means the system dialog confirmed the
-     * replacement; `refuse` fails with `file.exists` so the conflict dialog can ask.
+     * replacement and covers only a file present when the conversion starts; `refuse` fails
+     * with `file.exists` so the conflict dialog can ask.
      */
     existing: 'replace' | 'refuse';
     format: string;

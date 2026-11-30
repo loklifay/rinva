@@ -1,5 +1,5 @@
 use super::envelope::{pack_reply_with, unpack_call, unpack_call_checked};
-use crate::commands::file_ops::{ExistingDestination, edit_destination};
+use crate::commands::file_ops::{ChosenDestination, ExistingDestination};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::lineart;
 use crate::models::settings::{InferenceDevice, LocalModelType};
@@ -673,11 +673,10 @@ fn save_designer_sync(
     let image_format = output_format(&args.format.clone().unwrap_or_else(|| ext_of(&args.path)))?;
 
     let safe_path = resolve_output_path(&args.path)?;
-    let edit = edit_destination(&safe_path.to_string_lossy())?;
-    let reserved = args
-        .existing
-        .unwrap_or(ExistingDestination::Replace)
-        .reserve(&edit)?;
+    let destination = ChosenDestination::claim(
+        &safe_path.to_string_lossy(),
+        args.existing.unwrap_or(ExistingDestination::Replace),
+    )?;
     let metadata = args.metadata().read();
 
     let img = decode_bytes(data).context("Failed to load image")?;
@@ -688,12 +687,10 @@ fn save_designer_sync(
         stop.interrupted()?;
     }
 
-    crate::commands::file_ops::write_image_atomic(&edit, |writer| {
+    crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
         encode_designer_image(&img, image_format, args.quality, &metadata, writer)
     })?;
-    if let Some(reserved) = reserved {
-        reserved.commit();
-    }
+    destination.commit();
     Ok(())
 }
 
