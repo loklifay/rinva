@@ -327,29 +327,57 @@ pub async fn suggest_free_name(path: String) -> CommandResult<String> {
 /// waits under, and the target.
 type StagedRename = (PathBuf, PathBuf, PathBuf);
 
-/// Rolls back and counts files that could not be restored. Two passes (back to staging names,
-/// then to originals), because one entry's target can be another's source.
-fn undo_renames(staged: &[StagedRename], committed: usize) -> usize {
+/// Rolls back and returns where the files that could not be restored are left. Two passes (back
+/// to staging names, then to originals), because one entry's target can be another's source.
+fn undo_renames(staged: &[StagedRename], committed: usize) -> Vec<PathBuf> {
     let mut stuck = vec![false; staged.len()];
 
     for (i, (_, tmp, target)) in staged[..committed].iter().enumerate().rev() {
         stuck[i] = std::fs::rename(target, tmp).is_err();
     }
 
-    let mut stranded = 0;
-    for (i, (src, tmp, _)) in staged.iter().enumerate().rev() {
-        if stuck[i] || std::fs::rename(tmp, src).is_err() {
-            stranded += 1;
+    let mut stranded = Vec::new();
+    for (i, (source, tmp, target)) in staged.iter().enumerate().rev() {
+        if stuck[i] {
+            stranded.push(target.clone());
+        } else if let Err(error) = rename_onto_free_name(tmp, source) {
+            tracing::warn!(
+                "{} not restored, left as {}: {error}",
+                source.display(),
+                tmp.display()
+            );
+            stranded.push(tmp.clone());
         }
     }
     stranded
 }
 
-/// A permutation failure and the number of files that could not be restored to their original
-/// names.
+/// Renames `from` to `to` unless `to` is taken. A plain Windows `rename` replaces the file
+/// another program may have created there.
+fn rename_onto_free_name(from: &Path, to: &Path) -> CommandResult<()> {
+    let reserved = ReservedPath::claim(to.to_path_buf())?;
+    std::fs::rename(from, reserved.path())?;
+    reserved.commit();
+    Ok(())
+}
+
+/// Adds the paths of files a rollback left under other names to the error.
+fn with_stranded(error: CommandError, stranded: &[PathBuf]) -> CommandError {
+    if stranded.is_empty() {
+        return error;
+    }
+    let paths: Vec<_> = stranded.iter().map(|path| path.to_string_lossy()).collect();
+    error.context(format!(
+        "rollback failed, files left as: {}",
+        paths.join(", ")
+    ))
+}
+
+/// A permutation failure and where the files that could not be restored to their original names
+/// are left.
 struct RenameFailure {
     error: CommandError,
-    stranded: usize,
+    stranded: Vec<PathBuf>,
     /// The rename cannot cross a volume boundary and the directory is untouched; a move to such
     /// a destination is done by copying.
     across_volumes: bool,
@@ -360,7 +388,7 @@ impl RenameFailure {
     fn untouched(error: CommandError) -> Self {
         Self {
             error,
-            stranded: 0,
+            stranded: Vec::new(),
             across_volumes: false,
         }
     }
@@ -374,16 +402,7 @@ impl RenameFailure {
     }
 
     fn into_error(self) -> CommandError {
-        let Self {
-            error, stranded, ..
-        } = self;
-        if stranded == 0 {
-            error
-        } else {
-            error.context(format!(
-                "rollback failed for {stranded} file(s), left under .rinva_tmp* names"
-            ))
-        }
+        with_stranded(self.error, &self.stranded)
     }
 }
 
@@ -485,7 +504,7 @@ fn rename_together(moves: &[(PathBuf, PathBuf)]) -> Result<(), RenameFailure> {
             if staged.is_empty() && is_cross_device(&e) {
                 return Err(RenameFailure {
                     error: e.into(),
-                    stranded: 0,
+                    stranded: Vec::new(),
                     across_volumes: true,
                 });
             }
@@ -500,12 +519,7 @@ fn rename_together(moves: &[(PathBuf, PathBuf)]) -> Result<(), RenameFailure> {
     }
 
     for (committed, (source, tmp, target)) in staged.iter().enumerate() {
-        let publish = ReservedPath::claim(target.clone()).and_then(|reserved| {
-            std::fs::rename(tmp, reserved.path())?;
-            reserved.commit();
-            Ok(())
-        });
-        if let Err(e) = publish {
+        if let Err(e) = rename_onto_free_name(tmp, target) {
             return Err(RenameFailure::after_undo(
                 e.context(format!("Failed to rename '{}'", source.to_string_lossy())),
                 &staged,
@@ -2378,6 +2392,36 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(&root).expect("read root").count(),
             CLIP_KEEP
+        );
+    }
+
+    /// The source name is freed while the file waits under its staging name, and another program
+    /// may take it before a failed rename is rolled back.
+    #[test]
+    fn a_rollback_keeps_a_file_created_at_the_source_name_meanwhile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("photo.png");
+        let staging = dir.path().join(".photo.png.rinva_tmp1_0");
+        std::fs::write(&staging, b"moved aside").expect("write staged file");
+        std::fs::write(&source, b"created meanwhile").expect("write new file");
+
+        let stranded = undo_renames(
+            &[(
+                source.clone(),
+                staging.clone(),
+                dir.path().join("renamed.png"),
+            )],
+            0,
+        );
+
+        assert_eq!(stranded, [staging.clone()]);
+        assert_eq!(
+            std::fs::read(&source).expect("read source"),
+            b"created meanwhile"
+        );
+        assert_eq!(
+            std::fs::read(&staging).expect("read staged file"),
+            b"moved aside"
         );
     }
 
