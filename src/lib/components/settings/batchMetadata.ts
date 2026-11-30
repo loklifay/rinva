@@ -70,6 +70,23 @@ function listEdit(before: ListState, after: ListState): ListEdit | null {
 }
 
 /**
+ * Fields of one file's form that differ from what was read. An edited list removes the values
+ * read and adds the form's, so values added by another program since stay.
+ */
+export function changedFields(read: ImageMetadata, edited: ImageMetadata): MetadataPatch {
+    const patch: MetadataPatch = {};
+    for (const field of TEXT_FIELDS) {
+        if (edited[field] !== read[field]) patch[field] = edited[field];
+    }
+    for (const field of ['creators', 'keywords'] as const) {
+        if (JSON.stringify(edited[field]) !== JSON.stringify(read[field])) {
+            patch[field] = { add: [...edited[field]], remove: [...read[field]] };
+        }
+    }
+    return patch;
+}
+
+/**
  * Only changed fields. A mixed field left empty is untouched: empty means "keep each file's
  * value", not "clear all".
  */

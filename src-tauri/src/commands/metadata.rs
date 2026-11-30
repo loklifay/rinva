@@ -3,7 +3,7 @@
 use crate::commands::batch::{FileFailure, edit_each, read_ordered};
 use crate::commands::cancel::BatchCancelState;
 use crate::error::{CommandResult, ErrorContext};
-use crate::metadata::{Metadata, MetadataPatch, read, update, write};
+use crate::metadata::{Metadata, MetadataPatch, read, update};
 
 #[tauri::command]
 pub async fn get_metadata(path: String) -> CommandResult<Metadata> {
@@ -13,10 +13,12 @@ pub async fn get_metadata(path: String) -> CommandResult<Metadata> {
         .context("Task failed")
 }
 
+/// Takes only the edited fields: they are applied to the captions read under the file edit, so
+/// a field another program changed since the editor read it keeps the new value.
 #[tauri::command]
-pub async fn set_metadata(path: String, metadata: Metadata) -> CommandResult<()> {
+pub async fn set_metadata(path: String, patch: MetadataPatch) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || write(&path, &metadata))
+    tokio::task::spawn_blocking(move || update(&path, &patch))
         .await
         .context("Task failed")?
 }

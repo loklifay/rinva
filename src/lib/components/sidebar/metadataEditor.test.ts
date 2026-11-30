@@ -1,7 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Fixture from './metadataEditor.fixture.svelte';
-import { emptyMetadata, type ImageMetadata } from '#lib/services/tauri/index.js';
+import {
+    emptyMetadata,
+    type ImageMetadata,
+    type ListEdit,
+    type MetadataPatch
+} from '#lib/services/tauri/index.js';
 
 vi.hoisted(() => {
     Object.defineProperty(globalThis, 'matchMedia', {
@@ -26,7 +31,7 @@ vi.mock('#lib/i18n/index.js', () => ({
 }));
 
 const stored = new Map<string, ImageMetadata>();
-const writes: { path: string; metadata: ImageMetadata }[] = [];
+const writes: { path: string; patch: MetadataPatch }[] = [];
 let readFails = false;
 /** Reads and writes the test releases itself, to navigate away before the response. */
 const heldReads = new Map<string, Promise<void>>();
@@ -49,15 +54,25 @@ vi.mock('#lib/services/tauri/index.js', async (original) => {
             if (readFails) throw new Error('unreadable');
             return stored.get(path) ?? real.emptyMetadata();
         },
-        setMetadata: async (path: string, metadata: ImageMetadata) => {
+        setMetadata: async (path: string, patch: MetadataPatch) => {
             await heldWrite;
-            writes.push({ path, metadata });
-            // Trims whitespace like the real write.
-            stored.set(path, {
-                ...metadata,
-                title: metadata.title.trim(),
-                keywords: metadata.keywords.map((word) => word.trim()).filter(Boolean)
-            });
+            writes.push({ path, patch });
+            // Applies the patch to the file as it is now and trims whitespace like the real write.
+            const next: ImageMetadata = { ...(stored.get(path) ?? real.emptyMetadata()) };
+            for (const [field, value] of Object.entries(patch) as [
+                string,
+                string | ListEdit | null | undefined
+            ][]) {
+                if (typeof value === 'string') {
+                    Object.assign(next, { [field]: value.trim() });
+                } else if (value) {
+                    const list = next[field as 'creators' | 'keywords'];
+                    const kept = list.filter((item) => !value.remove.includes(item));
+                    const added = value.add.map((item) => item.trim()).filter(Boolean);
+                    Object.assign(next, { [field]: [...kept, ...added] });
+                }
+            }
+            stored.set(path, next);
         }
     };
 });
@@ -171,8 +186,35 @@ describe('caption editor', () => {
         buttons()[1].click();
         await settle();
 
-        expect(writes).toHaveLength(1);
-        expect(writes[0].metadata.title).toBe('New title');
+        expect(writes).toEqual([{ path: 'C:/photos/a.jpg', patch: { title: 'New title' } }]);
+    });
+
+    it('saving sends only the edited fields, so a newer external value of another one stays', async () => {
+        stored.set('C:/photos/a.jpg', {
+            ...emptyMetadata(),
+            title: 'First',
+            city: 'Sochi',
+            keywords: ['sea']
+        });
+        await render('C:/photos/a.jpg');
+        toggle();
+        type(inputs()[0], 'My title');
+
+        stored.set('C:/photos/a.jpg', {
+            ...emptyMetadata(),
+            title: 'First',
+            city: 'Kazan',
+            keywords: ['sea', 'sunset']
+        });
+        buttons()[1].click();
+        await settle();
+
+        expect(writes[0].patch).toEqual({ title: 'My title' });
+        expect(stored.get('C:/photos/a.jpg')).toMatchObject({
+            title: 'My title',
+            city: 'Kazan',
+            keywords: ['sea', 'sunset']
+        });
     });
 
     it('after saving, the values re-read from the file are shown', async () => {
@@ -253,7 +295,8 @@ describe('caption editor', () => {
         expect(inputs()[cityIndex].value).toBe('Kazan');
         buttons()[1].click();
         await settle();
-        expect(writes[0].metadata).toMatchObject({ title: 'My edit', city: 'Kazan' });
+        expect(writes[0].patch).toEqual({ title: 'My edit' });
+        expect(stored.get('C:/photos/a.jpg')).toMatchObject({ title: 'My edit', city: 'Kazan' });
     });
 
     it('an unreadable file blocks editing and saving', async () => {
@@ -300,7 +343,7 @@ describe('caption editor', () => {
         write.resolve();
         await settle();
 
-        expect(writes.map((entry) => [entry.path, entry.metadata.title])).toEqual([
+        expect(writes.map((entry) => [entry.path, entry.patch.title])).toEqual([
             ['C:/photos/a.jpg', '  Edit of the first  ']
         ]);
         expect(stored.get('C:/photos/b.jpg')?.title).toBe('Second');

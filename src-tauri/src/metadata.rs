@@ -455,7 +455,7 @@ fn packet_after(baseline: &Metadata, next: &Metadata, packet: &Metadata) -> Meta
     after
 }
 
-/// Caption patch shared by a batch of files; `None` leaves a field untouched.
+/// Caption patch for one file or a batch, `None` leaves a field untouched.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MetadataPatch {

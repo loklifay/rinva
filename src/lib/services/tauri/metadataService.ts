@@ -46,8 +46,9 @@ export async function getMetadata(path: string): Promise<ImageMetadata> {
     return await invoke<ImageMetadata>('get_metadata', { path });
 }
 
-export async function setMetadata(path: string, metadata: ImageMetadata): Promise<void> {
-    return await invoke('set_metadata', { path, metadata });
+/** Writes only the patched fields over the captions the file has at the moment of the write. */
+export async function setMetadata(path: string, patch: MetadataPatch): Promise<void> {
+    return await invoke('set_metadata', { path, patch });
 }
 
 /**
@@ -59,7 +60,7 @@ export interface ListEdit {
     remove: string[];
 }
 
-/** Caption edit for a batch of files. A missing or `null` field is left untouched. */
+/** Caption edit for one file or a batch. A missing or `null` field is left untouched. */
 export interface MetadataPatch {
     title?: string | null;
     description?: string | null;

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { emptyMetadata, type ImageMetadata } from '#lib/services/tauri/index.js';
-import { buildPatch, summarize, TEXT_FIELDS, type TextField } from './batchMetadata';
+import { buildPatch, changedFields, summarize, TEXT_FIELDS, type TextField } from './batchMetadata';
 
 function file(fields: Partial<ImageMetadata>): ImageMetadata {
     return { ...emptyMetadata(), ...fields };
@@ -75,6 +75,23 @@ describe('batch caption edit', () => {
 
         expect(buildPatch(summary, textOf(summary), lists)).toEqual({
             keywords: { add: ['sea', 'sunset', '2026'], remove: ['vacation'] }
+        });
+    });
+});
+
+describe('single file caption edit', () => {
+    it('only edited fields go into the patch', () => {
+        const read = file({ title: 'Sunset', city: 'Sochi', keywords: ['sea'] });
+
+        expect(changedFields(read, { ...read })).toEqual({});
+        expect(changedFields(read, { ...read, city: '' })).toEqual({ city: '' });
+    });
+
+    it('an edited list replaces the read values in the form order', () => {
+        const read = file({ creators: ['Ivanova', 'Petrov'] });
+
+        expect(changedFields(read, { ...read, creators: ['Petrov', 'Ivanova'] })).toEqual({
+            creators: { add: ['Petrov', 'Ivanova'], remove: ['Ivanova', 'Petrov'] }
         });
     });
 });

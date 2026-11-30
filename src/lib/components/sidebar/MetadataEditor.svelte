@@ -5,7 +5,7 @@
     import { errorText } from '#lib/errors.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { rankKeywords } from '#lib/services/keyword-dictionary.js';
-    import { TEXT_FIELDS } from '#lib/components/settings/batchMetadata.js';
+    import { changedFields, TEXT_FIELDS } from '#lib/components/settings/batchMetadata.js';
     import MetadataTextField from '#lib/components/settings/MetadataTextField.svelte';
     import {
         emptyMetadata,
@@ -133,14 +133,17 @@
     let current = $derived(!loading && readable && loadedFor === path);
     let canSave = $derived(current && dirty && savingFor === null);
 
-    /** Path and fields are captured before the write because the panel may navigate meanwhile. */
+    /**
+     * Path and fields are captured before the write because the panel may navigate meanwhile.
+     * Only edited fields are sent: the rest of the form may predate a newer external edit.
+     */
     async function save() {
         if (!canSave) return;
         const savePath = loadedFor;
         const saveDraft = $state.snapshot(draft);
         savingFor = savePath;
         try {
-            await setMetadata(savePath, saveDraft);
+            await setMetadata(savePath, changedFields($state.snapshot(stored), saveDraft));
             settingsStore.rememberKeywords(saveDraft.keywords);
             // The write trims whitespace and drops empty values.
             if (path === savePath) await load(savePath);
