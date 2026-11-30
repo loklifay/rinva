@@ -33,6 +33,11 @@ export async function setResidentMode(
     return await invoke('set_resident_mode', { enabled, openLabel, quitLabel });
 }
 
+/** Whether a tray icon exists, so a hidden window can be brought back. */
+export async function residentTrayActive(): Promise<boolean> {
+    return await invoke<boolean>('resident_tray_active');
+}
+
 /** Taskbar and tray icon. The backend tracks the taskbar theme. */
 export async function setAppIcon(style: AppIconStyle): Promise<void> {
     return await invoke('set_app_icon', { style });

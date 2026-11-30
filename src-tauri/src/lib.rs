@@ -93,6 +93,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             open_requests::forward(app, open_requests::image_arguments(&args));
         }))
+        .on_menu_event(resident::on_menu_event)
+        .on_tray_icon_event(resident::on_tray_icon_event)
         .invoke_handler(tauri::generate_handler![
             load_image,
             load_image_frame,
@@ -215,6 +217,7 @@ pub fn run() {
             startup::notify_first_frame,
             open_requests::take_open_files,
             resident::set_resident_mode,
+            resident::resident_tray_active,
             resident::quit_app,
             app_icon::set_app_icon,
             keep_awake::keep_awake_start,

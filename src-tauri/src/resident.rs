@@ -1,13 +1,21 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuEvent, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Default)]
-pub struct TrayState(Mutex<Option<TrayIcon>>);
+pub struct TrayState {
+    icon: Mutex<Option<TrayIcon>>,
+    /// Gives each icon its own id, so removing the replaced icon cannot find its replacement.
+    builds: AtomicU64,
+}
+
+const MENU_OPEN: &str = "tray-open";
+const MENU_QUIT: &str = "tray-quit";
 
 /// Tray menu labels, already localized by the frontend.
 pub struct TrayLabels {
@@ -36,25 +44,31 @@ fn request_quit(app: &AppHandle) {
     });
 }
 
-fn create_tray(app: &AppHandle, labels: &TrayLabels) -> tauri::Result<TrayIcon> {
-    let open = MenuItem::with_id(app, "open", &labels.open, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", &labels.quit, true, None::<&str>)?;
+/// Registered once on the app builder: Tauri keeps the handlers of a tray builder for the life
+/// of the app, so they would pile up with every rebuild.
+pub fn on_menu_event(app: &AppHandle, event: MenuEvent) {
+    match event.id.as_ref() {
+        MENU_OPEN => show_window(app),
+        MENU_QUIT => request_quit(app),
+        _ => {}
+    }
+}
+
+pub fn on_tray_icon_event(app: &AppHandle, event: TrayIconEvent) {
+    if matches!(event, TrayIconEvent::DoubleClick { .. }) {
+        show_window(app);
+    }
+}
+
+fn create_tray(app: &AppHandle, labels: &TrayLabels, id: String) -> tauri::Result<TrayIcon> {
+    let open = MenuItem::with_id(app, MENU_OPEN, &labels.open, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, &labels.quit, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
 
-    let mut builder = TrayIconBuilder::with_id("main")
+    let mut builder = TrayIconBuilder::with_id(id)
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Rinva")
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => show_window(app),
-            "quit" => request_quit(app),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if matches!(event, TrayIconEvent::DoubleClick { .. }) {
-                show_window(tray.app_handle());
-            }
-        });
+        .tooltip("Rinva");
     if let Some(icon) = crate::app_icon::current_image(app) {
         builder = builder.icon(icon);
     }
@@ -62,7 +76,7 @@ fn create_tray(app: &AppHandle, labels: &TrayLabels) -> tauri::Result<TrayIcon> 
 }
 
 pub fn set_tray_icon(app: &AppHandle, icon: Image<'static>) {
-    let tray = app.state::<TrayState>().0.lock().clone();
+    let tray = app.state::<TrayState>().icon.lock().clone();
     if let Some(tray) = tray
         && let Err(error) = tray.set_icon(Some(icon))
     {
@@ -79,19 +93,30 @@ pub fn set_resident_mode(
     quit_label: String,
 ) -> Result<(), String> {
     let state = app.state::<TrayState>();
-    let mut guard = state.0.lock();
-    if enabled {
+    let replacement = if enabled {
         let labels = TrayLabels {
             open: open_label,
             quit: quit_label,
         };
+        let id = format!("main-{}", state.builds.fetch_add(1, Ordering::Relaxed));
         // The native Windows menu does not pick up changed labels, so the tray is rebuilt.
-        *guard = None;
-        *guard = Some(create_tray(&app, &labels).map_err(|e| e.to_string())?);
+        // The old icon stays until the new one exists, so a failure keeps a way back to the window.
+        Some(create_tray(&app, &labels, id).map_err(|e| e.to_string())?)
     } else {
-        *guard = None;
+        None
+    };
+    let replaced = std::mem::replace(&mut *state.icon.lock(), replacement);
+    if let Some(replaced) = replaced {
+        // The app holds its own reference to every icon, so dropping ours leaves it in the tray.
+        drop(app.remove_tray_by_id(replaced.id()));
     }
     Ok(())
+}
+
+/// Whether hiding the window leaves an icon to bring it back.
+#[tauri::command]
+pub fn resident_tray_active(state: tauri::State<'_, TrayState>) -> bool {
+    state.icon.lock().is_some()
 }
 
 #[tauri::command]

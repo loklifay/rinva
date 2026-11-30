@@ -82,7 +82,7 @@ describe('closing the window with unsaved edits', () => {
             window,
             quit: vi.fn(async () => {}),
             flushSettings: vi.fn(async () => {}),
-            residentMode: () => false
+            residentTrayActive: async () => false
         });
         return { window, appClose, event: { preventDefault: vi.fn() } };
     }

@@ -4,12 +4,12 @@ export interface AppCloseDeps {
     window: { hide(): Promise<void>; close(): Promise<void> };
     quit(): Promise<void>;
     flushSettings(): Promise<void>;
-    residentMode(): boolean;
+    residentTrayActive(): Promise<boolean>;
 }
 
 /**
- * Window close and quit. An approved close fires the event again and is let through.
- * Resident mode hides the window to keep WebView2 warm.
+ * Window close and quit. An approved close fires the event again. Resident mode hides the window
+ * to keep WebView2 warm, but only while its tray icon exists.
  */
 export function createAppClose(deps: AppCloseDeps) {
     let confirmed = false;
@@ -20,7 +20,7 @@ export function createAppClose(deps: AppCloseDeps) {
             event.preventDefault();
             if (!(await mayLeaveDesignerDocument())) return;
             await deps.flushSettings();
-            if (deps.residentMode()) {
+            if (await deps.residentTrayActive().catch(() => false)) {
                 await deps.window.hide();
                 return;
             }

@@ -13,7 +13,7 @@
     import { logError } from '#lib/services/diagnostics.js';
     import { errorText } from '#lib/errors.js';
     import { getBoot, takeBootFile } from '#lib/boot.js';
-    import { quitApp, takeOpenFiles } from '#lib/services/tauri/index.js';
+    import { quitApp, residentTrayActive, takeOpenFiles } from '#lib/services/tauri/index.js';
     import { initFocusSource } from '#lib/services/focus-source.js';
     import { onOwnWrites } from '#lib/services/own-writes.js';
     import { createListeners } from '#lib/services/listeners.js';
@@ -139,7 +139,7 @@
             },
             quit: quitApp,
             flushSettings: () => settingsStore.flush(),
-            residentMode: () => settingsStore.state.window.residentMode
+            residentTrayActive
         });
 
         const failedToListen = (event: string) => (error: unknown) =>
