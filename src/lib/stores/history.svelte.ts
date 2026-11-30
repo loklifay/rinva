@@ -27,6 +27,12 @@ function createHistoryStore() {
     });
     let lastId = 0;
     let running: Promise<unknown> = Promise.resolve();
+    /** Bumped by `push` and `clear`, which discard the redo branch while a step may be running. */
+    let generation = 0;
+    /** Bumped by `clear`, which forgets entries a running step would otherwise put back. */
+    let clears = 0;
+    /** Entries shifted off the bottom of `past`. An index saved before a step is shifted by it. */
+    let dropped = 0;
 
     /**
      * Steps run strictly one after another: Ctrl+Z auto-repeat does not wait for the
@@ -36,6 +42,29 @@ function createHistoryStore() {
         const result = running.then(step);
         running = result.catch(() => undefined);
         return result;
+    }
+
+    /**
+     * A failed entry goes back to its index: `push` only appends while the step runs, and the
+     * index moves down by the entries shifted off the bottom meanwhile.
+     */
+    async function undoAt(index: number): Promise<boolean> {
+        const [action] = state.past.splice(index, 1);
+        const started = { generation, clears, dropped };
+        try {
+            await action.undo();
+            if (generation === started.generation) state.future.push(action);
+
+            return true;
+        } catch (e) {
+            logError('Undo failed', e);
+            const position = index - (dropped - started.dropped);
+            if (clears === started.clears && position >= 0) {
+                state.past.splice(position, 0, action);
+            }
+
+            return false;
+        }
     }
 
     return {
@@ -54,29 +83,19 @@ function createHistoryStore() {
 
             if (state.past.length > state.maxLength) {
                 state.past.shift();
+                dropped += 1;
             }
 
             state.future = [];
+            generation += 1;
 
             return lastId;
         },
 
         undo(): Promise<boolean> {
             return serialize(async () => {
-                const action = state.past.pop();
-                if (!action) return false;
-
-                try {
-                    await action.undo();
-                    state.future.push(action);
-
-                    return true;
-                } catch (e) {
-                    logError('Undo failed', e);
-                    state.past.push(action);
-
-                    return false;
-                }
+                if (state.past.length === 0) return false;
+                return await undoAt(state.past.length - 1);
             });
         },
 
@@ -88,19 +107,7 @@ function createHistoryStore() {
             return serialize(async () => {
                 const index = state.past.findIndex((entry) => entry.id === id);
                 if (index === -1) return false;
-
-                const [action] = state.past.splice(index, 1);
-                try {
-                    await action.undo();
-                    state.future.push(action);
-
-                    return true;
-                } catch (e) {
-                    logError('Undo failed', e);
-                    state.past.splice(index, 0, action);
-
-                    return false;
-                }
+                return await undoAt(index);
             });
         },
 
@@ -109,14 +116,15 @@ function createHistoryStore() {
                 const action = state.future.pop();
                 if (!action) return false;
 
+                const started = { generation, clears };
                 try {
                     await action.redo();
-                    state.past.push(action);
+                    if (clears === started.clears) state.past.push(action);
 
                     return true;
                 } catch (e) {
                     logError('Redo failed', e);
-                    state.future.push(action);
+                    if (generation === started.generation) state.future.push(action);
 
                     return false;
                 }
@@ -126,6 +134,8 @@ function createHistoryStore() {
         clear() {
             state.past = [];
             state.future = [];
+            generation += 1;
+            clears += 1;
         }
     };
 }

@@ -42,6 +42,71 @@ describe('historyStore.undo', () => {
         expect(await second).toBe(true);
         expect(rename.undo).toHaveBeenCalledTimes(1);
     });
+
+    it('does not revive the redo branch that a new action discarded while it ran', async () => {
+        const remove = step('delete');
+        const restore = pending();
+        remove.undo.mockReturnValueOnce(restore.promise);
+        historyStore.push(remove);
+
+        const undone = historyStore.undo();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        historyStore.push(step('rename'));
+        restore.resolve();
+
+        expect(await undone).toBe(true);
+        expect(historyStore.canRedo).toBe(false);
+        expect(await historyStore.redo()).toBe(false);
+        expect(remove.redo).not.toHaveBeenCalled();
+    });
+
+    it('keeps a failed step below the action pushed while it ran', async () => {
+        const remove = step('delete');
+        const restore = pending();
+        remove.undo.mockReturnValueOnce(
+            restore.promise.then(() => Promise.reject(new Error('locked')))
+        );
+        historyStore.push(remove);
+
+        const undone = historyStore.undo();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const rename = step('rename');
+        historyStore.push(rename);
+        restore.resolve();
+
+        expect(await undone).toBe(false);
+        await historyStore.undo();
+        await historyStore.undo();
+        expect(rename.undo).toHaveBeenCalledTimes(1);
+        expect(remove.undo).toHaveBeenCalledTimes(2);
+        expect(rename.undo.mock.invocationCallOrder[0]).toBeLessThan(
+            remove.undo.mock.invocationCallOrder[1]
+        );
+    });
+});
+
+describe('historyStore.redo', () => {
+    beforeEach(() => {
+        historyStore.clear();
+    });
+
+    it('does not put back a failed step whose branch a new action discarded', async () => {
+        const remove = step('delete');
+        const again = pending();
+        remove.redo.mockReturnValueOnce(
+            again.promise.then(() => Promise.reject(new Error('gone')))
+        );
+        historyStore.push(remove);
+        await historyStore.undo();
+
+        const redone = historyStore.redo();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        historyStore.push(step('rename'));
+        again.resolve();
+
+        expect(await redone).toBe(false);
+        expect(historyStore.canRedo).toBe(false);
+    });
 });
 
 describe('historyStore.undoEntry', () => {
