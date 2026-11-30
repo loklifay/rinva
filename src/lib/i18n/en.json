@@ -988,6 +988,8 @@
         "empty": "No deleted images",
         "restored": "Image restored",
         "restoreFailed": "Failed to restore image",
+        "restoreFailedCount": "Failed to restore {count, plural, one {# file} other {# files}}: {error}",
+        "restoreRetry": "Try again",
         "clearHistory": "Clear history",
         "clearFailed": "Failed to clear deletion history"
     },

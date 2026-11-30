@@ -50,20 +50,60 @@ export async function deleteToTrash(
 }
 
 /**
+ * Restores every deletion on its own, since they are independent: one failure, such as a taken
+ * name, does not stop the rest. Returns the failed ones and the first error.
+ */
+async function restoreEach(
+    deletions: readonly DeletionRef[]
+): Promise<{ failed: DeletionRef[]; error: unknown }> {
+    const sidecarWarnings = new SidecarWarnings();
+    const failed: DeletionRef[] = [];
+    let error: unknown;
+    try {
+        for (const deletion of deletions) {
+            try {
+                await trashStore.restoreItem(deletion, sidecarWarnings);
+            } catch (e) {
+                failed.push(deletion);
+                error ??= e;
+            }
+        }
+        if (failed.length < deletions.length) await galleryStore.syncDirectory();
+    } finally {
+        sidecarWarnings.show();
+    }
+    return { failed, error };
+}
+
+/**
  * A failure is shown here and rethrown so the undo history does not treat a failed
  * restore as success.
  */
 export async function restoreDeleted(deletions: readonly DeletionRef[]): Promise<void> {
-    const sidecarWarnings = new SidecarWarnings();
-    try {
-        for (const deletion of deletions) {
-            await trashStore.restoreItem(deletion, sidecarWarnings);
+    const { failed, error } = await restoreEach(deletions);
+    if (failed.length === 0) return;
+    toast.error(`${get(t)('trash.restoreFailed')}: ${errorText(error)}`);
+    throw error;
+}
+
+/**
+ * Undo of a batch deletion outside the history: the files that did not come back are offered
+ * again from the error toast.
+ */
+export async function undoBatchDeletion(deletions: readonly DeletionRef[]): Promise<void> {
+    const { failed, error } = await restoreEach(deletions);
+    if (failed.length === 0) return;
+    const translate = get(t);
+    toast.error(
+        translate('trash.restoreFailedCount', {
+            values: { count: failed.length, error: errorText(error) }
+        }),
+        {
+            action: {
+                icon: 'refresh',
+                label: translate('trash.restoreRetry'),
+                run: () => undoBatchDeletion(failed)
+            }
         }
-        await galleryStore.syncDirectory();
-    } catch (e) {
-        toast.error(`${get(t)('trash.restoreFailed')}: ${errorText(e)}`);
-        throw e;
-    } finally {
-        sidecarWarnings.show();
-    }
+    );
 }
