@@ -130,24 +130,35 @@ export async function checkDirectoryAccessible(
     return await invoke<boolean>('check_directory_accessible', { directory, timeoutMs });
 }
 
-/** Returns sidecars that stayed at the old location during a cross-volume move. */
-export async function moveFile(from: string, to: string): Promise<FileFailure[]> {
-    const stranded = await invoke<FileFailure[]>('move_file', { from, to });
-    reportOwnWrites([from, to]);
-    return stranded;
+/** `sidecarFailures` are sidecars that stayed at the old location during a cross-volume move. */
+export interface Moved {
+    revision: FileRevision;
+    sidecarFailures: FileFailure[];
 }
 
-/** Returns the copy's path. An existing destination fails with `file.exists`. */
-export async function copyFile(from: string, to: string): Promise<string> {
-    const copy = await invoke<string>('copy_file', { from, to });
-    reportOwnWrites([copy]);
+/** With `expected`, a source that is no longer that version fails with `file.outdated`. */
+export async function moveFile(from: string, to: string, expected?: FileRevision): Promise<Moved> {
+    const moved = await invoke<Moved>('move_file', { from, to, expected: expected ?? null });
+    reportOwnWrites([from, to]);
+    return moved;
+}
+
+export interface Copied {
+    path: string;
+    revision: FileRevision;
+}
+
+/** An existing destination fails with `file.exists`. */
+export async function copyFile(from: string, to: string): Promise<Copied> {
+    const copy = await invoke<Copied>('copy_file', { from, to });
+    reportOwnWrites([copy.path]);
     return copy;
 }
 
-/** Copies beside the original under the first free name `name (N).ext`; returns its path. */
-export async function duplicateFile(path: string): Promise<string> {
-    const copy = await invoke<string>('duplicate_file', { path });
-    reportOwnWrites([copy]);
+/** Copies beside the original under the first free name `name (N).ext`. */
+export async function duplicateFile(path: string): Promise<Copied> {
+    const copy = await invoke<Copied>('duplicate_file', { path });
+    reportOwnWrites([copy.path]);
     return copy;
 }
 

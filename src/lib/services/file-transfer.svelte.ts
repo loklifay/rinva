@@ -7,7 +7,8 @@ import {
     duplicateFile,
     moveFile,
     renameFile,
-    suggestFreeName
+    suggestFreeName,
+    type FileRevision
 } from '#lib/services/tauri/index.js';
 import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
 import { BatchRun } from '#lib/services/batch-run.svelte.js';
@@ -34,21 +35,30 @@ export function replacedFiles(batch?: SidecarWarnings): Pick<TransferDeps, 'tras
 
 /**
  * Undoes a transfer. A copy that replaced a file is first moved to a free name, so the
- * original can be restored from the trash to its path.
+ * original can be restored from the trash to its path. Each result is touched only while it is
+ * still the version the transfer produced (`revisions`, by target); a replaced or edited one
+ * stops the undo with `file.outdated`.
  */
-async function undoTransfer(done: readonly TransferDone[], mode: TransferMode): Promise<void> {
+async function undoTransfer(
+    done: readonly TransferDone[],
+    mode: TransferMode,
+    revisions: ReadonlyMap<string, FileRevision>
+): Promise<void> {
     const sidecarWarnings = new SidecarWarnings();
     const trashOptions = { withPreview: false, batch: sidecarWarnings };
     try {
         for (const item of [...done].reverse()) {
+            const revision = revisions.get(item.target);
             if (mode === 'move') {
-                sidecarWarnings.add('leftBehind', await moveFile(item.target, item.source));
+                const moved = await moveFile(item.target, item.source, revision);
+                sidecarWarnings.add('leftBehind', moved.sidecarFailures);
             } else if (item.replaced.length > 0) {
                 const aside = withFileName(item.target, await suggestFreeName(item.target));
-                sidecarWarnings.add('leftBehind', await moveFile(item.target, aside));
-                await deleteToTrash(aside, trashOptions);
+                const moved = await moveFile(item.target, aside, revision);
+                sidecarWarnings.add('leftBehind', moved.sidecarFailures);
+                await deleteToTrash(aside, { ...trashOptions, expected: moved.revision });
             } else {
-                await deleteToTrash(item.target, trashOptions);
+                await deleteToTrash(item.target, { ...trashOptions, expected: revision });
             }
             for (const path of [...item.replaced].reverse()) {
                 await trashStore.restoreItem(path, sidecarWarnings);
@@ -86,15 +96,24 @@ export async function transferFiles(
     );
 
     const sidecarWarnings = new SidecarWarnings();
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by the undo action
+    const revisions = new Map<string, FileRevision>();
     let outcome;
     try {
         outcome = await runTransfer(steps, {
             operation: mode,
             perform: async (source, target) => {
-                if (samePath(source, target)) return await duplicateFile(source);
-                if (mode === 'copy') return await copyFile(source, target);
-                sidecarWarnings.add('leftBehind', await moveFile(source, target));
-                return target;
+                if (mode === 'move') {
+                    const moved = await moveFile(source, target);
+                    sidecarWarnings.add('leftBehind', moved.sidecarFailures);
+                    revisions.set(target, moved.revision);
+                    return target;
+                }
+                const copy = samePath(source, target)
+                    ? await duplicateFile(source)
+                    : await copyFile(source, target);
+                revisions.set(copy.path, copy.revision);
+                return copy.path;
             },
             suggestName: suggestFreeName,
             ...replacedFiles(sidecarWarnings),
@@ -117,7 +136,7 @@ export async function transferFiles(
             action: {
                 icon: 'undo',
                 label: translate('actions.undo'),
-                run: () => undoTransfer(done, mode)
+                run: () => undoTransfer(done, mode, revisions)
             }
         });
     }
@@ -158,7 +177,7 @@ export async function duplicateFiles(paths: readonly string[]): Promise<void> {
 
     for (const path of paths) {
         try {
-            created.push(await duplicateFile(path));
+            created.push((await duplicateFile(path)).path);
         } catch (e) {
             failure = e;
         }

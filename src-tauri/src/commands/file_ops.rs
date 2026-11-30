@@ -3,7 +3,7 @@ use crate::atomic_write::{
 };
 use crate::commands::batch::FileFailure;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::{FileEdit, FileEditSet};
+use crate::file_edit::{FileEdit, FileEditSet, FileRevision};
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder, PixelSource};
 use crate::utils::{
     apply_view_transform, canonicalize_normalized, ext_of, output_format, parse_hex_color,
@@ -105,22 +105,59 @@ fn name_taken(path: &Path) -> CommandError {
     .with("name", name)
 }
 
-/// Returns the sidecars that also remain at the old location ([`move_across_volumes`]).
+/// Result of [`move_file`]: the moved file's version, for undoing the move, and the sidecars that
+/// also remain at the old location ([`move_across_volumes`]).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Moved {
+    pub revision: FileRevision,
+    pub sidecar_failures: Vec<FileFailure>,
+}
+
+/// With `expected`, a source that is no longer that version is refused before anything moves.
 #[tauri::command]
-pub async fn move_file(from: String, to: String) -> CommandResult<Vec<FileFailure>> {
+pub async fn move_file(
+    from: String,
+    to: String,
+    expected: Option<FileRevision>,
+) -> CommandResult<Moved> {
     crate::read_only::deny_write(&from)?;
     crate::read_only::deny_write(&to)?;
 
     tokio::task::spawn_blocking(move || {
-        let (_edit, moves) =
-            locked_with_sidecars(&[(PathBuf::from(&from), resolve_output_path(&to)?)])?;
-        match rename_together(&moves) {
-            Ok(()) => Ok(Vec::new()),
-            Err(failure) if failure.across_volumes => move_across_volumes(moves),
-            Err(failure) => Err(failure.into_error()),
+        let target = resolve_output_path(&to)?;
+        let (_edit, moves) = locked_with_sidecars(&[(PathBuf::from(&from), target.clone())])?;
+        if let Some(expected) = expected {
+            expected.ensure_current(Path::new(&from))?;
         }
+        let sidecar_failures = match rename_together(&moves) {
+            Ok(()) => Vec::new(),
+            Err(failure) if failure.across_volumes => move_across_volumes(moves)?,
+            Err(failure) => return Err(failure.into_error()),
+        };
+        Ok(Moved {
+            revision: FileRevision::of(&target)?,
+            sidecar_failures,
+        })
     })
     .await?
+}
+
+/// Result of [`copy_file`] and [`duplicate_file`]: the copy and its version, for undoing it.
+#[derive(Debug, serde::Serialize)]
+pub struct Copied {
+    pub path: String,
+    pub revision: FileRevision,
+}
+
+impl Copied {
+    /// Call while the set lock is still held, so the version is the one just published.
+    fn of(path: PathBuf) -> CommandResult<Self> {
+        Ok(Self {
+            revision: FileRevision::of(&path)?,
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
 }
 
 fn is_cross_device(error: &std::io::Error) -> bool {
@@ -338,25 +375,25 @@ fn copy_into(claimed: Vec<(PathBuf, ReservedPath)>) -> CommandResult<()> {
 /// Copies a file to `to`. A taken name, of the image or its sidecar, fails with `FileExists`;
 /// the user decides how to resolve the conflict, not the command.
 #[tauri::command]
-pub async fn copy_file(from: String, to: String) -> CommandResult<String> {
+pub async fn copy_file(from: String, to: String) -> CommandResult<Copied> {
     crate::read_only::deny_write(&to)?;
     crate::archive::ensure_ready(&from).await?;
     tokio::task::spawn_blocking(move || {
         let target = resolve_output_path(&to)?;
         let (_edit, moves) = locked_with_sidecars(&[(PathBuf::from(&from), target.clone())])?;
         copy_into(claim_targets(moves)?)?;
-        Ok(target.to_string_lossy().into_owned())
+        Copied::of(target)
     })
     .await?
 }
 
 #[tauri::command]
-pub async fn duplicate_file(path: String) -> CommandResult<String> {
+pub async fn duplicate_file(path: String) -> CommandResult<Copied> {
     crate::read_only::deny_write(&path)?;
     tokio::task::spawn_blocking(move || {
         let (target, claimed, _edit) = claim_numbered_copy(&resolve_output_path(&path)?)?;
         copy_into(claimed)?;
-        Ok(target.to_string_lossy().into_owned())
+        Copied::of(target)
     })
     .await?
 }

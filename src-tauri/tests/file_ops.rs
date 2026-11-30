@@ -691,6 +691,7 @@ async fn move_does_not_overwrite_an_occupied_destination() {
     let result = move_file(
         source.to_string_lossy().to_string(),
         dest.to_string_lossy().to_string(),
+        None,
     )
     .await;
 
@@ -746,7 +747,8 @@ async fn copy_takes_the_sidecar_along_and_keeps_the_source() {
         dest.to_string_lossy().to_string(),
     )
     .await
-    .expect("copy");
+    .expect("copy")
+    .path;
 
     assert!(copied.ends_with("scan.bmp"), "got: {copied}");
     assert_eq!(
@@ -777,10 +779,14 @@ async fn duplicate_takes_the_next_free_number() {
 
     let first = duplicate_file(source.to_string_lossy().to_string())
         .await
-        .expect("duplicate");
+        .expect("duplicate")
+        .path;
     assert!(first.ends_with("photo (3).png"), "got: {first}");
 
-    let second = duplicate_file(first.clone()).await.expect("duplicate copy");
+    let second = duplicate_file(first.clone())
+        .await
+        .expect("duplicate copy")
+        .path;
     assert!(second.ends_with("photo (4).png"), "got: {second}");
     assert_eq!(
         std::fs::read(dir.path().join("photo (2).png")).expect("re-read (2)"),
@@ -937,7 +943,8 @@ async fn duplicate_copies_a_base_name_sidecar() {
 
     let copy = duplicate_file(source.to_string_lossy().to_string())
         .await
-        .expect("duplicate");
+        .expect("duplicate")
+        .path;
 
     assert!(copy.ends_with("IMG_0001 (2).nef"), "got: {copy}");
     assert_eq!(
@@ -965,6 +972,7 @@ async fn move_takes_the_sidecar_along() {
             .join("scan.bmp")
             .to_string_lossy()
             .to_string(),
+        None,
     )
     .await
     .expect("move");
@@ -979,6 +987,39 @@ async fn move_takes_the_sidecar_along() {
         !sidecar.exists(),
         "the sidecar must not stay with the source"
     );
+}
+
+/// Undo hands back the version the move returned, so it moves only the file the move produced.
+#[tokio::test]
+async fn moving_back_takes_the_moved_file_but_not_its_replacement() {
+    use rinva_lib::commands::file_ops::move_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.bmp");
+    write_source(&source);
+    let target = dest_dir.path().join("scan.bmp");
+    let path = |path: &std::path::Path| path.to_string_lossy().to_string();
+
+    let moved = move_file(path(&source), path(&target), None)
+        .await
+        .expect("move");
+    let back = move_file(path(&target), path(&source), Some(moved.revision))
+        .await
+        .expect("the moved file goes back");
+    move_file(path(&source), path(&target), Some(back.revision))
+        .await
+        .expect("move again");
+    std::fs::write(&target, b"replacement").expect("replace the moved file");
+
+    let error = move_file(path(&target), path(&source), Some(back.revision))
+        .await
+        .expect_err("a replaced file must not be moved back");
+
+    assert_eq!(error.code(), ErrorCode::FileOutdated);
+    assert_eq!(std::fs::read(&target).expect("re-read"), b"replacement");
+    assert!(!source.exists(), "nothing must arrive at the old place");
 }
 
 #[cfg(windows)]
@@ -1002,6 +1043,7 @@ async fn a_move_whose_sidecar_cannot_move_leaves_both_in_place() {
     let result = move_file(
         source.to_string_lossy().to_string(),
         dir.path().join("b.png").to_string_lossy().to_string(),
+        None,
     )
     .await;
     drop(held);
@@ -1036,6 +1078,7 @@ async fn move_does_not_overwrite_an_occupied_sidecar_name() {
             .join("scan.bmp")
             .to_string_lossy()
             .to_string(),
+        None,
     )
     .await
     .expect_err("a taken sidecar name must be refused");
@@ -1185,7 +1228,8 @@ async fn duplicate_skips_a_number_whose_sidecar_name_is_taken() {
 
     let copy = duplicate_file(source.to_string_lossy().to_string())
         .await
-        .expect("duplicate");
+        .expect("duplicate")
+        .path;
 
     assert!(copy.ends_with("scan (3).tif"), "got: {copy}");
     assert_eq!(
@@ -1323,6 +1367,7 @@ async fn a_base_name_sidecar_of_another_image_does_not_block_a_move() {
             .join("IMG_0001.nef")
             .to_string_lossy()
             .to_string(),
+        None,
     )
     .await
     .expect("move");
@@ -1351,7 +1396,8 @@ async fn numbered_names_skip_an_orphaned_sidecar() {
 
     let copy = duplicate_file(source.to_string_lossy().to_string())
         .await
-        .expect("duplicate");
+        .expect("duplicate")
+        .path;
     assert!(copy.ends_with("photo (3).png"), "got: {copy}");
     assert_eq!(
         std::fs::read(&orphan).expect("re-read orphaned sidecar"),

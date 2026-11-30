@@ -25,7 +25,7 @@ describe('file copying', () => {
     // The watcher suppresses echoes of own writes; without a report a copy over the shown
     // file would keep its old thumbnail in the gallery.
     it('a copy reports its own path', async () => {
-        mockedInvoke.mockResolvedValue('D:/b/a.jpg');
+        mockedInvoke.mockResolvedValue({ path: 'D:/b/a.jpg', revision: '1.2.3.4' });
 
         await copyFile('C:/a.jpg', 'D:/b/a.jpg');
 
@@ -33,7 +33,7 @@ describe('file copying', () => {
     });
 
     it('a duplicate reports the path chosen by the backend', async () => {
-        mockedInvoke.mockResolvedValue('C:/a (2).jpg');
+        mockedInvoke.mockResolvedValue({ path: 'C:/a (2).jpg', revision: '1.2.3.4' });
 
         await duplicateFile('C:/a.jpg');
 

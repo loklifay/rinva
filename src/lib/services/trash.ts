@@ -1,5 +1,5 @@
 import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
-import { generateThumbnail } from '#lib/services/tauri/index.js';
+import { generateThumbnail, type FileRevision } from '#lib/services/tauri/index.js';
 import { discardThumbUrl } from '#lib/services/thumbnail-cache.js';
 import { errorText } from '#lib/errors.js';
 import { t } from '#lib/i18n/index.js';
@@ -22,11 +22,11 @@ async function blobUrlToDataUrl(url: string): Promise<string> {
 
 /**
  * Moves a file to the trash with a history preview; a preview failure does not abort the
- * delete. `withPreview: false` is for batches.
+ * delete. `withPreview: false` is for batches. `expected` refuses another version of the file.
  */
 export async function deleteToTrash(
     path: string,
-    options?: { withPreview?: boolean; batch?: SidecarWarnings }
+    options?: { withPreview?: boolean; batch?: SidecarWarnings; expected?: FileRevision }
 ): Promise<DeletedImageInfo> {
     let thumbnail = '';
 
@@ -44,7 +44,8 @@ export async function deleteToTrash(
         path,
         thumbnail,
         settingsStore.state.trash.maxItems,
-        options?.batch
+        options?.batch,
+        options?.expected
     );
 }
 

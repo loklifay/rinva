@@ -32,12 +32,14 @@ struct Deletion {
     companions: Vec<std::path::PathBuf>,
 }
 
+/// With `expected`, another version of the file is refused, as in [`trash_image`].
 #[tauri::command]
 pub async fn delete_with_restore_info(
     state: tauri::State<'_, DeletedItemsState>,
     path: String,
     thumbnail: String,
     max_items: u32,
+    expected: Option<FileRevision>,
 ) -> CommandResult<TrashOutcome> {
     crate::read_only::deny_write(&path)?;
 
@@ -52,7 +54,9 @@ pub async fn delete_with_restore_info(
             .to_string();
         let size = std::fs::metadata(&path_clone).map(|m| m.len()).unwrap_or(0);
 
-        let trashed = trash_image_with(&path_clone, None, |target| trash::delete(target))?;
+        let trashed = trash_image_with(&path_clone, expected.as_ref(), |target| {
+            trash::delete(target)
+        })?;
         Ok::<_, CommandError>((name, size, trashed))
     })
     .await

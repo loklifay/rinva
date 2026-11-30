@@ -19,18 +19,25 @@ let movedSidecarFailures: FileFailure[] = [];
 vi.mock('#lib/services/tauri/index.js', () => ({
     suggestFreeName: vi.fn(async () => 'photo (2).png'),
     copyFile: vi.fn(async (_source: string, target: string) => {
-        if (!trashed.includes(target)) {
+        if (occupied.has(target) && !trashed.includes(target)) {
             throw { code: 'file.exists', params: { name: 'photo.png' }, detail: 'exists' };
         }
-        return target;
+        return { path: target, revision: `copy:${target}` };
     }),
-    moveFile: vi.fn(async () => movedSidecarFailures)
+    moveFile: vi.fn(async (_source: string, target: string) => ({
+        revision: `move:${target}`,
+        sidecarFailures: movedSidecarFailures
+    }))
 }));
 
+/** Destination names taken before the transfer. */
+const occupied = new Set(['C:\\photos\\photo.png']);
 const trashed: string[] = [];
+const trashedVersions: (string | undefined)[] = [];
 vi.mock('#lib/services/trash.js', () => ({
-    deleteToTrash: vi.fn(async (path: string) => {
+    deleteToTrash: vi.fn(async (path: string, options?: { expected?: string }) => {
         trashed.push(path);
+        trashedVersions.push(options?.expected);
     })
 }));
 
@@ -122,8 +129,33 @@ describe('writing under a name from the save dialog', () => {
 describe('rolling back a copy that replaced a file', () => {
     beforeEach(() => {
         trashed.length = 0;
+        trashedVersions.length = 0;
         successes.length = 0;
         warnings.length = 0;
+    });
+
+    it('trashes the copy only as the version the copy produced', async () => {
+        movedSidecarFailures = [];
+
+        await transferFiles(['D:\\camera\\new.png'], 'C:\\photos', 'copy');
+        await successes[0].options?.action?.run();
+
+        expect(trashed).toEqual(['C:\\photos\\new.png']);
+        expect(trashedVersions).toEqual(['copy:C:\\photos\\new.png']);
+    });
+
+    it('moves the file back only as the version the move produced', async () => {
+        movedSidecarFailures = [];
+        const { moveFile } = await import('#lib/services/tauri/index.js');
+        vi.mocked(moveFile).mockClear();
+
+        await transferFiles(['D:\\camera\\new.png'], 'C:\\photos', 'move');
+        await successes[0].options?.action?.run();
+
+        expect(vi.mocked(moveFile).mock.calls).toEqual([
+            ['D:\\camera\\new.png', 'C:\\photos\\new.png'],
+            ['C:\\photos\\new.png', 'D:\\camera\\new.png', 'move:C:\\photos\\new.png']
+        ]);
     });
 
     it('warns about a companion that was not moved aside with the copy', async () => {

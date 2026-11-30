@@ -4,7 +4,8 @@ import {
     getDeletedItems,
     restoreFromTrash,
     restoreLastDeleted,
-    type DeletedImageInfo
+    type DeletedImageInfo,
+    type FileRevision
 } from '#lib/services/tauri/index.js';
 import { warnSidecarFailures, type SidecarWarnings } from '#lib/services/sidecar-warnings.js';
 
@@ -54,12 +55,14 @@ function createTrashStore() {
             path: string,
             thumbnail: string,
             maxItems: number,
-            batch?: SidecarWarnings
+            batch?: SidecarWarnings,
+            expected?: FileRevision
         ): Promise<DeletedImageInfo> {
             const { item, sidecarFailures } = await deleteWithRestoreInfo(
                 path,
                 thumbnail,
-                maxItems
+                maxItems,
+                expected
             );
             items = [...items, item].slice(-maxItems);
             warnSidecarFailures('notTrashed', sidecarFailures, batch);

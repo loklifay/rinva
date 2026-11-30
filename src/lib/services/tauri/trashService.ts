@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { FileRevision } from './fileService';
 import type { FileFailure } from './metadataService';
 
 export interface DeletedImageInfo {
@@ -15,16 +16,21 @@ export interface TrashOutcome {
     sidecarFailures: FileFailure[];
 }
 
-/** Moves the file to the recycle bin and records it in the undo history. */
+/**
+ * Moves the file to the recycle bin and records it in the undo history. With `expected`, a file
+ * that is no longer that version fails with `file.outdated`.
+ */
 export async function deleteWithRestoreInfo(
     path: string,
     thumbnail: string,
-    maxItems: number
+    maxItems: number,
+    expected?: FileRevision
 ): Promise<TrashOutcome> {
     return await invoke<TrashOutcome>('delete_with_restore_info', {
         path,
         thumbnail,
-        maxItems
+        maxItems,
+        expected: expected ?? null
     });
 }
 
