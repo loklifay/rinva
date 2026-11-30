@@ -131,22 +131,29 @@ fn base_name_sidecar(path: &str) -> Option<(PathBuf, usize)> {
         None => std::fs::read_dir(directory)
             .ok()?
             .flatten()
-            .filter(|entry| {
-                image_stem(Path::new(&entry.file_name())).is_some_and(|other| other == stem)
-            })
+            .filter(|entry| image_entry_stem(entry).is_some_and(|other| other == stem))
             .take(2)
             .count(),
     };
     Some((candidate, images.min(2)))
 }
 
-/// Lowercase image stem; `None` if the file is not an image.
+/// Lowercase image stem, `None` if the name is not an image name.
 fn image_stem(name: &Path) -> Option<String> {
     let extension = name.extension()?.to_str()?;
     if !is_supported_extension(extension) {
         return None;
     }
     Some(name.file_stem()?.to_string_lossy().to_lowercase())
+}
+
+/// [`image_stem`] of a listed entry that is a file or a link to one: a folder named `IMG.png`
+/// is not an image and does not share `IMG.xmp`.
+fn image_entry_stem(entry: &std::fs::DirEntry) -> Option<String> {
+    let stem = image_stem(Path::new(&entry.file_name()))?;
+    let file_type = entry.file_type().ok()?;
+    let is_file = file_type.is_file() || (file_type.is_symlink() && entry.path().is_file());
+    is_file.then_some(stem)
 }
 
 /// Image counts per name stem and directory for one batch read. Later edits are invisible, so it
@@ -228,7 +235,7 @@ impl StemIndex {
         let counts = cell.get_or_init(|| {
             let mut counts = HashMap::new();
             for entry in std::fs::read_dir(directory).ok()?.flatten() {
-                if let Some(stem) = image_stem(Path::new(&entry.file_name())) {
+                if let Some(stem) = image_entry_stem(&entry) {
                     *counts.entry(stem).or_insert(0) += 1;
                 }
             }

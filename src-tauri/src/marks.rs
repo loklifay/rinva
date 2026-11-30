@@ -262,6 +262,25 @@ dc:creator=\"Автор\"/></rdf:RDF></x:xmpmeta>"
         assert_eq!(read(&jpeg), Marks::default());
     }
 
+    #[test]
+    fn a_folder_named_like_an_image_does_not_share_a_foreign_sidecar() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let raw = dir.path().join("IMG_0001.nef");
+        std::fs::write(&raw, b"raw bytes").expect("write raw");
+        std::fs::create_dir(dir.path().join("IMG_0001.png")).expect("create folder");
+        foreign_sidecar(dir.path(), "IMG_0001", 4);
+        let paths = vec![raw.to_string_lossy().to_string()];
+
+        let batch = crate::commands::batch::read_ordered_blocking(
+            &paths,
+            &std::sync::atomic::AtomicBool::new(false),
+            read,
+        );
+
+        assert_eq!(read(&paths[0]), marks(4, None));
+        assert_eq!(batch, vec![marks(4, None)]);
+    }
+
     /// Inputs: an own sidecar, an unambiguous foreign one, and a foreign one on a RAW+JPEG pair.
     #[test]
     fn a_batch_read_resolves_sidecars_as_single_reads_do() {
