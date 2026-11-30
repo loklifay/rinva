@@ -134,38 +134,97 @@ fn is_cross_device(error: &std::io::Error) -> bool {
         })
 }
 
-/// Copies are flushed and published before the sources are deleted, so a crash or power loss
-/// never leaves a truncated file or no file. If the image cannot be deleted the copies are
-/// removed; undeletable sidecars are returned as warnings.
+/// Sources move to staging names on their volume first, so a file saved under a source name
+/// meanwhile stays. If the image cannot be deleted, copies are removed and sources restored.
 fn move_across_volumes(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Vec<FileFailure>> {
     let _own = crate::own_writes::begin(moves.iter().map(|(source, _)| source));
     let claimed = claim_targets(moves)?;
-    for (source, reserved) in &claimed {
-        copy_onto(source, reserved, Durability::Synced)?;
+    let staged = stage_beside(claimed.iter().map(|(source, _)| source.as_path()))?;
+
+    let image_moved = claimed
+        .iter()
+        .zip(&staged)
+        .try_for_each(|((_, reserved), (_, staging))| {
+            copy_onto(staging, reserved, Durability::Synced)
+        })
+        .and_then(|()| match staged.first() {
+            Some((_, staging)) => std::fs::remove_file(staging).map_err(|e| {
+                CommandError::from(e).context("Failed to remove the source after copying")
+            }),
+            None => Ok(()),
+        });
+    if let Err(error) = image_moved {
+        drop(claimed);
+        return Err(with_stranded(error, &restore_staged(&staged)));
     }
 
-    let mut claimed = claimed.into_iter();
-    if let Some((image, reserved)) = claimed.next() {
-        std::fs::remove_file(&image).map_err(|e| {
-            CommandError::from(e).context("Failed to remove the source after copying")
-        })?;
+    for (_, reserved) in claimed {
         reserved.commit();
     }
     let mut stranded = Vec::new();
-    for (sidecar, reserved) in claimed {
-        reserved.commit();
-        if let Err(error) = std::fs::remove_file(&sidecar) {
+    for (sidecar, staging) in staged.into_iter().skip(1) {
+        if let Err(error) = std::fs::remove_file(&staging) {
+            let left = if rename_onto_free_name(&staging, &sidecar).is_ok() {
+                sidecar
+            } else {
+                staging
+            };
             tracing::warn!(
-                "sidecar {} copied next to the moved file but not removed from the old location: {error}",
-                sidecar.display()
+                "sidecar copied next to the moved file but left at {}: {error}",
+                left.display()
             );
             stranded.push(FileFailure {
-                path: sidecar.to_string_lossy().into_owned(),
+                path: left.to_string_lossy().into_owned(),
                 error: CommandError::from(error).context("Failed to remove the moved sidecar"),
             });
         }
     }
     Ok(stranded)
+}
+
+/// Renames each source to a staging name beside it, returning `(source, staging)` pairs. On a
+/// failure the sources staged so far are restored.
+fn stage_beside<'a>(
+    sources: impl Iterator<Item = &'a Path>,
+) -> CommandResult<Vec<(PathBuf, PathBuf)>> {
+    let mut staged = Vec::new();
+    for source in sources {
+        let staging = create_temp_sibling(source, TempExtension::Service, TempRole::Staging)
+            .and_then(|staging| match std::fs::rename(source, &staging) {
+                Ok(()) => Ok(staging),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staging);
+                    Err(CommandError::from(e)
+                        .context(format!("Failed to stage '{}'", source.to_string_lossy())))
+                }
+            });
+        match staging {
+            Ok(staging) => staged.push((source.to_path_buf(), staging)),
+            Err(error) => return Err(with_stranded(error, &restore_staged(&staged))),
+        }
+    }
+    Ok(staged)
+}
+
+/// Returns staged files to their names, keeping files created there meanwhile. Returns the
+/// staging paths of the files left.
+fn restore_staged(staged: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    staged
+        .iter()
+        .rev()
+        .filter(|(source, staging)| {
+            rename_onto_free_name(staging, source)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        "{} not restored, left as {}: {error}",
+                        source.display(),
+                        staging.display()
+                    );
+                })
+                .is_err()
+        })
+        .map(|(_, staging)| staging.clone())
+        .collect()
 }
 
 /// The reservation is not committed; the caller decides. The copy is reopened for writing since
@@ -2454,6 +2513,7 @@ mod tests {
             !sidecar.exists(),
             "the sidecar must move together with the file"
         );
+        assert!(tmp_leftovers(source_dir.path()).is_empty());
         assert!(tmp_leftovers(dest_dir.path()).is_empty());
     }
 
@@ -2491,7 +2551,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn a_move_across_volumes_names_the_sidecar_it_cannot_remove() {
+    fn a_move_across_volumes_whose_sidecar_cannot_move_leaves_both_in_place() {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
 
@@ -2508,23 +2568,22 @@ mod tests {
             .open(&sidecar)
             .expect("hold sidecar");
 
-        let stranded =
-            move_across_volumes(with_sidecars(&[(source.clone(), dest.clone())]).expect("set"))
-                .expect("move");
+        let result =
+            move_across_volumes(with_sidecars(&[(source.clone(), dest.clone())]).expect("set"));
         drop(held);
 
-        assert_eq!(
-            stranded
-                .iter()
-                .map(|failure| failure.path.as_str())
-                .collect::<Vec<_>>(),
-            [sidecar.to_string_lossy()]
+        assert!(
+            result.is_err(),
+            "a move without the sidecar must be refused"
         );
-        assert!(!source.exists(), "the image must move away");
         assert_eq!(
-            std::fs::read(dest_dir.path().join("photo.png.xmp")).expect("read moved sidecar"),
-            b"marks"
+            std::fs::read(&source).expect("read source"),
+            b"original bytes"
         );
+        assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), b"marks");
+        assert!(!dest.exists(), "the copy must not appear");
+        assert!(tmp_leftovers(source_dir.path()).is_empty());
+        assert!(tmp_leftovers(dest_dir.path()).is_empty());
     }
 
     #[test]
