@@ -137,6 +137,41 @@ fn corrupt_file_is_preserved_next_to_the_defaults() {
     );
 }
 
+/// An older build drops the fields it does not know on its first save.
+#[test]
+fn profile_of_a_newer_revision_is_copied_before_an_older_build_uses_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    let content = br#"{ "version": "99", "futureSection": { "enabled": true } }"#;
+    std::fs::write(&path, content).expect("write settings");
+
+    let loaded = load_settings_at(&path);
+
+    assert_eq!(loaded.version, "99");
+    assert_eq!(
+        std::fs::read(path.with_extension("json.r99.bak")).expect("read copy"),
+        content
+    );
+    assert_eq!(std::fs::read(&path).expect("read settings"), content);
+}
+
+#[test]
+fn profile_of_the_current_revision_is_not_copied() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    let revision = rinva_lib::models::SETTINGS_REVISION;
+    std::fs::write(&path, format!(r#"{{ "version": "{revision}" }}"#)).expect("write settings");
+
+    load_settings_at(&path);
+
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(files, ["settings.json"]);
+}
+
 /// Optional fields from JS are absent, not `null`.
 #[test]
 fn absent_optional_fields_deserialize_as_none() {

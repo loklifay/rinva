@@ -36,7 +36,16 @@ pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
     };
 
     match parse_settings(&content) {
-        Ok(settings) => settings,
+        Ok(settings) => {
+            if let Some(revision) = newer_revision(&settings) {
+                // This build drops the fields it does not know on its first save.
+                preserve_copy(
+                    &path.with_extension(format!("json.r{revision}.bak")),
+                    &content,
+                );
+            }
+            settings
+        }
         Err(e) => {
             tracing::error!("Settings file is corrupt, using defaults: {}", e);
             // The next save overwrites the only copy of the corrupt file.
@@ -44,6 +53,16 @@ pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
             AppSettings::default()
         }
     }
+}
+
+/// The revision of a profile written by a newer build. Versions that are not a number predate
+/// revisions.
+fn newer_revision(settings: &AppSettings) -> Option<u32> {
+    settings
+        .version
+        .parse::<u32>()
+        .ok()
+        .filter(|revision| *revision > crate::models::SETTINGS_REVISION)
 }
 
 /// Moves fields of old revisions that deserialization would drop, then parses the result.

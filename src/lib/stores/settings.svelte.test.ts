@@ -496,6 +496,26 @@ describe('F11 layout migration', () => {
         expect(settingsStore.state.version).toBe(String(SETTINGS_REVISION));
     });
 
+    it('a file of a newer build is written only after a change by the user', async () => {
+        const { SETTINGS_REVISION } = await import('#lib/types/index.js');
+        saveSettingsMock.mockClear();
+        vi.useFakeTimers();
+        try {
+            await loadWith({ next: 'D', futureAction: 'F7' }, String(SETTINGS_REVISION + 1));
+            await vi.runAllTimersAsync();
+
+            expect(saveSettingsMock).not.toHaveBeenCalled();
+
+            settingsStore.setSlideshowInterval(3000);
+            await settingsStore.flush();
+
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.version).toBe(String(SETTINGS_REVISION));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('a file without a revision is treated as old and migrates', async () => {
         await loadWith({ fullscreen: 'F11' }, '');
 

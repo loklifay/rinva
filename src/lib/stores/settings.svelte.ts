@@ -344,11 +344,14 @@ function createSettingsStore() {
         try {
             // The startup payload is handed out once; after an import `load()` reads the file.
             const settings = takeBootSettings() ?? (await loadSettingsApi());
+            const fromNewerBuild = revisionOf(settings.version) > SETTINGS_REVISION;
 
             let needsSave = migrate(settings);
 
             if (sanitizeToolbar(settings.toolbar)) needsSave = true;
             if (syncShortcutMap(settings)) needsSave = true;
+            // Any save drops the fields this build does not know, so only a user's change writes.
+            if (fromNewerBuild) needsSave = false;
 
             state = settings;
             loaded = true;
