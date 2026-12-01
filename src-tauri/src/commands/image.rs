@@ -102,8 +102,10 @@ impl Drop for CleanupGuard {
 }
 
 /// Frames and descriptors are removed as pairs, descriptor first. Age counts from last reuse.
+/// Only published names count: temporary siblings of writes belong to `atomic_write`.
 fn cleanup_rendered_cache() -> std::io::Result<()> {
     let dir = &*RENDERED_CACHE_DIR;
+    crate::atomic_write::sweep_abandoned_temp_siblings(dir);
     let now = std::time::SystemTime::now();
     let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut descriptors: Vec<PathBuf> = Vec::new();
@@ -112,6 +114,9 @@ fn cleanup_rendered_cache() -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        if !is_rendered_cache_name(&path) {
+            continue;
+        }
         if path.extension().is_some_and(|ext| ext == DESCRIPTOR_EXT) {
             descriptors.push(path);
             continue;
@@ -160,6 +165,13 @@ fn asset_marker(path: &Path) -> String {
 
 fn rendered_cache_path(cache_key: u64, ext: &str) -> PathBuf {
     RENDERED_CACHE_DIR.join(format!("{:016x}.{}", cache_key, ext))
+}
+
+/// Whether the name is one [`rendered_cache_path`] gives.
+fn is_rendered_cache_name(path: &Path) -> bool {
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    stem.is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+        && path.extension().is_some()
 }
 
 /// Puts ready bytes into the render cache and returns a link for the WebView. The only write
@@ -2678,6 +2690,33 @@ mod tests {
         assert!(!orphan.exists());
         assert!(!expired.exists());
         assert!(!expired_descriptor.exists());
+    }
+
+    /// The sibling is old, so as a frame it would count as expired.
+    #[test]
+    fn cleanup_leaves_a_write_in_progress_alone() {
+        let frame = rendered_cache_path(hash_key("cleanup:in-progress"), "png");
+        let sibling = crate::atomic_write::create_temp_sibling(
+            &frame,
+            crate::atomic_write::TempExtension::Service,
+            crate::atomic_write::TempRole::Scratch,
+        )
+        .expect("create sibling");
+        std::fs::File::options()
+            .write(true)
+            .open(&sibling)
+            .and_then(|file| {
+                file.set_modified(
+                    std::time::SystemTime::now()
+                        - std::time::Duration::from_secs(2 * CACHE_TTL_SECS),
+                )
+            })
+            .expect("age sibling");
+
+        cleanup_rendered_cache().expect("cleanup");
+
+        assert!(sibling.exists(), "a write in progress must stay");
+        std::fs::remove_file(&sibling).expect("remove sibling");
     }
 
     #[test]
