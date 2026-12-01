@@ -135,6 +135,35 @@ fn reopening_an_archive_reuses_what_is_already_unpacked() {
     );
 }
 
+/// The repack keeps the archive length and modification time, so only the entries reveal it.
+#[test]
+fn a_repacked_archive_shows_its_new_pages() {
+    let fixture = fixture("book.cbz", &[("001.png", vec![1u8; 1000])]);
+    let first = open(&fixture);
+    rinva_lib::archive::ensure_ready_blocking(&first[0].path).expect("unpack entry");
+
+    let before = std::fs::metadata(&fixture.archive).expect("archive metadata");
+    build_archive(&fixture.archive, &[("001.png", vec![2u8; 1000])]);
+    std::fs::File::options()
+        .write(true)
+        .open(&fixture.archive)
+        .and_then(|file| file.set_modified(before.modified().expect("mtime")))
+        .expect("restore mtime");
+    assert_eq!(
+        std::fs::metadata(&fixture.archive).expect("metadata").len(),
+        before.len()
+    );
+
+    let second = open(&fixture);
+    rinva_lib::archive::ensure_ready_blocking(&second[0].path).expect("unpack repacked entry");
+
+    assert_eq!(
+        std::fs::read(&second[0].path).expect("read unpacked entry"),
+        vec![2u8; 1000],
+        "the page of the repacked archive must replace the earlier one"
+    );
+}
+
 /// ZIP distinguishes `A.png` from `a.png`; Windows does not.
 #[test]
 fn entries_differing_only_in_case_unpack_into_separate_files() {

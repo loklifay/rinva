@@ -315,9 +315,15 @@ impl Drop for ExtractTurn<'_> {
 
 static REGISTRY: LazyLock<RwLock<Vec<Arc<Opened>>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 
-/// Directory name hashed from archive path, modification time and size.
-fn cache_dir_name(source: &Path, modified: u64, size: u64) -> String {
-    let key = format!("{}|{modified}|{size}", path_compare_key(source));
+/// Directory name hashed from archive path, full modification time, size and a digest of the
+/// listed entries' CRC and size, which separates a repack that keeps size and time.
+fn cache_dir_name(source: &Path, metadata: &std::fs::Metadata, entries_version: u64) -> String {
+    let modified = crate::utils::since_unix_epoch(metadata.modified()).map_or(0, |d| d.as_nanos());
+    let key = format!(
+        "{}|{modified}|{}|{entries_version:016x}",
+        path_compare_key(source),
+        metadata.len()
+    );
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(key.as_bytes()))
 }
 
@@ -414,15 +420,13 @@ pub fn open_with_limit(
     limit: CacheLimit,
 ) -> CommandResult<Vec<ImageEntry>> {
     let source = Path::new(source);
-    let metadata = std::fs::metadata(source).context("Failed to read archive metadata")?;
-    let modified = crate::utils::modified_unix_secs(&metadata);
-
-    let root = cache_root.join(cache_dir_name(source, modified, metadata.len()));
-
     let file = File::open(source).context("Failed to open archive")?;
+    let metadata = file.metadata().context("Failed to read archive metadata")?;
+    let modified = crate::utils::modified_unix_secs(&metadata);
     let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|e| unreadable(source, e))?;
 
     let mut candidates = Vec::new();
+    let mut entries_version = xxhash_rust::xxh3::Xxh3::new();
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(|e| unreadable(source, e))?;
         if entry.is_dir() {
@@ -438,19 +442,28 @@ pub fn open_with_limit(
         if !is_supported_extension(&extension) {
             continue;
         }
-        let Some(destination) = entry_destination(&root, &name) else {
+        let Some(relative) = entry_destination(Path::new(""), &name) else {
             continue;
         };
         let Some(file_name) = name.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        entries_version.update(&(index as u64).to_le_bytes());
+        entries_version.update(&entry.crc32().to_le_bytes());
+        entries_version.update(&entry.size().to_le_bytes());
+        entries_version.update(relative.as_os_str().as_encoded_bytes());
         candidates.push(Candidate {
             index,
-            destination,
+            destination: relative,
             file_name: file_name.to_string(),
             extension,
             size: entry.size(),
         });
+    }
+
+    let root = cache_root.join(cache_dir_name(source, &metadata, entries_version.digest()));
+    for candidate in &mut candidates {
+        candidate.destination = root.join(&candidate.destination);
     }
 
     let natural: HashSet<String> = candidates
