@@ -829,6 +829,14 @@ fn similar_groups(
 /// Compares dimensions, pixel format and decoded bytes. [`HASH_MEMORY`] is acquired for two
 /// frames at once: separate acquisitions can deadlock on an exhausted budget.
 fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
+    // Only the first frame or page is decoded, so the others could differ unseen.
+    if !paths
+        .iter()
+        .all(|path| crate::frames::frame_info(path).is_ok_and(|info| info.frame_count == 1))
+    {
+        return Ok(false);
+    }
+
     let pair = paths
         .first()
         .map_or(1, |path| {
@@ -1377,6 +1385,29 @@ mod tests {
         let second = dir.path().join("second.png");
         write_pattern(&first, 64, 48, 0.0);
         write_pattern(&second, 64, 48, 2.5);
+
+        assert!(
+            !identical_pixels(
+                &[first.to_str().unwrap(), second.to_str().unwrap()],
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn identical_pixels_rejects_animations_that_differ_after_the_first_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.gif");
+        let second = dir.path().join("second.gif");
+        for (path, later) in [(&first, [0u8, 255, 0, 255]), (&second, [0, 0, 255, 255])] {
+            let frames = [[255u8, 0, 0, 255], later].map(|color| {
+                image::Frame::new(image::RgbaImage::from_pixel(8, 8, image::Rgba(color)))
+            });
+            image::codecs::gif::GifEncoder::new(std::fs::File::create(path).unwrap())
+                .encode_frames(frames)
+                .unwrap();
+        }
 
         assert!(
             !identical_pixels(
