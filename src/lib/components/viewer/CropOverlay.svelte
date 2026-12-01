@@ -188,6 +188,7 @@
         }
     });
 
+    let overlayEl = $state<HTMLDivElement>();
     let selectionX = $state(0);
     let selectionY = $state(0);
     let selectionWidth = $state(0);
@@ -461,16 +462,38 @@
         firstClickPoint = null;
     }
 
+    /**
+     * The whole frame, or its largest centered part in the chosen proportion. Focus moves to the
+     * frame, where the arrow keys move and resize the box.
+     */
+    function selectWholeFrame() {
+        let width = imageWidth;
+        let height = imageHeight;
+        if (aspectRatio) {
+            if (width / height > aspectRatio) width = height * aspectRatio;
+            else height = width / aspectRatio;
+        }
+        selectionX = (imageWidth - width) / 2;
+        selectionY = (imageHeight - height) / 2;
+        selectionWidth = width;
+        selectionHeight = height;
+        firstClickPoint = null;
+        overlayEl?.focus();
+    }
+
+    /** Both edges are rounded and the size is their difference, so the box stays in the frame. */
+    function pixelBox(start: number, length: number, limit: number): [number, number] {
+        const from = Math.min(limit - 1, Math.max(0, Math.round(start)));
+        const to = Math.min(limit, Math.round(start + length));
+        return [from, Math.max(1, to - from)];
+    }
+
     /** Without a box, a straightened frame is saved whole as the entire inscribed rectangle. */
     function handleApply() {
         if (hasSelection) {
-            onApply?.(
-                Math.round(selectionX),
-                Math.round(selectionY),
-                Math.round(selectionWidth),
-                Math.round(selectionHeight),
-                straightenAngle
-            );
+            const [x, width] = pixelBox(selectionX, selectionWidth, imageWidth);
+            const [y, height] = pixelBox(selectionY, selectionHeight, imageHeight);
+            onApply?.(x, y, width, height, straightenAngle);
         } else if (straightenAngle !== 0) {
             onApply?.(0, 0, imageWidth, imageHeight, straightenAngle);
         }
@@ -577,6 +600,7 @@
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div
+        bind:this={overlayEl}
         class="crop-overlay"
         onmousedown={handleMouseDown}
         onkeydown={handleCropKeyDown}
@@ -760,6 +784,10 @@
             {#if hasSelection}
                 <IconButton size="sm" title={$t('crop.reset')} onclick={resetSelection}>
                     <Icon name="reset" size={16} />
+                </IconButton>
+            {:else}
+                <IconButton size="sm" title={$t('crop.selectWhole')} onclick={selectWholeFrame}>
+                    <Icon name="selectAll" size={16} />
                 </IconButton>
             {/if}
             <IconButton size="sm" title={$t('crop.cancel')} onclick={handleCancel}>

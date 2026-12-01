@@ -680,6 +680,7 @@
         "apply": "Apply Crop",
         "cancel": "Cancel",
         "reset": "Reset Selection",
+        "selectWhole": "Select the whole frame in the chosen proportion",
         "hint": "Click and drag to select area, or click two points",
         "selection": "Selection",
         "freeform": "Freeform",

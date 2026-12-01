@@ -56,10 +56,11 @@ describe('crop toolbar', () => {
         document.body.innerHTML = '';
     });
 
-    function render() {
+    function render(onApply?: (...box: number[]) => void, zoom = 1) {
         instance = mount(CropOverlay, {
             target,
             props: {
+                onApply,
                 geometry: {
                     imageWidth: 400,
                     imageHeight: 300,
@@ -68,7 +69,7 @@ describe('crop toolbar', () => {
                     containerLeft: 0,
                     containerTop: 0,
                     fitMode: 'contain',
-                    zoom: 1,
+                    zoom,
                     panX: 0,
                     panY: 0
                 },
@@ -145,6 +146,48 @@ describe('crop toolbar', () => {
 
         expect(event.defaultPrevented).toBe(true);
         expect(shortcuts).not.toHaveBeenCalled();
+    });
+
+    // At zoom 2 the frame fills the window and a screen pixel is half a frame pixel.
+    it('a box with edges on half pixels stays inside the frame', () => {
+        const onApply = vi.fn();
+        render(onApply, 2);
+        const area = target.querySelector('.crop-overlay') as HTMLElement;
+        for (const [clientX, clientY] of [
+            [101, 100],
+            [800, 500]
+        ]) {
+            area.dispatchEvent(
+                new MouseEvent('mousedown', { button: 0, clientX, clientY, bubbles: true })
+            );
+            flushSync();
+        }
+
+        area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+        expect(onApply).toHaveBeenCalledWith(51, 50, 349, 200, 0);
+    });
+
+    it('the whole frame can be selected and then moved from the keyboard', () => {
+        const onApply = vi.fn();
+        render(onApply);
+        const area = target.querySelector('.crop-overlay') as HTMLElement;
+
+        (target.querySelector('button[aria-label="crop.selectWhole"]') as HTMLElement).click();
+        flushSync();
+        const event = new KeyboardEvent('keydown', {
+            key: 'ArrowLeft',
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true
+        });
+        area.dispatchEvent(event);
+        flushSync();
+        area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+        expect(document.activeElement).toBe(area);
+        expect(event.defaultPrevented).toBe(true);
+        expect(onApply).toHaveBeenCalledWith(0, 0, 399, 300, 0);
     });
 
     it('Home returns the toolbar to its default position', () => {
