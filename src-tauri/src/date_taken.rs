@@ -10,7 +10,7 @@
 //! The time zone is left alone: `OffsetTime*` is not written, and the zone suffix of an XMP value
 //! is carried over to the new value unchanged.
 
-use crate::commands::exif::{open_for_write, write_metadata_atomically};
+use crate::commands::exif::{open_for_write, write_metadata_with_xmp};
 use crate::error::{CommandError, CommandResult, ErrorCode};
 use crate::file_edit::FileEdit;
 use crate::xmp::{self, Property, Value};
@@ -186,29 +186,24 @@ pub fn apply(path: &str, change: &DateChange) -> CommandResult<()> {
 fn write_locked(edit: &FileEdit, value: PrimitiveDateTime) -> CommandResult<()> {
     let mut metadata = open_for_write(Path::new(edit.path()))?;
     set_exif_tags(&mut metadata, value);
-    write_metadata_atomically(&mut metadata, edit)?;
-    sync_xmp(edit, value)
+    write_metadata_with_xmp(&mut metadata, edit, |properties| {
+        xmp_edits(properties, value)
+    })
 }
 
-/// Updates XMP properties already in the packet. Runs after the EXIF write: `little_exif` expects
-/// EXIF in the first `APP1` segment.
-pub(crate) fn sync_xmp(edit: &FileEdit, value: PrimitiveDateTime) -> CommandResult<()> {
-    let Some(packet) = xmp::read_packet(edit.path()) else {
-        return Ok(());
-    };
-    let properties = xmp::parse(&packet);
-    let edits: Vec<(Property, Option<Value>)> = XMP_DATES
+/// New values for the XMP date properties already in the packet.
+pub(crate) fn xmp_edits(
+    properties: &xmp::Properties,
+    value: PrimitiveDateTime,
+) -> Vec<(Property, Option<Value>)> {
+    XMP_DATES
         .iter()
         .filter_map(|property| {
             let existing = properties.text(*property)?;
             let text = format!("{}{}", format_xmp(value), zone_suffix(existing));
             Some((*property, Some(Value::Simple(text))))
         })
-        .collect();
-    if edits.is_empty() {
-        return Ok(());
-    }
-    xmp::update(edit, &edits)
+        .collect()
 }
 
 /// Zone suffix of an XMP value (`Z`, `+03:00`, `-05:00` or none), searched after `T` only.
@@ -396,6 +391,48 @@ xmp:CreateDate=\"2024-01-15T10:30:00+03:00\">\
         assert_eq!(stored.text(XMP_DATES[2]), Some("2024-01-15T12:00:00"));
         assert_eq!(stored.text(XMP_DATES[0]), None);
         assert_eq!(read(&path), Some(date("2024:01:15 12:00:00")));
+    }
+
+    /// A second XMP chunk after the pixels makes the packet unsafe to edit, so the XMP half of the
+    /// write fails after the EXIF half is prepared.
+    #[test]
+    fn a_failed_xmp_date_write_leaves_the_exif_date_unchanged() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = sample(dir.path(), "screen.png");
+        write(&path, date("2024:01:15 10:30:00")).expect("write date");
+        let packet = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+xmp:CreateDate=\"2024-01-15T10:30:00\"/></rdf:RDF></x:xmpmeta>";
+        xmp::write_packet(&FileEdit::begin(&path), Some(packet)).expect("write packet");
+        let bytes = std::fs::read(&path).expect("read png");
+        let chunks: Vec<crate::png_chunks::Chunk> = crate::png_chunks::in_memory(&bytes).collect();
+        let packet_chunk = chunks
+            .iter()
+            .find(|chunk| &chunk.kind == b"iTXt")
+            .expect("packet chunk");
+        let mut doubled = crate::png_chunks::SIGNATURE.to_vec();
+        for chunk in &chunks {
+            if &chunk.kind == b"IEND" {
+                doubled.extend_from_slice(&bytes[packet_chunk.whole.clone()]);
+            }
+            doubled.extend_from_slice(&bytes[chunk.whole.clone()]);
+        }
+        std::fs::write(&path, &doubled).expect("write doubled");
+
+        let shifted = apply(&path, &DateChange::Shift { seconds: 3600 });
+
+        assert!(shifted.is_err(), "the packet cannot be edited");
+        assert!(
+            std::fs::read(&path).expect("read png") == doubled,
+            "the file must stay byte for byte as it was"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("list dir").count(),
+            1,
+            "the staged copy must be removed"
+        );
+        assert_eq!(read(&path), Some(date("2024:01:15 10:30:00")));
     }
 
     #[test]

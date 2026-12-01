@@ -2,6 +2,8 @@ use crate::atomic_write::{TempExtension, TempFile};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
 use crate::models::{BasicExifInfo, ExifData, ExifWriteData, GpsCoords};
+use crate::utils::ext_of;
+use crate::xmp;
 use exif::{In, Reader, Tag, Value};
 use little_exif::exif_tag::ExifTag;
 use little_exif::metadata::Metadata;
@@ -350,11 +352,10 @@ pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
             }
         }
 
-        write_metadata_atomically(&mut metadata, &edit)?;
-        match date_taken {
-            Some(value) => crate::date_taken::sync_xmp(&edit, value),
-            None => Ok(()),
-        }
+        write_metadata_with_xmp(&mut metadata, &edit, |properties| match date_taken {
+            Some(value) => crate::date_taken::xmp_edits(properties, value),
+            None => Vec::new(),
+        })
     })
     .await?
 }
@@ -423,36 +424,76 @@ fn write_metadata_from(
     metadata: &mut Metadata,
     edit: &FileEdit,
 ) -> CommandResult<()> {
-    let file_path = Path::new(edit.path());
-    let tmp = TempFile::beside(file_path, TempExtension::SameAsDestination)?;
-
     // Replacing by rename brings in the temporary copy's times.
     let original_times = file_times(source);
+    let staged = stage_metadata(source, metadata, Path::new(edit.path()))?;
+    publish_staged(staged, edit, original_times)
+}
 
+/// Copy of `source` beside `dest` with `metadata` written into it, not yet published.
+fn stage_metadata(source: &Path, metadata: &mut Metadata, dest: &Path) -> CommandResult<TempFile> {
+    let tmp = TempFile::beside(dest, TempExtension::SameAsDestination)?;
     std::fs::copy(source, tmp.path())
         .map_err(|e| CommandError::from(e).context("Failed to create temp copy"))?;
-
     metadata.write_to_file(tmp.path()).map_err(|e| {
         CommandError::new(
             ErrorCode::ExifWriteFailed,
             format!("Failed to write EXIF: {e}"),
         )
     })?;
+    Ok(tmp)
+}
 
+fn publish_staged(
+    staged: TempFile,
+    edit: &FileEdit,
+    original_times: Option<FileTimes>,
+) -> CommandResult<()> {
     // `little_exif` does not expose the file handle, so the file is reopened for fsync.
     std::fs::OpenOptions::new()
         .write(true)
-        .open(tmp.path())
+        .open(staged.path())
         .and_then(|f| f.sync_all())
         .map_err(|e| CommandError::from(e).context("Failed to sync EXIF write"))?;
 
-    tmp.commit(file_path)?;
+    staged.commit(Path::new(edit.path()))?;
 
     if let Some(times) = original_times {
         restore_file_times(edit, times);
     }
-
     Ok(())
+}
+
+/// Writes EXIF with the XMP properties `xmp_edits` derives from it. A JPEG or PNG is published
+/// once with both, other formats get the sidecar between staging and publishing.
+pub(crate) fn write_metadata_with_xmp(
+    metadata: &mut Metadata,
+    edit: &FileEdit,
+    xmp_edits: impl FnOnce(&xmp::Properties) -> Vec<(xmp::Property, Option<xmp::Value>)>,
+) -> CommandResult<()> {
+    let path = edit.path();
+    let file_path = Path::new(path);
+    let original_times = file_times(file_path);
+    let staged = stage_metadata(file_path, metadata, file_path)?;
+    let properties_of =
+        |packet: Option<String>| packet.map(|packet| xmp::parse(&packet)).unwrap_or_default();
+
+    if !matches!(ext_of(path).as_str(), "jpg" | "jpeg" | "png") {
+        let edits = xmp_edits(&properties_of(xmp::read_packet(path)));
+        if edits.is_empty() {
+            return publish_staged(staged, edit, original_times);
+        }
+        xmp::update(edit, &edits)?;
+        return publish_staged(staged, edit, original_times)
+            .map_err(|error| error.context("XMP sidecar is updated, EXIF is not"));
+    }
+
+    // `little_exif` rewrites the PNG packet too, so the edits start from the staged copy.
+    let edits = xmp_edits(&properties_of(xmp::read_packet_from(path, staged.path())));
+    if edits.is_empty() {
+        return publish_staged(staged, edit, original_times);
+    }
+    xmp::update_from(edit, staged.path(), &edits)
 }
 
 /// EXIF orientation of the file; a missing or corrupt value counts as 1.

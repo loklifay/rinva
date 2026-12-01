@@ -39,6 +39,11 @@ pub fn read_packet(path: &str) -> Option<String> {
     read_embedded(path).or_else(|| read_sidecar(path))
 }
 
+/// [`read_packet`] of `path` whose container bytes are staged in `source`, an unpublished copy.
+pub(crate) fn read_packet_from(path: &str, source: &Path) -> Option<String> {
+    read_embedded(&source.to_string_lossy()).or_else(|| read_sidecar(path))
+}
+
 /// The packet inside a JPEG or PNG, ignoring sidecars. A JPEG's extended part is already merged
 /// in, matching what a write stores back.
 pub(crate) fn read_embedded(path: &str) -> Option<String> {
@@ -398,6 +403,32 @@ pub fn update(edit: &FileEdit, edits: &[(Property, Option<Value>)]) -> CommandRe
     write_packet(edit, next_packet(edit.path(), edits)?.as_deref())
 }
 
+/// [`update`] of a JPEG or PNG whose bytes are staged in `source`, an unpublished copy that
+/// already carries other changes. The result replaces the edit's file in one publish.
+pub(crate) fn update_from(
+    edit: &FileEdit,
+    source: &Path,
+    edits: &[(Property, Option<Value>)],
+) -> CommandResult<()> {
+    let path = edit.path();
+    let rewrite: Rewrite = match ext_of(path).as_str() {
+        "jpg" | "jpeg" => jpeg::write_with_packet,
+        "png" => png::write_with_packet,
+        _ => {
+            return Err(CommandError::new(
+                ErrorCode::Internal,
+                format!("{path} keeps XMP in a sidecar, not in a staged copy"),
+            ));
+        }
+    };
+    let source_text = source.to_string_lossy();
+    let packet = next_packet_from(path, &source_text, edits)?;
+    let (mut reader, length) = open_source(&source_text)?;
+    publish(edit, move |writer| {
+        rewrite(&mut reader, length, packet.as_deref(), writer)
+    })
+}
+
 /// [`update`] for a JPEG whose other segments change in the same publish; `rewrite` gets the head
 /// with the new packet. One publish keeps the packet consistent with the IIM digest it references
 /// (`photoshop:LegacyIPTCDigest`).
@@ -425,7 +456,16 @@ fn write_image_bytes(writer: &mut (impl Write + ?Sized), bytes: &[u8]) -> Comman
 }
 
 fn next_packet(path: &str, edits: &[(Property, Option<Value>)]) -> CommandResult<Option<String>> {
-    let existing = match embedded_for_edit(path)? {
+    next_packet_from(path, path, edits)
+}
+
+/// The container packet is taken from `source`, the sidecars from `path`.
+fn next_packet_from(
+    path: &str,
+    source: &str,
+    edits: &[(Property, Option<Value>)],
+) -> CommandResult<Option<String>> {
+    let existing = match embedded_for_edit(source)? {
         Embedded::Packet(packet) => Some(packet),
         Embedded::Absent => read_sidecar(path),
         Embedded::Unreadable => {
