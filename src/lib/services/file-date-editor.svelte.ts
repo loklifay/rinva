@@ -1,4 +1,5 @@
 import { logError } from '#lib/services/diagnostics.js';
+import { untrack } from 'svelte';
 import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
 import { toast } from '#lib/stores/toast.svelte.js';
@@ -170,7 +171,8 @@ export function createFileDates() {
 
         /** In-flight saves become foreign; shown dates stay until [`loaded`]. */
         target(next: string | null) {
-            if (next === path) return;
+            // Callers run inside effects, which must not come to depend on the path they set.
+            if (next === untrack(() => path)) return;
             path = next;
             generation++;
             created.close();
