@@ -17,7 +17,7 @@ use rinva_lib::commands::image::{
 use std::path::Path;
 
 async fn load_shown(path: &str) -> rinva_lib::models::ImageData {
-    load_image_frame_cancellable(path.to_owned(), 0, None, None)
+    load_image_frame_cancellable(path.to_owned(), 0, None, None, None)
         .await
         .expect("load raw")
 }

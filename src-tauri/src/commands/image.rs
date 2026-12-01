@@ -806,13 +806,14 @@ pub async fn load_image(
     }
 }
 
-/// Always re-encodes into the render cache, unlike [`load_image`], which hands browser formats to
-/// the WebView. `request_id` is as in [`load_image`].
+/// A page or animation frame. With `still`, the first frame of an animation is rendered too,
+/// where otherwise the WebView would play the file. `request_id` is as in [`load_image`].
 #[tauri::command]
 pub async fn load_image_frame(
     path: String,
     frame_index: u32,
     apply_profile: Option<bool>,
+    still: Option<bool>,
     request_id: Option<u64>,
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
 ) -> CommandResult<ImageData> {
@@ -821,6 +822,7 @@ pub async fn load_image_frame(
         path,
         frame_index,
         apply_profile,
+        still,
         guard
             .as_ref()
             .map(crate::commands::cancel::CancelGuard::signal),
@@ -833,14 +835,21 @@ pub async fn load_image_frame_cancellable(
     path: String,
     frame_index: u32,
     apply_profile: Option<bool>,
+    still: Option<bool>,
     stop: Option<crate::commands::cancel::CancelSignal>,
 ) -> CommandResult<ImageData> {
     crate::archive::ensure_ready(&path).await?;
     let policy = ProfilePolicy::from_flag(apply_profile);
     let ticket = DecodeTicket::viewer(stop);
-    tokio::task::spawn_blocking(move || load_image_with(&path, frame_index, policy, &ticket))
-        .await
-        .context("Task join error")?
+    tokio::task::spawn_blocking(move || {
+        let route = match still {
+            Some(true) => Some(FrameRoute::still(&path, frame_index)?),
+            _ => None,
+        };
+        load_image_routed(&path, frame_index, policy, &ticket, route)
+    })
+    .await
+    .context("Task join error")?
 }
 
 /// Extensions the WebView renders itself, applying EXIF orientation. Shared with [`viewer_frame`]
@@ -878,7 +887,8 @@ pub(crate) fn load_image_sync(path: &str) -> CommandResult<ImageData> {
 /// ([`viewer_frame`]) so the eyedropper and pHash see what the user sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameRoute {
-    /// An animation frame or document page other than the first.
+    /// An animation frame or document page other than the first, or the first animation frame
+    /// held still ([`FrameRoute::still`]).
     Page(u32),
     Svg,
     Jxl,
@@ -931,6 +941,19 @@ impl FrameRoute {
                 Self::Oversized { width, height }
             }
             dimensions => Self::Recoded { dimensions },
+        })
+    }
+
+    /// The route of `frame` held motionless: an animation the WebView would play from the file is
+    /// rendered as a page.
+    fn still(path: &str, frame: u32) -> CommandResult<Self> {
+        Ok(match Self::select(path, &ext_of(path), frame)? {
+            Self::Browser { .. }
+                if crate::frames::frame_info(path)?.kind == crate::frames::FrameKind::Animation =>
+            {
+                Self::Page(frame)
+            }
+            route => route,
         })
     }
 
@@ -2878,6 +2901,44 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&preview);
         std::fs::write(path, bytes).expect("write raw");
+    }
+
+    #[test]
+    fn the_first_animation_frame_held_still_is_rendered() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let gif = dir.path().join("animated.gif");
+        write_two_frame_gif(&gif);
+        let file = gif.to_str().expect("path to str");
+        let ticket = DecodeTicket::prepaid();
+
+        let playing = load_image_with(file, 0, ProfilePolicy::Apply, &ticket).expect("play");
+        let route = FrameRoute::still(file, 0).expect("still route");
+        let still = load_image_routed(file, 0, ProfilePolicy::Apply, &ticket, Some(route))
+            .expect("still frame");
+
+        assert_eq!(playing.data, format!("asset:{file}"));
+        assert_eq!(route, FrameRoute::Page(0));
+        let rendered = image::open(cached_path(&still.data)).expect("decode still");
+        assert_eq!(rendered.to_rgba8().get_pixel(0, 0).0, [200, 0, 0, 255]);
+    }
+
+    /// A preview below the usable side is not shown, so its size must not set the decode budget.
+    #[test]
+    fn the_decode_budget_of_a_raw_follows_the_frame_it_shows() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let usable = dir.path().join("usable.nef");
+        write_preview_raw(&usable);
+        let small = dir.path().join("small.nef");
+        write_raw_with_preview(&small, 300, 200);
+
+        assert_eq!(
+            decoded_dimensions(usable.to_str().expect("path to str")),
+            Some((1200, 800))
+        );
+        assert_ne!(
+            decoded_dimensions(small.to_str().expect("path to str")),
+            Some((300, 200))
+        );
     }
 
     /// A GIF of two 6×4 frames of different colors.
