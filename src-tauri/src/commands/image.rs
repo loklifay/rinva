@@ -253,12 +253,16 @@ static RENDERS_IN_FLIGHT: LazyLock<
     parking_lot::Mutex<std::collections::HashMap<u64, Arc<parking_lot::Mutex<()>>>>,
 > = LazyLock::new(Default::default);
 
+/// Part of every [`RenderIdentity`]: raising it retires renders of pixels the code now produces
+/// differently, such as a changed orientation rule.
+const RENDER_GENERATION: u32 = 2;
+
 impl RenderIdentity {
     fn new(kind: &str, path: &str, details: std::fmt::Arguments<'_>) -> Self {
         let signature = file_signature(path);
         Self {
             versioned: !signature.is_empty(),
-            text: format!("{kind}:{path}:{signature}:{details}"),
+            text: format!("{kind}@{RENDER_GENERATION}:{path}:{signature}:{details}"),
         }
     }
 
@@ -847,16 +851,21 @@ fn is_browser_native(ext: &str) -> bool {
     BROWSER_NATIVE_EXTENSIONS.contains(&ext)
 }
 
-/// Decode of a format the WebView cannot show. A re-encoded copy goes out without EXIF, so no
-/// orientation is applied to it, and the eyedropper must see exactly the same frame.
+/// Decode of a format the WebView cannot show, turned upright here: the re-encoded copy carries
+/// no EXIF. Crop, rotation and saving read the same upright frame through [`decode_oriented`].
 fn recoded_frame(path: &str) -> CommandResult<DynamicImage> {
-    match limited_reader(path) {
-        Ok(reader) => match reader.decode() {
-            Ok(img) => Ok(img),
-            Err(_) => try_decode_with_formats(path),
-        },
-        Err(e) => Err(e.into()),
-    }
+    let mut decoder = limited_reader(path)?.into_decoder();
+    let orientation = decoder
+        .as_mut()
+        .ok()
+        .and_then(|decoder| decoder.orientation().ok())
+        .unwrap_or(Orientation::NoTransforms);
+    let mut image = match decoder.and_then(DynamicImage::from_decoder) {
+        Ok(image) => image,
+        Err(_) => return try_decode_with_formats(path),
+    };
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 /// Load whose memory is already paid by the caller: prefetch pays [`PREFETCH_MEMORY`], and the
@@ -2765,13 +2774,68 @@ mod tests {
             .expect("encode jpeg");
     }
 
+    /// An uncompressed 40×20 gray TIFF with orientation 6, shown as 20×40. The left half of the
+    /// file is 10 and the right half 200, so the shown frame is 10 on top and 200 below.
+    fn write_turned_tiff(path: &Path) {
+        const WIDTH: u32 = 40;
+        const HEIGHT: u32 = 20;
+        let entries: [(u16, u16, u32); 10] = [
+            (256, 3, WIDTH),
+            (257, 3, HEIGHT),
+            (258, 3, 8),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, 8 + 2 + 10 * 12 + 4),
+            (274, 3, 6),
+            (277, 3, 1),
+            (278, 3, HEIGHT),
+            (279, 4, WIDTH * HEIGHT),
+        ];
+        let mut bytes = b"II*\0".to_vec();
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&10u16.to_le_bytes());
+        for (tag, kind, value) in entries {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..HEIGHT {
+            bytes.extend((0..WIDTH).map(|x| if x < WIDTH / 2 { 10u8 } else { 200 }));
+        }
+        std::fs::write(path, bytes).expect("write tiff");
+    }
+
+    #[test]
+    fn a_turned_tiff_is_cropped_in_the_geometry_it_is_shown_in() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("turned.tiff");
+        write_turned_tiff(&path);
+        let file = path.to_str().expect("path to str");
+
+        let shown = load_image_sync(file).expect("load");
+        assert_eq!((shown.width, shown.height), (20, 40));
+
+        let saved =
+            crop_image_sync(file, region(0, 20, 20, 20), untransformed(), None, 0).expect("crop");
+
+        let cropped = image::open(&saved).expect("reopen").to_luma8();
+        assert_eq!(cropped.dimensions(), (20, 20));
+        assert!(cropped.pixels().all(|pixel| pixel.0 == [200]));
+    }
+
     /// A TIFF directory with one `JpegInterchangeFormat` pair and no sensor data. The 1200×800
     /// preview is shown as is.
     fn write_preview_raw(path: &Path) {
+        write_raw_with_preview(path, 1200, 800);
+    }
+
+    fn write_raw_with_preview(path: &Path, width: u32, height: u32) {
         let mut preview = Vec::new();
         DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            1200,
-            800,
+            width,
+            height,
             image::Rgb([9, 8, 7]),
         ))
         .write_to(&mut std::io::Cursor::new(&mut preview), ImageFormat::Jpeg)
@@ -2807,6 +2871,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
         let turned = dir.path().join("turned.jpg");
         write_turned_jpeg(&turned);
+        let turned_tiff = dir.path().join("turned.tiff");
+        write_turned_tiff(&turned_tiff);
         let raw = dir.path().join("preview.nef");
         write_preview_raw(&raw);
         let gif = dir.path().join("animated.gif");
@@ -2814,6 +2880,7 @@ mod tests {
 
         for (file, frame, expected) in [
             (&turned, 0, (20, 40)),
+            (&turned_tiff, 0, (20, 40)),
             (&raw, 0, (1200, 800)),
             (&gif, 1, (6, 4)),
         ] {
