@@ -166,6 +166,8 @@ fn prepare_item(
 ) -> CommandResult<PreparedItem> {
     use image::GenericImageView;
 
+    // An archive page is unpacked just before its reads, the caption's EXIF included.
+    let _page = crate::archive::hold_blocking(&item.path)?;
     let image = decode_for_print(item)?;
     let dimensions = image.dimensions();
     let placement = place_in_cell(frame, dimensions, &settings.layout, single)?;
@@ -1261,10 +1263,6 @@ pub async fn print_images(
     paper_width: f64,
     paper_height: f64,
 ) -> CommandResult<()> {
-    for item in &items {
-        crate::archive::ensure_ready(&item.path).await?;
-    }
-
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {

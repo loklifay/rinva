@@ -436,6 +436,24 @@ fn pages_read_a_moment_ago_are_not_evicted() {
     assert!(pages.iter().all(|page| Path::new(page).exists()));
 }
 
+/// A print job reads one page while later pages are unpacked around it.
+#[test]
+fn a_held_page_survives_the_unpacking_of_later_pages() {
+    let (_fixture, pages) = long_book(std::time::Duration::ZERO);
+
+    let held = rinva_lib::archive::hold_blocking(&pages[0]).expect("hold first page");
+    for page in &pages[1..] {
+        rinva_lib::archive::ensure_ready_blocking(page).expect("unpack page");
+    }
+
+    assert_eq!(
+        std::fs::read(&pages[0]).expect("read held page"),
+        vec![0u8; 1000],
+        "a held page must stay on disk"
+    );
+    drop(held);
+}
+
 #[test]
 fn the_sweep_keeps_the_open_archive_and_evicts_the_rest() {
     let fixture = fixture("book.cbz", &[("001.png", png([9, 9, 9, 255]))]);

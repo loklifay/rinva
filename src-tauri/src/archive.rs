@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
@@ -146,6 +146,8 @@ struct EntryRef {
     size: u64,
     /// Last access in milliseconds since [`CLOCK_START`]; `0` means never.
     last_used: AtomicU64,
+    /// Live [`EntryHold`]s; a held entry is never evicted.
+    holds: AtomicUsize,
 }
 
 impl EntryRef {
@@ -154,6 +156,9 @@ impl EntryRef {
     }
 
     fn protected(&self, now: u64, protected_for: Duration) -> bool {
+        if self.holds.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         let used = self.last_used.load(Ordering::Relaxed);
         let window = u64::try_from(protected_for.as_millis()).unwrap_or(u64::MAX);
         used != 0 && now.saturating_sub(used) < window
@@ -503,6 +508,7 @@ pub fn open_with_limit(
             index,
             size,
             last_used: AtomicU64::new(0),
+            holds: AtomicUsize::new(0),
         });
     }
 
@@ -632,18 +638,54 @@ pub fn ensure_ready_blocking(path: &str) -> CommandResult<()> {
 }
 
 fn ensure_ready_as(path: &str, urgency: Urgency, stop: Option<&CancelSignal>) -> CommandResult<()> {
-    let (opened, slot) = match locate(path) {
-        Some(found) => found,
-        None => match reopen(path)? {
-            Some(found) => found,
-            None => return Ok(()),
-        },
-    };
+    match locate_or_reopen(path)? {
+        Some((opened, slot)) => ready_entry(&opened, slot, urgency, stop),
+        None => Ok(()),
+    }
+}
+
+fn locate_or_reopen(path: &str) -> CommandResult<Option<(Arc<Opened>, usize)>> {
+    match locate(path) {
+        Some(found) => Ok(Some(found)),
+        None => reopen(path),
+    }
+}
+
+fn ready_entry(
+    opened: &Opened,
+    slot: usize,
+    urgency: Urgency,
+    stop: Option<&CancelSignal>,
+) -> CommandResult<()> {
     opened.entries[slot].touch();
     if opened.ready.read().contains(&slot) {
         return Ok(());
     }
-    extract(&opened, slot, urgency, stop)
+    extract(opened, slot, urgency, stop)
+}
+
+/// An archive entry kept on disk past [`CacheLimit::protected_for`] until dropped. Empty for a
+/// path outside archives.
+pub struct EntryHold(Option<(Arc<Opened>, usize)>);
+
+impl Drop for EntryHold {
+    fn drop(&mut self) {
+        if let Some((opened, slot)) = &self.0 {
+            opened.entries[*slot].holds.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Unpacks `path` for a long read on a blocking thread (printing) and keeps it until the hold
+/// drops. The hold is taken before the readiness check, so eviction cannot slip between them.
+pub fn hold_blocking(path: &str) -> CommandResult<EntryHold> {
+    let Some((opened, slot)) = locate_or_reopen(path)? else {
+        return Ok(EntryHold(None));
+    };
+    opened.entries[slot].holds.fetch_add(1, Ordering::SeqCst);
+    let hold = EntryHold(Some((Arc::clone(&opened), slot)));
+    ready_entry(&opened, slot, Urgency::Shown, None)?;
+    Ok(hold)
 }
 
 /// Re-registers the dropped archive owning `path`. `None` if the path is not an entry or its file
