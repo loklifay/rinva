@@ -1030,7 +1030,15 @@ fn load_image_routed(
 fn oversized_frame(path: &str, raw_w: u32, raw_h: u32) -> CommandResult<DynamicImage> {
     #[cfg(windows)]
     match crate::windows_wic::decode_scaled_oriented(path, MAX_IMAGE_DIMENSIONS) {
-        Ok(img) => return Ok(img),
+        // Codecs scale in steps, and the closest step may still exceed the limit.
+        Ok(img) => {
+            return crate::commands::thumbnail::fast_resize(
+                img,
+                MAX_IMAGE_DIMENSIONS,
+                MAX_IMAGE_DIMENSIONS,
+                false,
+            );
+        }
         Err(e) => {
             tracing::warn!("downscaling decode of {path} ({raw_w}x{raw_h}) failed: {e}");
         }
@@ -2780,6 +2788,21 @@ mod tests {
             (reported.width, reported.height),
             (pixels.width(), pixels.height())
         );
+    }
+
+    /// The system JPEG codec scales 40000 to 20000 at its closest step, above the side limit.
+    #[cfg(windows)]
+    #[test]
+    fn an_oversized_jpeg_is_shown_within_the_side_limit() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("panorama.jpg");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(40_000, 24, image::Rgb([90u8, 1, 2])))
+            .save(&path)
+            .expect("write jpeg");
+
+        let reported = load_image_sync(path.to_str().expect("path to str")).expect("load");
+
+        assert_eq!(reported.width, MAX_IMAGE_DIMENSIONS);
     }
 
     #[test]

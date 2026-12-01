@@ -727,7 +727,8 @@ fn encode_rgba_thumbnail(rgba: &[u8], w: u32, h: u32) -> CommandResult<(u32, u32
     Ok((w, h, data))
 }
 
-fn fast_resize(
+/// Fits the frame into `max_width`×`max_height`, keeping a smaller frame as is.
+pub(crate) fn fast_resize(
     img: DynamicImage,
     max_width: u32,
     max_height: u32,
