@@ -572,6 +572,20 @@ pub fn since_unix_epoch(
     time.ok()?.duration_since(std::time::UNIX_EPOCH).ok()
 }
 
+/// File time in whole Unix seconds, rounded down and negative before the epoch, for dates the
+/// user sees and edits. `None` if the file system has none.
+#[must_use]
+pub fn signed_unix_secs(time: std::io::Result<std::time::SystemTime>) -> Option<i64> {
+    match time.ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).ok(),
+        Err(before) => {
+            let before = before.duration();
+            let whole = i64::try_from(before.as_secs()).ok()?;
+            Some(-whole - i64::from(before.subsec_nanos() > 0))
+        }
+    }
+}
+
 /// Modification time in Unix seconds; zero if unavailable, so the file stays in listings.
 #[must_use]
 pub fn modified_unix_secs(metadata: &std::fs::Metadata) -> u64 {
@@ -1382,6 +1396,28 @@ extensions covered: {seen:?}
 
         assert_eq!(since_unix_epoch(Ok(before_epoch)), None);
         assert_eq!(since_unix_epoch(Err(unsupported)), None);
+    }
+
+    #[test]
+    fn signed_unix_seconds_round_down_on_both_sides_of_the_epoch() {
+        let at =
+            |seconds: u64, millis: u64| std::time::Duration::from_millis(seconds * 1000 + millis);
+        let unsupported = std::io::Error::from(std::io::ErrorKind::Unsupported);
+
+        assert_eq!(
+            signed_unix_secs(Ok(std::time::UNIX_EPOCH + at(5, 500))),
+            Some(5)
+        );
+        assert_eq!(signed_unix_secs(Ok(std::time::UNIX_EPOCH)), Some(0));
+        assert_eq!(
+            signed_unix_secs(Ok(std::time::UNIX_EPOCH - at(1, 0))),
+            Some(-1)
+        );
+        assert_eq!(
+            signed_unix_secs(Ok(std::time::UNIX_EPOCH - at(1, 500))),
+            Some(-2)
+        );
+        assert_eq!(signed_unix_secs(Err(unsupported)), None);
     }
 
     #[cfg(target_os = "windows")]

@@ -65,7 +65,8 @@
                     const entry = entries.find((item) => item.path.toLowerCase() === key);
                     if (entry) {
                         sides[side].size = entry.size;
-                        sides[side].modified = entry.modified;
+                        // A listing reports an unknown or pre-1970 time as zero.
+                        sides[side].modified = entry.modified > 0 ? entry.modified : null;
                     }
                 }
             })

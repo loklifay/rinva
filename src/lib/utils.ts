@@ -101,7 +101,7 @@ export function formatDateTimeDisplay(
     timestamp: number | null,
     locale?: string
 ): { time: string; date: string } | null {
-    if (!timestamp) return null;
+    if (timestamp === null) return null;
 
     const date = new Date(timestamp * 1000);
     if (Number.isNaN(date.getTime())) return null;

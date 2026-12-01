@@ -106,8 +106,15 @@ describe('formatDateTimeDisplay', () => {
 
     it('an empty or invalid timestamp gives null', () => {
         expect(formatDateTimeDisplay(null, 'en')).toBeNull();
-        expect(formatDateTimeDisplay(0, 'en')).toBeNull();
         expect(formatDateTimeDisplay(Number.NaN, 'en')).toBeNull();
+    });
+
+    it('the start of the epoch and dates before it are shown', () => {
+        const before = Math.floor(new Date(1960, 0, 1, 9, 30).getTime() / 1000);
+
+        expect(formatDateTimeDisplay(0, 'en')).not.toBeNull();
+        expect(formatDateTimeDisplay(before, 'en')?.date).toBe('January 1, 1960');
+        expect(formatDateTimeDisplay(before, 'en')?.time).toBe('09:30');
     });
 });
 

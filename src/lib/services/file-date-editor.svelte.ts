@@ -43,7 +43,7 @@ export function createFileDates() {
         let saving = $state(false);
 
         function reset(timestamp: number | null | undefined) {
-            if (!timestamp) {
+            if (timestamp === null || timestamp === undefined) {
                 date = '';
                 time = '';
                 return;

@@ -14,17 +14,18 @@ pub(crate) fn to_unix_secs(time: &FILETIME) -> u64 {
     (ticks / TICKS_PER_SECOND).saturating_sub(SECONDS_BEFORE_UNIX_EPOCH)
 }
 
-/// Saturates instead of wrapping: the frontend date is unbounded and overflows `u64` ticks at
-/// 1.8·10¹² seconds.
-pub(crate) fn from_unix_secs(unix_secs: u64) -> FILETIME {
+/// `None` outside the range a file time can hold: before 1601 (zero ticks included), or with the
+/// top bit set, which Windows rejects or reads as a "do not change" marker.
+pub(crate) fn from_unix_secs(unix_secs: i64) -> Option<FILETIME> {
     let ticks = unix_secs
-        .checked_add(SECONDS_BEFORE_UNIX_EPOCH)
-        .and_then(|secs| secs.checked_mul(TICKS_PER_SECOND))
-        .unwrap_or(u64::MAX);
-    FILETIME {
+        .checked_add(SECONDS_BEFORE_UNIX_EPOCH as i64)?
+        .checked_mul(TICKS_PER_SECOND as i64)
+        .filter(|ticks| *ticks > 0)?;
+    let ticks = ticks as u64;
+    Some(FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -34,8 +35,21 @@ mod tests {
     #[test]
     fn unix_seconds_survive_the_round_trip() {
         for secs in [0, 1, 1_700_000_000, 4_102_444_800] {
-            assert_eq!(to_unix_secs(&from_unix_secs(secs)), secs);
+            let time = from_unix_secs(secs).expect("in range");
+            assert_eq!(to_unix_secs(&time), secs as u64);
         }
+    }
+
+    #[test]
+    fn a_date_before_the_unix_epoch_is_a_file_time() {
+        let year_1960 = from_unix_secs(-315_619_200).expect("in range");
+        let ticks =
+            (u64::from(year_1960.dwHighDateTime) << 32) | u64::from(year_1960.dwLowDateTime);
+
+        assert_eq!(
+            ticks / TICKS_PER_SECOND,
+            SECONDS_BEFORE_UNIX_EPOCH - 315_619_200
+        );
     }
 
     #[test]
@@ -48,11 +62,13 @@ mod tests {
     }
 
     #[test]
-    fn date_beyond_filetime_range_saturates_instead_of_wrapping() {
-        let farthest = from_unix_secs(u64::MAX);
-        assert_eq!(
-            (farthest.dwHighDateTime, farthest.dwLowDateTime),
-            (u32::MAX, u32::MAX)
-        );
+    fn a_date_outside_the_file_time_range_is_refused() {
+        let first_second = -(SECONDS_BEFORE_UNIX_EPOCH as i64);
+
+        assert!(from_unix_secs(first_second).is_none());
+        assert!(from_unix_secs(first_second + 1).is_some());
+        assert!(from_unix_secs(i64::MAX / TICKS_PER_SECOND as i64).is_none());
+        assert!(from_unix_secs(i64::MAX).is_none());
+        assert!(from_unix_secs(i64::MIN).is_none());
     }
 }

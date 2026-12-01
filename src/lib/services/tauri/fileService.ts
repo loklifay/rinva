@@ -309,6 +309,7 @@ export async function getStorageInfo(): Promise<StorageInfo> {
     return await invoke<StorageInfo>('get_storage_info');
 }
 
+/** Unix seconds, negative before 1970. */
 export interface FileDates {
     created: number | null;
     modified: number | null;

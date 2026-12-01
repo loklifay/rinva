@@ -701,10 +701,11 @@ pub async fn is_directory(path: String) -> bool {
         .unwrap_or(false)
 }
 
+/// Unix seconds, negative before 1970.
 #[derive(serde::Serialize)]
 pub struct FileDates {
-    pub created: Option<u64>,
-    pub modified: Option<u64>,
+    pub created: Option<i64>,
+    pub modified: Option<i64>,
 }
 
 #[tauri::command]
@@ -712,11 +713,9 @@ pub async fn get_file_dates(path: String) -> CommandResult<FileDates> {
     crate::archive::ensure_ready(&path).await?;
     tokio::task::spawn_blocking(move || {
         let metadata = std::fs::metadata(&path).context("Failed to get file metadata")?;
-
-        let unix_secs = |time| crate::utils::since_unix_epoch(time).map(|since| since.as_secs());
         Ok(FileDates {
-            created: unix_secs(metadata.created()),
-            modified: unix_secs(metadata.modified()),
+            created: crate::utils::signed_unix_secs(metadata.created()),
+            modified: crate::utils::signed_unix_secs(metadata.modified()),
         })
     })
     .await
@@ -727,8 +726,8 @@ pub async fn get_file_dates(path: String) -> CommandResult<FileDates> {
 #[tauri::command]
 pub async fn set_file_dates(
     path: String,
-    created: Option<u64>,
-    modified: Option<u64>,
+    created: Option<i64>,
+    modified: Option<i64>,
 ) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
     tokio::task::spawn_blocking(move || {
@@ -744,13 +743,28 @@ pub async fn set_file_dates(
 #[cfg(target_os = "windows")]
 pub(crate) fn set_file_times_sync(
     edit: &FileEdit,
-    created: Option<u64>,
-    modified: Option<u64>,
+    created: Option<i64>,
+    modified: Option<i64>,
 ) -> CommandResult<()> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::SetFileTime;
+
+    let to_file_time = |unix_secs: Option<i64>| {
+        unix_secs
+            .map(|secs| {
+                crate::filetime::from_unix_secs(secs).ok_or_else(|| {
+                    CommandError::new(
+                        ErrorCode::Internal,
+                        format!("File time {secs} is outside the range Windows can store"),
+                    )
+                })
+            })
+            .transpose()
+    };
+    let created_ft = to_file_time(created)?;
+    let modified_ft = to_file_time(modified)?;
 
     let path = Path::new(edit.path());
     let _own = crate::own_writes::begin([path]);
@@ -762,9 +776,6 @@ pub(crate) fn set_file_times_sync(
         .context("Failed to open file")?;
 
     let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle() as _);
-
-    let created_ft = created.map(crate::filetime::from_unix_secs);
-    let modified_ft = modified.map(crate::filetime::from_unix_secs);
 
     // SAFETY: the handle belongs to `File`, which lives to the end of the function; the `FILETIME`
     // pointers point at local values and are needed only for the duration of the call.
@@ -785,8 +796,8 @@ pub(crate) fn set_file_times_sync(
 #[tauri::command]
 pub async fn set_file_dates(
     path: String,
-    _created: Option<u64>,
-    modified: Option<u64>,
+    _created: Option<i64>,
+    modified: Option<i64>,
 ) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
     use std::fs::FileTimes;
@@ -796,10 +807,22 @@ pub async fn set_file_dates(
         let Some(mtime) = modified else {
             return Ok(());
         };
+        let offset = Duration::from_secs(mtime.unsigned_abs());
+        let instant = if mtime >= 0 {
+            UNIX_EPOCH.checked_add(offset)
+        } else {
+            UNIX_EPOCH.checked_sub(offset)
+        }
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::Internal,
+                format!("File time {mtime} is out of range"),
+            )
+        })?;
 
         let _edit = FileEdit::begin(&path);
         let _own = crate::own_writes::begin([&path]);
-        let times = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
+        let times = FileTimes::new().set_modified(instant);
         std::fs::set_times(&path, times).context("Failed to set file times")?;
 
         Ok::<_, CommandError>(())

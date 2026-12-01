@@ -236,11 +236,11 @@ fn build(exif: &exif::Exif) -> ExifData {
 }
 
 /// Creation and modification time of a file, in seconds since the Unix epoch.
-pub(crate) type FileTimes = (Option<u64>, Option<u64>);
+pub(crate) type FileTimes = (Option<i64>, Option<i64>);
 
 pub(crate) fn file_times(path: &std::path::Path) -> Option<FileTimes> {
     let metadata = std::fs::metadata(path).ok()?;
-    let to_secs = |time| crate::utils::since_unix_epoch(time).map(|since| since.as_secs());
+    let to_secs = crate::utils::signed_unix_secs;
     Some((to_secs(metadata.created()), to_secs(metadata.modified())))
 }
 

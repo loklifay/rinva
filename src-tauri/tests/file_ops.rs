@@ -1779,3 +1779,21 @@ fn a_cut_of_a_clipboard_snapshot_is_refused() {
         .expect_err("a snapshot must not be cut");
     assert_eq!(error.code(), ErrorCode::ClipboardReadOnly);
 }
+
+#[tokio::test]
+async fn a_file_date_before_1970_is_written_and_read_back() {
+    use rinva_lib::commands::file_ops::{get_file_dates, set_file_dates};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scan.png");
+    write_source(&path);
+    let path = path.to_string_lossy().to_string();
+    let year_1960 = -315_619_200;
+
+    set_file_dates(path.clone(), None, Some(year_1960))
+        .await
+        .expect("set the date");
+
+    let dates = get_file_dates(path).await.expect("read the dates");
+    assert_eq!(dates.modified, Some(year_1960));
+}
