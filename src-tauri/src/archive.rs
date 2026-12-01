@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
@@ -146,9 +146,11 @@ struct EntryRef {
     size: u64,
     /// Last access in milliseconds since [`CLOCK_START`]; `0` means never.
     last_used: AtomicU64,
-    /// Live [`EntryHold`]s; a held entry is never evicted.
-    holds: AtomicUsize,
 }
+
+/// Live [`EntryHold`]s: entry key to the key of its unpack directory and the hold count. Kept
+/// outside [`REGISTRY`], since a held archive may leave it and a reopen replaces its [`Opened`].
+static HOLDS: LazyLock<Mutex<HashMap<String, (String, usize)>>> = LazyLock::new(Default::default);
 
 impl EntryRef {
     fn touch(&self) {
@@ -156,7 +158,7 @@ impl EntryRef {
     }
 
     fn protected(&self, now: u64, protected_for: Duration) -> bool {
-        if self.holds.load(Ordering::SeqCst) > 0 {
+        if HOLDS.lock().contains_key(&self.key) {
             return true;
         }
         let used = self.last_used.load(Ordering::Relaxed);
@@ -508,7 +510,6 @@ pub fn open_with_limit(
             index,
             size,
             last_used: AtomicU64::new(0),
-            holds: AtomicUsize::new(0),
         });
     }
 
@@ -666,12 +667,17 @@ fn ready_entry(
 
 /// An archive entry kept on disk past [`CacheLimit::protected_for`] until dropped. Empty for a
 /// path outside archives.
-pub struct EntryHold(Option<(Arc<Opened>, usize)>);
+pub struct EntryHold(Option<String>);
 
 impl Drop for EntryHold {
     fn drop(&mut self) {
-        if let Some((opened, slot)) = &self.0 {
-            opened.entries[*slot].holds.fetch_sub(1, Ordering::SeqCst);
+        let Some(key) = &self.0 else { return };
+        let mut holds = HOLDS.lock();
+        if let Some((_, count)) = holds.get_mut(key) {
+            *count -= 1;
+            if *count == 0 {
+                holds.remove(key);
+            }
         }
     }
 }
@@ -682,8 +688,13 @@ pub fn hold_blocking(path: &str) -> CommandResult<EntryHold> {
     let Some((opened, slot)) = locate_or_reopen(path)? else {
         return Ok(EntryHold(None));
     };
-    opened.entries[slot].holds.fetch_add(1, Ordering::SeqCst);
-    let hold = EntryHold(Some((Arc::clone(&opened), slot)));
+    let key = opened.entries[slot].key.clone();
+    HOLDS
+        .lock()
+        .entry(key.clone())
+        .or_insert_with(|| (path_compare_key(&opened.root), 0))
+        .1 += 1;
+    let hold = EntryHold(Some(key));
     ready_entry(&opened, slot, Urgency::Shown, None)?;
     Ok(hold)
 }
@@ -852,6 +863,11 @@ fn evict(
             return used;
         }
         let key = path_compare_key(&directory);
+        // Held across the removal, so a new hold waits until the directory is gone.
+        let holds = HOLDS.lock();
+        if holds.values().any(|(root, _)| *root == key) {
+            continue;
+        }
         let registry = REGISTRY.read();
         if registry
             .iter()

@@ -454,6 +454,42 @@ fn a_held_page_survives_the_unpacking_of_later_pages() {
     drop(held);
 }
 
+/// Nine other archives push the printed one out of the registry while its page is read.
+#[test]
+fn a_held_page_survives_the_sweep_after_its_archive_leaves_the_registry() {
+    let red = png([200, 0, 0, 255]);
+    let fixture = fixture("book.cbz", &[("001.png", red.clone())]);
+    let page = open(&fixture).remove(0);
+
+    let held = rinva_lib::archive::hold_blocking(&page.path).expect("hold page");
+    let others = fixture.cache.parent().expect("fixture root");
+    for index in 0..9 {
+        let other = others.join(format!("other-{index}.cbz"));
+        build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
+        rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
+            .expect("open other archive");
+    }
+    assert_eq!(
+        rinva_lib::archive::owner_of(&page.path),
+        None,
+        "the printed archive must be evicted from the registry"
+    );
+
+    rinva_lib::archive::gc_at(&fixture.cache, 0);
+
+    assert_eq!(
+        std::fs::read(&page.path).expect("read held page"),
+        red,
+        "a held page must stay on disk"
+    );
+    drop(held);
+    rinva_lib::archive::gc_at(&fixture.cache, 0);
+    assert!(
+        !Path::new(&page.path).exists(),
+        "a released page is swept like any other"
+    );
+}
+
 #[test]
 fn the_sweep_keeps_the_open_archive_and_evicts_the_rest() {
     let fixture = fixture("book.cbz", &[("001.png", png([9, 9, 9, 255]))]);
