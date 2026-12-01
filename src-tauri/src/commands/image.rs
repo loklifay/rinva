@@ -911,14 +911,10 @@ impl FrameRoute {
             Self::Browser { .. } => return 1,
             Self::Svg => None,
             Self::Oversized { width, height } => Some((width, height)),
-            Self::Recoded { dimensions } => {
-                dimensions.or_else(|| crate::frame_geometry::read_source_dimensions(path))
-            }
-            Self::Page(_) | Self::Jxl | Self::Raw => {
-                crate::frame_geometry::read_source_dimensions(path)
-            }
+            Self::Recoded { dimensions } => dimensions.or_else(|| decoded_dimensions(path)),
+            Self::Page(_) | Self::Jxl | Self::Raw => decoded_dimensions(path),
             #[cfg(target_os = "windows")]
-            Self::Heif | Self::Avif => crate::frame_geometry::read_source_dimensions(path),
+            Self::Heif | Self::Avif => decoded_dimensions(path),
         };
         frame_footprint_mib(path, dimensions)
     }
@@ -1342,7 +1338,7 @@ impl DecodeTicket {
         let memory = match self.budget {
             DecodeBudget::Prepaid => None,
             DecodeBudget::Viewer => {
-                let dimensions = crate::frame_geometry::read_source_dimensions(path);
+                let dimensions = decoded_dimensions(path);
                 let permits = frame_footprint_mib(path, dimensions).min(VIEWER_MEMORY_BUDGET_MIB);
                 Some(match &self.stop {
                     Some(stop) => acquire_memory_until_cancelled(&VIEWER_MEMORY, permits, stop)?,
@@ -1370,9 +1366,7 @@ static PREFETCH_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(||
 fn prefetch_plan(path: &str) -> (Option<FrameRoute>, u32) {
     let ext = ext_of(path);
     if crate::archive::is_archive_entry(path) {
-        let dimensions = (ext != "svg")
-            .then(|| crate::frame_geometry::read_source_dimensions(path))
-            .flatten();
+        let dimensions = (ext != "svg").then(|| decoded_dimensions(path)).flatten();
         return (None, frame_footprint_mib(path, dimensions));
     }
     match FrameRoute::select(path, &ext, 0) {
@@ -1400,6 +1394,16 @@ fn prefetch_step(path: &str) -> PrefetchStep {
     }
     let (route, footprint) = prefetch_plan(path);
     PrefetchStep::Decode(route, footprint)
+}
+
+/// Dimensions of the frame the viewer decodes. A RAW may be developed from the sensor, while the
+/// gallery layout ([`crate::frame_geometry::read_source_dimensions`]) follows its preview.
+fn decoded_dimensions(path: &str) -> Option<(u32, u32)> {
+    if is_raw_format(&ext_of(path)) {
+        crate::pixel_source::raw_frame_dimensions(path)
+    } else {
+        crate::frame_geometry::read_source_dimensions(path)
+    }
 }
 
 /// MiB of a decoded frame, counted as RGBA8 like [`crate::utils::MAX_DECODE_ALLOC`]. Without

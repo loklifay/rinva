@@ -93,7 +93,7 @@ pub(crate) fn read_metadata(path: &str) -> CarriedMetadata {
 /// sensor. Both are rotated per [`crate::raw_preview::orientation`].
 pub(crate) fn raw_frame(path: &str) -> CommandResult<DynamicImage> {
     if let Some(image) = raw_embedded_image(path)
-        && image.width().max(image.height()) >= crate::raw_preview::USABLE_PREVIEW_SIDE
+        && preview_stands_for_raw((image.width(), image.height()))
     {
         return Ok(match image {
             DynamicImage::ImageRgb8(_) => image,
@@ -102,6 +102,38 @@ pub(crate) fn raw_frame(path: &str) -> CommandResult<DynamicImage> {
     }
 
     raw_developed_image(path)
+}
+
+/// Dimensions of the frame [`raw_frame`] returns, without decoding pixels: the preview's, or the
+/// developed sensor's when the preview is too small. `None` if neither is known.
+pub(crate) fn raw_frame_dimensions(path: &str) -> Option<(u32, u32)> {
+    let preview = crate::raw_preview::preview_dimensions(path);
+    if preview.is_some_and(preview_stands_for_raw) {
+        return preview;
+    }
+    developed_dimensions(path)
+}
+
+fn preview_stands_for_raw((width, height): (u32, u32)) -> bool {
+    width.max(height) >= crate::raw_preview::USABLE_PREVIEW_SIDE
+}
+
+/// The size [`raw_developed_image`] produces: the sensor reduced to the side limit, turned.
+#[cfg(windows)]
+fn developed_dimensions(path: &str) -> Option<(u32, u32)> {
+    let (width, height) = crate::windows_wic::frame_dimensions(path).ok()?;
+    let (width, height) =
+        crate::windows_wic::fit(width, height, crate::utils::MAX_IMAGE_DIMENSIONS);
+    Some(crate::frame_geometry::oriented_dimensions(
+        crate::raw_preview::orientation(path),
+        width,
+        height,
+    ))
+}
+
+#[cfg(not(windows))]
+fn developed_dimensions(_path: &str) -> Option<(u32, u32)> {
+    None
 }
 
 /// The XMP packet comes from [`crate::xmp`] and only falls back to the decoder, which for JPEG

@@ -47,7 +47,8 @@ impl From<String> for DecodeError {
     }
 }
 
-fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
+/// The size a `w`×`h` frame is reduced to so that no side exceeds `max`.
+pub(crate) fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
     if w <= max && h <= max {
         return (w, h);
     }

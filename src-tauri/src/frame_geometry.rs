@@ -93,8 +93,8 @@ fn jxl_dimensions(path: &str) -> Option<(u32, u32)> {
     Some((image.width(), image.height()))
 }
 
-/// Dimensions of the embedded preview, not the sensor, since the preview is what is displayed.
-/// Read from the embedded JPEG header without decoding.
+/// Dimensions of the embedded preview, not the sensor, since the thumbnail is made from the
+/// preview. Read from the embedded JPEG header without decoding.
 pub(crate) fn raw_dimensions(path: &str) -> Option<(u32, u32)> {
     crate::raw_preview::preview_dimensions(path)
 }
