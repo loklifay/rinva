@@ -199,12 +199,22 @@ pub async fn get_exif(path: String) -> CommandResult<ExifData> {
     tokio::task::spawn_blocking(move || read(&path)).await?
 }
 
+/// Unparsed date taken: `DateTimeOriginal`, falling back to `DateTime`.
+fn date_taken_text(exif: &exif::Exif) -> Option<String> {
+    get_exif_string(exif, Tag::DateTimeOriginal).or_else(|| get_exif_string(exif, Tag::DateTime))
+}
+
+/// [`date_taken_text`] of a file, without preparing the other panel fields.
+pub(crate) fn read_date_taken_text(path: &str) -> Option<String> {
+    let file = File::open(path).ok()?;
+    date_taken_text(&exif_of(file).ok()?)
+}
+
 fn build(exif: &exif::Exif) -> ExifData {
     ExifData {
         camera_make: get_exif_string(exif, Tag::Make),
         camera_model: get_exif_string(exif, Tag::Model),
-        date_taken: get_exif_string(exif, Tag::DateTimeOriginal)
-            .or_else(|| get_exif_string(exif, Tag::DateTime)),
+        date_taken: date_taken_text(exif),
         exposure_time: get_exif_string(exif, Tag::ExposureTime),
         f_number: get_exif_string(exif, Tag::FNumber),
         iso: get_exif_u32(exif, Tag::PhotographicSensitivity),
@@ -525,8 +535,7 @@ pub async fn get_basic_exif(path: String) -> CommandResult<BasicExifInfo> {
 
                 Ok(BasicExifInfo {
                     camera,
-                    date: get_exif_string(&exif, Tag::DateTimeOriginal)
-                        .or_else(|| get_exif_string(&exif, Tag::DateTime)),
+                    date: date_taken_text(&exif),
                     dimensions,
                     iso: get_exif_u32(&exif, Tag::PhotographicSensitivity),
                     exposure: get_exif_string(&exif, Tag::ExposureTime),

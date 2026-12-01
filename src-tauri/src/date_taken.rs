@@ -120,10 +120,7 @@ fn local_time(instant: std::time::SystemTime) -> CommandResult<PrimitiveDateTime
 
 /// Date taken of a file. An unfilled camera field (`    :  :     :  :  `) reads as no date.
 pub fn read(path: &str) -> Option<PrimitiveDateTime> {
-    crate::commands::exif::read_sync(path)?
-        .date_taken
-        .as_deref()
-        .and_then(parse_exif)
+    parse_exif(&crate::commands::exif::read_date_taken_text(path)?)
 }
 
 fn invalid(detail: String) -> CommandError {
