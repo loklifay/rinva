@@ -250,6 +250,8 @@ interface ImageState {
     /** Animation frames or document pages in the file; 1 means nothing to browse. */
     frameCount: number;
     frameIndex: number;
+    /** The frame is held still. Otherwise the WebView plays an animation from the file. */
+    still: boolean;
     frameKind: FrameKind;
     loading: boolean;
     error: string | null;
@@ -275,6 +277,7 @@ function createImageStore() {
         vector: false,
         frameCount: 1,
         frameIndex: 0,
+        still: false,
         frameKind: 'single',
         loading: false,
         error: null,
@@ -289,6 +292,10 @@ function createImageStore() {
         fitMode: 'contain'
     });
 
+    /**
+     * The frame without transforms. `null` when the frame arrived already transformed: it is
+     * requested again only if the transforms are reset.
+     */
     let originalData: string | null = null;
     /** Size before transforms; a 90/270 degree rotation swaps the sides. */
     let originalWidth = 0;
@@ -298,7 +305,7 @@ function createImageStore() {
      * The frame and profile requested last. `state` changes only with the pixels, while two
      * key presses before a reply must request different pages.
      */
-    let target = { frameIndex: 0, colorManaged: true };
+    let target = { frameIndex: 0, colorManaged: true, still: false };
     /** `transformToken` of the frame request for `target` until its reply arrives. */
     let targetToken: number | null = null;
 
@@ -394,6 +401,10 @@ function createImageStore() {
         return state.rotation !== 0 || state.flipHorizontal || state.flipVertical || state.inverted;
     }
 
+    function viewTransformKey(): string {
+        return `${state.rotation}:${state.flipHorizontal}:${state.flipVertical}:${state.inverted}`;
+    }
+
     async function applyTransform() {
         const path = state.path;
         if (!path) return;
@@ -432,41 +443,56 @@ function createImageStore() {
     }
 
     /**
-     * Transforms belong to the screen, not the frame, and are applied to the arriving frame.
-     * A failure resets the target to the shown frame.
+     * With transforms the frame is requested already transformed, and again if they change
+     * before the reply. A failure resets the target to the shown frame.
      */
-    async function showTarget() {
+    async function showTarget(): Promise<void> {
         const path = state.path;
         if (!path) return;
-        const { frameIndex, colorManaged } = target;
+        const { frameIndex, colorManaged, still } = target;
+        const transformed = hasViewTransform();
+        const transform = viewTransformKey();
         const load = loadToken;
         const token = ++transformToken;
         targetToken = token;
         const requestId = beginViewRequest();
 
         try {
-            const result = await loadImageFrame(path, frameIndex, colorManaged, requestId);
+            const result = transformed
+                ? await transformImage(
+                      path,
+                      state.rotation,
+                      state.flipHorizontal,
+                      state.flipVertical,
+                      state.inverted,
+                      frameIndex,
+                      colorManaged,
+                      requestId
+                  )
+                : await loadImageFrame(path, frameIndex, colorManaged, requestId, still);
             endViewRequest(requestId);
             if (!isCurrent(path, load, token)) return;
+            if (viewTransformKey() !== transform) return await showTarget();
 
             targetToken = null;
-            originalData = result.data;
+            originalData = transformed ? null : result.data;
             originalWidth = result.width;
             originalHeight = result.height;
             state.frameIndex = frameIndex;
             state.colorManaged = colorManaged;
-            if (hasViewTransform()) {
-                await applyTransform();
-            } else {
-                state.data = result.data;
-                state.width = result.width;
-                state.height = result.height;
-            }
+            state.still = still;
+            state.data = result.data;
+            state.width = result.width;
+            state.height = result.height;
         } catch (e) {
             endViewRequest(requestId);
             if (!isCurrent(path, load, token)) return;
             targetToken = null;
-            target = { frameIndex: state.frameIndex, colorManaged: state.colorManaged };
+            target = {
+                frameIndex: state.frameIndex,
+                colorManaged: state.colorManaged,
+                still: state.still
+            };
             state.error = errorText(e);
         }
     }
@@ -583,10 +609,11 @@ function createImageStore() {
                 state.colorManaged = true;
                 applyNavigationView(previousPath, path, previous);
 
-                target = { frameIndex: 0, colorManaged: true };
+                target = { frameIndex: 0, colorManaged: true, still: false };
                 targetToken = null;
                 state.frameCount = 1;
                 state.frameIndex = 0;
+                state.still = false;
                 state.frameKind = 'single';
                 void refreshFrameInfo(path, token);
             } catch (e) {
@@ -705,14 +732,26 @@ function createImageStore() {
             await retransform();
         },
 
-        /** The frame arrives re-encoded; the WebView cannot pause an animation on a frame. */
+        /**
+         * The frame arrives re-encoded and held still, the first one too: the WebView cannot
+         * pause an animation on a frame.
+         */
         async setFrame(index: number) {
             if (!state.path || state.frameCount <= 1) return;
 
             const frameIndex = Math.max(0, Math.min(state.frameCount - 1, index));
-            if (frameIndex === target.frameIndex) return;
+            const playing = state.frameKind === 'animation' && !target.still;
+            if (frameIndex === target.frameIndex && !playing) return;
 
-            target = { ...target, frameIndex };
+            target = { ...target, frameIndex, still: true };
+            await showTarget();
+        },
+
+        /** Hands the file back to the WebView, which plays the animation from the start. */
+        async play() {
+            if (!state.path || state.frameKind !== 'animation' || !target.still) return;
+
+            target = { ...target, frameIndex: 0, still: false };
             await showTarget();
         },
 
@@ -732,7 +771,10 @@ function createImageStore() {
             return this.setFrame(target.frameIndex - 1);
         },
 
-        /** While a frame request is in flight, reset only clears transforms; the frame arrives on its own. */
+        /**
+         * While a frame request is in flight, reset only clears transforms. The frame arrives on
+         * its own. A frame that arrived transformed is requested again without them.
+         */
         async resetTransforms() {
             if (!state.path) return;
 
@@ -741,6 +783,7 @@ function createImageStore() {
             state.flipVertical = false;
             state.inverted = false;
             if (targetPending()) return;
+            if (originalData === null) return showTarget();
             // Invalidates a rotation whose reply is still in flight.
             transformToken++;
             cancelViewRequest();
@@ -764,11 +807,12 @@ function createImageStore() {
             state.vector = false;
             state.frameCount = 1;
             state.frameIndex = 0;
+            state.still = false;
             state.frameKind = 'single';
             state.loading = false;
             state.error = null;
             state.colorManaged = true;
-            target = { frameIndex: 0, colorManaged: true };
+            target = { frameIndex: 0, colorManaged: true, still: false };
             targetToken = null;
 
             originalData = null;

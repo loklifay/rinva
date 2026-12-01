@@ -505,7 +505,8 @@ describe('imageStore', () => {
                 'C:\\a\\1.jpg',
                 0,
                 false,
-                expect.any(Number)
+                expect.any(Number),
+                false
             );
             expect(imageStore.state.data).toBe('unmanaged');
             expect(imageStore.state.colorManaged).toBe(false);
@@ -539,21 +540,24 @@ describe('imageStore', () => {
             expect(imageStore.state.colorManaged).toBe(true);
         });
 
-        it('for a rotated frame the copy without the profile is immediately applied rotated', async () => {
+        it('for a rotated frame the copy without the profile arrives rotated in one request', async () => {
             mockTransformImage.mockResolvedValueOnce({ data: 'rotated', width: 10, height: 10 });
             await imageStore.rotate(90);
-            const unmanaged = deferred<ReturnType<typeof frame>>();
-            mockLoadImageFrame.mockReturnValue(unmanaged.promise);
-            const rotatedUnmanaged = deferred<ReturnType<typeof frame>>();
-            mockTransformImage.mockReturnValue(rotatedUnmanaged.promise);
+            mockTransformImage.mockResolvedValueOnce(frame('rotated unmanaged'));
 
-            const switching = imageStore.setColorManaged(false);
-            unmanaged.resolve(frame('unmanaged'));
-            await vi.waitFor(() => expect(mockTransformImage).toHaveBeenCalledTimes(2));
+            await imageStore.setColorManaged(false);
 
-            expect(imageStore.state.data).toBe('rotated');
-            rotatedUnmanaged.resolve(frame('rotated unmanaged'));
-            await switching;
+            expect(mockLoadImageFrame).not.toHaveBeenCalled();
+            expect(mockTransformImage).toHaveBeenLastCalledWith(
+                'C:\\a\\1.jpg',
+                90,
+                false,
+                false,
+                false,
+                0,
+                false,
+                expect.any(Number)
+            );
             expect(imageStore.state.data).toBe('rotated unmanaged');
         });
     });
@@ -600,7 +604,8 @@ describe('imageStore', () => {
                     'C:\\a\\scan.tiff',
                     2,
                     true,
-                    expect.any(Number)
+                    expect.any(Number),
+                    true
                 );
                 expect(imageStore.state.frameIndex).toBe(2);
                 expect(imageStore.state.data).toBe('page 3');
@@ -640,7 +645,8 @@ describe('imageStore', () => {
                     'C:\\a\\scan.tiff',
                     1,
                     false,
-                    expect.any(Number)
+                    expect.any(Number),
+                    true
                 );
                 expect(imageStore.state.frameIndex).toBe(1);
                 expect(imageStore.state.colorManaged).toBe(false);
@@ -687,6 +693,88 @@ describe('imageStore', () => {
                 );
                 expect(imageStore.state.data).toBe('page 2 rotated');
             });
+
+            it('a page turned under a rotation is decoded once, already rotated', async () => {
+                mockTransformImage.mockResolvedValue(frame('rotated'));
+                await imageStore.rotate(90);
+                mockTransformImage.mockResolvedValue(frame('page 2 rotated'));
+
+                await imageStore.nextFrame();
+
+                expect(mockLoadImageFrame).not.toHaveBeenCalled();
+                expect(mockTransformImage).toHaveBeenLastCalledWith(
+                    'C:\\a\\scan.tiff',
+                    90,
+                    false,
+                    false,
+                    false,
+                    1,
+                    true,
+                    expect.any(Number)
+                );
+                expect(imageStore.state.data).toBe('page 2 rotated');
+            });
+
+            it('resetting a page that arrived rotated requests it without the rotation', async () => {
+                mockTransformImage.mockResolvedValue(frame('page 2 rotated'));
+                await imageStore.rotate(90);
+                await imageStore.nextFrame();
+                mockLoadImageFrame.mockResolvedValue(frame('page 2'));
+
+                await imageStore.resetTransforms();
+
+                expect(mockLoadImageFrame).toHaveBeenCalledWith(
+                    'C:\\a\\scan.tiff',
+                    1,
+                    true,
+                    expect.any(Number),
+                    true
+                );
+                expect(imageStore.state.data).toBe('page 2');
+            });
+        });
+    });
+
+    describe('animation frames', () => {
+        beforeEach(async () => {
+            mockLoadImage.mockResolvedValue({ data: 'asset:clip.gif', width: 10, height: 10 });
+            await imageStore.load('C:\\a\\clip.gif');
+            imageStore.state.frameCount = 3;
+            imageStore.state.frameKind = 'animation';
+        });
+
+        it('"first" holds frame zero still instead of playing the file', async () => {
+            mockLoadImageFrame.mockResolvedValue(frame('frame 1'));
+
+            await imageStore.setFrame(0);
+
+            expect(mockLoadImageFrame).toHaveBeenCalledWith(
+                'C:\\a\\clip.gif',
+                0,
+                true,
+                expect.any(Number),
+                true
+            );
+            expect(imageStore.state.still).toBe(true);
+            expect(imageStore.state.data).toBe('frame 1');
+        });
+
+        it('"play" hands the file back after a held frame', async () => {
+            mockLoadImageFrame.mockResolvedValueOnce(frame('frame 2'));
+            await imageStore.nextFrame();
+            mockLoadImageFrame.mockResolvedValueOnce(frame('asset:clip.gif'));
+
+            await imageStore.play();
+
+            expect(mockLoadImageFrame).toHaveBeenLastCalledWith(
+                'C:\\a\\clip.gif',
+                0,
+                true,
+                expect.any(Number),
+                false
+            );
+            expect(imageStore.state.still).toBe(false);
+            expect(imageStore.state.frameIndex).toBe(0);
         });
     });
 

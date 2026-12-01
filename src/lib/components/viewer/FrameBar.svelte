@@ -6,15 +6,17 @@
     let frameCount = $derived(imageStore.state.frameCount);
     let frameIndex = $derived(imageStore.state.frameIndex);
     let animated = $derived(imageStore.state.frameKind === 'animation');
+    let playing = $derived(animated && !imageStore.state.still);
 
     let label = $derived(animated ? $t('frames.frames') : $t('frames.pages'));
 </script>
 
 {#if frameCount > 1}
     <div class="frame-bar" role="group" aria-label={label}>
+        <!-- While the animation plays, "first" stops it on frame zero. -->
         <IconButton
             size="sm"
-            disabled={frameIndex === 0}
+            disabled={frameIndex === 0 && !playing}
             title={$t('frames.first')}
             onclick={() => imageStore.setFrame(0)}
         >
@@ -51,12 +53,12 @@
         </IconButton>
 
         {#if animated}
-            <!-- The WebView plays the animation from the file, so "play" returns to frame zero. -->
+            <!-- The WebView plays the animation from the file, so "play" starts from frame zero. -->
             <IconButton
                 size="sm"
-                disabled={frameIndex === 0}
+                disabled={playing}
                 title={$t('frames.play')}
-                onclick={() => imageStore.setFrame(0)}
+                onclick={() => imageStore.play()}
             >
                 <Icon name="play" size={16} />
             </IconButton>

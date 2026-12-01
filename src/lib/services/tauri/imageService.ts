@@ -11,17 +11,24 @@ export async function loadImage(path: string, requestId?: number): Promise<Image
 }
 
 /**
- * An animation frame or document page. Frame 0 behaves like loadImage: browser formats
- * go to the WebView as a file and it plays them itself. `requestId` is as in {@link loadImage}.
+ * An animation frame or document page. Frame 0 of a browser format goes to the WebView as a file
+ * that plays itself, unless `still` is set. `requestId` is as in {@link loadImage}.
  */
 export async function loadImageFrame(
     path: string,
     frameIndex: number,
     applyProfile: boolean = true,
-    requestId?: number
+    requestId?: number,
+    still: boolean = false
 ): Promise<ImageData> {
     return withAssetSrc(
-        await invoke<ImageData>('load_image_frame', { path, frameIndex, applyProfile, requestId })
+        await invoke<ImageData>('load_image_frame', {
+            path,
+            frameIndex,
+            applyProfile,
+            still,
+            requestId
+        })
     );
 }
 
