@@ -8,13 +8,14 @@
 //! ([`crate::read_only::deny_write`]).
 
 use crate::atomic_write::{Durability, write_file_atomic};
+use crate::commands::cancel::CancelSignal;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::models::ImageEntry;
 use crate::utils::{ext_of, is_supported_extension, path_compare_key};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -248,7 +249,12 @@ impl ExtractGate {
         Some(ExtractTurn(self))
     }
 
-    fn enter(&self, urgency: Urgency) -> ExtractTurn<'_> {
+    /// A cancelled `stop` leaves the queue once [`ExtractGate::wake`] runs.
+    fn enter(
+        &self,
+        urgency: Urgency,
+        stop: Option<&CancelSignal>,
+    ) -> CommandResult<ExtractTurn<'_>> {
         let mut state = self.state.lock();
         let shown = urgency == Urgency::Shown;
         if shown {
@@ -259,7 +265,12 @@ impl ExtractGate {
             state.waiting += 1;
             self.arrived.notify_all();
         }
+        let mut cancelled = false;
         while state.busy || (!shown && state.shown_waiting > 0) {
+            if stop.is_some_and(CancelSignal::is_cancelled) {
+                cancelled = true;
+                break;
+            }
             self.released.wait(&mut state);
         }
         #[cfg(test)]
@@ -269,8 +280,20 @@ impl ExtractGate {
         if shown {
             state.shown_waiting -= 1;
         }
+        if cancelled {
+            drop(state);
+            // Background waiters may have stood behind this shown one.
+            self.released.notify_all();
+            return Err(crate::commands::cancel::cancelled_error());
+        }
         state.busy = true;
-        ExtractTurn(self)
+        Ok(ExtractTurn(self))
+    }
+
+    /// Lets waiters recheck their cancellation. The lock orders the wake after a waiter's check.
+    fn wake(&self) {
+        let _state = self.state.lock();
+        self.released.notify_all();
     }
 
     /// Blocks until `count` threads wait in [`ExtractGate::enter`].
@@ -541,33 +564,61 @@ pub fn owner_of(path: &str) -> Option<PathBuf> {
 /// Unpacks an archive entry if not on disk. Commands that read a file by path call it first;
 /// work runs in [`tokio::task::spawn_blocking`].
 pub async fn ensure_ready(path: &str) -> CommandResult<()> {
+    ensure_ready_cancellable(path, None).await
+}
+
+/// [`ensure_ready`] that `stop` interrupts both in the queue and during the unpack. `None` means
+/// not cancellable.
+pub async fn ensure_ready_cancellable(
+    path: &str,
+    stop: Option<&CancelSignal>,
+) -> CommandResult<()> {
     match locate(path) {
         Some((opened, slot)) => {
             opened.entries[slot].touch();
             if opened.ready.read().contains(&slot) {
                 return Ok(());
             }
-            tokio::task::spawn_blocking(move || extract(&opened, slot, Urgency::Shown))
-                .await
-                .context("Archive task failed")?
         }
-        None if is_archive_entry(path) => {
-            let path = path.to_string();
-            tokio::task::spawn_blocking(move || ensure_ready_as(&path, Urgency::Shown))
-                .await
-                .context("Archive task failed")?
-        }
-        None => Ok(()),
+        None if is_archive_entry(path) => {}
+        None => return Ok(()),
     }
+    // The watch lives in the blocking task: a caller that stops awaiting may cancel only later.
+    let watch = stop.map(wake_queues_on_cancel);
+    let (path, stop) = (path.to_string(), stop.cloned());
+    tokio::task::spawn_blocking(move || {
+        let _watch = watch;
+        ensure_ready_as(&path, Urgency::Shown, stop.as_ref())
+    })
+    .await
+    .context("Archive task failed")?
+}
+
+/// Wakes the unpack queues of open archives when `stop` fires, until the guard drops.
+fn wake_queues_on_cancel(stop: &CancelSignal) -> tokio_util::sync::DropGuard {
+    let finished = tokio_util::sync::CancellationToken::new();
+    let (stop, watched) = (stop.clone(), finished.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stop.cancelled() => {
+                let open: Vec<Arc<Opened>> = REGISTRY.read().clone();
+                for opened in open {
+                    opened.gate.wake();
+                }
+            }
+            () = watched.cancelled() => {}
+        }
+    });
+    finished.drop_guard()
 }
 
 /// [`ensure_ready`] for background work on a blocking thread (thumbnails, prefetch); display
 /// unpacks go first.
 pub fn ensure_ready_blocking(path: &str) -> CommandResult<()> {
-    ensure_ready_as(path, Urgency::Background)
+    ensure_ready_as(path, Urgency::Background, None)
 }
 
-fn ensure_ready_as(path: &str, urgency: Urgency) -> CommandResult<()> {
+fn ensure_ready_as(path: &str, urgency: Urgency, stop: Option<&CancelSignal>) -> CommandResult<()> {
     let (opened, slot) = match locate(path) {
         Some(found) => found,
         None => match reopen(path)? {
@@ -579,7 +630,7 @@ fn ensure_ready_as(path: &str, urgency: Urgency) -> CommandResult<()> {
     if opened.ready.read().contains(&slot) {
         return Ok(());
     }
-    extract(&opened, slot, urgency)
+    extract(&opened, slot, urgency, stop)
 }
 
 /// Re-registers the dropped archive owning `path`. `None` if the path is not an entry or its file
@@ -606,13 +657,38 @@ fn reopen(path: &str) -> CommandResult<Option<(Arc<Opened>, usize)>> {
         .ok_or_else(|| lost(&"the archive has changed since it was opened"))
 }
 
-fn extract(opened: &Opened, slot: usize, urgency: Urgency) -> CommandResult<()> {
+fn interrupted(stop: Option<&CancelSignal>) -> CommandResult<()> {
+    stop.map_or(Ok(()), CancelSignal::interrupted)
+}
+
+/// Fails the read once `stop` fires, which aborts the atomic write of an unpack.
+struct Interruptible<'a, R> {
+    inner: R,
+    stop: Option<&'a CancelSignal>,
+}
+
+impl<R: Read> Read for Interruptible<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.is_some_and(CancelSignal::is_cancelled) {
+            return Err(std::io::Error::other("archive unpack cancelled"));
+        }
+        self.inner.read(buffer)
+    }
+}
+
+fn extract(
+    opened: &Opened,
+    slot: usize,
+    urgency: Urgency,
+    stop: Option<&CancelSignal>,
+) -> CommandResult<()> {
     // Recheck under the queue: a waiting thread usually waited for this same entry.
-    let _turn = opened.gate.enter(urgency);
+    let _turn = opened.gate.enter(urgency, stop)?;
     let mut zip = opened.zip.lock();
     if opened.ready.read().contains(&slot) {
         return Ok(());
     }
+    interrupted(stop)?;
 
     let expected = &opened.entries[slot];
     // Unpacked by an earlier open; the size check rejects an unrelated file of the same name.
@@ -651,11 +727,17 @@ fn extract(opened: &Opened, slot: usize, urgency: Urgency) -> CommandResult<()> 
     }
 
     // The decompression stream can yield more than the declared size.
-    let mut limited = std::io::Read::take(&mut entry, MAX_ENTRY_BYTES);
+    let mut limited = Interruptible {
+        inner: Read::take(&mut entry, MAX_ENTRY_BYTES),
+        stop,
+    };
     let mut written = 0;
     write_file_atomic(&expected.destination, Durability::Buffered, |writer| {
-        written = std::io::copy(&mut limited, writer)
-            .map_err(|e| CommandError::from(e).context("Failed to unpack archive entry"))?;
+        written = std::io::copy(&mut limited, writer).map_err(|e| {
+            interrupted(stop)
+                .err()
+                .unwrap_or_else(|| CommandError::from(e).context("Failed to unpack archive entry"))
+        })?;
         Ok(())
     })?;
 
@@ -843,12 +925,12 @@ mod tests {
     fn a_shown_entry_is_unpacked_before_waiting_background_ones() {
         let gate = Arc::new(ExtractGate::default());
         let order = Arc::new(Mutex::new(Vec::new()));
-        let running = gate.enter(Urgency::Background);
+        let running = gate.enter(Urgency::Background, None);
 
         let waiter = |urgency: Urgency| {
             let (gate, order) = (Arc::clone(&gate), Arc::clone(&order));
             std::thread::spawn(move || {
-                let _turn = gate.enter(urgency);
+                let _turn = gate.enter(urgency, None);
                 order.lock().push(urgency);
             })
         };
@@ -861,6 +943,33 @@ mod tests {
         shown.join().expect("join shown");
 
         assert_eq!(*order.lock(), [Urgency::Shown, Urgency::Background]);
+    }
+
+    #[test]
+    fn a_cancelled_waiter_leaves_the_queue_without_waiting_for_the_unpack() {
+        let gate = Arc::new(ExtractGate::default());
+        let running = gate
+            .enter(Urgency::Background, None)
+            .expect("enter free queue");
+        let stop = CancelSignal::new();
+        let waiter = {
+            let (gate, stop) = (Arc::clone(&gate), stop.clone());
+            std::thread::spawn(move || {
+                gate.enter(Urgency::Shown, Some(&stop))
+                    .map(drop)
+                    .map_err(|error| error.code())
+            })
+        };
+        gate.await_waiters(1);
+
+        stop.cancel();
+        gate.wake();
+
+        assert_eq!(
+            waiter.join().expect("join waiter"),
+            Err(ErrorCode::Cancelled)
+        );
+        drop(running);
     }
 
     #[test]

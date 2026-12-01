@@ -257,6 +257,26 @@ fn an_evicted_archive_is_reopened_on_request() {
     );
 }
 
+/// Fast paging abandons a page before its unpack: it must not take the queue or the disk.
+#[tokio::test]
+async fn a_cancelled_page_request_unpacks_nothing() {
+    let fixture = fixture("book.cbz", &[("001.png", png([3, 2, 1, 255]))]);
+    let page = open(&fixture).remove(0);
+    let stop = rinva_lib::commands::cancel::CancelSignal::new();
+    stop.cancel();
+
+    let result = rinva_lib::archive::ensure_ready_cancellable(&page.path, Some(&stop)).await;
+
+    assert_eq!(
+        result.map_err(|error| error.code()).err(),
+        Some(rinva_lib::error::ErrorCode::Cancelled)
+    );
+    assert!(
+        !Path::new(&page.path).exists(),
+        "a cancelled request must not unpack the page"
+    );
+}
+
 #[test]
 fn a_batch_read_answers_an_archive_entry_with_an_empty_slot() {
     let fixture = fixture("book.cbz", &[("001.png", png([4, 5, 6, 255]))]);
