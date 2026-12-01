@@ -55,6 +55,9 @@ function endViewRequest(id: number) {
  */
 let requestedPath: string | null = null;
 
+/** The file whose cached frame `setDecodeError` already rebuilt. A repeated failure is shown. */
+let rebuiltPath: string | null = null;
+
 /** A reply requested before the file changed is not cached. */
 const pathRevisions = createContentRevisions();
 
@@ -538,11 +541,18 @@ function createImageStore() {
         },
 
         /**
-         * A decode failure reported by `<img>`: the fast load path reads only the header, so a
-         * truncated file surfaces here. A failure for a previous file is dropped by `src`.
+         * A decode failure from `<img>`, such as a truncated file. A frame from the
+         * trimmed render cache is rebuilt once before the failure is shown.
          */
         setDecodeError(src: string | null, message: string) {
             if (!src || src !== state.data) return;
+            const path = state.path;
+            if (path && path !== rebuiltPath && imageCache.get(path)?.data === src) {
+                rebuiltPath = path;
+                imageCache.delete(path);
+                void this.load(path, { force: true });
+                return;
+            }
             state.error = message;
         },
 
@@ -560,6 +570,7 @@ function createImageStore() {
             cancelViewRequest();
             const revision = revisionOf(path);
 
+            if (path !== requestedPath) rebuiltPath = null;
             requestedPath = path;
             state.loading = true;
             state.error = null;

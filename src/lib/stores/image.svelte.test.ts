@@ -321,6 +321,36 @@ describe('imageStore', () => {
                 expect(imageStore.state.error).toBeNull();
             });
         });
+
+        describe('a frame the WebView cannot decode', () => {
+            it('a cached frame removed by the backend is rebuilt once', async () => {
+                mockLoadImage
+                    .mockResolvedValueOnce(frame('rendered-1'))
+                    .mockResolvedValueOnce(frame('rendered-2'));
+                await imageStore.load('C:\\photos\\scan.tif');
+
+                imageStore.setDecodeError('rendered-1', 'decode failed');
+                await vi.waitFor(() => expect(imageStore.state.loading).toBe(false));
+
+                expect(mockLoadImage).toHaveBeenCalledTimes(2);
+                expect(imageStore.state.data).toMatch(/^rendered-2\?t=/);
+                expect(imageStore.state.error).toBeNull();
+            });
+
+            it('a failure of the rebuilt frame is shown', async () => {
+                mockLoadImage
+                    .mockResolvedValueOnce(frame('broken'))
+                    .mockResolvedValueOnce(frame('broken'));
+                await imageStore.load('C:\\photos\\cut.png');
+                imageStore.setDecodeError('broken', 'decode failed');
+                await vi.waitFor(() => expect(imageStore.state.loading).toBe(false));
+
+                imageStore.setDecodeError(imageStore.state.data, 'decode failed');
+
+                expect(mockLoadImage).toHaveBeenCalledTimes(2);
+                expect(imageStore.state.error).toBe('decode failed');
+            });
+        });
     });
 
     describe('zoom', () => {
