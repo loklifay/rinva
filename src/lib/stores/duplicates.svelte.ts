@@ -64,6 +64,8 @@ function createDuplicatesStore() {
     let progressUnlisten: UnlistenFn | null = null;
     let scanToken = 0;
     let scanRequestId: number | null = null;
+    /** Set by a stop pressed before the backend registered the scan, which would ignore it. */
+    let scanCancelled = false;
 
     function setSelection(paths: Iterable<string>) {
         selectedForDeletion.clear();
@@ -153,6 +155,7 @@ function createDuplicatesStore() {
 
             const requestId = nextBatchId();
             scanRequestId = requestId;
+            scanCancelled = false;
 
             let completed = false;
             // Subscribing inside the try keeps a subscription failure from leaving `scanning` set.
@@ -160,6 +163,7 @@ function createDuplicatesStore() {
                 progressUnlisten = await listen<ScanProgress>(DUPLICATE_PROGRESS_EVENT, (event) => {
                     if (token === scanToken) progress = event.payload;
                 });
+                if (scanCancelled || token !== scanToken) return false;
 
                 const result = await scanDuplicates(requestId, request);
                 if (token !== scanToken) return false;
@@ -185,7 +189,9 @@ function createDuplicatesStore() {
 
         /** A cancelled scan yields no groups; a partial hash set would present pairs as unique files. */
         cancelScan() {
-            if (scanRequestId !== null) cancelBatch(scanRequestId);
+            if (scanRequestId === null) return;
+            scanCancelled = true;
+            cancelBatch(scanRequestId);
         },
 
         /**

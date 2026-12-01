@@ -42,8 +42,13 @@ vi.mock('#lib/services/batch-cancel.js', () => ({
     cancelBatch: (...ids: number[]) => cancelBatch(...ids)
 }));
 
+/** Holds the progress subscription, to test the window before the sweep reaches the backend. */
+let subscription: Promise<void> | null = null;
 vi.mock('@tauri-apps/api/event', () => ({
-    listen: async () => () => {},
+    listen: async () => {
+        await subscription;
+        return () => {};
+    },
     emit: async () => {}
 }));
 
@@ -126,6 +131,7 @@ describe('duplicate search window', () => {
         deleteDuplicates.mockClear();
         changedSinceScan.clear();
         releaseScan = null;
+        subscription = null;
         vi.spyOn(console, 'error').mockImplementation(() => {});
     });
 
@@ -221,6 +227,22 @@ describe('duplicate search window', () => {
 
         expect(cancelBatch).toHaveBeenCalled();
         expect(document.querySelector('.modal-backdrop')).toBeNull();
+    });
+
+    /* The backend ignores a cancellation for a scan it has not registered yet. */
+    it('a stop pressed before the sweep starts keeps it from starting', async () => {
+        let subscribe = () => {};
+        subscription = new Promise((resolve) => (subscribe = resolve));
+        render();
+        startScan();
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(true));
+        flushSync();
+
+        button('duplicates.stop').click();
+        subscribe();
+
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(false));
+        expect(releaseScan).toBeNull();
     });
 
     /* Cancelling does not stop a response in flight; its groups must not reappear on reopen. */
