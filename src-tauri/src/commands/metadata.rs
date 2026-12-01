@@ -1,6 +1,6 @@
 //! Commands for descriptive metadata. Storage lives in [`crate::metadata`].
 
-use crate::commands::batch::{FileFailure, edit_each, read_ordered};
+use crate::commands::batch::{BatchEditOutcome, edit_each, read_ordered};
 use crate::commands::cancel::BatchCancelState;
 use crate::error::{CommandResult, ErrorContext};
 use crate::metadata::{Metadata, MetadataPatch, read, update};
@@ -34,14 +34,14 @@ pub async fn get_metadata_batch(
     read_ordered(&cancel, request_id, paths, read).await
 }
 
-/// Applies an edit to each file of a batch and returns the files left unchanged, with reasons.
-/// The frontend sends a selection in chunks under one `request_id`.
+/// Applies an edit to each file of a batch. The frontend sends a selection in chunks under one
+/// `request_id`.
 #[tauri::command]
 pub async fn update_metadata(
     cancel: tauri::State<'_, BatchCancelState>,
     request_id: u64,
     paths: Vec<String>,
     patch: MetadataPatch,
-) -> CommandResult<Vec<FileFailure>> {
+) -> CommandResult<BatchEditOutcome> {
     edit_each(&cancel, request_id, paths, move |path| update(path, &patch)).await
 }

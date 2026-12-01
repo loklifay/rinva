@@ -82,6 +82,16 @@ export interface FileFailure {
     error: BackendError;
 }
 
+/**
+ * What a batch edit command did with its chunk. Paths in neither list were not attempted: the
+ * batch was cancelled before reaching them.
+ */
+export interface BatchEditOutcome {
+    written: string[];
+    failures: FileFailure[];
+    cancelled: boolean;
+}
+
 export async function getMetadataBatch(
     requestId: number,
     paths: string[]
@@ -93,6 +103,6 @@ export async function updateMetadata(
     requestId: number,
     paths: string[],
     patch: MetadataPatch
-): Promise<FileFailure[]> {
-    return await invoke<FileFailure[]>('update_metadata', { requestId, paths, patch });
+): Promise<BatchEditOutcome> {
+    return await invoke<BatchEditOutcome>('update_metadata', { requestId, paths, patch });
 }

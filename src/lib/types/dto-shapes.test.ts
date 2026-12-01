@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ImageData, ImageEntry } from './image';
 import type {
+    BatchEditOutcome,
     DateChange,
     DatePreview,
     FileDates,
@@ -169,6 +170,12 @@ const samples: Record<string, unknown> = {
         path: '',
         error: { code: '', params: { name: '' }, detail: '' }
     } satisfies FileFailure,
+
+    BatchEditOutcome: {
+        written: [''],
+        failures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }],
+        cancelled: false
+    } satisfies BatchEditOutcome,
 
     TrashOutcome: {
         item: { originalPath: '', name: '', thumbnail: '', startedAt: 0, deletedAt: 0, size: 0 },

@@ -58,9 +58,13 @@ vi.mock('#lib/services/tauri/index.js', () => ({
         new Promise((resolve) =>
             dateWrites.push({
                 resolve: () =>
-                    resolve([
-                        { path: chunk[0], error: { code: 'internal', params: {}, detail: 'x' } }
-                    ])
+                    resolve({
+                        written: chunk.slice(1),
+                        failures: [
+                            { path: chunk[0], error: { code: 'internal', params: {}, detail: 'x' } }
+                        ],
+                        cancelled: false
+                    })
             })
         ),
     suggestFreeName: (path: string) => Promise.resolve(path),

@@ -2,7 +2,7 @@
 //! failures as a list. Reads return one answer per path, at the same position.
 
 use crate::commands::cancel::BatchCancelState;
-use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::error::{CommandError, CommandResult, ErrorContext};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,13 +54,23 @@ pub struct FileFailure {
     pub error: CommandError,
 }
 
+/// What a batch edit did with its paths. Paths in neither list were not attempted: the batch was
+/// cancelled before reaching them.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchEditOutcome {
+    pub written: Vec<String>,
+    pub failures: Vec<FileFailure>,
+    pub cancelled: bool,
+}
+
 /// Runs [`for_each_file`] on a background task, cancellable by `request_id`.
 pub(crate) async fn edit_each<F>(
     cancel: &BatchCancelState,
     request_id: u64,
     paths: Vec<String>,
     work: F,
-) -> CommandResult<Vec<FileFailure>>
+) -> CommandResult<BatchEditOutcome>
 where
     F: FnMut(&str) -> CommandResult<()> + Send + 'static,
 {
@@ -68,75 +78,84 @@ where
     let cancelled = guard.token();
     tokio::task::spawn_blocking(move || for_each_file(&paths, &cancelled, work))
         .await
-        .context("Task failed")?
+        .context("Task failed")
 }
 
 /// Applies `work` to each path in turn. A failure on one file, including an archive entry, does
-/// not stop the rest. Cancellation is checked between files; each file write is atomic.
+/// not stop the rest. Cancellation is checked between files, and each file write is atomic.
 pub(crate) fn for_each_file(
     paths: &[String],
     cancelled: &AtomicBool,
     mut work: impl FnMut(&str) -> CommandResult<()>,
-) -> CommandResult<Vec<FileFailure>> {
-    let mut failures = Vec::new();
+) -> BatchEditOutcome {
+    let mut outcome = BatchEditOutcome::default();
     for path in paths {
         if cancelled.load(Ordering::Relaxed) {
-            return Err(CommandError::new(
-                ErrorCode::Cancelled,
-                "Batch edit cancelled",
-            ));
+            outcome.cancelled = true;
+            break;
         }
-        if let Err(error) = crate::read_only::deny_write(path).and_then(|()| work(path)) {
-            tracing::warn!("batch edit skipped {path}: {error}");
-            failures.push(FileFailure {
-                path: path.clone(),
-                error,
-            });
+        match crate::read_only::deny_write(path).and_then(|()| work(path)) {
+            Ok(()) => outcome.written.push(path.clone()),
+            Err(error) => {
+                tracing::warn!("batch edit skipped {path}: {error}");
+                outcome.failures.push(FileFailure {
+                    path: path.clone(),
+                    error,
+                });
+            }
         }
     }
-    Ok(failures)
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorCode;
 
     #[test]
     fn a_failing_file_does_not_stop_the_rest() {
         let paths = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let mut touched = Vec::new();
 
-        let failures = for_each_file(&paths, &AtomicBool::new(false), |path| {
+        let outcome = for_each_file(&paths, &AtomicBool::new(false), |path| {
             touched.push(path.to_string());
             if path == "b" {
                 return Err(CommandError::new(ErrorCode::FileAccessDenied, "locked"));
             }
             Ok(())
-        })
-        .expect("batch runs");
+        });
 
         assert_eq!(touched, ["a", "b", "c"]);
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].path, "b");
-        assert_eq!(failures[0].error.code(), ErrorCode::FileAccessDenied);
+        assert_eq!(outcome.written, ["a", "c"]);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].path, "b");
+        assert_eq!(
+            outcome.failures[0].error.code(),
+            ErrorCode::FileAccessDenied
+        );
+        assert!(!outcome.cancelled);
     }
 
     #[test]
-    fn a_cancelled_batch_touches_nothing_more() {
-        let paths = vec!["a".to_string(), "b".to_string()];
+    fn a_cancelled_batch_touches_nothing_more_and_reports_what_it_wrote() {
+        let paths = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let cancelled = AtomicBool::new(false);
         let mut touched = Vec::new();
 
-        let result = for_each_file(&paths, &cancelled, |path| {
+        let outcome = for_each_file(&paths, &cancelled, |path| {
             touched.push(path.to_string());
-            cancelled.store(true, Ordering::Relaxed);
+            if path == "b" {
+                cancelled.store(true, Ordering::Relaxed);
+                return Err(CommandError::new(ErrorCode::FileAccessDenied, "locked"));
+            }
             Ok(())
         });
 
-        assert_eq!(touched, ["a"]);
-        assert_eq!(
-            result.map(|_| ()).map_err(|error| error.code()),
-            Err(ErrorCode::Cancelled)
-        );
+        assert_eq!(touched, ["a", "b"]);
+        assert_eq!(outcome.written, ["a"]);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].path, "b");
+        assert!(outcome.cancelled);
     }
 }

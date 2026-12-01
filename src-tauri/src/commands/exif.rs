@@ -362,15 +362,14 @@ pub async fn preview_date_taken(
         .context("Task failed")
 }
 
-/// Returns the files left unchanged, with reasons. The frontend sends chunks under one
-/// `request_id`.
+/// The frontend sends chunks under one `request_id`.
 #[tauri::command]
 pub async fn update_date_taken(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
     request_id: u64,
     paths: Vec<String>,
     change: crate::date_taken::DateChange,
-) -> CommandResult<Vec<crate::commands::batch::FileFailure>> {
+) -> CommandResult<crate::commands::batch::BatchEditOutcome> {
     crate::commands::batch::edit_each(&cancel, request_id, paths, move |path| {
         crate::date_taken::apply(path, &change)
     })

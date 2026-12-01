@@ -1,8 +1,26 @@
 ---
 source: tests/dto_shapes.rs
-expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateGroup\": duplicate_group, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ImageMetadata\": image_metadata, \"MetadataPatch\":\n    metadata_patch, \"FileFailure\": file_failure, \"TrashOutcome\":\n    trash_outcome, \"DeleteDuplicatesOutcome\": delete_duplicates_outcome,\n    \"DateChangeSet\": date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info,\n})"
+expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateGroup\": duplicate_group, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ImageMetadata\": image_metadata, \"MetadataPatch\":\n    metadata_patch, \"FileFailure\": file_failure, \"BatchEditOutcome\":\n    batch_edit_outcome, \"TrashOutcome\": trash_outcome,\n    \"DeleteDuplicatesOutcome\": delete_duplicates_outcome, \"DateChangeSet\":\n    date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info,\n})"
 ---
 {
+  "BatchEditOutcome": {
+    "cancelled": true,
+    "failures": [
+      {
+        "error": {
+          "code": "exif.dateTakenMissing",
+          "detail": "no date",
+          "params": {
+            "name": "a.jpg"
+          }
+        },
+        "path": "C:\\photos\\a.jpg"
+      }
+    ],
+    "written": [
+      "C:\\photos\\b.jpg"
+    ]
+  },
   "DateChangeFromModified": {
     "mode": "fromModified"
   },

@@ -1,7 +1,7 @@
 import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
-import { isBackendError, isCancelled, type BackendError } from '#lib/errors.js';
+import { isBackendError, type BackendError } from '#lib/errors.js';
 import { getErrorMessage } from '#lib/utils.js';
-import type { FileFailure } from '#lib/services/tauri/index.js';
+import type { BatchEditOutcome, FileFailure } from '#lib/services/tauri/index.js';
 
 /** Edit commands emit no progress events, so work is chunked to drive the progress bar. */
 const CHUNK_SIZE = 16;
@@ -20,7 +20,7 @@ function asBackendError(error: unknown): BackendError {
 
 /**
  * Cancel stops both the chunk queue and the chunk running in the backend, which checks
- * the flag before each file.
+ * the flag before each file and reports the files it handled before stopping.
  */
 export function createBatchEdit() {
     let cancelled = false;
@@ -29,7 +29,7 @@ export function createBatchEdit() {
     return {
         async run(
             paths: readonly string[],
-            work: (requestId: number, chunk: string[]) => Promise<FileFailure[]>,
+            work: (requestId: number, chunk: string[]) => Promise<BatchEditOutcome>,
             onProgress: (done: number) => void
         ): Promise<BatchEditResult> {
             cancelled = false;
@@ -41,18 +41,17 @@ export function createBatchEdit() {
                 const requestId = nextBatchId();
                 running = requestId;
                 try {
-                    failures.push(...(await work(requestId, chunk)));
+                    const outcome = await work(requestId, chunk);
+                    failures.push(...outcome.failures);
+                    done += outcome.written.length + outcome.failures.length;
+                    if (outcome.cancelled) cancelled = true;
                 } catch (e) {
-                    if (isCancelled(e)) {
-                        cancelled = true;
-                        break;
-                    }
                     const error = asBackendError(e);
                     failures.push(...chunk.map((path) => ({ path, error })));
+                    done += chunk.length;
                 } finally {
                     running = null;
                 }
-                done += chunk.length;
                 onProgress(done);
             }
 

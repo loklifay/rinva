@@ -26,12 +26,16 @@ describe('batch editing in chunks', () => {
             paths(20),
             async (_, chunk) => {
                 chunks.push(chunk.length);
-                return chunk
-                    .filter((path) => path.endsWith('/3.jpg'))
-                    .map((path): FileFailure => ({
-                        path,
-                        error: { code: 'file.accessDenied', params: {}, detail: '' }
-                    }));
+                return {
+                    written: chunk.filter((path) => !path.endsWith('/3.jpg')),
+                    failures: chunk
+                        .filter((path) => path.endsWith('/3.jpg'))
+                        .map((path): FileFailure => ({
+                            path,
+                            error: { code: 'file.accessDenied', params: {}, detail: '' }
+                        })),
+                    cancelled: false
+                };
             },
             (done) => progress.push(done)
         );
@@ -67,9 +71,13 @@ describe('batch editing in chunks', () => {
         ]);
     });
 
-    it('cancellation aborts the running chunk and sends no further ones', async () => {
+    it('cancellation aborts the running chunk, counts its handled files and sends no further ones', async () => {
         const batch = createBatchEdit();
         let calls = 0;
+        const failure: FileFailure = {
+            path: 'C:/photos/1.jpg',
+            error: { code: 'file.accessDenied', params: {}, detail: '' }
+        };
 
         const result = await batch.run(
             paths(40),
@@ -77,7 +85,24 @@ describe('batch editing in chunks', () => {
                 calls++;
                 batch.cancel();
                 expect(cancelled).toContain(requestId);
-                throw { code: 'cancelled', params: {}, detail: '' };
+                return { written: ['C:/photos/0.jpg'], failures: [failure], cancelled: true };
+            },
+            () => {}
+        );
+
+        expect(calls).toBe(1);
+        expect(result).toEqual({ done: 2, failures: [failure], cancelled: true });
+    });
+
+    it('a chunk the backend reports as cancelled stops the queue', async () => {
+        const batch = createBatchEdit();
+        let calls = 0;
+
+        const result = await batch.run(
+            paths(40),
+            async () => {
+                calls++;
+                return { written: [], failures: [], cancelled: true };
             },
             () => {}
         );

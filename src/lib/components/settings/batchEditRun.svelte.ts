@@ -3,7 +3,7 @@ import { t } from '#lib/i18n/index.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { createBatchEdit, type BatchEditResult } from '#lib/services/batch-edit.js';
 import { BatchRun } from '#lib/services/batch-run.svelte.js';
-import type { FileFailure } from '#lib/services/tauri/index.js';
+import type { BatchEditOutcome, FileFailure } from '#lib/services/tauri/index.js';
 
 /** Batch write for a window; progress and cancel use the shared panel, failures stay local. */
 export function createBatchEditRun() {
@@ -25,7 +25,7 @@ export function createBatchEditRun() {
 
         async run(
             paths: readonly string[],
-            work: (requestId: number, chunk: string[]) => Promise<FileFailure[]>
+            work: (requestId: number, chunk: string[]) => Promise<BatchEditOutcome>
         ): Promise<BatchEditResult> {
             failures = [];
             progress.start(paths.length, get(t)('batch.writing'), () => batch.cancel());

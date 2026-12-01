@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { reportOwnWrites } from '#lib/services/own-writes.js';
 import type { ExifData, BasicExifInfo, ExifWriteData } from '#lib/types/index.js';
-import type { FileFailure } from './metadataService';
+import type { BatchEditOutcome } from './metadataService';
 
 export async function getExif(path: string): Promise<ExifData> {
     return await invoke<ExifData>('get_exif', { path });
@@ -41,20 +41,23 @@ export async function previewDateTaken(path: string, change: DateChange): Promis
     return await invoke<DatePreview>('preview_date_taken', { path, change });
 }
 
-/** A whole-chunk failure, including a cancel mid-chunk, does not say which files were already rewritten. */
+/** A whole-chunk failure does not say which files were already rewritten. */
 export async function updateDateTaken(
     requestId: number,
     paths: string[],
     change: DateChange
-): Promise<FileFailure[]> {
-    let failures: FileFailure[];
+): Promise<BatchEditOutcome> {
+    let outcome: BatchEditOutcome;
     try {
-        failures = await invoke<FileFailure[]>('update_date_taken', { requestId, paths, change });
+        outcome = await invoke<BatchEditOutcome>('update_date_taken', {
+            requestId,
+            paths,
+            change
+        });
     } catch (e) {
         reportOwnWrites(paths);
         throw e;
     }
-    const failed = new Set(failures.map((failure) => failure.path));
-    reportOwnWrites(paths.filter((path) => !failed.has(path)));
-    return failures;
+    reportOwnWrites(outcome.written);
+    return outcome;
 }

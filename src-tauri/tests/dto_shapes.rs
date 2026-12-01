@@ -3,7 +3,7 @@
 //! snapshot, which catches field name drift such as `is_raw` versus `isRaw`.
 
 use rinva_lib::app_dirs::StorageInfo;
-use rinva_lib::commands::batch::FileFailure;
+use rinva_lib::commands::batch::{BatchEditOutcome, FileFailure};
 use rinva_lib::commands::duplicates::{
     DeleteDuplicatesOutcome, DuplicateGroup, DuplicateImage, ScanProgress, ScanRequest,
 };
@@ -116,6 +116,12 @@ fn dto_shapes_snapshot() {
         error: CommandError::new(ErrorCode::DateTakenMissing, "no date").with("name", "a.jpg"),
     };
 
+    let batch_edit_outcome = BatchEditOutcome {
+        written: vec!["C:\\photos\\b.jpg".into()],
+        failures: vec![file_failure.clone()],
+        cancelled: true,
+    };
+
     let trash_outcome = TrashOutcome {
         item: deleted.clone(),
         sidecar_failures: vec![file_failure.clone()],
@@ -160,6 +166,7 @@ fn dto_shapes_snapshot() {
             "ImageMetadata": image_metadata,
             "MetadataPatch": metadata_patch,
             "FileFailure": file_failure,
+            "BatchEditOutcome": batch_edit_outcome,
             "TrashOutcome": trash_outcome,
             "DeleteDuplicatesOutcome": delete_duplicates_outcome,
             "DateChangeSet": date_changes[0],
