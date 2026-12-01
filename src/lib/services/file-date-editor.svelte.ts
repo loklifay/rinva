@@ -26,9 +26,14 @@ export function shownDateRows(rows: FileDateRowData[], locale: string | undefine
 export function createFileDates() {
     let dates = $state<FileDates | null>(null);
     /** File that `dates` belongs to; lags behind `path` while browsing. */
-    let datesPath: string | null = null;
-    let path: string | null = null;
+    let datesPath = $state<string | null>(null);
+    let path = $state<string | null>(null);
     let generation = 0;
+
+    /** Shown dates belong to the selected file, so an edit of them cannot land in another one. */
+    function editable(): boolean {
+        return path !== null && datesPath === path;
+    }
 
     function createEditor(kind: FileDateKind) {
         let editing = $state(false);
@@ -57,7 +62,7 @@ export function createFileDates() {
         async function save() {
             const savePath = path;
             const saveGeneration = generation;
-            if (saving || !savePath) return;
+            if (saving || !savePath || !editable()) return;
 
             const translate = get(t);
             // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read immediately, never stored
@@ -99,7 +104,10 @@ export function createFileDates() {
                 return editing;
             },
             set editing(value: boolean) {
-                editing = value;
+                editing = value && editable();
+            },
+            get editable() {
+                return editable();
             },
             get date() {
                 return date;

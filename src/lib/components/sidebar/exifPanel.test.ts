@@ -342,6 +342,20 @@ describe('EXIF editor', () => {
             expect(shown('details.created')).toBe(display('details.created', typed));
         });
 
+        it("the previous file's dates cannot be edited into the next file before its dates load", async () => {
+            await render();
+            await afterLoad();
+
+            goTo(1);
+            expect(dateButton('details.created')?.disabled).toBe(true);
+            dateButton('details.created')?.dispatchEvent(new MouseEvent('click'));
+            flushSync();
+
+            expect(dateInput()).toBeNull();
+            await afterLoad();
+            expect(dateButton('details.created')?.disabled).toBe(false);
+        });
+
         it('a repeated Enter does not start a second write while the first is running', async () => {
             await render();
             await afterLoad();

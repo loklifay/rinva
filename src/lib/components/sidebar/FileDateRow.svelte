@@ -35,7 +35,12 @@
             </IconButton>
         </div>
     {:else}
-        <button class="editable" onclick={() => (editor.editing = true)} {title}>
+        <button
+            class="editable"
+            onclick={() => (editor.editing = true)}
+            disabled={!editor.editable}
+            {title}
+        >
             <span class="label">{label}</span>
             <span class="display">
                 <span class="time-value">{display.time}</span>
@@ -67,7 +72,11 @@
         position: relative;
     }
 
-    .editable:hover {
+    .editable:disabled {
+        cursor: default;
+    }
+
+    .editable:hover:enabled {
         background: var(--on-dark-fill-hover);
     }
 
@@ -109,7 +118,7 @@
         color: var(--file-date-muted, var(--on-dark-secondary));
     }
 
-    .editable:hover :global(.file-date-edit-icon) {
+    .editable:hover:enabled :global(.file-date-edit-icon) {
         opacity: 0.7;
     }
 
