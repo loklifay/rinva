@@ -220,12 +220,17 @@ enum Urgency {
 struct ExtractGate {
     state: Mutex<GateState>,
     released: parking_lot::Condvar,
+    /// Signals a new waiter, so tests order threads by the queue itself.
+    #[cfg(test)]
+    arrived: parking_lot::Condvar,
 }
 
 #[derive(Default)]
 struct GateState {
     busy: bool,
     shown_waiting: usize,
+    #[cfg(test)]
+    waiting: usize,
 }
 
 /// Right to one unpack; released on drop.
@@ -249,14 +254,32 @@ impl ExtractGate {
         if shown {
             state.shown_waiting += 1;
         }
+        #[cfg(test)]
+        {
+            state.waiting += 1;
+            self.arrived.notify_all();
+        }
         while state.busy || (!shown && state.shown_waiting > 0) {
             self.released.wait(&mut state);
+        }
+        #[cfg(test)]
+        {
+            state.waiting -= 1;
         }
         if shown {
             state.shown_waiting -= 1;
         }
         state.busy = true;
         ExtractTurn(self)
+    }
+
+    /// Blocks until `count` threads wait in [`ExtractGate::enter`].
+    #[cfg(test)]
+    fn await_waiters(&self, count: usize) {
+        let mut state = self.state.lock();
+        while state.waiting < count {
+            self.arrived.wait(&mut state);
+        }
     }
 }
 
@@ -830,9 +853,9 @@ mod tests {
             })
         };
         let background = waiter(Urgency::Background);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        gate.await_waiters(1);
         let shown = waiter(Urgency::Shown);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        gate.await_waiters(2);
         drop(running);
         background.join().expect("join background");
         shown.join().expect("join shown");
