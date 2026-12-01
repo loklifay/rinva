@@ -43,11 +43,19 @@ pub(crate) struct CarriedMetadata {
 }
 
 /// Reads the source. Files the `image` crate cannot parse itself (see
-/// [`try_decode_with_formats`]) and RAW frames ([`raw_frame`]) come without metadata.
+/// [`try_decode_with_formats`]), RAW frames ([`raw_frame`]) and the formats the viewer decodes
+/// with its own codecs (SVG, JXL, HEIF, AVIF) come without metadata.
 pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
-    if is_raw_format(&ext_of(path)) {
+    let ext = ext_of(path);
+    if is_raw_format(&ext) {
         return Ok(PixelSource {
             image: raw_frame(path)?,
+            metadata: CarriedMetadata::default(),
+        });
+    }
+    if let Some(image) = crate::commands::image::foreign_codec_frame(path, &ext) {
+        return Ok(PixelSource {
+            image: image?,
             metadata: CarriedMetadata::default(),
         });
     }

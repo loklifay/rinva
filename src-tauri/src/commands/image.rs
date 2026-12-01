@@ -1054,6 +1054,18 @@ pub(crate) fn viewer_frame(path: &str, frame: u32) -> CommandResult<DynamicImage
     FrameRoute::select(path, &ext, frame)?.decode(path, &ext)
 }
 
+/// The frame of a format the `image` crate cannot open, decoded as the viewer shows it, for
+/// [`crate::pixel_source::read`]. `None` leaves the file to `image`.
+pub(crate) fn foreign_codec_frame(path: &str, ext: &str) -> Option<CommandResult<DynamicImage>> {
+    match ext {
+        "svg" => Some(svg_frame(path)),
+        "jxl" => Some(jxl_frame(path)),
+        #[cfg(target_os = "windows")]
+        "heic" | "heif" | "avif" => Some(wic_frame(path, ext)),
+        _ => None,
+    }
+}
+
 /// The SVG raster at the dimensions [`load_svg_sync`] reported to the frontend.
 fn svg_frame(path: &str) -> CommandResult<DynamicImage> {
     crate::utils::svg_pixmap_to_image(&ViewerSvg::read(path)?.render()?)
@@ -2858,6 +2870,27 @@ mod tests {
                 frame.get_pixel(3, 2)
             );
         }
+    }
+
+    #[test]
+    fn pixel_rewrites_read_an_svg_as_the_viewer_shows_it() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("shape.svg");
+        std::fs::write(
+            &path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
+  <rect x="2" y="1" width="4" height="2" fill="#0c2238"/>
+</svg>"##,
+        )
+        .expect("write svg");
+        let file = path.to_str().expect("path to str");
+
+        let rewritten = decode_oriented(file).expect("svg pixels").to_rgba8();
+
+        assert_eq!(
+            rewritten,
+            viewer_frame(file, 0).expect("svg frame").to_rgba8()
+        );
     }
 
     #[test]
