@@ -101,6 +101,7 @@ async fn rotating_a_jpeg_keeps_its_pixels_byte_for_byte() {
         false,
         false,
         false,
+        None,
     )
     .await
     .expect("rotate");
@@ -153,6 +154,7 @@ async fn rotating_a_jpeg_with_xmp_before_exif_keeps_its_exif() {
         false,
         false,
         false,
+        None,
     )
     .await
     .expect("rotate");
@@ -452,6 +454,60 @@ async fn a_gif_converts_to_an_animated_webp_with_every_frame() {
     assert_eq!(frames[0].buffer().dimensions(), (8, 6));
 }
 
+/// The result has one frame, so writing it over the animation would drop the others.
+#[tokio::test]
+async fn pixel_writes_over_an_animation_are_refused() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("animation.gif");
+    write_gif(&source, 8, 6, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let before = std::fs::read(&source).expect("read source");
+    let path = source.to_string_lossy().to_string();
+
+    let saved = save_image_as(path.clone(), path.clone(), 90, false, false, false, None)
+        .await
+        .expect_err("a rotation over the animation must be refused");
+    let resized = resize_image(path.clone(), path.clone(), 4, 3, true, None)
+        .await
+        .expect_err("a resize over the animation must be refused");
+    let converted = convert_image_cancellable(
+        convert_options(&source, &source, ExistingDestination::Replace),
+        Default::default(),
+    )
+    .await
+    .expect_err("a conversion over the animation must be refused");
+
+    for error in [saved, resized, converted] {
+        assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
+    }
+    assert_eq!(std::fs::read(&source).expect("re-read source"), before);
+}
+
+#[tokio::test]
+async fn save_as_writes_the_frame_the_viewer_shows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("animation.gif");
+    write_gif(&source, 8, 6, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let dest = dir.path().join("second.png");
+
+    save_image_as(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+        0,
+        false,
+        false,
+        false,
+        Some(1),
+    )
+    .await
+    .expect("save the second frame");
+
+    let saved = image::open(&dest).expect("decode result").to_rgba8();
+    assert_eq!(saved.get_pixel(0, 0).0, [0, 0, 255, 255]);
+}
+
 /// Each animation frame is a full canvas, and hundreds of them would exhaust memory.
 #[tokio::test]
 async fn a_gif_canvas_beyond_the_limit_is_refused_before_decoding_frames() {
@@ -566,10 +622,11 @@ async fn saving_under_a_new_name_refuses_an_orphaned_sidecar() {
         false,
         false,
         false,
+        None,
     )
     .await
     .expect_err("an unowned sidecar must be refused");
-    let resized = resize_image(source_text, dest_text, 8, 8, true)
+    let resized = resize_image(source_text, dest_text, 8, 8, true, None)
         .await
         .expect_err("an unowned sidecar must be refused");
 
@@ -1509,7 +1566,7 @@ async fn resizing_in_place_keeps_metadata_and_the_visible_orientation() {
     };
     marks::write(&path_text, &rated).expect("write marks");
 
-    resize_image(path_text.clone(), path_text.clone(), 10, 20, true)
+    resize_image(path_text.clone(), path_text.clone(), 10, 20, true, None)
         .await
         .expect("resize");
 
@@ -1548,7 +1605,7 @@ async fn resizing_in_place_keeps_an_extended_xmp_packet() {
     };
     marks::write(&path_text, &rated).expect("write marks");
 
-    resize_image(path_text.clone(), path_text.clone(), 10, 20, true)
+    resize_image(path_text.clone(), path_text.clone(), 10, 20, true, None)
         .await
         .expect("resize");
 
@@ -1683,6 +1740,7 @@ async fn an_oversized_resize_is_refused_with_a_message() {
             100_000,
             100_000,
             maintain_aspect,
+            None,
         )
         .await
         .expect_err("a huge size must be refused");
@@ -1690,7 +1748,7 @@ async fn an_oversized_resize_is_refused_with_a_message() {
     }
     assert!(!dest.exists());
 
-    resize_image(source_text, dest_text, 100_000, 8, true)
+    resize_image(source_text, dest_text, 100_000, 8, true, None)
         .await
         .expect("the frame is wider than the limit, but the image fits into it at 8×8");
     assert_eq!(
@@ -1714,7 +1772,7 @@ async fn resizing_keeps_sixteen_bits_per_channel() {
     .expect("write source");
     let path_text = path.to_string_lossy().to_string();
 
-    resize_image(path_text.clone(), path_text, 8, 8, false)
+    resize_image(path_text.clone(), path_text, 8, 8, false, None)
         .await
         .expect("resize");
 

@@ -1691,6 +1691,9 @@ fn crop_image_sync(
         .as_deref()
         .map(crate::commands::file_ops::edit_destination)
         .transpose()?;
+    if let Some(edit) = &dest_edit {
+        crate::commands::file_ops::refuse_frame_loss(path, edit)?;
+    }
 
     // The box is placed on the displayed frame, not on the file.
     let source = crate::pixel_source::read_frame(path, frame)?;
@@ -2339,6 +2342,27 @@ mod tests {
             !dir.path().join("photo_crop.png").exists(),
             "an explicit dest_path must not spawn copies"
         );
+    }
+
+    #[test]
+    fn a_crop_over_an_animation_is_refused() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("animated.gif");
+        write_two_frame_gif(&source);
+        let before = std::fs::read(&source).expect("read source");
+        let path = source.to_str().expect("source to str").to_string();
+
+        let error = crop_image_sync(
+            &path,
+            region(0, 0, 4, 4),
+            untransformed(),
+            Some(path.clone()),
+            1,
+        )
+        .expect_err("a crop over the animation must be refused");
+
+        assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
+        assert_eq!(std::fs::read(&source).expect("re-read source"), before);
     }
 
     /// An uncompressed TIFF: files of the same dimensions and different colors have equal length.

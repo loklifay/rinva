@@ -36,6 +36,8 @@ pub enum ErrorCode {
     RegionOutOfBounds,
     /// The system RAW codec extension is not installed; the user can install it.
     RawCodecMissing,
+    /// Writing one frame over a file with several pages or animation frames would drop the rest.
+    FramesWouldBeLost,
 
     ExifReadFailed,
     ExifWriteFailed,
@@ -116,6 +118,7 @@ impl ErrorCode {
             Self::ImageLoadTimeout => "image.loadTimeout",
             Self::RegionOutOfBounds => "image.regionOutOfBounds",
             Self::RawCodecMissing => "image.rawCodecMissing",
+            Self::FramesWouldBeLost => "image.framesWouldBeLost",
             Self::ExifReadFailed => "exif.readFailed",
             Self::ExifWriteFailed => "exif.writeFailed",
             Self::DateTakenMissing => "exif.dateTakenMissing",
@@ -152,7 +155,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -172,6 +175,7 @@ impl ErrorCode {
         Self::ImageLoadTimeout,
         Self::RegionOutOfBounds,
         Self::RawCodecMissing,
+        Self::FramesWouldBeLost,
         Self::ExifReadFailed,
         Self::ExifWriteFailed,
         Self::DateTakenMissing,

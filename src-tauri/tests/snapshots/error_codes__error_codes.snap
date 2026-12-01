@@ -22,6 +22,7 @@ expression: keys
   "image.loadTimeout",
   "image.regionOutOfBounds",
   "image.rawCodecMissing",
+  "image.framesWouldBeLost",
   "exif.readFailed",
   "exif.writeFailed",
   "exif.dateTakenMissing",

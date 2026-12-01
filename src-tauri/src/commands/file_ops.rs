@@ -1413,6 +1413,7 @@ pub(crate) fn save_image_with_metadata(
     write_image_atomic(edit, |writer| metadata.encode(img, format, writer))
 }
 
+/// Saves `frame` (page or animation frame, zero when `None`) as the viewer shows it.
 #[tauri::command]
 pub async fn save_image_as(
     source_path: String,
@@ -1421,6 +1422,7 @@ pub async fn save_image_as(
     flip_horizontal: bool,
     flip_vertical: bool,
     invert: bool,
+    frame: Option<u32>,
 ) -> CommandResult<()> {
     crate::archive::ensure_ready(&source_path).await?;
     crate::read_only::deny_write(&dest_path)?;
@@ -1430,21 +1432,25 @@ pub async fn save_image_as(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, ExistingDestination::Replace)?;
+        refuse_frame_loss(&source_path, destination.edit())?;
+        let frame = frame.unwrap_or(0);
 
-        if save_jpeg_losslessly(
-            &source_path,
-            destination.edit(),
-            rotation,
-            flip_horizontal,
-            flip_vertical,
-            invert,
-        )? {
+        if frame == 0
+            && save_jpeg_losslessly(
+                &source_path,
+                destination.edit(),
+                rotation,
+                flip_horizontal,
+                flip_vertical,
+                invert,
+            )?
+        {
             destination.commit();
             return Ok(());
         }
 
         // The angle is relative to the frame already rotated by EXIF.
-        let PixelSource { image, metadata } = crate::pixel_source::read(&source_path)?;
+        let PixelSource { image, metadata } = crate::pixel_source::read_frame(&source_path, frame)?;
         let img = apply_view_transform(image, rotation, flip_horizontal, flip_vertical, invert);
 
         let format = get_format_from_path(&dest_path)?;
@@ -1492,6 +1498,7 @@ fn save_jpeg_losslessly(
     Ok(true)
 }
 
+/// Resizes `frame` (page or animation frame, zero when `None`).
 #[tauri::command]
 pub async fn resize_image(
     source_path: String,
@@ -1499,6 +1506,7 @@ pub async fn resize_image(
     width: u32,
     height: u32,
     maintain_aspect: bool,
+    frame: Option<u32>,
 ) -> CommandResult<()> {
     crate::archive::ensure_ready(&source_path).await?;
     crate::read_only::deny_write(&dest_path)?;
@@ -1514,9 +1522,11 @@ pub async fn resize_image(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, ExistingDestination::Replace)?;
+        refuse_frame_loss(&source_path, destination.edit())?;
 
         // The sizes are for the frame already rotated by EXIF.
-        let PixelSource { image, metadata } = crate::pixel_source::read(&source_path)?;
+        let PixelSource { image, metadata } =
+            crate::pixel_source::read_frame(&source_path, frame.unwrap_or(0))?;
         let (dst_w, dst_h) = resize_target(
             (image.width(), image.height()),
             (width, height),
@@ -1867,6 +1877,7 @@ pub async fn convert_image_cancellable(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, options.existing)?;
+        refuse_frame_loss(&source_path, destination.edit())?;
         let source_ext = ext_of(&source_path);
 
         if source_ext == "gif" && format == "webp" && options.frame.is_none() {
@@ -1993,6 +2004,22 @@ pub(crate) struct ChosenDestination {
     // Declared first so the placeholder goes before the edit is released.
     reserved: Option<ReservedPath>,
     edit: FileEdit,
+}
+
+/// Refuses a single-frame result over its own source when the source has several pages or
+/// animation frames. Checked under the held edit, before any pixels are read.
+pub(crate) fn refuse_frame_loss(source: &str, edit: &FileEdit) -> CommandResult<()> {
+    if !edit.targets(source) || crate::frames::frame_info(source)?.frame_count <= 1 {
+        return Ok(());
+    }
+    let name = Path::new(source)
+        .file_name()
+        .map_or_else(|| source.into(), |name| name.to_string_lossy());
+    Err(CommandError::new(
+        ErrorCode::FramesWouldBeLost,
+        format!("Writing one frame over {source} would drop its other frames"),
+    )
+    .with("name", name))
 }
 
 impl ChosenDestination {

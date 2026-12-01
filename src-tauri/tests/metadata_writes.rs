@@ -102,7 +102,7 @@ async fn pixels_saved_over_the_original_and_a_concurrent_rating_keep_each_other(
     let mut saved_light = is_light(&path);
     for _ in 1..=ROUNDS {
         saved_light = !is_light(&path);
-        save_image_as(path.clone(), path.clone(), 0, false, false, true)
+        save_image_as(path.clone(), path.clone(), 0, false, false, true, None)
             .await
             .expect("invert");
         if is_light(&path) != saved_light {
@@ -227,7 +227,7 @@ async fn background_removal_over_the_original_keeps_a_rotation_saved_meanwhile()
     let path = path.to_string_lossy().to_string();
 
     let error = remove_background_with(path.clone(), Some(path.clone()), async |frame| {
-        save_image_as(path.clone(), path.clone(), 90, false, false, false)
+        save_image_as(path.clone(), path.clone(), 90, false, false, false, None)
             .await
             .expect("rotate");
         Ok(frame.to_rgba8())
@@ -253,7 +253,7 @@ async fn concurrent_lossless_rotations_add_up() {
 
     let rotate_quarters = || async {
         for _ in 1..=QUARTER_TURNS {
-            save_image_as(path.clone(), path.clone(), 90, false, false, false)
+            save_image_as(path.clone(), path.clone(), 90, false, false, false, None)
                 .await
                 .expect("rotate");
         }

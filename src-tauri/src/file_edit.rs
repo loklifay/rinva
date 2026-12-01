@@ -64,6 +64,11 @@ impl FileEdit {
     pub fn path(&self) -> &str {
         &self.path
     }
+
+    /// Whether `path` is the edited file under any spelling.
+    pub fn targets(&self, path: &str) -> bool {
+        self.key == edit_key(Path::new(path))
+    }
 }
 
 impl Drop for FileEdit {
