@@ -33,8 +33,26 @@ pub struct GpsCoords {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExifWriteData {
+    /// `None` keeps the date. The panel does not remove it: `DateTime` would show through.
     pub date_taken: Option<String>,
-    pub gps: Option<GpsCoords>,
+    /// Setting coordinates without an altitude removes the stored altitude.
+    #[serde(default)]
+    pub gps: FieldEdit<GpsCoords>,
+}
+
+/// Change to one field. A field missing from the message is kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "camelCase")]
+pub enum FieldEdit<T> {
+    Keep,
+    Set(T),
+    Remove,
+}
+
+impl<T> Default for FieldEdit<T> {
+    fn default() -> Self {
+        Self::Keep
+    }
 }
 
 /// Width and height of the frame as displayed, after EXIF orientation.

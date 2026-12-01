@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import ExifPanel from './ExifPanel.svelte';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { toast } from '#lib/stores/toast.svelte.js';
 import type { FileDates } from '#lib/services/tauri/index.js';
 import type { ExifData, ExifWriteData, ImageEntry } from '#lib/types/index.js';
 import { formatDateTimeDisplay } from '#lib/utils.js';
@@ -190,9 +191,40 @@ describe('EXIF editor', () => {
         expect(exifWrites).toEqual([
             {
                 path: 'C:/photos/a.jpg',
-                data: { gps: { latitude: 11, longitude: 20, altitude: undefined } }
+                data: { gps: { op: 'set', value: { latitude: 11, longitude: 20 } } }
             }
         ]);
+    });
+
+    it('emptying the coordinates removes them', async () => {
+        await render();
+        toggle();
+        await settle();
+
+        const [latitudeInput, longitudeInput] =
+            target.querySelectorAll<HTMLInputElement>('.exif-gps-row input');
+        type(latitudeInput, '');
+        type(longitudeInput, '');
+        await save();
+
+        expect(exifWrites).toEqual([{ path: 'C:/photos/a.jpg', data: { gps: { op: 'remove' } } }]);
+    });
+
+    it('emptying the date is refused instead of reported as saved', async () => {
+        const warning = vi.spyOn(toast, 'warning');
+        const success = vi.spyOn(toast, 'success');
+        await render();
+        toggle();
+        await settle();
+
+        type(dateTaken(), '');
+        await save();
+
+        expect(exifWrites).toEqual([]);
+        expect(warning).toHaveBeenCalledWith('exifEditor.dateClearUnsupported');
+        expect(success).not.toHaveBeenCalled();
+        warning.mockRestore();
+        success.mockRestore();
     });
 
     it('editing the date keeps the seconds', async () => {

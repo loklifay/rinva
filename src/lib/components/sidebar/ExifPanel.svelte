@@ -26,7 +26,7 @@
     import { formatDateTimeDisplay, formatFileSize } from '#lib/utils.js';
     import { errorText } from '#lib/errors.js';
     import { exifToInput, inputToExif } from '#lib/components/settings/batchDate.js';
-    import type { BasicExifInfo, ExifData, GpsCoords } from '#lib/types/index.js';
+    import type { BasicExifInfo, ExifData, ExifWriteData, GpsCoords } from '#lib/types/index.js';
 
     interface Props {
         /** Trigger counter: an external increment (F2 hotkey) starts a rename. */
@@ -246,7 +246,12 @@
         exifSaving = true;
         try {
             const editedDate = inputToExif(fieldText(exifEditing.dateTaken));
-            const dateTaken = editedDate !== inputToExif(exifLoaded.dateTaken) ? editedDate : null;
+            const loadedDate = inputToExif(exifLoaded.dateTaken);
+            if (loadedDate && !editedDate) {
+                toast.warning($t('exifEditor.dateClearUnsupported'));
+                return;
+            }
+            const dateTaken = editedDate !== loadedDate ? editedDate : null;
 
             const latStr = fieldText(exifEditing.latitude);
             const lngStr = fieldText(exifEditing.longitude);
@@ -255,26 +260,31 @@
                 latStr !== exifLoaded.latitude ||
                 lngStr !== exifLoaded.longitude ||
                 altStr !== exifLoaded.altitude;
-            let gps:
-                { latitude: number; longitude: number; altitude: number | undefined } | undefined;
+            let gps: ExifWriteData['gps'];
 
-            if (gpsChanged && (latStr || lngStr)) {
+            if (gpsChanged && !latStr && !lngStr && !altStr) {
+                gps = { op: 'remove' };
+            } else if (gpsChanged) {
                 if (!latStr || !lngStr) {
                     toast.warning($t('exifEditor.gpsIncomplete'));
                     return;
                 }
                 const lat = parseFloat(latStr);
                 const lng = parseFloat(lngStr);
-                if (isNaN(lat) || isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+                const alt = altStr ? parseFloat(altStr) : undefined;
+                if (
+                    isNaN(lat) ||
+                    isNaN(lng) ||
+                    lat < -90 ||
+                    lat > 90 ||
+                    lng < -180 ||
+                    lng > 180 ||
+                    (alt !== undefined && !Number.isFinite(alt))
+                ) {
                     toast.error($t('exifEditor.gpsInvalid'));
                     return;
                 }
-                const alt = altStr ? parseFloat(altStr) : undefined;
-                gps = {
-                    latitude: lat,
-                    longitude: lng,
-                    altitude: alt !== undefined && !isNaN(alt) ? alt : undefined
-                };
+                gps = { op: 'set', value: { latitude: lat, longitude: lng, altitude: alt } };
             }
 
             if (dateTaken || gps) await setExif(path, { dateTaken: dateTaken ?? undefined, gps });

@@ -1,7 +1,7 @@
 use crate::atomic_write::{TempExtension, TempFile};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
-use crate::models::{BasicExifInfo, ExifData, ExifWriteData, FrameSize, GpsCoords};
+use crate::models::{BasicExifInfo, ExifData, ExifWriteData, FieldEdit, FrameSize, GpsCoords};
 use crate::utils::ext_of;
 use crate::xmp;
 use exif::{In, Reader, Tag, Value};
@@ -295,6 +295,17 @@ fn dms_rationals(coordinate: f64) -> Vec<little_exif::rational::uR64> {
     ]
 }
 
+/// `GPSLatitudeRef`, `GPSLatitude`, `GPSLongitudeRef`, `GPSLongitude`.
+const GPS_POSITION_TAGS: [u16; 4] = [0x0001, 0x0002, 0x0003, 0x0004];
+/// `GPSAltitudeRef`, `GPSAltitude`.
+const GPS_ALTITUDE_TAGS: [u16; 2] = [0x0005, 0x0006];
+
+fn remove_gps_tags<'a>(metadata: &mut Metadata, tags: impl IntoIterator<Item = &'a u16>) {
+    for &tag in tags {
+        metadata.remove_tag_by_hex_group(tag, little_exif::ifd::ExifTagGroup::GPS);
+    }
+}
+
 #[tauri::command]
 pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
@@ -314,7 +325,13 @@ pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
         if let Some(value) = date_taken {
             crate::date_taken::set_exif_tags(&mut metadata, value);
         }
-        if let Some(gps) = &data.gps {
+        if let FieldEdit::Remove = data.gps {
+            remove_gps_tags(
+                &mut metadata,
+                GPS_POSITION_TAGS.iter().chain(&GPS_ALTITUDE_TAGS),
+            );
+        }
+        if let FieldEdit::Set(gps) = &data.gps {
             if !(-90.0..=90.0).contains(&gps.latitude) || !(-180.0..=180.0).contains(&gps.longitude)
             {
                 return Err(CommandError::new(
@@ -337,18 +354,21 @@ pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
                 if gps.longitude >= 0.0 { "E" } else { "W" }.to_string(),
             ));
 
-            if let Some(alt) = gps.altitude {
-                if !alt.is_finite() {
-                    return Err(CommandError::new(
-                        ErrorCode::ExifWriteFailed,
-                        format!("GPS altitude is not a number: {alt}"),
-                    ));
+            match gps.altitude {
+                Some(alt) => {
+                    if !alt.is_finite() {
+                        return Err(CommandError::new(
+                            ErrorCode::ExifWriteFailed,
+                            format!("GPS altitude is not a number: {alt}"),
+                        ));
+                    }
+                    metadata.set_tag(ExifTag::GPSAltitude(vec![uR64 {
+                        nominator: (alt.abs() * 100.0).round() as u32,
+                        denominator: 100,
+                    }]));
+                    metadata.set_tag(ExifTag::GPSAltitudeRef(vec![u8::from(alt < 0.0)]));
                 }
-                metadata.set_tag(ExifTag::GPSAltitude(vec![uR64 {
-                    nominator: (alt.abs() * 100.0).round() as u32,
-                    denominator: 100,
-                }]));
-                metadata.set_tag(ExifTag::GPSAltitudeRef(vec![u8::from(alt < 0.0)]));
+                None => remove_gps_tags(&mut metadata, &GPS_ALTITUDE_TAGS),
             }
         }
 
