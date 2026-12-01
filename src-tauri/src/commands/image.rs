@@ -759,43 +759,51 @@ pub async fn load_image(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
 ) -> CommandResult<ImageData> {
     let guard = request_id.map(|id| cancel.begin(id));
-    crate::archive::ensure_ready(&path).await?;
-
-    let preheated = {
-        let mut guard = preheat.0.lock();
-        match guard.as_ref() {
-            Some((p, _)) if *p == path => guard.take().map(|(_, handle)| handle),
-            // The preheated image was never requested; abort it so the frame is not held.
-            Some(_) => {
-                if let Some((_, handle)) = guard.take() {
-                    handle.abort();
-                }
-                None
-            }
-            None => None,
-        }
-    };
-    if let Some(handle) = preheated
-        && let Ok(result) = handle.await
-    {
-        return result;
-    }
-
     let stop = guard.as_ref().map_or_else(
         Default::default,
         crate::commands::cancel::CancelGuard::signal,
     );
-    let ticket = DecodeTicket::viewer(Some(stop.clone()));
-    let timeout = std::time::Duration::from_secs(30);
-    match tokio::time::timeout(
-        timeout,
+    let preheated = take_preheated(&preheat, &path);
+    load_shown_image(path, preheated, stop, LOAD_IMAGE_TIMEOUT).await
+}
+
+/// Covers the whole load: archive unpack, a preheat started at launch and the decode.
+const LOAD_IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+type PreheatHandle = tauri::async_runtime::JoinHandle<CommandResult<ImageData>>;
+
+/// [`load_image`] after its registration: `stop` and `timeout` bound every step, and the timeout
+/// raises `stop` for the blocking work still running.
+async fn load_shown_image(
+    path: String,
+    preheated: Option<PreheatHandle>,
+    stop: crate::commands::cancel::CancelSignal,
+    timeout: std::time::Duration,
+) -> CommandResult<ImageData> {
+    let shown = async {
+        crate::archive::ensure_ready_cancellable(&path, Some(&stop)).await?;
+        if let Some(handle) = preheated
+            && let Ok(result) = handle.await
+        {
+            return result;
+        }
+        let ticket = DecodeTicket::viewer(Some(stop.clone()));
+        let path = path.clone();
         tokio::task::spawn_blocking(move || {
             load_image_with(&path, 0, ProfilePolicy::Apply, &ticket)
-        }),
-    )
-    .await
-    {
-        Ok(result) => result?,
+        })
+        .await
+        .context("Task join error")?
+    };
+    let until_cancelled = async {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(crate::commands::cancel::cancelled_error()),
+            result = shown => result,
+        }
+    };
+    match tokio::time::timeout(timeout, until_cancelled).await {
+        Ok(result) => result,
         Err(_) => {
             stop.cancel();
             Err(CommandError::new(
@@ -804,6 +812,17 @@ pub async fn load_image(
             ))
         }
     }
+}
+
+/// The preheat of `path`, if one runs. A preheat of another file was never requested and is
+/// aborted so its frame is not held.
+fn take_preheated(preheat: &PreheatState, path: &str) -> Option<PreheatHandle> {
+    let (preheated, handle) = preheat.0.lock().take()?;
+    if preheated == path {
+        return Some(handle);
+    }
+    handle.abort();
+    None
 }
 
 /// A page or animation frame. With `still`, the first frame of an animation is rendered too,
@@ -838,7 +857,7 @@ pub async fn load_image_frame_cancellable(
     still: Option<bool>,
     stop: Option<crate::commands::cancel::CancelSignal>,
 ) -> CommandResult<ImageData> {
-    crate::archive::ensure_ready(&path).await?;
+    crate::archive::ensure_ready_cancellable(&path, stop.as_ref()).await?;
     let policy = ProfilePolicy::from_flag(apply_profile);
     let ticket = DecodeTicket::viewer(stop);
     tokio::task::spawn_blocking(move || {
@@ -1238,7 +1257,7 @@ pub async fn transform_image_cancellable(
     apply_profile: Option<bool>,
     stop: Option<crate::commands::cancel::CancelSignal>,
 ) -> CommandResult<ImageData> {
-    crate::archive::ensure_ready(&path).await?;
+    crate::archive::ensure_ready_cancellable(&path, stop.as_ref()).await?;
 
     let frame = frame.unwrap_or(0);
     let policy = ProfilePolicy::from_flag(apply_profile);
@@ -1297,14 +1316,13 @@ pub async fn get_pixel_color(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
 ) -> CommandResult<[u8; 4]> {
     let guard = request_id.map(|id| cancel.begin(id));
-    crate::archive::ensure_ready(&path).await?;
+    let stop = guard
+        .as_ref()
+        .map(crate::commands::cancel::CancelGuard::signal);
+    crate::archive::ensure_ready_cancellable(&path, stop.as_ref()).await?;
 
     let frame = frame.unwrap_or(0);
-    let ticket = DecodeTicket::viewer(
-        guard
-            .as_ref()
-            .map(crate::commands::cancel::CancelGuard::signal),
-    );
+    let ticket = DecodeTicket::viewer(stop);
     tokio::task::spawn_blocking(move || get_pixel_color_sync(&path, x, y, frame, &ticket))
         .await
         .context("Task join error")?
@@ -2534,6 +2552,37 @@ mod tests {
         drop(held);
         let late = late.expect("cancelled load kept waiting for the budget");
         assert_eq!(late.map_err(|e| e.code()).err(), Some(ErrorCode::Cancelled));
+    }
+
+    /// The preheat never finishes, standing in for a decode stuck on a slow disk.
+    #[test]
+    fn a_stuck_preheat_is_bounded_by_the_timeout_and_the_cancellation() {
+        let stuck = || Some(tauri::async_runtime::spawn(std::future::pending()));
+        let path = "C:\\preheated.jpg".to_string();
+
+        let timed_out = tauri::async_runtime::block_on(load_shown_image(
+            path.clone(),
+            stuck(),
+            crate::commands::cancel::CancelSignal::new(),
+            std::time::Duration::from_millis(50),
+        ));
+        assert_eq!(
+            timed_out.map_err(|e| e.code()).err(),
+            Some(ErrorCode::ImageLoadTimeout)
+        );
+
+        let stop = crate::commands::cancel::CancelSignal::new();
+        stop.cancel();
+        let cancelled = tauri::async_runtime::block_on(load_shown_image(
+            path,
+            stuck(),
+            stop,
+            std::time::Duration::from_secs(60),
+        ));
+        assert_eq!(
+            cancelled.map_err(|e| e.code()).err(),
+            Some(ErrorCode::Cancelled)
+        );
     }
 
     #[test]
