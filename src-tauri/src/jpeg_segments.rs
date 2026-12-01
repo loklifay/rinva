@@ -51,7 +51,7 @@ pub(crate) fn open(path: &str) -> Option<BufReader<File>> {
 
 /// Marker and payload length of the next segment, leaving the reader at the payload, which the
 /// caller must read or skip in full. `None` at stream end, start of scan (SOS) or a bad length.
-pub(crate) fn next_segment(reader: &mut BufReader<File>) -> Option<(u8, usize)> {
+pub(crate) fn next_segment(reader: &mut impl Read) -> Option<(u8, usize)> {
     loop {
         let marker = next_marker(reader)?;
         if (0xD0..=0xD9).contains(&marker) {
@@ -68,7 +68,7 @@ pub(crate) fn next_segment(reader: &mut BufReader<File>) -> Option<(u8, usize)> 
 }
 
 /// Marker byte after the leading `0xFF`; any number of `0xFF` fill bytes may precede it.
-fn next_marker(reader: &mut BufReader<File>) -> Option<u8> {
+fn next_marker(reader: &mut impl Read) -> Option<u8> {
     let mut byte = [0u8; 1];
     reader.read_exact(&mut byte).ok()?;
     if byte[0] != 0xFF {

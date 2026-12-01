@@ -1488,8 +1488,7 @@ mod png {
     }
 
     /// Replaces the packet (`None` removes it). Chunks are walked to the file end so an old packet
-    /// after `IDAT` does not survive; a chunk overrunning `length` starts a tail copied verbatim,
-    /// as in [`png_chunks::in_memory`].
+    /// after `IDAT` does not survive. A chunk overrunning `length` starts a tail copied verbatim.
     pub(super) fn write_with_packet(
         input: &mut dyn BufRead,
         length: u64,

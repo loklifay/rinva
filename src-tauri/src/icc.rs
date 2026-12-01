@@ -3,6 +3,9 @@
 //! The profile-free copy backs the "Apply embedded profile" switch, since the WebView cannot
 //! disable color management for a single image. Compressed data is not re-encoded.
 
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+
 /// Header of the `APP2` segment in which JPEG carries the profile, in pieces if it spans more
 /// than one segment.
 const JPEG_ICC_HEADER: &[u8] = b"ICC_PROFILE\0";
@@ -52,53 +55,121 @@ pub fn description(profile: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// JPEG without profile segments; `None` if there is none or it is not a JPEG. Segments are
-/// parsed up to the scan; other bytes, including `FF` fill, stay.
-#[must_use]
-pub fn strip_jpeg(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut copied = 0;
-    for (marker, segment) in crate::jpeg_segments::in_memory(data) {
-        let is_profile = marker == 0xE2
-            && data
-                .get(segment.start + 4..segment.end)
-                .is_some_and(|payload| payload.starts_with(JPEG_ICC_HEADER));
-        if is_profile {
-            out.reserve(data.len());
-            out.extend_from_slice(&data[copied..segment.start]);
-            copied = segment.end;
+/// Byte ranges of the profile segments of a JPEG, walked up to the scan. Empty if there is no
+/// profile or the stream is not a JPEG. `FF` fill before a segment stays outside its range.
+pub fn jpeg_profile_ranges<R: Read + Seek>(reader: &mut R) -> Vec<Range<u64>> {
+    let mut ranges = Vec::new();
+    let Some(length) = rewound_length(reader) else {
+        return ranges;
+    };
+    let mut start = [0u8; 2];
+    if reader.read_exact(&mut start).is_err() || start != [0xFF, 0xD8] {
+        return ranges;
+    }
+    while let Some((marker, payload)) = crate::jpeg_segments::next_segment(reader) {
+        let Ok(payload_start) = reader.stream_position() else {
+            break;
+        };
+        let end = payload_start + payload as u64;
+        if end > length {
+            break;
+        }
+        let mut header = [0u8; JPEG_ICC_HEADER.len()];
+        if marker == 0xE2
+            && payload >= header.len()
+            && reader.read_exact(&mut header).is_ok()
+            && header == JPEG_ICC_HEADER
+        {
+            // The range starts at the `FF` right before the marker and its two length bytes.
+            ranges.push(payload_start - 4..end);
+        }
+        if reader.seek(SeekFrom::Start(end)).is_err() {
+            break;
         }
     }
-    if copied == 0 {
-        return None;
-    }
-    out.extend_from_slice(&data[copied..]);
-    Some(out)
+    ranges
 }
 
-/// PNG without its `iCCP` chunk. `None` if there is no profile or the file is not a PNG.
-#[must_use]
-pub fn strip_png(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut copied = 0;
-    for chunk in crate::png_chunks::in_memory(data) {
-        if &chunk.kind == b"iCCP" {
-            out.reserve(data.len());
-            out.extend_from_slice(&data[copied..chunk.whole.start]);
-            copied = chunk.whole.end;
+/// Byte ranges of the `iCCP` chunks of a PNG, which the format places before the pixel data.
+/// Empty if there is no profile or the stream is not a PNG.
+pub fn png_profile_ranges<R: Read + Seek>(reader: &mut R) -> Vec<Range<u64>> {
+    let mut ranges = Vec::new();
+    let Some(length) = rewound_length(reader) else {
+        return ranges;
+    };
+    if !crate::png_chunks::read_signature(reader) {
+        return ranges;
+    }
+    while let Ok(start) = reader.stream_position()
+        && let Some(header) = crate::png_chunks::next_header(reader)
+    {
+        let end = start + 8 + u64::from(header.length) + 4;
+        if end > length || &header.kind == b"IDAT" {
+            break;
+        }
+        if &header.kind == b"iCCP" {
+            ranges.push(start..end);
+        }
+        if reader.seek(SeekFrom::Start(end)).is_err() {
+            break;
         }
     }
-    if copied == 0 {
-        return None;
+    ranges
+}
+
+/// Stream length, with the stream left at its start.
+fn rewound_length(reader: &mut impl Seek) -> Option<u64> {
+    let length = reader.seek(SeekFrom::End(0)).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    Some(length)
+}
+
+/// Copies the whole stream except `ranges`, which are sorted and disjoint. Compressed data is
+/// copied as is.
+pub fn copy_without<R: Read + Seek>(
+    reader: &mut R,
+    ranges: &[Range<u64>],
+    writer: &mut impl Write,
+) -> std::io::Result<u64> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut position = 0;
+    let mut written = 0;
+    for range in ranges {
+        written += std::io::copy(&mut reader.by_ref().take(range.start - position), writer)?;
+        position = reader.seek(SeekFrom::Start(range.end))?;
     }
-    out.extend_from_slice(&data[copied..]);
-    Some(out)
+    written += std::io::copy(reader, writer)?;
+    Ok(written)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::png_chunks::SIGNATURE as PNG_SIGNATURE;
+    use std::io::Cursor;
+
+    /// The file without the ranges `find` reports, `None` when it reports none.
+    fn stripped<'a>(
+        file: &'a [u8],
+        find: fn(&mut Cursor<&'a [u8]>) -> Vec<Range<u64>>,
+    ) -> Option<Vec<u8>> {
+        let mut reader = Cursor::new(file);
+        let ranges = find(&mut reader);
+        if ranges.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        copy_without(&mut reader, &ranges, &mut out).expect("copy without the profile");
+        Some(out)
+    }
+
+    fn strip_jpeg(file: &[u8]) -> Option<Vec<u8>> {
+        stripped(file, jpeg_profile_ranges)
+    }
+
+    fn strip_png(file: &[u8]) -> Option<Vec<u8>> {
+        stripped(file, png_profile_ranges)
+    }
 
     /// Profile with a single `desc` tag: header, tag table and the tag itself.
     fn profile_with_tag(tag: &[u8]) -> Vec<u8> {

@@ -371,16 +371,21 @@ impl RenderIdentity {
         icc: Option<Vec<u8>>,
         format: String,
     ) -> CommandResult<ImageData> {
+        let path = write_frame_file(img, icc, self.key())?;
+        Ok(self.describe(&path, img.width(), img.height(), format))
+    }
+
+    /// Records the descriptor of a frame file already written at `path`, which publishes it.
+    fn describe(&self, path: &Path, width: u32, height: u32, format: String) -> ImageData {
         let key = self.key();
-        let path = write_frame_file(img, icc, key)?;
         let data = ImageData {
-            data: asset_marker(&path),
-            width: img.width(),
-            height: img.height(),
+            data: asset_marker(path),
+            width,
+            height,
             format,
             vector: false,
         };
-        let descriptor = std::fs::metadata(&path).map(|metadata| RenderDescriptor {
+        let descriptor = std::fs::metadata(path).map(|metadata| RenderDescriptor {
             identity: self.text.clone(),
             extension: path
                 .extension()
@@ -410,7 +415,7 @@ impl RenderIdentity {
             );
         }
         maybe_cleanup_rendered_cache();
-        Ok(data)
+        data
     }
 }
 
@@ -478,14 +483,6 @@ impl ProfilePolicy {
             Self::Ignore => None,
         }
     }
-
-    /// Separate cache keys per policy, so the toggle yields a different copy.
-    fn cache_key(self, key: u64) -> u64 {
-        match self {
-            Self::Apply => key,
-            Self::Ignore => hash_key(&format!("without-profile:{key}")),
-        }
-    }
 }
 
 /// The embedded profile of the displayed frame, for file details.
@@ -524,33 +521,52 @@ pub async fn get_color_profile(path: String) -> CommandResult<Option<ColorProfil
     .context("Task join error")
 }
 
-/// Removes the embedded profile from file bytes without re-encoding.
-type ProfileStrip = fn(&[u8]) -> Option<Vec<u8>>;
+/// Finds the byte ranges of the embedded profile, which can be dropped without re-encoding.
+type ProfileRanges = fn(&mut std::io::BufReader<std::fs::File>) -> Vec<std::ops::Range<u64>>;
 
-/// The profile removal for files of `codec` and the extension of its result. `None` for codecs
-/// without such a removal.
-fn profile_stripper(codec: Option<ImageFormat>) -> Option<(ProfileStrip, &'static str)> {
+/// The profile lookup for files of `codec` and the extension of the copy without it. `None` for
+/// codecs without such a removal.
+fn profile_stripper(codec: Option<ImageFormat>) -> Option<(ProfileRanges, &'static str)> {
     match codec? {
-        ImageFormat::Jpeg => Some((crate::icc::strip_jpeg, "jpg")),
-        ImageFormat::Png => Some((crate::icc::strip_png, "png")),
+        ImageFormat::Jpeg => Some((crate::icc::jpeg_profile_ranges, "jpg")),
+        ImageFormat::Png => Some((crate::icc::png_profile_ranges, "png")),
         _ => None,
     }
 }
 
-/// A cached copy with the profile stripped; `None` if there is nothing to strip.
+/// The shown file with its profile stripped, reused while the file version holds. `None` if
+/// there is nothing to strip.
 fn browser_native_without_profile(
     path: &str,
     codec: Option<ImageFormat>,
-) -> CommandResult<Option<String>> {
-    let Some((strip, ext)) = profile_stripper(codec) else {
+    (width, height): (u32, u32),
+    format: &str,
+) -> CommandResult<Option<ImageData>> {
+    let Some((find, ext)) = profile_stripper(codec) else {
         return Ok(None);
     };
-    let data = std::fs::read(path).context("Failed to read image")?;
-    let Some(stripped) = strip(&data) else {
+    let identity = RenderIdentity::new("without-profile", path, format_args!(""));
+    if let Some(ready) = identity.ready() {
+        return Ok(Some(ready));
+    }
+    let mut source =
+        std::io::BufReader::new(std::fs::File::open(path).context("Failed to read image")?);
+    let ranges = find(&mut source);
+    if ranges.is_empty() {
         return Ok(None);
-    };
-    let key = ProfilePolicy::Ignore.cache_key(file_cache_key(path));
-    save_bytes_to_cache(&stripped, key, ext).map(Some)
+    }
+    let copy = rendered_cache_path(identity.key(), ext);
+    crate::atomic_write::write_file_atomic(&copy, Durability::Buffered, |writer| {
+        crate::icc::copy_without(&mut source, &ranges, writer)
+            .map(drop)
+            .map_err(|e| CommandError::from(e).context("Failed to copy image without profile"))
+    })?;
+    Ok(Some(identity.describe(
+        &copy,
+        width,
+        height,
+        format.to_string(),
+    )))
 }
 
 fn hash_key(input: &str) -> u64 {
@@ -1080,17 +1096,19 @@ fn load_image_routed(
             height,
             codec,
         } => {
-            let data = match policy {
+            let stripped = match policy {
                 ProfilePolicy::Apply => None,
-                ProfilePolicy::Ignore => browser_native_without_profile(path, codec)?,
+                ProfilePolicy::Ignore => {
+                    browser_native_without_profile(path, codec, (width, height), &ext)?
+                }
             };
-            return Ok(ImageData {
-                data: data.unwrap_or_else(|| format!("asset:{path}")),
+            return Ok(stripped.unwrap_or_else(|| ImageData {
+                data: format!("asset:{path}"),
                 width,
                 height,
                 format: ext,
                 vector: false,
-            });
+            }));
         }
         FrameRoute::Raw => "raw".to_string(),
         #[cfg(target_os = "windows")]
@@ -2054,6 +2072,46 @@ mod tests {
                 .data,
             format!("asset:{untagged}")
         );
+    }
+
+    /// The scan tail is garbled before the second request, so an equal copy proves no reread.
+    #[test]
+    fn a_copy_without_profile_is_reused_until_the_content_changes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("tagged.jpg");
+        let file = std::fs::File::create(&path).expect("create jpeg");
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::io::BufWriter::new(file));
+        encoder
+            .set_icc_profile(b"fake icc profile".to_vec())
+            .expect("jpeg icc");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 48, image::Rgb([90u8, 20, 30])))
+            .write_with_encoder(encoder)
+            .expect("write jpeg");
+        let tagged = path.to_str().expect("path to str");
+        let ticket = DecodeTicket::prepaid();
+
+        let first = load_image_with(tagged, 0, ProfilePolicy::Ignore, &ticket).expect("first");
+        let copied = std::fs::read(cached_path(&first.data)).expect("read copy");
+        replace_keeping_size_and_time(&path, |path| {
+            let mut bytes = std::fs::read(path).expect("read jpeg");
+            let end = bytes.len() - 2;
+            bytes[end - 8..end].fill(0);
+            std::fs::write(path, bytes).expect("garble scan");
+        });
+        let reused = load_image_with(tagged, 0, ProfilePolicy::Ignore, &ticket).expect("reused");
+        assert_eq!(reused.data, first.data);
+        assert_eq!(
+            (reused.width, reused.height, reused.format.as_str()),
+            (64, 48, "jpg")
+        );
+        assert_eq!(
+            std::fs::read(cached_path(&reused.data)).expect("read reused copy"),
+            copied
+        );
+
+        crate::content_epochs::mark_changed([&path]);
+        let changed = load_image_with(tagged, 0, ProfilePolicy::Ignore, &ticket).expect("changed");
+        assert_ne!(changed.data, first.data);
     }
 
     /// TIFF is the only format reaching the common re-encoding path, and it most often carries a

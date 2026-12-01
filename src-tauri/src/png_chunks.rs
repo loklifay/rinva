@@ -3,11 +3,13 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read};
+#[cfg(test)]
 use std::ops::Range;
 
 pub(crate) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Chunk of an in-memory PNG.
+/// Chunk of an in-memory PNG. Tests read written files with it.
+#[cfg(test)]
 pub(crate) struct Chunk {
     pub kind: [u8; 4],
     /// The whole chunk, from the length field to the end of the CRC.
@@ -15,7 +17,8 @@ pub(crate) struct Chunk {
 }
 
 /// Chunks of an in-memory PNG; none without the signature. Iteration stops at a chunk that does
-/// not fit with its CRC; the rest is a tail the rewriter copies as is.
+/// not fit with its CRC.
+#[cfg(test)]
 pub(crate) fn in_memory(data: &[u8]) -> impl Iterator<Item = Chunk> + '_ {
     let mut position = if data.starts_with(&SIGNATURE) {
         SIGNATURE.len()
