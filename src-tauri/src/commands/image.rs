@@ -3016,9 +3016,13 @@ mod tests {
     fn an_oversized_jpeg_is_shown_within_the_side_limit() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("panorama.jpg");
-        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(40_000, 24, image::Rgb([90u8, 1, 2])))
-            .save(&path)
-            .expect("write jpeg");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(
+            40_000,
+            24,
+            image::Rgb([90u8, 1, 2]),
+        ))
+        .save(&path)
+        .expect("write jpeg");
 
         let reported = load_image_sync(path.to_str().expect("path to str")).expect("load");
 
