@@ -41,18 +41,13 @@ pub struct ExifWriteData {
 }
 
 /// Change to one field. A field missing from the message is kept.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "value", rename_all = "camelCase")]
 pub enum FieldEdit<T> {
+    #[default]
     Keep,
     Set(T),
     Remove,
-}
-
-impl<T> Default for FieldEdit<T> {
-    fn default() -> Self {
-        Self::Keep
-    }
 }
 
 /// Width and height of the frame as displayed, after EXIF orientation.
