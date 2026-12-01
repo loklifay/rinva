@@ -1,7 +1,7 @@
 import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
 import { isCancelled } from '#lib/errors.js';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { discardThumbUrl } from '#lib/services/thumbnail-cache.js';
 import { warnSidecarFailures } from '#lib/services/sidecar-warnings.js';
 import {
@@ -16,34 +16,24 @@ import {
     type ScanRequest
 } from '#lib/services/tauri/index.js';
 
-export type { DuplicateMatchType, ScanPhase, ScanProgress, ScanRequest };
-
-/** A candidate with its preview; the dialog requests and holds the thumbnails itself. */
-export interface DuplicateImageView extends DuplicateImage {
-    thumbnail: string;
-}
-
-export interface DuplicateGroupView extends Omit<DuplicateGroup, 'images'> {
-    images: DuplicateImageView[];
-}
+export type {
+    DuplicateGroup,
+    DuplicateImage,
+    DuplicateMatchType,
+    ScanPhase,
+    ScanProgress,
+    ScanRequest
+};
 
 export type SelectionRule = 'allButBest' | 'keepNewest' | 'keepOldest' | 'byFolder';
 
-function releaseGroupThumbs(gs: DuplicateGroupView[], keep?: (img: DuplicateImageView) => boolean) {
-    for (const g of gs) {
-        for (const img of g.images) {
-            if (!(keep && keep(img))) discardThumbUrl(img.thumbnail);
-        }
-    }
-}
-
-export function isGroupWiped(group: DuplicateGroupView, selected: ReadonlySet<string>): boolean {
+export function isGroupWiped(group: DuplicateGroup, selected: ReadonlySet<string>): boolean {
     return group.images.every((img) => selected.has(img.path));
 }
 
 /** After a partial deletion the best copy is the survivor the backend ranked highest. */
-function markBestImage(group: DuplicateGroupView): DuplicateGroupView {
-    const best = group.images.reduce<DuplicateImageView | undefined>(
+function markBestImage(group: DuplicateGroup): DuplicateGroup {
+    const best = group.images.reduce<DuplicateImage | undefined>(
         (top, img) => (top === undefined || img.rank < top.rank ? img : top),
         undefined
     );
@@ -55,7 +45,11 @@ function markBestImage(group: DuplicateGroupView): DuplicateGroupView {
 }
 
 function createDuplicatesStore() {
-    let groups = $state<DuplicateGroupView[]>([]);
+    let groups = $state<DuplicateGroup[]>([]);
+    /** Preview Blob URLs by path, owned by the store. A tile reads only its own key. */
+    const previews = new SvelteMap<string, string>();
+    /** Paths in the results. A preview of any other path has no tile left to show it. */
+    let listed = new Set<string>();
     let scanning = $state(false);
     let progress = $state<ScanProgress | null>(null);
     const selectedForDeletion = new SvelteSet<string>();
@@ -66,6 +60,16 @@ function createDuplicatesStore() {
     let scanRequestId: number | null = null;
     /** Set by a stop pressed before the backend registered the scan, which would ignore it. */
     let scanCancelled = false;
+
+    function setGroups(next: DuplicateGroup[]) {
+        groups = next;
+        listed = new Set(next.flatMap((group) => group.images.map((img) => img.path)));
+        for (const [path, url] of Array.from(previews)) {
+            if (listed.has(path)) continue;
+            discardThumbUrl(url);
+            previews.delete(path);
+        }
+    }
 
     function setSelection(paths: Iterable<string>) {
         selectedForDeletion.clear();
@@ -129,7 +133,7 @@ function createDuplicatesStore() {
         },
 
         /** Images marked for deletion, in group order as shown in the dialog. */
-        get selectedImages(): DuplicateImageView[] {
+        get selectedImages(): DuplicateImage[] {
             return groups.flatMap((group) =>
                 group.images.filter((img) => selectedForDeletion.has(img.path))
             );
@@ -149,8 +153,7 @@ function createDuplicatesStore() {
             const token = ++scanToken;
             scanning = true;
             progress = null;
-            releaseGroupThumbs(groups);
-            groups = [];
+            setGroups([]);
             clearSelection();
 
             const requestId = nextBatchId();
@@ -168,13 +171,7 @@ function createDuplicatesStore() {
                 const result = await scanDuplicates(requestId, request);
                 if (token !== scanToken) return false;
 
-                groups = result.map((g) => ({
-                    ...g,
-                    images: g.images.map((img) => ({
-                        ...img,
-                        thumbnail: ''
-                    }))
-                }));
+                setGroups(result);
                 completed = true;
             } catch (e) {
                 if (!isCancelled(e)) throw e;
@@ -194,53 +191,32 @@ function createDuplicatesStore() {
             cancelBatch(scanRequestId);
         },
 
+        previewOf(path: string): string | undefined {
+            return previews.get(path);
+        },
+
         /**
-         * The store takes ownership of every URL passed in; one that cannot be attached (the
-         * copy was deleted while its preview was in flight) is discarded immediately.
+         * Takes ownership of `url`. A preview from an older scan or of a copy already deleted is
+         * discarded at once.
          */
-        setImageThumbnails(
-            entries: { groupId: number; imagePath: string; thumbnail: string }[],
-            token: number
-        ) {
-            if (token !== scanToken) {
-                for (const e of entries) {
-                    discardThumbUrl(e.thumbnail);
-                }
+        setPreview(path: string, url: string, token: number) {
+            if (token !== scanToken || !listed.has(path)) {
+                discardThumbUrl(url);
                 return;
             }
-            if (entries.length === 0) return;
+            discardThumbUrl(previews.get(path));
+            previews.set(path, url);
+        },
 
-            // Temporary map scoped to this function; it needs no reactivity.
-            // eslint-disable-next-line svelte/prefer-svelte-reactivity
-            const byGroup = new Map<number, Map<string, string>>();
-            for (const e of entries) {
-                let m = byGroup.get(e.groupId);
-                if (!m) {
-                    // eslint-disable-next-line svelte/prefer-svelte-reactivity
-                    m = new Map();
-                    byGroup.set(e.groupId, m);
-                }
-                discardThumbUrl(m.get(e.imagePath));
-                m.set(e.imagePath, e.thumbnail);
-            }
-
-            groups = groups.map((g) => {
-                const m = byGroup.get(g.id);
-                if (!m) return g;
-                return {
-                    ...g,
-                    images: g.images.map((img) => {
-                        const thumbnail = m.get(img.path);
-                        if (thumbnail === undefined) return img;
-                        m.delete(img.path);
-                        discardThumbUrl(img.thumbnail);
-                        return { ...img, thumbnail };
-                    })
-                };
-            });
-
-            for (const m of byGroup.values()) {
-                for (const thumbnail of m.values()) discardThumbUrl(thumbnail);
+        /** Revokes the oldest previews over `budget`, sparing the paths `keep` accepts. */
+        trimPreviews(budget: number, keep: (path: string) => boolean) {
+            let excess = previews.size - budget;
+            for (const [path, url] of Array.from(previews)) {
+                if (excess <= 0) return;
+                if (keep(path)) continue;
+                discardThumbUrl(url);
+                previews.delete(path);
+                excess -= 1;
             }
         },
 
@@ -289,23 +265,16 @@ function createDuplicatesStore() {
                 copies.map(({ path }) => path).filter((path) => !failed.has(path))
             );
 
-            for (const group of groups) {
-                for (const img of group.images) {
-                    if (removed.has(img.path)) discardThumbUrl(img.thumbnail);
-                }
-            }
-
-            const survivors = groups.map((g) => ({
-                ...g,
-                images: g.images.filter((img) => !removed.has(img.path))
-            }));
-
-            releaseGroupThumbs(survivors.filter((g) => g.images.length <= 1));
-
-            groups = survivors
-                .filter((g) => g.images.length > 1)
-                // The deletion may have removed the copy marked as best.
-                .map(markBestImage);
+            setGroups(
+                groups
+                    .map((g) => ({
+                        ...g,
+                        images: g.images.filter((img) => !removed.has(img.path))
+                    }))
+                    .filter((g) => g.images.length > 1)
+                    // The deletion may have removed the copy marked as best.
+                    .map(markBestImage)
+            );
 
             clearSelection();
             return {
@@ -317,8 +286,7 @@ function createDuplicatesStore() {
 
         clear() {
             scanToken++;
-            releaseGroupThumbs(groups);
-            groups = [];
+            setGroups([]);
             clearSelection();
             progress = null;
         }

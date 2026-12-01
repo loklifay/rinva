@@ -8,8 +8,8 @@
     import {
         duplicatesStore,
         isGroupWiped,
-        type DuplicateGroupView,
-        type DuplicateImageView
+        type DuplicateGroup,
+        type DuplicateImage
     } from '#lib/stores/duplicates.svelte.js';
     import { decimalPointFormat, formatFileSize } from '#lib/utils.js';
     import { folderOf } from '#lib/paths.js';
@@ -33,11 +33,11 @@
         groupId: number;
         imagePath: string;
         onClose: () => void;
-        /** Strip thumbnails are requested and owned by the duplicates window. */
-        onRequestPreviews: (group: DuplicateGroupView) => void;
+        /** Strip previews are requested and owned by the duplicates window. */
+        onStripShown: (paths: string[]) => void;
     }
 
-    let { groupId, imagePath, onClose, onRequestPreviews }: Props = $props();
+    let { groupId, imagePath, onClose, onStripShown }: Props = $props();
 
     interface Frame {
         src: string;
@@ -59,9 +59,9 @@
 
     let groups = $derived(duplicatesStore.groups);
     let groupIndex = $derived(groups.findIndex((g) => g.id === currentGroupId));
-    let group = $derived<DuplicateGroupView | undefined>(groups[groupIndex]);
+    let group = $derived<DuplicateGroup | undefined>(groups[groupIndex]);
     let imageIndex = $derived(group ? group.images.findIndex((i) => i.path === currentPath) : -1);
-    let image = $derived<DuplicateImageView | undefined>(group?.images[imageIndex]);
+    let image = $derived<DuplicateImage | undefined>(group?.images[imageIndex]);
     let best = $derived(group?.images.find((i) => i.isBest) ?? group?.images[0]);
     let badge = $derived(group ? matchBadge(group.matchType, group.similarity, $t) : null);
     let marked = $derived(image ? duplicatesStore.isSelected(image.path) : false);
@@ -93,7 +93,7 @@
      * Dimensions come from the decoded frame: for an EXIF-rotated image the backend reports them
      * before rotation.
      */
-    function requestFrame(img: DuplicateImageView): Promise<Frame | null> {
+    function requestFrame(img: DuplicateImage): Promise<Frame | null> {
         let frame = frames.get(img.path);
         if (!frame) {
             frame = (async () => {
@@ -159,10 +159,11 @@
         untrack(() => {
             // eslint-disable-next-line svelte/prefer-svelte-reactivity -- set lives for one pass
             const keep = new Set<string>();
+            const strips: string[] = [];
             for (const offset of [0, 1, -1]) {
                 const neighbour = list[index + offset];
                 if (!neighbour) continue;
-                onRequestPreviews(neighbour);
+                strips.push(...neighbour.images.map((img) => img.path));
                 const warm = offset === 0 ? neighbour.images : neighbour.images.slice(0, 2);
                 for (const img of warm) {
                     keep.add(img.path);
@@ -172,6 +173,7 @@
             for (const path of frames.keys()) {
                 if (!keep.has(path)) frames.delete(path);
             }
+            onStripShown(strips);
         });
     });
 
@@ -217,7 +219,7 @@
         return `translate(-50%, -50%) translate(${view.panX * size.width}px, ${view.panY * size.height}px) scale(${view.zoom})`;
     }
 
-    function factsOf(img: DuplicateImageView) {
+    function factsOf(img: DuplicateImage) {
         if (shown?.path === img.path) {
             return { width: shown.frame.width, height: shown.frame.height, size: img.size };
         }
@@ -624,6 +626,7 @@
                 aria-label={$t('duplicates.viewer.copies')}
             >
                 {#each group.images as img, index (img.path)}
+                    {@const preview = duplicatesStore.previewOf(img.path)}
                     <button
                         class="strip-item"
                         class:current={img.path === image.path}
@@ -633,8 +636,8 @@
                         title={img.name}
                         onclick={() => selectImage(index)}
                     >
-                        {#if img.thumbnail}
-                            <img src={img.thumbnail} alt="" draggable="false" />
+                        {#if preview}
+                            <img src={preview} alt="" draggable="false" />
                         {:else}
                             <Icon name="image" size={20} strokeWidth={1.5} />
                         {/if}

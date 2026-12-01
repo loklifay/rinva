@@ -4,21 +4,32 @@ import DuplicatesModal from './DuplicatesModal.svelte';
 import { duplicatesStore } from '#lib/stores/duplicates.svelte.js';
 
 // jsdom lacks matchMedia (queried by `svelte/motion` on load), IntersectionObserver and
-// ResizeObserver.
-vi.hoisted(() => {
+// ResizeObserver. Intersection observers are kept so a test can move tiles into view.
+const { intersectionObservers } = vi.hoisted(() => {
     Object.defineProperty(globalThis, 'matchMedia', {
         writable: true,
         value: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
     });
     class InertObserver {
         observe() {}
+        unobserve() {}
         disconnect() {}
+    }
+    const intersectionObservers: RecordingObserver[] = [];
+    class RecordingObserver extends InertObserver {
+        readonly callback: (entries: unknown[], observer: unknown) => void;
+        constructor(callback: (entries: unknown[], observer: unknown) => void) {
+            super();
+            this.callback = callback;
+            intersectionObservers.push(this);
+        }
     }
     Object.defineProperty(globalThis, 'IntersectionObserver', {
         writable: true,
-        value: InertObserver
+        value: RecordingObserver
     });
     Object.defineProperty(globalThis, 'ResizeObserver', { writable: true, value: InertObserver });
+    return { intersectionObservers };
 });
 
 vi.mock('#lib/i18n/index.js', () => ({
@@ -64,6 +75,7 @@ let releaseScan: ((groups?: unknown[]) => void) | null = null;
 const deleteDuplicates = vi.fn();
 /** Revisions the backend no longer finds on disk. */
 const changedSinceScan = new Set<string>();
+const previewRequests: string[] = [];
 vi.mock('@tauri-apps/api/core', () => ({
     convertFileSrc: (path: string) => path,
     invoke: (command: string, args: Record<string, unknown>) => {
@@ -87,6 +99,7 @@ vi.mock('@tauri-apps/api/core', () => ({
             return Promise.resolve({ data: `blob:${args.path}`, width: 400, height: 300 });
         }
         if (command === 'generate_thumbnail') {
+            previewRequests.push(args.path as string);
             return Promise.reject(new Error('thumbnails are not needed in these tests'));
         }
         return Promise.resolve([]);
@@ -130,6 +143,8 @@ describe('duplicate search window', () => {
         cancelBatch.mockClear();
         deleteDuplicates.mockClear();
         changedSinceScan.clear();
+        previewRequests.length = 0;
+        intersectionObservers.length = 0;
         releaseScan = null;
         subscription = null;
         vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -344,12 +359,45 @@ describe('duplicate search window', () => {
         const revoke = vi.fn();
         vi.stubGlobal('URL', { ...URL, revokeObjectURL: revoke });
 
-        duplicatesStore.setImageThumbnails(
-            [{ groupId: 1, imagePath: 'C:/photos/b.jpg', thumbnail: 'blob:b' }],
-            duplicatesStore.scanToken
-        );
+        duplicatesStore.setPreview('C:/photos/b.jpg', 'blob:b', duplicatesStore.scanToken);
 
         expect(revoke).toHaveBeenCalledWith('blob:b');
+    });
+
+    it('requests previews only for the tiles that approach the viewport', async () => {
+        await scanWithResults();
+        const tile = Array.from(document.querySelectorAll('.tile')).find(
+            (candidate) => candidate.querySelector('.tile-name')?.textContent === 'd.png'
+        );
+
+        for (const observer of intersectionObservers) {
+            observer.callback([{ target: tile, isIntersecting: true }], observer);
+        }
+
+        await vi.waitFor(() => expect(previewRequests).toEqual(['C:/photos/d.png']));
+    });
+
+    it('revokes the oldest previews over the budget and spares the ones still shown', async () => {
+        await scanWithResults();
+        const revoke = vi.fn();
+        vi.stubGlobal('URL', { ...URL, revokeObjectURL: revoke });
+        for (const name of ['a.jpg', 'b.jpg', 'c.png', 'd.png', 'e.png']) {
+            duplicatesStore.setPreview(
+                `C:/photos/${name}`,
+                `blob:${name}`,
+                duplicatesStore.scanToken
+            );
+        }
+
+        duplicatesStore.trimPreviews(2, (path) => path === 'C:/photos/a.jpg');
+
+        expect(revoke.mock.calls.map(([url]) => url)).toEqual([
+            'blob:b.jpg',
+            'blob:c.png',
+            'blob:d.png'
+        ]);
+        expect(duplicatesStore.previewOf('C:/photos/a.jpg')).toBe('blob:a.jpg');
+        expect(duplicatesStore.previewOf('C:/photos/e.png')).toBe('blob:e.png');
     });
 
     it('the delete bar is available only when copies are marked', async () => {

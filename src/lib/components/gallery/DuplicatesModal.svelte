@@ -14,13 +14,12 @@
     import type { IconName } from '#lib/icons.js';
     import {
         duplicatesStore,
-        type DuplicateGroupView,
+        type DuplicateGroup,
         type SelectionRule
     } from '#lib/stores/duplicates.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { generateThumbnail } from '#lib/services/tauri/index.js';
-    import { discardThumbUrl } from '#lib/services/thumbnail-cache.js';
     import { locale, t } from '#lib/i18n/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { formatFileSize } from '#lib/utils.js';
@@ -64,7 +63,7 @@
             duplicatesStore.clear();
             optionsVisible = false;
             confirmOpen = false;
-            viewerTarget = null;
+            closeViewer();
             folderRuleVisible = false;
             chosenFolders.clear();
         });
@@ -181,35 +180,43 @@
     }
 
     const PREVIEW_CONCURRENCY = 4;
-    const PREVIEW_FLUSH_SIZE = 8;
+    /** Previews held at once: the tiles near the viewport of a tall window fit with room. */
+    const PREVIEW_BUDGET = 300;
 
-    /** Previews load as a group nears the viewport, not all at once after the sweep. */
-    let previewQueue: { groupId: number; path: string }[] = [];
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity
-    let requestedGroups = new Set<number>();
+    /**
+     * Previews load as a tile nears the viewport. Tiles that scroll away before their turn are
+     * skipped, and those far away give up their preview once the budget is exceeded.
+     */
+    let previewQueue: string[] = [];
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- markup does not read it
+    const requestedPreviews = new Set<string>();
     let previewWorkers = 0;
-    let previewBuffer: { groupId: number; imagePath: string; thumbnail: string }[] = [];
+    /** Tiles within the approach margin. */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- markup does not read it
+    const nearbyTiles = new Set<string>();
+    /** Copies on the viewer strip, kept wherever the list is scrolled. */
+    let viewerStrip = new Set<string>();
+
+    function previewWanted(path: string): boolean {
+        return (
+            nearbyTiles.has(path) ||
+            viewerStrip.has(path) ||
+            (confirmOpen && confirmPreview.some((img) => img.path === path))
+        );
+    }
 
     function resetPreviewQueue() {
         previewQueue = [];
-        requestedGroups.clear();
-        // Undelivered Blob URLs have no other owner to revoke them.
-        for (const item of previewBuffer) discardThumbUrl(item.thumbnail);
-        previewBuffer = [];
+        requestedPreviews.clear();
     }
 
-    function flushPreviews(token: number) {
-        if (previewBuffer.length === 0) return;
-        duplicatesStore.setImageThumbnails(previewBuffer, token);
-        previewBuffer = [];
-    }
-
-    function requestGroupPreviews(group: DuplicateGroupView) {
-        if (requestedGroups.has(group.id)) return;
-        requestedGroups.add(group.id);
-
-        for (const img of group.images) {
-            if (!img.thumbnail) previewQueue.push({ groupId: group.id, path: img.path });
+    function requestPreviews(paths: Iterable<string>) {
+        for (const path of paths) {
+            if (requestedPreviews.has(path) || duplicatesStore.previewOf(path) !== undefined) {
+                continue;
+            }
+            requestedPreviews.add(path);
+            previewQueue.push(path);
         }
         pumpPreviews(duplicatesStore.scanToken);
     }
@@ -219,55 +226,73 @@
             previewWorkers += 1;
             void previewWorker(token).finally(() => {
                 previewWorkers -= 1;
-                if (previewWorkers === 0 && token === duplicatesStore.scanToken) {
-                    flushPreviews(token);
-                }
             });
         }
     }
 
     async function previewWorker(token: number) {
-        while (previewQueue.length > 0 && token === duplicatesStore.scanToken) {
-            const task = previewQueue.shift();
-            if (!task) return;
+        while (token === duplicatesStore.scanToken) {
+            const path = previewQueue.shift();
+            if (path === undefined) return;
+            if (!previewWanted(path)) {
+                requestedPreviews.delete(path);
+                continue;
+            }
             try {
-                const result = await generateThumbnail(task.path, 150, 150);
-                if (token !== duplicatesStore.scanToken) {
-                    discardThumbUrl(result.data);
-                    return;
-                }
-                if (result.data) {
-                    previewBuffer.push({
-                        groupId: task.groupId,
-                        imagePath: task.path,
-                        thumbnail: result.data
-                    });
-                    if (previewBuffer.length >= PREVIEW_FLUSH_SIZE) flushPreviews(token);
-                }
+                const result = await generateThumbnail(path, 150, 150);
+                if (result.data) duplicatesStore.setPreview(path, result.data, token);
+                duplicatesStore.trimPreviews(PREVIEW_BUDGET, previewWanted);
             } catch (e) {
-                console.error(`Duplicate thumbnail failed for ${task.path}:`, e);
+                console.error(`Duplicate thumbnail failed for ${path}:`, e);
+            } finally {
+                if (token === duplicatesStore.scanToken) requestedPreviews.delete(path);
             }
         }
     }
 
-    /** 400 px of lead so tiles appear before the group scrolls into view. */
-    function previewOnApproach(node: HTMLElement, group: DuplicateGroupView) {
-        let current = group;
-        const observer = new IntersectionObserver(
-            (entries) => {
-                if (entries.some((entry) => entry.isIntersecting)) {
-                    requestGroupPreviews(current);
-                }
-            },
-            { root: node.parentElement, rootMargin: '400px' }
-        );
+    function showViewerStrip(paths: string[]) {
+        viewerStrip = new Set(paths);
+        requestPreviews(paths);
+    }
+
+    function closeViewer() {
+        viewerTarget = null;
+        viewerStrip = new Set();
+    }
+
+    /** One observer per scrolled list, shared by its tiles. */
+    const tileObservers = new WeakMap<Element, IntersectionObserver>();
+    const tilePaths = new WeakMap<Element, string>();
+
+    function onTilesMoved(entries: IntersectionObserverEntry[]) {
+        const approaching: string[] = [];
+        for (const entry of entries) {
+            const path = tilePaths.get(entry.target);
+            if (path === undefined) continue;
+            if (entry.isIntersecting) {
+                nearbyTiles.add(path);
+                approaching.push(path);
+            } else {
+                nearbyTiles.delete(path);
+            }
+        }
+        requestPreviews(approaching);
+    }
+
+    /** 400 px of lead so a tile shows its preview before it scrolls into view. */
+    function previewOnApproach(node: HTMLElement, path: string) {
+        const root = node.closest('.groups');
+        const observer =
+            (root ? tileObservers.get(root) : undefined) ??
+            new IntersectionObserver(onTilesMoved, { root, rootMargin: '400px' });
+        if (root) tileObservers.set(root, observer);
+        tilePaths.set(node, path);
         observer.observe(node);
         return {
-            update(next: DuplicateGroupView) {
-                current = next;
-            },
             destroy() {
-                observer.disconnect();
+                observer.unobserve(node);
+                tilePaths.delete(node);
+                nearbyTiles.delete(path);
             }
         };
     }
@@ -277,18 +302,11 @@
     let confirmPreview = $derived(duplicatesStore.selectedImages.slice(0, CONFIRM_PREVIEW_LIMIT));
     let confirmOverflow = $derived(duplicatesStore.selectedCount - confirmPreview.length);
 
-    /**
-     * Previews are requested for groups never scrolled to, so the confirmation strip has images.
-     */
+    /** The confirmation strip may show copies never scrolled to. */
     function handleDelete() {
         if (duplicatesStore.selectedCount === 0 || deleting) return;
-        for (const group of duplicatesStore.groups) {
-            const shown = group.images.some((img) =>
-                confirmPreview.some((preview) => preview.path === img.path)
-            );
-            if (shown) requestGroupPreviews(group);
-        }
         confirmOpen = true;
+        requestPreviews(confirmPreview.map((img) => img.path));
     }
 
     async function deleteSelected() {
@@ -316,7 +334,7 @@
         }
     }
 
-    function openViewer(group: DuplicateGroupView, imagePath = group.images[0].path) {
+    function openViewer(group: DuplicateGroup, imagePath = group.images[0].path) {
         viewerTarget = { groupId: group.id, imagePath };
     }
 </script>
@@ -534,7 +552,7 @@
                 <div class="groups">
                     {#each duplicatesStore.groups as group (group.id)}
                         {@const mark = matchBadge(group.matchType, group.similarity, $t)}
-                        <section class="group" use:previewOnApproach={group}>
+                        <section class="group">
                             <header class="group-head">
                                 <span class="group-badge group-badge-{group.matchType}">
                                     <Icon name={mark.icon} size={13} strokeWidth={2.5} />
@@ -557,7 +575,9 @@
 
                             <div class="tiles">
                                 {#each group.images as img (img.path)}
+                                    {@const preview = duplicatesStore.previewOf(img.path)}
                                     <button
+                                        use:previewOnApproach={img.path}
                                         class="tile"
                                         class:selected={duplicatesStore.isSelected(img.path)}
                                         class:keep={img.isBest}
@@ -566,8 +586,8 @@
                                         ondblclick={() => openViewer(group, img.path)}
                                     >
                                         <span class="tile-frame">
-                                            {#if img.thumbnail}
-                                                <img src={img.thumbnail} alt={img.name} />
+                                            {#if preview}
+                                                <img src={preview} alt={img.name} />
                                             {:else}
                                                 <span class="tile-spinner"></span>
                                             {/if}
@@ -756,9 +776,10 @@
 >
     <div class="confirm-strip">
         {#each confirmPreview as img (img.path)}
+            {@const preview = duplicatesStore.previewOf(img.path)}
             <span class="confirm-thumb" title={img.name}>
-                {#if img.thumbnail}
-                    <img src={img.thumbnail} alt={img.name} />
+                {#if preview}
+                    <img src={preview} alt={img.name} />
                 {:else}
                     <Icon name="image" size={18} strokeWidth={1.5} />
                 {/if}
@@ -784,8 +805,8 @@
     <DuplicatesViewer
         groupId={viewerTarget.groupId}
         imagePath={viewerTarget.imagePath}
-        onClose={() => (viewerTarget = null)}
-        onRequestPreviews={requestGroupPreviews}
+        onClose={closeViewer}
+        onStripShown={showViewerStrip}
     />
 {/if}
 
