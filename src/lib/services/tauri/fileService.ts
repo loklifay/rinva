@@ -232,13 +232,15 @@ export async function clipboardHasImage(): Promise<boolean> {
     return await invoke<boolean>('clipboard_has_image');
 }
 
+/** `frame` is the page or animation frame to save; the backend refuses one over a multi-frame source. */
 export async function saveImageAs(
     sourcePath: string,
     destPath: string,
     rotation: number,
     flipHorizontal: boolean,
     flipVertical: boolean,
-    invert: boolean = false
+    invert: boolean = false,
+    frame: number = 0
 ): Promise<void> {
     await invoke('save_image_as', {
         sourcePath,
@@ -246,24 +248,28 @@ export async function saveImageAs(
         rotation,
         flipHorizontal,
         flipVertical,
-        invert
+        invert,
+        frame
     });
     reportOwnWrites([destPath]);
 }
 
+/** `frame` is as in {@link saveImageAs}. */
 export async function resizeImage(
     sourcePath: string,
     destPath: string,
     width: number,
     height: number,
-    maintainAspect: boolean
+    maintainAspect: boolean,
+    frame: number = 0
 ): Promise<void> {
     await invoke('resize_image', {
         sourcePath,
         destPath,
         width,
         height,
-        maintainAspect
+        maintainAspect,
+        frame
     });
     reportOwnWrites([destPath]);
 }

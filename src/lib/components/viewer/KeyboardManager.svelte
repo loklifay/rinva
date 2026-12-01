@@ -76,31 +76,35 @@
 
     let cleanupKeyboard: (() => void) | null = null;
 
+    /** What the viewer shows, taken before any wait so a later file or rotation cannot mix in. */
+    function shownView() {
+        const { rotation, flipHorizontal, flipVertical, inverted, frameIndex } = imageStore.state;
+        return { rotation, flipHorizontal, flipVertical, inverted, frameIndex };
+    }
+
     async function handleSave() {
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
+        const path = currentImage.path;
+        const view = shownView();
 
-        if (
-            imageStore.state.rotation === 0 &&
-            !imageStore.state.flipHorizontal &&
-            !imageStore.state.flipVertical &&
-            !imageStore.state.inverted
-        ) {
+        if (view.rotation === 0 && !view.flipHorizontal && !view.flipVertical && !view.inverted) {
             toast.info($t('toast.noChangesToSave'));
             return;
         }
 
         try {
             await saveImageAs(
-                currentImage.path,
-                currentImage.path,
-                imageStore.state.rotation,
-                imageStore.state.flipHorizontal,
-                imageStore.state.flipVertical,
-                imageStore.state.inverted
+                path,
+                path,
+                view.rotation,
+                view.flipHorizontal,
+                view.flipVertical,
+                view.inverted,
+                view.frameIndex
             );
-            // Reloaded from disk; otherwise the WebView shows its cached version of the file.
-            await imageStore.load(currentImage.path, { force: true });
+            // Rereads the file only while it is still shown: the WebView keeps a cached version.
+            imageStore.contentChanged(path);
             toast.success($t('toast.imageSaved'));
         } catch (e) {
             toast.error(`${$t('toast.saveFailed')}: ${errorText(e)}`);
@@ -110,6 +114,8 @@
     async function handleSaveAs() {
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
+        const source = currentImage.path;
+        const view = shownView();
 
         onDialogOpen(true);
         try {
@@ -120,14 +126,15 @@
 
             if (destPath) {
                 onFileOperationProgress(true);
-                const saved = await writeResolvingConflict(currentImage.path, destPath, (target) =>
+                const saved = await writeResolvingConflict(source, destPath, (target) =>
                     saveImageAs(
-                        currentImage.path,
+                        source,
                         target,
-                        imageStore.state.rotation,
-                        imageStore.state.flipHorizontal,
-                        imageStore.state.flipVertical,
-                        imageStore.state.inverted
+                        view.rotation,
+                        view.flipHorizontal,
+                        view.flipVertical,
+                        view.inverted,
+                        view.frameIndex
                     )
                 );
                 if (saved) toast.success($t('toast.imageSaved'));

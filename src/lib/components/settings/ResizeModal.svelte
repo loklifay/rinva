@@ -67,9 +67,20 @@
         height = Math.round((originalHeight * scalePercent) / 100);
     }
 
+    /**
+     * The file, frame and sizes are taken before the save dialog: a file opened from Explorer
+     * under the dialog refills the fields with its own size.
+     */
     async function handleResize() {
         const currentImage = galleryStore.currentImage;
         if (!currentImage || invalidSize) return;
+        const order = {
+            path: currentImage.path,
+            frame: imageStore.state.frameIndex,
+            width,
+            height,
+            maintainAspect
+        };
 
         loading = true;
         error = '';
@@ -77,7 +88,7 @@
         try {
             const ext = currentImage.name.split('.').pop()?.toLowerCase() || 'png';
             const baseName = currentImage.name.replace(/\.[^.]+$/, '');
-            const defaultName = `${baseName}_${width}x${height}.${ext}`;
+            const defaultName = `${baseName}_${order.width}x${order.height}.${ext}`;
 
             const destPath = await save({
                 defaultPath: besideCurrentImage(defaultName),
@@ -85,11 +96,15 @@
             });
 
             if (destPath) {
-                const resized = await writeResolvingConflict(
-                    currentImage.path,
-                    destPath,
-                    (target) =>
-                        resizeImage(currentImage.path, target, width, height, maintainAspect)
+                const resized = await writeResolvingConflict(order.path, destPath, (target) =>
+                    resizeImage(
+                        order.path,
+                        target,
+                        order.width,
+                        order.height,
+                        order.maintainAspect,
+                        order.frame
+                    )
                 );
                 if (!resized) return;
                 open = false;

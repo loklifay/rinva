@@ -591,6 +591,7 @@
     ) {
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
+        const { rotation, flipHorizontal, flipVertical, inverted, frameIndex } = imageStore.state;
         busy = { label: $t('toast.cropping') };
         try {
             const path = currentImage.path;
@@ -603,12 +604,12 @@
                 y,
                 width,
                 height,
-                rotation: imageStore.state.rotation,
-                flipHorizontal: imageStore.state.flipHorizontal,
-                flipVertical: imageStore.state.flipVertical,
-                invert: imageStore.state.inverted,
+                rotation,
+                flipHorizontal,
+                flipVertical,
+                invert: inverted,
                 destPath,
-                frame: imageStore.state.frameIndex,
+                frame: frameIndex,
                 straighten: straightenAngle === 0 ? null : straightenAngle
             });
 
@@ -617,7 +618,8 @@
             cropActive = false;
 
             if (savedPath === path) {
-                await imageStore.load(path, { force: true });
+                // Rereads the file only while it is still shown.
+                imageStore.contentChanged(path);
                 toast.success($t('toast.imageCropped'));
             } else {
                 // The copy may be missing while the directory syncs; stay on the original.
