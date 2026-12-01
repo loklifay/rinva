@@ -10,7 +10,7 @@ use crate::utils::{
 };
 use image::ImageReader;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -493,22 +493,41 @@ pub async fn get_color_profile(path: String) -> CommandResult<Option<ColorProfil
             return None;
         }
         let profile = source_icc_profile(&path, &ext)?;
+        let codec = || {
+            sniffed_reader(&path)
+                .ok()
+                .and_then(|(reader, _)| reader.format())
+        };
         Some(ColorProfileInfo {
             description: crate::icc::description(&profile),
             switchable: (!is_browser_native(&ext) && ext != "avif")
-                || matches!(ext.as_str(), "jpg" | "jpeg" | "png"),
+                || profile_stripper(codec()).is_some(),
         })
     })
     .await
     .context("Task join error")
 }
 
+/// Removes the embedded profile from file bytes without re-encoding.
+type ProfileStrip = fn(&[u8]) -> Option<Vec<u8>>;
+
+/// The profile removal for files of `codec` and the extension of its result. `None` for codecs
+/// without such a removal.
+fn profile_stripper(codec: Option<ImageFormat>) -> Option<(ProfileStrip, &'static str)> {
+    match codec? {
+        ImageFormat::Jpeg => Some((crate::icc::strip_jpeg, "jpg")),
+        ImageFormat::Png => Some((crate::icc::strip_png, "png")),
+        _ => None,
+    }
+}
+
 /// A cached copy with the profile stripped; `None` if there is nothing to strip.
-fn browser_native_without_profile(path: &str, ext: &str) -> CommandResult<Option<String>> {
-    let strip = match ext {
-        "jpg" | "jpeg" => crate::icc::strip_jpeg,
-        "png" => crate::icc::strip_png,
-        _ => return Ok(None),
+fn browser_native_without_profile(
+    path: &str,
+    codec: Option<ImageFormat>,
+) -> CommandResult<Option<String>> {
+    let Some((strip, ext)) = profile_stripper(codec) else {
+        return Ok(None);
     };
     let data = std::fs::read(path).context("Failed to read image")?;
     let Some(stripped) = strip(&data) else {
@@ -867,14 +886,16 @@ enum FrameRoute {
     Browser {
         width: u32,
         height: u32,
+        /// The codec by signature, which may disagree with the extension.
+        codec: Option<ImageFormat>,
     },
     /// A side above [`MAX_IMAGE_DIMENSIONS`]: the frame is shown downscaled.
     Oversized {
         width: u32,
         height: u32,
     },
-    /// A re-encoded copy: no EXIF remains and no orientation is applied. Dimensions come from the
-    /// header if it was readable.
+    /// A re-encoded copy, turned upright by [`recoded_frame`]. Dimensions come from the header if
+    /// it was readable, before the turn.
     Recoded {
         dimensions: Option<(u32, u32)>,
     },
@@ -922,6 +943,7 @@ impl FrameRoute {
     /// Sniffs the signature, so a JPEG named `.png` still opens.
     fn browser(path: &str) -> CommandResult<Self> {
         let (reader, _) = sniffed_reader(path).context("Failed to open file")?;
+        let codec = reader.format();
         let mut decoder = reader.into_decoder().context("Failed to read image")?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let (width, height) = decoder.dimensions();
@@ -929,7 +951,11 @@ impl FrameRoute {
             return Ok(Self::Oversized { width, height });
         }
         let (width, height) = oriented_dimensions(orientation, width, height);
-        Ok(Self::Browser { width, height })
+        Ok(Self::Browser {
+            width,
+            height,
+            codec,
+        })
     }
 
     /// Frame pixels as displayed.
@@ -986,10 +1012,14 @@ fn load_image_routed(
         FrameRoute::Svg => return load_svg_sync(path),
         #[cfg(target_os = "windows")]
         FrameRoute::Avif => return load_avif_sync(path),
-        FrameRoute::Browser { width, height } => {
+        FrameRoute::Browser {
+            width,
+            height,
+            codec,
+        } => {
             let data = match policy {
                 ProfilePolicy::Apply => None,
-                ProfilePolicy::Ignore => browser_native_without_profile(path, &ext)?,
+                ProfilePolicy::Ignore => browser_native_without_profile(path, codec)?,
             };
             return Ok(ImageData {
                 data: data.unwrap_or_else(|| format!("asset:{path}")),
@@ -1895,9 +1925,31 @@ mod tests {
             FrameRoute::select(&source, "png", 0).expect("route"),
             FrameRoute::Browser {
                 width: 6,
-                height: 4
+                height: 4,
+                codec: Some(ImageFormat::Jpeg)
             }
         );
+    }
+
+    #[test]
+    fn a_jpeg_named_png_is_shown_without_its_profile_on_request() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.png");
+        let file = std::fs::File::create(&source).expect("create jpeg");
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::io::BufWriter::new(file));
+        encoder
+            .set_icc_profile(b"fake icc profile".to_vec())
+            .expect("jpeg icc");
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 8, image::Rgb([1u8, 2, 3])))
+            .write_with_encoder(encoder)
+            .expect("write jpeg");
+        let source = source.to_string_lossy().to_string();
+
+        let plain = load_image_with(&source, 0, ProfilePolicy::Ignore, &DecodeTicket::prepaid())
+            .expect("load plain");
+
+        assert_ne!(plain.data, format!("asset:{source}"));
+        assert_eq!(icc_of_cached(&plain.data), None);
     }
 
     #[test]
