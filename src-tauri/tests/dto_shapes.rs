@@ -57,6 +57,7 @@ fn dto_shapes_snapshot() {
             width: 9,
             height: 10,
             is_best: true,
+            rank: 0,
             revision: FileRevision::try_from("1.2.3.4".to_string()).expect("revision"),
         }],
         match_type: "exact".into(),

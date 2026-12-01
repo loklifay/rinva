@@ -88,7 +88,7 @@ vi.mock('@tauri-apps/api/core', () => ({
     }
 }));
 
-function image(name: string, isBest = false) {
+function image(name: string, rank: number) {
     return {
         path: `C:/photos/${name}`,
         name,
@@ -96,19 +96,25 @@ function image(name: string, isBest = false) {
         modified: 0,
         width: 400,
         height: 300,
-        isBest,
+        isBest: rank === 0,
+        rank,
         revision: `rev:C:/photos/${name}`
     };
 }
 
 /** Two groups: a pair of identical files and three similar frames. */
 const GROUPS = [
-    { id: 1, matchType: 'exact', similarity: 100, images: [image('a.jpg', true), image('b.jpg')] },
+    {
+        id: 1,
+        matchType: 'exact',
+        similarity: 100,
+        images: [image('a.jpg', 0), image('b.jpg', 1)]
+    },
     {
         id: 2,
         matchType: 'similar',
         similarity: 92,
-        images: [image('c.png', true), image('d.png'), image('e.png')]
+        images: [image('c.png', 0), image('d.png', 1), image('e.png', 2)]
     }
 ];
 
@@ -291,6 +297,20 @@ describe('duplicate search window', () => {
         expect(duplicatesStore.groups.flatMap((g) => g.images.map((img) => img.name))).toEqual([
             'c.png',
             'e.png'
+        ]);
+    });
+
+    /// The equal copies leave the choice entirely to the backend ranking.
+    it('deleting the best copy passes the mark to the next survivor by rank', async () => {
+        await scanWithResults();
+        duplicatesStore.toggleSelection('C:/photos/c.png');
+
+        await duplicatesStore.deleteSelected();
+
+        const similar = duplicatesStore.groups.find((group) => group.id === 2);
+        expect(similar?.images.map((img) => [img.name, img.isBest])).toEqual([
+            ['d.png', true],
+            ['e.png', false]
         ]);
     });
 

@@ -73,6 +73,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
         "modified": 17,
         "name": "a.jpg",
         "path": "C:\\photos\\a.jpg",
+        "rank": 0,
         "revision": "1.2.3.4",
         "size": 8,
         "width": 9

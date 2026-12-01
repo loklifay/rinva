@@ -139,6 +139,9 @@ pub struct DuplicateImage {
     pub width: u32,
     pub height: u32,
     pub is_best: bool,
+    /// Place in the group from the copy to keep (0) onwards. After a deletion the window keeps
+    /// the surviving copy with the lowest rank.
+    pub rank: u32,
     /// The version the scan compared, taken before reading. Deletion refuses any other.
     pub revision: FileRevision,
 }
@@ -925,12 +928,13 @@ fn push_group_with_dimensions(
                 width,
                 height,
                 is_best: false,
+                rank: 0,
                 revision: files[index].revision,
             }
         })
         .collect();
 
-    mark_best_image(&mut images, kind);
+    rank_images(&mut images, kind);
 
     groups.push(DuplicateGroup {
         id: groups.len() as u32,
@@ -1065,31 +1069,27 @@ fn hamming_distance(hash1: &[u8], hash2: &[u8]) -> u32 {
         .sum()
 }
 
-fn mark_best_image(images: &mut [DuplicateImage], kind: MatchKind) {
-    if images.is_empty() {
-        return;
+/// Sets [`DuplicateImage::rank`], 0 is best: the smallest file for identical content, the most
+/// pixels and then the largest file for similar frames. Ties go by path.
+fn rank_images(images: &mut [DuplicateImage], kind: MatchKind) {
+    let mut order: Vec<usize> = (0..images.len()).collect();
+    if kind.prefers_smaller_file() {
+        order.sort_by_key(|&index| images[index].size);
+    } else {
+        let quality = |index: usize| {
+            let image = &images[index];
+            (
+                u64::from(image.width) * u64::from(image.height),
+                image.size,
+                index,
+            )
+        };
+        order.sort_by_key(|&index| std::cmp::Reverse(quality(index)));
     }
 
-    let best_index = if kind.prefers_smaller_file() {
-        images
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, image)| image.size)
-            .map(|(index, _)| index)
-    } else {
-        images
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                let pixels_a = u64::from(a.width) * u64::from(a.height);
-                let pixels_b = u64::from(b.width) * u64::from(b.height);
-                pixels_a.cmp(&pixels_b).then_with(|| a.size.cmp(&b.size))
-            })
-            .map(|(index, _)| index)
-    };
-
-    if let Some(index) = best_index {
-        images[index].is_best = true;
+    for (rank, index) in order.into_iter().enumerate() {
+        images[index].rank = rank as u32;
+        images[index].is_best = rank == 0;
     }
 }
 
@@ -1592,8 +1592,13 @@ mod tests {
             width: w,
             height: h,
             is_best: false,
+            rank: 0,
             revision: any_revision(),
         }
+    }
+
+    fn ranks(images: &[DuplicateImage]) -> Vec<u32> {
+        images.iter().map(|image| image.rank).collect()
     }
 
     #[test]
@@ -1602,7 +1607,7 @@ mod tests {
             make_image("small.jpg", 800, 600, 100_000),
             make_image("large.jpg", 1920, 1080, 50_000),
         ];
-        mark_best_image(&mut images, MatchKind::Similar);
+        rank_images(&mut images, MatchKind::Similar);
         assert!(!images[0].is_best);
         assert!(images[1].is_best);
     }
@@ -1613,7 +1618,7 @@ mod tests {
             make_image("small_file.jpg", 1920, 1080, 100_000),
             make_image("big_file.jpg", 1920, 1080, 500_000),
         ];
-        mark_best_image(&mut images, MatchKind::Similar);
+        rank_images(&mut images, MatchKind::Similar);
         assert!(!images[0].is_best);
         assert!(images[1].is_best);
     }
@@ -1624,7 +1629,7 @@ mod tests {
             make_image("fat.bmp", 1920, 1080, 6_220_800),
             make_image("lean.png", 1920, 1080, 900_000),
         ];
-        mark_best_image(&mut images, MatchKind::Pixels);
+        rank_images(&mut images, MatchKind::Pixels);
         assert!(!images[0].is_best);
         assert!(images[1].is_best);
     }
@@ -1632,14 +1637,14 @@ mod tests {
     #[test]
     fn best_image_single() {
         let mut images = vec![make_image("only.jpg", 100, 100, 1000)];
-        mark_best_image(&mut images, MatchKind::Similar);
+        rank_images(&mut images, MatchKind::Similar);
         assert!(images[0].is_best);
     }
 
     #[test]
     fn best_image_empty() {
         let mut images: Vec<DuplicateImage> = vec![];
-        mark_best_image(&mut images, MatchKind::Similar);
+        rank_images(&mut images, MatchKind::Similar);
     }
 
     #[test]
@@ -1649,10 +1654,35 @@ mod tests {
             make_image("b.jpg", 1920, 1080, 300_000),
             make_image("c.jpg", 3840, 2160, 100_000),
         ];
-        mark_best_image(&mut images, MatchKind::Similar);
+        rank_images(&mut images, MatchKind::Similar);
         assert!(!images[0].is_best);
         assert!(!images[1].is_best);
         assert!(images[2].is_best);
+        assert_eq!(ranks(&images), [2, 1, 0]);
+    }
+
+    #[test]
+    fn identical_content_ties_rank_the_earlier_path_first() {
+        let mut images = vec![
+            make_image("a.png", 640, 480, 200_000),
+            make_image("b.png", 640, 480, 100_000),
+            make_image("c.png", 640, 480, 100_000),
+        ];
+        rank_images(&mut images, MatchKind::Exact);
+        assert_eq!(ranks(&images), [2, 0, 1]);
+        assert!(images[1].is_best);
+    }
+
+    #[test]
+    fn similar_ties_rank_the_later_path_first() {
+        let mut images = vec![
+            make_image("a.jpg", 1920, 1080, 300_000),
+            make_image("b.jpg", 1920, 1080, 300_000),
+            make_image("c.jpg", 640, 480, 900_000),
+        ];
+        rank_images(&mut images, MatchKind::Similar);
+        assert_eq!(ranks(&images), [1, 0, 2]);
+        assert!(images[1].is_best);
     }
 
     // Similarity corpus: in-memory synthetic scenes with known duplicate transformations.

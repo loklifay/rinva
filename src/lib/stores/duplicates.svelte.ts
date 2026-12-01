@@ -41,35 +41,16 @@ export function isGroupWiped(group: DuplicateGroupView, selected: ReadonlySet<st
     return group.images.every((img) => selected.has(img.path));
 }
 
-/**
- * Re-picks the best copy after a partial deletion with the backend's `mark_best_image`
- * rule: smallest file for exact and pixel matches, highest resolution (then size) otherwise.
- */
+/** After a partial deletion the best copy is the survivor the backend ranked highest. */
 function markBestImage(group: DuplicateGroupView): DuplicateGroupView {
-    if (group.images.length === 0) return group;
-
-    const prefersSmaller = group.matchType === 'exact' || group.matchType === 'pixels';
-    let best = 0;
-    for (let i = 1; i < group.images.length; i++) {
-        const candidate = group.images[i];
-        const current = group.images[best];
-        if (prefersSmaller) {
-            if (candidate.size < current.size) best = i;
-        } else {
-            const candidatePixels = candidate.width * candidate.height;
-            const currentPixels = current.width * current.height;
-            if (
-                candidatePixels > currentPixels ||
-                (candidatePixels === currentPixels && candidate.size >= current.size)
-            ) {
-                best = i;
-            }
-        }
-    }
-
+    const best = group.images.reduce<DuplicateImageView | undefined>(
+        (top, img) => (top === undefined || img.rank < top.rank ? img : top),
+        undefined
+    );
+    if (best === undefined || best.isBest) return group;
     return {
         ...group,
-        images: group.images.map((img, i) => ({ ...img, isBest: i === best }))
+        images: group.images.map((img) => ({ ...img, isBest: img.path === best.path }))
     };
 }
 

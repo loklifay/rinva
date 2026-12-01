@@ -13,6 +13,8 @@ export interface DuplicateImage {
     width: number;
     height: number;
     isBest: boolean;
+    /** Place in the group from the copy to keep (0) onwards, ranked by the backend. */
+    rank: number;
     /** The version the scan compared. Deletion refuses a file replaced or edited since. */
     revision: FileRevision;
 }

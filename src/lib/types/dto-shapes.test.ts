@@ -99,6 +99,7 @@ const samples: Record<string, unknown> = {
                 width: 0,
                 height: 0,
                 isBest: false,
+                rank: 0,
                 revision: ''
             }
         ],
