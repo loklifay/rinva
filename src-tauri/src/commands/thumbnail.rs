@@ -1013,6 +1013,15 @@ fn wic_decodes_first(path: &str, ext: &str, header: &SourceHeader) -> bool {
     wic_holds_whole_frame(ext) || (ext == "webp" && !header.has_alpha(path, ext))
 }
 
+/// Peak MiB of a system-codec decode of `path` when the codec holds the whole frame, `None`
+/// when it scales while decoding.
+#[cfg(windows)]
+pub(crate) fn wic_whole_frame_footprint_mib(path: &str, ext: &str) -> Option<u32> {
+    wic_holds_whole_frame(ext).then(|| {
+        FullDecode::new(path, ext.to_string(), &SourceHeader::read(path, ext)).footprint_mib
+    })
+}
+
 /// Peak memory of a full thumbnail decode, in quarters of an RGBA8 frame. Decoder overheads are
 /// allocation peaks from `probe_thumbnail_decode_peak`, minus ~15 MiB of COM and WIC.
 fn full_decode_quarters(ext: &str, header: &SourceHeader) -> u32 {

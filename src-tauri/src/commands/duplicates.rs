@@ -645,8 +645,8 @@ const HASH_MEMORY_BUDGET_MIB: u32 = 1024;
 static HASH_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(HASH_MEMORY_BUDGET_MIB as usize)));
 
-/// JPEG, TIFF and HEIC are downscaled by the system codec; the rest takes the viewer frame path.
-/// The [`HASH_MEMORY`] permit is held while the frame lives.
+/// JPEG, TIFF and HEIC go through the system codec, the rest takes the viewer frame path. A
+/// [`HASH_MEMORY`] permit is held while a whole frame lives.
 fn hash_source(
     path: &str,
     dimensions: Option<(u32, u32)>,
@@ -654,12 +654,28 @@ fn hash_source(
 ) -> Option<(Vec<u8>, (u32, u32))> {
     #[cfg(windows)]
     {
+        let ext = ext_of(path);
         if matches!(
-            ext_of(path).as_str(),
+            ext.as_str(),
             "jpg" | "jpeg" | "tif" | "tiff" | "heic" | "heif"
-        ) && let Ok(image) = crate::windows_wic::decode_scaled_oriented(path, HASH_DECODE_TARGET)
-        {
-            return Some(hash_of(&image));
+        ) {
+            // The permit is released before the fallback below acquires its own.
+            let _memory = crate::commands::thumbnail::wic_whole_frame_footprint_mib(path, &ext)
+                .map(|footprint| {
+                    crate::commands::image::acquire_memory_blocking(
+                        &HASH_MEMORY,
+                        footprint.min(HASH_MEMORY_BUDGET_MIB),
+                    )
+                })
+                .transpose()
+                .ok()?;
+            if is_cancelled(token) {
+                return None;
+            }
+            if let Ok(image) = crate::windows_wic::decode_scaled_oriented(path, HASH_DECODE_TARGET)
+            {
+                return Some(hash_of(&image));
+            }
         }
     }
 
