@@ -1,7 +1,7 @@
 use crate::atomic_write::{TempExtension, TempFile};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
-use crate::models::{BasicExifInfo, ExifData, ExifWriteData, GpsCoords};
+use crate::models::{BasicExifInfo, ExifData, ExifWriteData, FrameSize, GpsCoords};
 use crate::utils::ext_of;
 use crate::xmp;
 use exif::{In, Reader, Tag, Value};
@@ -522,25 +522,6 @@ pub(crate) fn write_orientation(
     write_metadata_from(source, &mut metadata, edit)
 }
 
-/// Header dimensions; `(0, 0)` for unrecognised formats (RAW, HEIC). Tries the extension, then
-/// the signature.
-fn header_dimensions(path: &str) -> (u32, u32) {
-    use image::ImageReader;
-
-    ImageReader::open(path)
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-        .or_else(|| {
-            ImageReader::open(path)
-                .ok()?
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()
-        })
-        .unwrap_or((0, 0))
-}
-
 #[tauri::command]
 pub async fn get_basic_exif(path: String) -> CommandResult<BasicExifInfo> {
     crate::archive::ensure_ready(&path).await?;
@@ -548,18 +529,9 @@ pub async fn get_basic_exif(path: String) -> CommandResult<BasicExifInfo> {
         let file = File::open(&path).context("Failed to open file")?;
         let exif = exif_of(file).ok();
 
-        let (width, height) = header_dimensions(&path);
-
-        let orientation = exif
-            .as_ref()
-            .and_then(|e| get_exif_u32(e, Tag::Orientation))
-            .and_then(|value| u8::try_from(value).ok())
-            .and_then(image::metadata::Orientation::from_exif)
-            .unwrap_or(image::metadata::Orientation::NoTransforms);
-        let (width, height) =
-            crate::frame_geometry::oriented_dimensions(orientation, width, height);
-
-        let dimensions = format!("{} x {}", width, height);
+        let dimensions = crate::frame_geometry::read_source_dimensions(&path)
+            .filter(|&(width, height)| width > 0 && height > 0)
+            .map(|(width, height)| FrameSize { width, height });
 
         match exif {
             Some(exif) => {
@@ -619,9 +591,9 @@ pub async fn get_capture_dates_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::{DMS_SECOND_SCALE, header_dimensions, to_dms};
+    use super::{DMS_SECOND_SCALE, get_basic_exif, to_dms};
 
-    use crate::models::{BasicExifInfo, ExifData, GpsCoords};
+    use crate::models::{BasicExifInfo, ExifData, FrameSize, GpsCoords};
 
     #[test]
     fn dms_carries_seconds_into_minutes_and_degrees() {
@@ -648,24 +620,56 @@ mod tests {
         assert!(exif.height.is_none());
     }
 
-    #[test]
-    fn header_dimensions_recognize_a_file_under_a_foreign_extension() {
+    async fn dimensions_of(path: &std::path::Path) -> Option<FrameSize> {
+        get_basic_exif(path.to_string_lossy().to_string())
+            .await
+            .expect("basic exif")
+            .dimensions
+    }
+
+    #[tokio::test]
+    async fn dimensions_recognize_a_file_under_a_foreign_extension() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("actually-png.jpg");
         image::RgbaImage::new(7, 3)
             .save_with_format(&path, image::ImageFormat::Png)
             .expect("write png");
 
-        assert_eq!(header_dimensions(&path.to_string_lossy()), (7, 3));
+        assert_eq!(
+            dimensions_of(&path).await,
+            Some(FrameSize {
+                width: 7,
+                height: 3
+            })
+        );
     }
 
-    #[test]
-    fn header_dimensions_of_an_unknown_format_are_zero() {
+    #[tokio::test]
+    async fn dimensions_of_an_svg_come_from_its_canvas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("logo.svg");
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"/>"#,
+        )
+        .expect("write svg");
+
+        assert_eq!(
+            dimensions_of(&path).await,
+            Some(FrameSize {
+                width: 120,
+                height: 40
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dimensions_of_an_unknown_format_are_absent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("photo.cr2");
         std::fs::write(&path, b"not an image").expect("write file");
 
-        assert_eq!(header_dimensions(&path.to_string_lossy()), (0, 0));
+        assert_eq!(dimensions_of(&path).await, None);
     }
 
     #[test]
@@ -673,7 +677,10 @@ mod tests {
         let info = BasicExifInfo {
             camera: Some("Canon EOS R5".to_string()),
             date: Some("2024:01:15 10:30:00".to_string()),
-            dimensions: "6000 x 4000".to_string(),
+            dimensions: Some(FrameSize {
+                width: 6000,
+                height: 4000,
+            }),
             iso: Some(400),
             exposure: Some("1/250".to_string()),
             aperture: Some("f/2.8".to_string()),
@@ -689,7 +696,13 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize BasicExifInfo");
         assert_eq!(deserialized.camera.expect("camera field"), "Canon EOS R5");
         assert_eq!(deserialized.iso.expect("iso field"), 400);
-        assert_eq!(deserialized.dimensions, "6000 x 4000");
+        assert_eq!(
+            deserialized.dimensions,
+            Some(FrameSize {
+                width: 6000,
+                height: 4000
+            })
+        );
         assert_eq!(deserialized.gps.expect("gps field").latitude, 48.8566);
     }
 

@@ -394,10 +394,9 @@
         return parts.length > 1 ? parts.pop()?.toUpperCase() || '' : '';
     }
 
-    /** Dimensions from EXIF, falling back to the displayed frame. */
+    /** Dimensions from the file header, falling back to the displayed frame. */
     let dimensions = $derived.by((): { width: number; height: number } | null => {
-        const parsed = /(\d+)\s*[x×]\s*(\d+)/.exec(exifData?.dimensions ?? '');
-        if (parsed) return { width: Number(parsed[1]), height: Number(parsed[2]) };
+        if (exifData?.dimensions) return exifData.dimensions;
         const { width, height } = imageStore.state;
         return width && height ? { width, height } : null;
     });

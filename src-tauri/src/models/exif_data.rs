@@ -37,12 +37,20 @@ pub struct ExifWriteData {
     pub gps: Option<GpsCoords>,
 }
 
+/// Width and height of the frame as displayed, after EXIF orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameSize {
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BasicExifInfo {
     pub camera: Option<String>,
     pub date: Option<String>,
-    pub dimensions: String,
+    /// `None` when the size cannot be read without decoding the frame.
+    pub dimensions: Option<FrameSize>,
     pub iso: Option<u32>,
     pub exposure: Option<String>,
     pub aperture: Option<String>,

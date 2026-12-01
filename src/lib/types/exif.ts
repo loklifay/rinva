@@ -32,7 +32,8 @@ export interface ExifWriteData {
 export interface BasicExifInfo {
     camera?: string;
     date?: string;
-    dimensions: string;
+    /** Displayed frame size after EXIF orientation, `null` when the header does not tell it. */
+    dimensions: { width: number; height: number } | null;
     iso?: number;
     exposure?: string;
     aperture?: string;
