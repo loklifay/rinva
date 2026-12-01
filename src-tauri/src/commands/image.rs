@@ -586,10 +586,6 @@ fn file_signature(path: &str) -> String {
     }
 }
 
-fn file_cache_key(path: &str) -> u64 {
-    hash_key(&format!("{}:{}", path, file_signature(path)))
-}
-
 fn sample_pixel(img: &DynamicImage, x: u32, y: u32) -> CommandResult<[u8; 4]> {
     use image::GenericImageView;
     if x >= img.width() || y >= img.height() {
@@ -1216,33 +1212,26 @@ fn load_svg_sync(path: &str) -> CommandResult<ImageData> {
     // Chromium re-rasterizes complex SVGs on the main thread, which hangs zoom.
     const VECTOR_MAX_BYTES: u64 = 3 * 1024 * 1024;
 
-    let svg = ViewerSvg::read(path)?;
-    let (width, height) = (svg.width, svg.height);
-
-    if file_size <= VECTOR_MAX_BYTES {
-        return Ok(ImageData {
-            data: format!("asset:{}", path),
-            width,
-            height,
-            format: "svg".to_string(),
-            vector: true,
-        });
+    if file_size > VECTOR_MAX_BYTES {
+        return RenderIdentity::new("svg", path, format_args!("")).ready_or_render(
+            "svg".to_string(),
+            || {
+                Ok(Rendered {
+                    image: svg_frame(path)?,
+                    icc: None,
+                    memory: None,
+                })
+            },
+        );
     }
 
-    let png_data = svg.render()?.encode_png().map_err(|error| {
-        CommandError::new(ErrorCode::EncodeFailed, error.to_string())
-            .context("Failed to encode PNG")
-    })?;
-
-    let cache_key = file_cache_key(path);
-    let data = save_bytes_to_cache(&png_data, cache_key, "png")?;
-
+    let svg = ViewerSvg::read(path)?;
     Ok(ImageData {
-        data,
-        width,
-        height,
+        data: format!("asset:{}", path),
+        width: svg.width,
+        height: svg.height,
         format: "svg".to_string(),
-        vector: false,
+        vector: true,
     })
 }
 
@@ -3199,6 +3188,56 @@ mod tests {
             assert_eq!((reported.width, reported.height), expected, "{name}");
             assert_eq!((frame.width(), frame.height()), expected, "{name}");
         }
+    }
+
+    /// A comment pads the file past the vector limit. The XML is garbled before the second
+    /// request, so a reused raster proves it was not parsed again.
+    #[test]
+    fn a_heavy_svg_raster_is_reused_until_the_content_changes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("heavy.svg");
+        let padding = "x".repeat(3 * 1024 * 1024);
+        std::fs::write(
+            &path,
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><!--{padding}--><rect width="8" height="4" fill="red"/></svg>"#
+            ),
+        )
+        .expect("write svg");
+        let file = path.to_str().expect("path to str");
+
+        let first = load_image_sync(file).expect("first load");
+        assert_eq!(
+            (
+                first.width,
+                first.height,
+                first.vector,
+                first.format.as_str()
+            ),
+            (8, 4, false, "svg")
+        );
+        replace_keeping_size_and_time(&path, |path| {
+            let length = std::fs::metadata(path).expect("metadata").len();
+            std::fs::write(path, vec![b'?'; usize::try_from(length).expect("length")])
+                .expect("garble");
+        });
+        let reused = load_image_sync(file).expect("reused load");
+        assert_eq!(reused.data, first.data);
+        assert_eq!(
+            (
+                reused.width,
+                reused.height,
+                reused.vector,
+                reused.format.as_str()
+            ),
+            (8, 4, false, "svg")
+        );
+
+        crate::content_epochs::mark_changed([&path]);
+        assert!(
+            load_image_sync(file).is_err(),
+            "after an edit the XML must be parsed again"
+        );
     }
 
     /// The fill color arrives as in the file, without tiny-skia's premultiplied alpha.
