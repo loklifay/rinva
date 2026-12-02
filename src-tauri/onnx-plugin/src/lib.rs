@@ -280,6 +280,42 @@ impl CancelFlag {
     }
 }
 
+/// Raises the flag on drop, so the watchdog stops however `work` exits, a panic included.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Runs `work` while a watchdog calls `terminate` once the host cancels. Without a host flag no
+/// watchdog starts.
+fn run_watched<T>(
+    cancel_flag: CancelFlag,
+    terminate: impl Fn() + Sync,
+    work: impl FnOnce() -> T,
+) -> T {
+    if cancel_flag.0.is_null() {
+        return work();
+    }
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel_flag.requested() {
+                    terminate();
+                    return;
+                }
+                std::thread::sleep(CANCEL_POLL);
+            }
+        });
+        // `thread::scope` joins the watchdog before it lets a panic of `work` continue.
+        let _stop = StopOnDrop(&finished);
+        work()
+    })
+}
+
 fn remove_background_internal(
     image_data: &[u8],
     model_path: &Path,
@@ -301,21 +337,13 @@ fn remove_background_internal(
         let run_options =
             RunOptions::new().map_err(|e| format!("Failed to create run options: {}", e))?;
 
-        let finished = std::sync::atomic::AtomicBool::new(false);
-        let outputs = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-                    if cancel_flag.requested() {
-                        let _ = run_options.terminate();
-                        return;
-                    }
-                    std::thread::sleep(CANCEL_POLL);
-                }
-            });
-            let outputs = session.run_with_options(ort::inputs![input_tensor], &run_options);
-            finished.store(true, std::sync::atomic::Ordering::Relaxed);
-            outputs
-        });
+        let outputs = run_watched(
+            cancel_flag,
+            || {
+                let _ = run_options.terminate();
+            },
+            || session.run_with_options(ort::inputs![input_tensor], &run_options),
+        );
 
         let outputs = outputs.map_err(|e| {
             if cancel_flag.requested() {
@@ -559,6 +587,45 @@ mod tests {
     #[test]
     fn test_api_version() {
         assert_eq!(onnx_get_version(), API_VERSION);
+    }
+
+    /// The host never cancels, so a watchdog left running would hang the call forever.
+    #[test]
+    fn test_panic_in_inference_stops_the_watchdog() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let host_flag = std::sync::atomic::AtomicU32::new(0);
+            let outcome = std::panic::catch_unwind(|| {
+                run_watched(
+                    CancelFlag(host_flag.as_ptr()),
+                    || {},
+                    || panic!("inference"),
+                )
+            });
+            let _ = sender.send(outcome.is_err());
+        });
+
+        let panicked = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the call must return after a panic in inference");
+        assert!(panicked);
+    }
+
+    #[test]
+    fn test_watchdog_terminates_on_host_cancel() {
+        let host_flag = std::sync::atomic::AtomicU32::new(0);
+        let terminated = std::sync::atomic::AtomicBool::new(false);
+
+        run_watched(
+            CancelFlag(host_flag.as_ptr()),
+            || terminated.store(true, std::sync::atomic::Ordering::Relaxed),
+            || {
+                host_flag.store(1, std::sync::atomic::Ordering::Relaxed);
+                while !terminated.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(CANCEL_POLL);
+                }
+            },
+        );
     }
 
     /// Rows are original alpha 0/128/255, columns are mask 0/0.5/1.
