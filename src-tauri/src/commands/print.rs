@@ -250,20 +250,15 @@ pub fn prepare_bitmap(
     } else {
         image
     };
-    let mut rgba = if grayscale {
-        image::DynamicImage::ImageLuma8(image.into_luma8()).into_rgba8()
-    } else {
-        image.into_rgba8()
-    };
+    let mut rgba = image.into_rgba8();
     for pixel in rgba.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha != 255 {
-            let rest = 255 - alpha;
-            for channel in 0..3 {
-                pixel[channel] = ((u32::from(pixel[channel]) * alpha + 255 * rest) / 255) as u8;
-            }
-            pixel[3] = 255;
-        }
+        let [red, green, blue] = crate::utils::composite_over(pixel.0, [255, 255, 255]);
+        pixel.0 = [red, green, blue, 255];
+    }
+    // Gray only after flattening: a gray conversion drops alpha and transparent pixels show their color.
+    if grayscale {
+        rgba = image::DynamicImage::ImageLuma8(image::DynamicImage::ImageRgba8(rgba).into_luma8())
+            .into_rgba8();
     }
 
     let layout = placement.layout;

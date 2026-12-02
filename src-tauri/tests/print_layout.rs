@@ -226,6 +226,36 @@ fn prepared_bitmap_has_the_resampled_size_and_no_transparency() {
     assert_eq!(&bitmap.bgra[..4], &[255, 255, 255, 255]);
 }
 
+/// The preview grays the sheet with a CSS filter, under which transparent pixels stay paper.
+#[test]
+fn grayscale_keeps_transparent_pixels_white() {
+    let cell = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 60.0,
+        height: 40.0,
+    };
+    let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(600, 400, |x, _| {
+        if x < 300 {
+            image::Rgba([0, 0, 0, 0])
+        } else {
+            image::Rgba([0, 0, 0, 255])
+        }
+    }));
+    let placement =
+        place_in_cell(cell, (600, 400), &settings(1, 1, "portrait"), true).expect("placement");
+
+    let bitmap = prepare_bitmap(image, &placement, true).expect("bitmap");
+
+    assert_eq!(
+        &bitmap.bgra[..4],
+        &[255, 255, 255, 255],
+        "transparent black"
+    );
+    let last = bitmap.bgra.len() - 4;
+    assert_eq!(&bitmap.bgra[last..], &[0, 0, 0, 255], "opaque black");
+}
+
 fn print_items(paths: &[&Path]) -> Vec<PrintItem> {
     paths
         .iter()
