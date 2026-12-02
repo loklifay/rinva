@@ -304,11 +304,6 @@
     });
 
     $effect(() => {
-        void (sweepImages ?? filteredImages).length;
-        folderSweep.resume();
-    });
-
-    $effect(() => {
         void galleryCache.staleVersion;
         untrack(() => folderSweep.rescanDimensions());
     });

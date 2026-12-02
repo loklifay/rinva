@@ -41,8 +41,6 @@ export interface FolderSweep {
      * cursor to the chunk start.
      */
     bumpActivity(): void;
-    /** Call when files were added to the folder. */
-    resume(): void;
     /** Restarts the walk; files with known dimensions are skipped without a request. */
     rescanDimensions(): void;
     start(): void;
@@ -54,11 +52,20 @@ export function createFolderSweep(deps: FolderSweepDeps): FolderSweep {
     let timer: ReturnType<typeof setInterval> | null = null;
     let lastActivity = Date.now();
 
+    /**
+     * List the cursors index. Search, filters and sorting replace it, so a different list restarts
+     * both walks from the top: an old cursor would skip files that moved above it.
+     */
+    let walked: ImageEntry[] | null = null;
+
     let warmCursor = 0;
     let warmChunkStart = 0;
+    let warmChunk: string[] = [];
     let warmDone = false;
     let warmSize = 0;
     let warmBusy = false;
+    /** Sent for warming at `warmSize`. A restarted walk skips them without a request. */
+    const warmed = new Set<string>();
     /** Smaller on a disk with seek penalty, to stay out of the way of user reads. */
     let warmChunkSize = 32;
     let warmRequestId: number | null = null;
@@ -69,11 +76,25 @@ export function createFolderSweep(deps: FolderSweepDeps): FolderSweep {
     /** Folder change and stop cancel the backend request, which shares the disk with opens. */
     let dimsRequestId: number | null = null;
 
+    function currentImages(): ImageEntry[] {
+        const images = deps.images();
+        if (images !== walked) {
+            walked = images;
+            dimsCursor = 0;
+            dimsDone = false;
+            warmCursor = 0;
+            warmChunkStart = 0;
+            warmDone = false;
+        }
+        return images;
+    }
+
     function bumpActivity(): void {
         lastActivity = Date.now();
         if (warmRequestId === null) return;
         cancelBatch(warmRequestId);
         warmRequestId = null;
+        for (const path of warmChunk) warmed.delete(path);
         warmCursor = warmChunkStart;
     }
 
@@ -82,9 +103,9 @@ export function createFolderSweep(deps: FolderSweepDeps): FolderSweep {
      * thumbnails arrive. Runs during scrolling: a header read is far cheaper than a decode.
      */
     function dimsTick(): void {
-        if (dimsBusy || dimsDone || stopped) return;
-
-        const images = deps.images();
+        if (dimsBusy || stopped) return;
+        const images = currentImages();
+        if (dimsDone) return;
         const chunkSize = warmChunkSize * 4;
         const chunk: ThumbSource[] = [];
         while (dimsCursor < images.length && chunk.length < chunkSize) {
@@ -125,24 +146,29 @@ export function createFolderSweep(deps: FolderSweepDeps): FolderSweep {
 
         const size = deps.thumbnailSize();
         if (size === 0) return;
+        const images = currentImages();
         if (size !== warmSize) {
             warmSize = size;
+            warmed.clear();
             warmCursor = 0;
             warmChunkStart = 0;
             warmDone = false;
         }
         if (warmDone) return;
 
-        const chunk = deps
-            .images()
-            .slice(warmCursor, warmCursor + warmChunkSize)
-            .map(thumbSource);
+        warmChunkStart = warmCursor;
+        const chunk: ThumbSource[] = [];
+        while (warmCursor < images.length && chunk.length < warmChunkSize) {
+            const image = images[warmCursor];
+            warmCursor++;
+            if (!warmed.has(image.path)) chunk.push(thumbSource(image));
+        }
         if (chunk.length === 0) {
             warmDone = true;
             return;
         }
-        warmChunkStart = warmCursor;
-        warmCursor += chunk.length;
+        warmChunk = chunk.map((source) => source.path);
+        for (const path of warmChunk) warmed.add(path);
 
         warmBusy = true;
         const requestId = nextBatchId();
@@ -166,6 +192,8 @@ export function createFolderSweep(deps: FolderSweepDeps): FolderSweep {
         reset(directory: string): void {
             cancelInFlight();
             lastActivity = Date.now();
+            walked = null;
+            warmed.clear();
             warmCursor = 0;
             warmChunkStart = 0;
             warmDone = false;
@@ -179,13 +207,6 @@ export function createFolderSweep(deps: FolderSweepDeps): FolderSweep {
         },
 
         bumpActivity,
-
-        resume(): void {
-            const count = deps.images().length;
-            if (count === 0) return;
-            if (dimsDone && dimsCursor < count) dimsDone = false;
-            if (warmDone && warmCursor < count) warmDone = false;
-        },
 
         rescanDimensions(): void {
             dimsCursor = 0;
