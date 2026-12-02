@@ -173,6 +173,21 @@ pub fn apply_view_transform(
     img
 }
 
+/// Straight-alpha `[r, g, b, a]` composited over an opaque `background`, each channel rounded
+/// to nearest. Callers that flatten for different outputs share it so the same pixel matches.
+#[must_use]
+pub fn composite_over([red, green, blue, alpha]: [u8; 4], background: [u8; 3]) -> [u8; 3] {
+    let alpha = u32::from(alpha);
+    let channel = |value: u8, under: u8| {
+        ((u32::from(value) * alpha + u32::from(under) * (255 - alpha) + 127) / 255) as u8
+    };
+    [
+        channel(red, background[0]),
+        channel(green, background[1]),
+        channel(blue, background[2]),
+    ]
+}
+
 /// The image exceeds a command limit. Limits are internal, so only the dimensions go into the
 /// error parameters.
 pub fn image_too_large(width: u32, height: u32, detail: impl Into<String>) -> CommandError {
@@ -760,6 +775,14 @@ mod tests {
         png.extend_from_slice(&chunk(b"IHDR", &ihdr));
         png.extend_from_slice(&chunk(b"IEND", &[]));
         png
+    }
+
+    #[test]
+    fn composite_over_rounds_to_the_nearest_value() {
+        assert_eq!(composite_over([9, 0, 1, 0], [255, 128, 0]), [255, 128, 0]);
+        assert_eq!(composite_over([9, 0, 1, 255], [255, 128, 0]), [9, 0, 1]);
+        // 1 × 128 / 255 is 0.502: truncation would give 0.
+        assert_eq!(composite_over([1, 1, 1, 128], [0, 0, 0]), [1, 1, 1]);
     }
 
     #[test]

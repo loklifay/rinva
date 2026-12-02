@@ -1059,11 +1059,9 @@ fn cf_dib(img: &image::RgbaImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(40 + image_size);
     write_bitmap_info(&mut out, 40, (width, height), 24, 0, image_size); // BI_RGB
     for row in rows_bottom_up(img) {
-        for &[red, green, blue, alpha] in row.as_chunks::<4>().0 {
-            let alpha = f32::from(alpha) / 255.0;
-            let on_white =
-                |channel: u8| (f32::from(channel).mul_add(alpha, 255.0 * (1.0 - alpha))) as u8;
-            out.extend_from_slice(&[on_white(blue), on_white(green), on_white(red)]);
+        for &pixel in row.as_chunks::<4>().0 {
+            let [red, green, blue] = crate::utils::composite_over(pixel, [255, 255, 255]);
+            out.extend_from_slice(&[blue, green, red]);
         }
         out.resize(out.len() + stride - row_bytes, 0);
     }
@@ -2266,17 +2264,15 @@ fn flatten_alpha(img: &DynamicImage, bg: [u8; 4]) -> DynamicImage {
 
     let (width, height) = img.dimensions();
     let rgba = img.to_rgba8();
+    let background = [bg[0], bg[1], bg[2]];
 
     let mut rgb_data = vec![0u8; (width as usize) * (height as usize) * 3];
     rgb_data
-        .par_chunks_mut(3)
-        .zip(rgba.as_raw().par_chunks(4))
-        .for_each(|(dst, src)| {
-            let alpha = src[3] as f32 / 255.0;
-            for c in 0..3 {
-                dst[c] = (src[c] as f32 * alpha + bg[c] as f32 * (1.0 - alpha)) as u8;
-            }
-        });
+        .as_chunks_mut::<3>()
+        .0
+        .par_iter_mut()
+        .zip(rgba.as_raw().as_chunks::<4>().0.par_iter())
+        .for_each(|(dst, &src)| *dst = crate::utils::composite_over(src, background));
 
     RgbImage::from_raw(width, height, rgb_data)
         .map(DynamicImage::ImageRgb8)
