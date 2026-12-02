@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
     filterByProperties,
     isPropertyFilterActive,
@@ -118,5 +118,28 @@ describe('filtering by properties', () => {
         const result = filterByProperties(images, filter({ takenFrom: '1970-01-01' }), lookups);
 
         expect(paths(result)).not.toContain('unread.jpg');
+    });
+});
+
+describe('date bounds across a clock change', () => {
+    afterEach(() => {
+        vi.unstubAllEnvs();
+    });
+
+    it('the last day of the range ends at the next local midnight, not 24 hours later', () => {
+        vi.stubEnv('TZ', 'America/New_York');
+        const lateEvening = { path: 'late.jpg', size: MB, modified: 0 };
+        const late: PropertyLookups = {
+            dimensionsOf: () => undefined,
+            captureDateOf: () => new Date(2024, 10, 3, 23, 30).getTime()
+        };
+
+        const result = filterByProperties(
+            [lateEvening],
+            filter({ takenFrom: '2024-11-03', takenTo: '2024-11-03' }),
+            late
+        );
+
+        expect(paths(result)).toEqual(['late.jpg']);
     });
 });

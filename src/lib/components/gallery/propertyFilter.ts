@@ -112,14 +112,15 @@ export function isPropertyFilterActive(filter: PropertyFilter): boolean {
     );
 }
 
-/** Local midnight of `YYYY-MM-DD` in milliseconds; `null` if unset or malformed. */
-function dayStart(day: string): number | null {
+/**
+ * Local midnight `daysAfter` calendar days after `YYYY-MM-DD`, in milliseconds. `null` if
+ * unset or malformed. A day that changes the clock is 23 or 25 hours long.
+ */
+function dayStart(day: string, daysAfter = 0): number | null {
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
     if (!match) return null;
-    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + daysAfter).getTime();
 }
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface PropertyLookups {
     dimensionsOf(path: string): { width: number; height: number } | undefined;
@@ -140,8 +141,7 @@ export function filterByProperties<T extends { path: string; size: number; modif
     const minBytes = sizeBound(filter.minSize);
     const maxBytes = sizeBound(filter.maxSize);
     const fromDay = dayStart(filter.takenFrom);
-    const toDay = dayStart(filter.takenTo);
-    const toEnd = toDay === null ? null : toDay + DAY_MS;
+    const toEnd = dayStart(filter.takenTo, 1);
     const aspects = [...filter.aspects];
 
     if (
