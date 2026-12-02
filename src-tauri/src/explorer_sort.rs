@@ -198,30 +198,23 @@ mod imp {
         }
     }
 
-    // System.ItemNameDisplay / System.Size / System.DateModified / System.DateCreated
+    // System.ItemNameDisplay / System.Size / System.DateModified
     const FMTID_STORAGE: GUID = GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
-    // System.ItemDate (the "Date" column)
-    const FMTID_ITEM_DATE: GUID = GUID::from_u128(0xF7DB74B4_4287_4103_AFBA_F1B13DCD75CF);
-    // System.Photo.DateTaken
-    const FMTID_PHOTO: GUID = GUID::from_u128(0x14B81DA1_0135_4D31_96D9_6CBFC9671A99);
 
-    fn map_sort_column(key: &PROPERTYKEY) -> Option<&'static str> {
-        if key.fmtid == FMTID_STORAGE {
-            match key.pid {
-                // 4 is System.ItemTypeText ("PNG File"), 11 is System.ItemType (extension); they
-                // share one order.
-                4 | 11 => Some("type"),
-                10 => Some("name"),
-                12 => Some("size"),
-                14 | 15 => Some("date"),
-                _ => None,
-            }
-        } else if (key.fmtid == FMTID_ITEM_DATE && key.pid == 100)
-            || (key.fmtid == FMTID_PHOTO && key.pid == 36867)
-        {
-            Some("date")
-        } else {
-            None
+    /// `date` sorts by modification time only. Creation time, `System.ItemDate` and the capture
+    /// date order differently, so they are unsupported and the folder keeps its own order.
+    pub(super) fn map_sort_column(key: &PROPERTYKEY) -> Option<&'static str> {
+        if key.fmtid != FMTID_STORAGE {
+            return None;
+        }
+        match key.pid {
+            // 4 is System.ItemTypeText ("PNG File"), 11 is System.ItemType (extension). They
+            // share one order.
+            4 | 11 => Some("type"),
+            10 => Some("name"),
+            12 => Some("size"),
+            14 => Some("date"),
+            _ => None,
         }
     }
 
@@ -471,6 +464,28 @@ mod tests {
     #[test]
     fn ranks_invert_the_sorted_order() {
         assert_eq!(ranks_from(&[2, 0, 1], 3), vec![1, 2, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_modification_date_follows_the_explorer_date_column() {
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::core::GUID;
+
+        let key = |fmtid: u128, pid: u32| PROPERTYKEY {
+            fmtid: GUID::from_u128(fmtid),
+            pid,
+        };
+        let storage = 0xB725F130_47EF_101A_A5F1_02608C9EEBAC;
+        let modified = key(storage, 14);
+        let created = key(storage, 15);
+        let item_date = key(0xF7DB74B4_4287_4103_AFBA_F1B13DCD75CF, 100);
+        let date_taken = key(0x14B81DA1_0135_4D31_96D9_6CBFC9671A99, 36867);
+
+        assert_eq!(imp::map_sort_column(&modified), Some("date"));
+        assert_eq!(imp::map_sort_column(&created), None);
+        assert_eq!(imp::map_sort_column(&item_date), None);
+        assert_eq!(imp::map_sort_column(&date_taken), None);
     }
 
     #[test]
