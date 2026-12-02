@@ -4,7 +4,7 @@
     import CloseButton from './CloseButton.svelte';
     import Icon from './Icon.svelte';
     import ProgressBar from './ProgressBar.svelte';
-    import { FOCUSABLE, initialFocus, trapTab } from './focusTrap';
+    import { initialFocus, tabbableIn, trapTab } from './focusTrap';
     import type { ModalTone } from './modalTone';
     import { createDelayedReveal } from '#lib/stores/delayedReveal.svelte.js';
     import type { IconName } from '#lib/icons.js';
@@ -120,7 +120,7 @@
         const scope = focusScope();
         if (!scope || scope === backdropRef) return;
         if (scope.contains(document.activeElement)) return;
-        (scope.querySelector<HTMLElement>(FOCUSABLE) ?? backdropRef).focus();
+        (tabbableIn(scope)[0] ?? backdropRef).focus();
     });
 
     /**

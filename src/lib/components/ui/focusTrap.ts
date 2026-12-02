@@ -1,5 +1,12 @@
-export const FOCUSABLE =
+const FOCUSABLE =
     'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Elements Tab can reach in `scope`: those under an `inert` or `hidden` ancestor are skipped. */
+export function tabbableIn(scope: HTMLElement): HTMLElement[] {
+    return Array.from(scope.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+        (element) => !element.closest('[inert], [hidden]')
+    );
+}
 
 /**
  * Keeps Tab inside `scope`, wrapping from the last element to the first and Shift+Tab the other
@@ -8,7 +15,7 @@ export const FOCUSABLE =
 export function trapTab(event: KeyboardEvent, scope: HTMLElement, fallback: HTMLElement): void {
     if (event.key !== 'Tab') return;
 
-    const focusable = Array.from(scope.querySelectorAll<HTMLElement>(FOCUSABLE));
+    const focusable = tabbableIn(scope);
     if (focusable.length === 0) {
         event.preventDefault();
         fallback.focus();
@@ -28,8 +35,5 @@ export function trapTab(event: KeyboardEvent, scope: HTMLElement, fallback: HTML
 }
 
 export function initialFocus(scope: HTMLElement): HTMLElement | null {
-    return (
-        scope.querySelector<HTMLElement>('[data-autofocus]') ??
-        scope.querySelector<HTMLElement>(FOCUSABLE)
-    );
+    return scope.querySelector<HTMLElement>('[data-autofocus]') ?? tabbableIn(scope)[0] ?? null;
 }

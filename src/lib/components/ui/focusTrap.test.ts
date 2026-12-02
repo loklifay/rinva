@@ -52,6 +52,19 @@ describe('focus trap', () => {
         expect(tab().defaultPrevented).toBe(false);
     });
 
+    it('Tab from the last element wraps past an inert panel', () => {
+        const first = button();
+        const last = button();
+        const panel = document.createElement('div');
+        panel.setAttribute('inert', '');
+        panel.append(document.createElement('button'));
+        scope.append(panel);
+        last.focus();
+
+        expect(tab().defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(first);
+    });
+
     it('without elements focus stays on the fallback', () => {
         expect(tab().defaultPrevented).toBe(true);
         expect(document.activeElement).toBe(scope);
