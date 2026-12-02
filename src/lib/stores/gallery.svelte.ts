@@ -569,10 +569,14 @@ function createGalleryStore() {
         return ++currentOperationId;
     }
 
+    /** Counts user moves, so a listing can tell a move from the position it started at. */
+    let userMoves = 0;
+
     /** A user choice overrides a file still waiting for its entry. */
     function choose(index: number) {
         state.pendingPath = null;
         state.currentIndex = index;
+        userMoves += 1;
     }
 
     /** The Explorer order is not overwritten by settings in `initFromSettings`. */
@@ -964,12 +968,14 @@ function createGalleryStore() {
         select: string | null,
         failureKey: string
     ) {
+        const movesAtStart = userMoves;
         const settle = (images: ImageEntry[]) => {
-            // The user may have left the requested file during the listing.
+            // Without a move the index into the partial list is only the start position, not a choice.
+            const keepsCurrent = select !== null || userMoves !== movesAtStart;
             const target =
-                select === null
-                    ? null
-                    : (state.pendingPath ?? state.images[state.currentIndex]?.path ?? select);
+                state.pendingPath ??
+                (keepsCurrent ? state.images[state.currentIndex]?.path : null) ??
+                select;
             state.images = sortImages(
                 images,
                 state.sortBy,
@@ -1285,12 +1291,12 @@ function createGalleryStore() {
 
         next(loop: boolean = true) {
             const index = seek(state.currentIndex, 1, loop);
-            if (index !== null) state.currentIndex = index;
+            if (index !== null) choose(index);
         },
 
         prev(loop: boolean = true) {
             const index = seek(state.currentIndex, -1, loop);
-            if (index !== null) state.currentIndex = index;
+            if (index !== null) choose(index);
         },
 
         goTo(index: number) {

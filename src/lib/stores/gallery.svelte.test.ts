@@ -1636,6 +1636,43 @@ describe('galleryStore', () => {
 
             expect(galleryStore.currentImage?.path).toBe('C:\\test\\a.png');
         });
+
+        it('a step through a folder listing survives the final sort', async () => {
+            const { listImagesStreaming } = await import('#lib/services/tauri/index.js');
+            let listener: Listener | null = null;
+            let finishListing: (total: number) => void = () => {};
+            vi.mocked(listImagesStreaming).mockImplementationOnce(
+                async (_requestId, _directory, _recursive, _batchSize, onEvent) => {
+                    listener = onEvent;
+                    return await new Promise<number>((resolve) => (finishListing = resolve));
+                }
+            );
+            const opening = galleryStore.openDirectory('C:\\test');
+            await vi.waitFor(() => expect(listener).not.toBeNull());
+
+            listener!({ kind: 'batch', data: [sampleImages[3], sampleImages[0]] });
+            galleryStore.next();
+            listener!({ kind: 'complete', data: 2 });
+            finishListing(2);
+            await opening;
+
+            expect(galleryStore.state.images.map((image) => image.name)).toEqual([
+                'a.png',
+                'd.webp'
+            ]);
+            expect(galleryStore.currentImage?.path).toBe('C:\\test\\a.png');
+        });
+
+        it('without a step a folder opens at the first file of the final order', async () => {
+            await mockStreaming(
+                (batch) => batch({ kind: 'batch', data: [sampleImages[3], sampleImages[0]] }),
+                2
+            );
+
+            await galleryStore.openDirectory('C:\\test');
+
+            expect(galleryStore.currentImage?.path).toBe('C:\\test\\a.png');
+        });
     });
 
     describe('files from subfolders', () => {
