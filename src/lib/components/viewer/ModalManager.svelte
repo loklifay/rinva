@@ -28,7 +28,8 @@
                 rotation: view.rotation,
                 flipHorizontal: view.flipHorizontal,
                 flipVertical: view.flipVertical,
-                invert: view.inverted
+                invert: view.inverted,
+                frame: view.frameIndex
             }
         ];
     });

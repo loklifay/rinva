@@ -394,6 +394,8 @@ export interface PrintItem {
     flipHorizontal?: boolean;
     flipVertical?: boolean;
     invert?: boolean;
+    /** Page or animation frame the viewer shows, zero when absent. */
+    frame?: number;
 }
 
 export interface PrintRect {

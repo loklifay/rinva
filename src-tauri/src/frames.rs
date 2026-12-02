@@ -93,6 +93,27 @@ pub fn extract_frame(path: &str, index: u32) -> CommandResult<DynamicImage> {
     }
 }
 
+/// Size of the frame [`extract_frame`] returns, without decoding pixels. Animation frames are
+/// composed on the full canvas, so they all share the header size.
+pub fn frame_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
+    match ext_of(path).as_str() {
+        "gif" | "png" | "webp" => crate::frame_geometry::header_dimensions(path),
+        "tiff" | "tif" => page_dimensions(path, index),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn page_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
+    crate::windows_wic::frame_dimensions_within(path, index, crate::utils::MAX_IMAGE_DIMENSIONS)
+        .ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn page_dimensions(_path: &str, _index: u32) -> Option<(u32, u32)> {
+    None
+}
+
 /// Frame assembler shared by one-off extraction and the sequential session.
 struct Animation {
     frames: Frames<'static>,

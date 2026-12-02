@@ -265,6 +265,7 @@ fn print_items(paths: &[&Path]) -> Vec<PrintItem> {
             flip_horizontal: false,
             flip_vertical: false,
             invert: false,
+            frame: 0,
         })
         .collect()
 }
@@ -332,6 +333,49 @@ fn sheet_places_photos_in_their_cells_with_captions() {
     );
 }
 
+/// The viewer prints the frame it shows, not the first one.
+#[test]
+fn sheet_prints_the_requested_frame() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let animation = dir.path().join("animation.gif");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut bytes, 30, 20, &[]).expect("encoder");
+        for color in [[200, 40, 40, 255], [20, 40, 220, 255]] {
+            let mut pixels = image::RgbaImage::from_pixel(30, 20, image::Rgba(color)).into_raw();
+            encoder
+                .write_frame(&gif::Frame::from_rgba(30, 20, &mut pixels))
+                .expect("frame");
+        }
+    }
+    std::fs::write(&animation, bytes).expect("write gif");
+    let mut items = print_items(&[&animation]);
+    items[0].frame = 1;
+    let layout = settings(1, 1, "portrait");
+    let preview = preview_page(&items, &layout, 100.0, 150.0, 0).expect("preview");
+    let cell = preview.cells.first().expect("cell");
+
+    let mut sheets = Vec::new();
+    render_sheets(&items, &job(layout), (100.0, 150.0), |sheet| {
+        sheets.push(sheet);
+        Ok(())
+    })
+    .expect("render");
+
+    let to_px = |mm: f64| (mm / 25.4 * SHEET_DPI).round() as u32;
+    let color = sheets[0]
+        .pixel(
+            to_px(cell.image.x + cell.image.width / 2.0),
+            to_px(cell.image.y + cell.image.height / 2.0),
+        )
+        .expect("pixel inside the sheet");
+    let (red, blue) = (color.red(), color.blue());
+    assert!(
+        blue > 200 && red < 40,
+        "the second frame is blue, got red {red} and blue {blue}"
+    );
+}
+
 #[test]
 fn print_job_document_has_one_page_per_sheet() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -375,6 +419,7 @@ fn preview_lays_out_selection_with_captions() {
             flip_horizontal: false,
             flip_vertical: false,
             invert: false,
+            frame: 0,
         })
         .collect();
     let mut captioned = settings(1, 2, "portrait");

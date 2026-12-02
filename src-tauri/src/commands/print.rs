@@ -77,6 +77,9 @@ pub struct PrintItem {
     pub flip_vertical: bool,
     #[serde(default)]
     pub invert: bool,
+    /// Page or animation frame the viewer shows.
+    #[serde(default)]
+    pub frame: u32,
 }
 
 /// Limits for frontend values, which arrive as arbitrary JSON: `copies` sets the loop count,
@@ -137,11 +140,11 @@ pub struct PrintMargins {
     pub right: f64,
 }
 
-/// Decodes through [`crate::commands::image::decode_oriented`] so EXIF orientation applies;
-/// a phone photo would otherwise print sideways.
+/// Decodes through [`crate::pixel_source::read_frame`] so EXIF orientation applies to frame
+/// zero, so a phone photo does not print sideways.
 fn decode_for_print(item: &PrintItem) -> CommandResult<image::DynamicImage> {
     Ok(crate::utils::apply_view_transform(
-        crate::commands::image::decode_oriented(&item.path)?,
+        crate::pixel_source::read_frame(&item.path, item.frame)?.image,
         item.rotation,
         item.flip_horizontal,
         item.flip_vertical,
@@ -1107,9 +1110,13 @@ pub struct PreviewCaption {
     pub text: String,
 }
 
-/// Image size as printing sees it: with EXIF orientation and the viewer rotation.
+/// Size of the frame [`decode_for_print`] decodes, read without decoding it.
 fn item_dimensions(item: &PrintItem) -> Option<(u32, u32)> {
-    let (width, height) = crate::frame_geometry::read_source_dimensions(&item.path)?;
+    let (width, height) = if item.frame == 0 {
+        crate::frame_geometry::read_source_dimensions(&item.path)?
+    } else {
+        crate::frames::frame_dimensions(&item.path, item.frame)?
+    };
     if item.rotation.rem_euclid(180) == 90 {
         Some((height, width))
     } else {

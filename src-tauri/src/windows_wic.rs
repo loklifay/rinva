@@ -264,6 +264,13 @@ pub fn frame_dimensions(path: &str) -> Result<(u32, u32), String> {
     frame_size(&frame)
 }
 
+/// Dimensions of [`decode_frame`] at `target`, without decoding pixels.
+pub fn frame_dimensions_within(path: &str, index: u32, target: u32) -> Result<(u32, u32), String> {
+    let (_factory, frame) = open_frame(path, index).map_err(|e| e.to_string())?;
+    let (width, height) = frame_size(&frame)?;
+    Ok(fit(width, height, target))
+}
+
 /// Frame dimensions as the codec reports them, without EXIF rotation.
 fn frame_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32), String> {
     let (mut width, mut height) = (0u32, 0u32);
