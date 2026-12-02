@@ -255,6 +255,32 @@ fn removed_rmbg_2_choice_moves_to_birefnet() {
 }
 
 #[test]
+fn unknown_saved_model_reads_as_the_default_one() {
+    let json = r#"{ "backgroundRemoval": { "localModel": "my-net", "device": "gpu" } }"#;
+
+    let settings: AppSettings = serde_json::from_str(json).expect("parsing an unknown model");
+
+    assert!(matches!(
+        settings.background_removal.local_model,
+        LocalModelType::Rmbg14
+    ));
+    assert_eq!(
+        serde_json::to_value(&settings.background_removal.device).expect("writing"),
+        "gpu"
+    );
+}
+
+/// A command asked for a model it does not know must fail, not run RMBG 1.4 in its place.
+#[test]
+fn unknown_requested_model_is_refused() {
+    assert!(serde_json::from_str::<LocalModelType>(r#""my-net""#).is_err());
+    assert!(matches!(
+        serde_json::from_str::<LocalModelType>(r#""u2net""#),
+        Ok(LocalModelType::U2Net)
+    ));
+}
+
+#[test]
 fn default_shortcuts_separate_maximize_from_fullscreen() {
     let shortcuts = AppSettings::default().shortcuts;
 

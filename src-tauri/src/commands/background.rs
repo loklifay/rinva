@@ -1270,43 +1270,12 @@ pub async fn list_downloaded_models() -> CommandResult<Vec<ModelInfo>> {
         .context("Task failed")?
 }
 
+/// Only catalog models: any other `.onnx` has no [`LocalModelType`] and is run through the custom
+/// model path.
 fn list_downloaded_models_sync() -> CommandResult<Vec<ModelInfo>> {
-    let models_dir = models_directory()?;
-
-    if !models_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut downloaded = Vec::new();
-
-    for entry in std::fs::read_dir(&models_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-
-        if path.extension().map(|e| e == "onnx").unwrap_or(false) {
-            let filename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-
-            if let Some(mut model) = builtin_model_by_id(filename).map(ModelInfo::from) {
-                model.downloaded = true;
-                model.local_path = Some(path.to_string_lossy().to_string());
-                downloaded.push(model);
-            } else {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-
-                downloaded.push(ModelInfo {
-                    id: filename.to_string(),
-                    name: filename.to_string(),
-                    size_bytes: size,
-                    download_url: String::new(),
-                    description: "Custom model".to_string(),
-                    downloaded: true,
-                    local_path: Some(path.to_string_lossy().to_string()),
-                });
-            }
-        }
-    }
-
-    Ok(downloaded)
+    let mut models = list_available_models_sync()?;
+    models.retain(|model| model.downloaded);
+    Ok(models)
 }
 
 #[tauri::command]

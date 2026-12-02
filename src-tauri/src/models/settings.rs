@@ -1625,6 +1625,8 @@ pub enum BackgroundRemovalProvider {
     Local,
 }
 
+/// An unknown id is an error, so a command never runs a different model than requested. Saved
+/// settings fall back to the default through [`local_model_or_default`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum LocalModelType {
     /// The `rmbg-2.0` alias is accepted for saved settings: RMBG 2.0 has a non-commercial
@@ -1641,8 +1643,15 @@ pub enum LocalModelType {
     Custom,
     #[serde(rename = "rmbg-1.4")]
     #[default]
-    #[serde(other)]
     Rmbg14,
+}
+
+/// A model id from another build keeps the rest of the settings readable.
+fn local_model_or_default<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<LocalModelType, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(LocalModelType::deserialize(value).unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1663,7 +1672,7 @@ pub struct BackgroundRemovalSettings {
     pub enabled: bool,
     #[serde(default)]
     pub provider: BackgroundRemovalProvider,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "local_model_or_default")]
     pub local_model: LocalModelType,
     #[serde(default)]
     pub custom_model_path: Option<String>,

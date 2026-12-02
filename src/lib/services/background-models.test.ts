@@ -25,6 +25,12 @@ describe('models for local background removal', () => {
         ]);
     });
 
+    it('a file outside the catalog is not offered as a model', () => {
+        expect(
+            localModelOptions([{ id: 'my-net', name: 'my-net' }, U2NET], null, 'Custom')
+        ).toEqual([{ value: 'u2net', label: 'U²-Net' }]);
+    });
+
     it('an unavailable saved model is replaced by the first available one', () => {
         const options = localModelOptions([U2NET], 'D:\\models\\own.onnx', 'Custom');
 

@@ -23,9 +23,24 @@ export interface LocalModelOption {
     label: string;
 }
 
+type CatalogModel = Exclude<LocalModelType, 'custom'>;
+
+const CATALOG_MODELS: readonly string[] = [
+    'rmbg-1.4',
+    'birefnet',
+    'u2net',
+    'u2net-lite',
+    'isnet'
+] satisfies CatalogModel[];
+
+function isCatalogModel(id: string): id is CatalogModel {
+    return CATALOG_MODELS.includes(id);
+}
+
 /**
  * Background-removal models available locally: downloaded ones plus the custom file if set.
- * Shared by the settings tab and the removal dialog so both offer the same choices.
+ * Shared by the settings tab and the removal dialog so both offer the same choices. An id
+ * outside the catalog is dropped: the backend refuses it.
  */
 export function localModelOptions(
     downloaded: readonly { id: string; name: string }[],
@@ -33,7 +48,9 @@ export function localModelOptions(
     customLabel: string
 ): LocalModelOption[] {
     return [
-        ...downloaded.map((model) => ({ value: model.id as LocalModelType, label: model.name })),
+        ...downloaded.flatMap(({ id, name }) =>
+            isCatalogModel(id) ? [{ value: id, label: name }] : []
+        ),
         ...(customModelPath ? [{ value: 'custom' as const, label: customLabel }] : [])
     ];
 }
