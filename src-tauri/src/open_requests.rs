@@ -86,10 +86,23 @@ pub fn forward(app: &AppHandle, files: Vec<String>) {
 }
 
 fn contains(files: &[String], file: &str) -> bool {
-    let key = crate::utils::path_compare_key(Path::new(file));
-    files
-        .iter()
-        .any(|known| crate::utils::path_compare_key(Path::new(known)) == key)
+    files.iter().any(|known| same_file(known, file))
+}
+
+/// Spellings that differ only in case may name two files of a case-sensitive folder, which only
+/// the file system can tell: canonical paths carry the on-disk spelling.
+fn same_file(known: &str, file: &str) -> bool {
+    if known == file {
+        return true;
+    }
+    let (known, file) = (Path::new(known), Path::new(file));
+    if crate::utils::path_compare_key(known) != crate::utils::path_compare_key(file) {
+        return false;
+    }
+    match (std::fs::canonicalize(known), std::fs::canonicalize(file)) {
+        (Ok(known), Ok(file)) => known == file,
+        _ => false,
+    }
 }
 
 fn schedule_flush(app: &AppHandle, generation: u64) {
@@ -145,5 +158,34 @@ mod tests {
         ];
 
         assert_eq!(image_arguments(&args), vec![as_string(&image)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_spelling_of_a_known_file_does_not_join_the_burst_twice() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let image = dir.path().join("a.png");
+        let other = dir.path().join("b.png");
+        std::fs::write(&image, b"png").expect("write image");
+        std::fs::write(&other, b"png").expect("write other");
+        let known = vec![image.to_string_lossy().to_string()];
+
+        assert!(contains(&known, &known[0]));
+        assert!(contains(
+            &known,
+            &known[0].to_uppercase().replace('\\', "/")
+        ));
+        assert!(!contains(&known, &other.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_case_folded_spelling_without_a_file_is_not_merged() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing = dir.path().join("a.png").to_string_lossy().to_string();
+
+        assert!(!contains(
+            std::slice::from_ref(&missing),
+            &missing.to_uppercase()
+        ));
     }
 }
