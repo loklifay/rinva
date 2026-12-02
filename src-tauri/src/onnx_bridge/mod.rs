@@ -7,6 +7,7 @@ use libloading::Library;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use types::*;
 
 const MAX_RESULT_SIZE: usize = 256 * 1024 * 1024;
@@ -21,7 +22,53 @@ const DLL_NAME: &str = "rinva_onnx.dll";
 
 static ONNX_LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
 
-static FFI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Set while a native call runs. A call that outlived its caller's timeout keeps it until the
+/// plugin returns.
+static FFI_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// The right to call the plugin. The worker thread owns it for the native call, so the next job
+/// starts only after the plugin returns.
+struct FfiSlot;
+
+impl FfiSlot {
+    /// Waits in the caller's thread, so a queued job holds no worker thread and starts only while
+    /// its caller still waits for it.
+    fn wait(
+        cancel: &AtomicBool,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+    ) -> CommandResult<Self> {
+        loop {
+            if FFI_BUSY
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(Self);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(inference_cancelled());
+            }
+            if started.elapsed() >= timeout {
+                return Err(inference_timed_out());
+            }
+            std::thread::sleep(CANCEL_POLL);
+        }
+    }
+}
+
+impl Drop for FfiSlot {
+    fn drop(&mut self) {
+        FFI_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn inference_cancelled() -> CommandError {
+    CommandError::new(ErrorCode::Cancelled, "Background removal cancelled")
+}
+
+fn inference_timed_out() -> CommandError {
+    CommandError::new(ErrorCode::ProcessingTimeout, "ONNX inference timed out")
+}
 
 /// The plugin is looked up only next to the executable: the current directory is the opened
 /// image's folder when launched via a file association, and a planted DLL there would be loaded.
@@ -144,9 +191,12 @@ pub fn remove_background(
     let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let plugin_flag = std::sync::Arc::clone(&stop_flag);
 
+    let started = std::time::Instant::now();
+    let slot = FfiSlot::wait(&cancel, started, FFI_TIMEOUT)?;
+
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _guard = FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _slot = slot;
         let params = InferenceParams {
             image_ptr: image_data.as_ptr(),
             image_len: image_data.len(),
@@ -171,7 +221,6 @@ pub fn remove_background(
         }
     });
 
-    let started = std::time::Instant::now();
     let result = loop {
         match rx.recv_timeout(CANCEL_POLL) {
             Ok(result) => break result,
@@ -182,19 +231,16 @@ pub fn remove_background(
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    stop_flag.store(1, std::sync::atomic::Ordering::Relaxed);
+                if cancel.load(Ordering::Relaxed) {
+                    stop_flag.store(1, Ordering::Relaxed);
                 }
                 if started.elapsed() >= FFI_TIMEOUT {
-                    // A native call cannot be interrupted: the thread and `FFI_LOCK` stay busy.
+                    // A native call cannot be interrupted: the thread and `FFI_BUSY` stay taken.
                     tracing::error!(
-                        "ONNX inference timed out after {:?}; FFI worker/lock stay busy until the native call returns",
+                        "ONNX inference timed out after {:?}; FFI worker/slot stay busy until the native call returns",
                         FFI_TIMEOUT
                     );
-                    return Err(CommandError::new(
-                        ErrorCode::ProcessingTimeout,
-                        "ONNX inference timed out",
-                    ));
+                    return Err(inference_timed_out());
                 }
             }
         }
@@ -254,10 +300,7 @@ pub fn remove_background(
         // No error code crosses the FFI boundary, so the plugin reports cancellation as an agreed
         // string.
         if error == CANCELLED {
-            return Err(CommandError::new(
-                ErrorCode::Cancelled,
-                "Background removal cancelled",
-            ));
+            return Err(inference_cancelled());
         }
         Err(CommandError::new(ErrorCode::Internal, error))
     }
@@ -290,5 +333,27 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.code(), ErrorCode::PluginUnavailable);
+    }
+
+    /// One test drives the process-wide slot, so parallel tests cannot see each other's claim.
+    #[test]
+    fn a_queued_job_gives_up_without_reaching_the_plugin() {
+        let idle = AtomicBool::new(false);
+        let long = std::time::Duration::from_secs(60);
+        let running = FfiSlot::wait(&idle, std::time::Instant::now(), long).expect("free slot");
+
+        let cancelled = AtomicBool::new(true);
+        let error = FfiSlot::wait(&cancelled, std::time::Instant::now(), long)
+            .err()
+            .expect("a cancelled job must not wait for the slot");
+        assert_eq!(error.code(), ErrorCode::Cancelled);
+
+        let error = FfiSlot::wait(&idle, std::time::Instant::now() - long, long)
+            .err()
+            .expect("an expired job must not wait for the slot");
+        assert_eq!(error.code(), ErrorCode::ProcessingTimeout);
+
+        drop(running);
+        assert!(FfiSlot::wait(&idle, std::time::Instant::now(), long).is_ok());
     }
 }
