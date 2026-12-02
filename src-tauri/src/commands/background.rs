@@ -234,28 +234,38 @@ pub fn get_available_models() -> Vec<ModelInfo> {
     BUILTIN_MODELS.into_iter().map(ModelInfo::from).collect()
 }
 
-pub fn get_models_directory() -> CommandResult<PathBuf> {
+/// The folder chosen in the settings, else `models` in the app data folder.
+fn models_directory_from(chosen: Option<&str>) -> CommandResult<PathBuf> {
+    if let Some(chosen) = chosen.map(str::trim)
+        && !chosen.is_empty()
+    {
+        return Ok(PathBuf::from(chosen));
+    }
     let app_data = crate::app_dirs::data_dir().ok_or("Failed to get app data directory")?;
     Ok(app_data.join("models"))
 }
 
-pub async fn ensure_models_directory() -> CommandResult<PathBuf> {
-    let models_dir = get_models_directory()?;
-    let dir = models_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir).context("Failed to create models directory")?;
-        }
-        Ok::<(), CommandError>(())
+/// The one models folder for listing, download, lookup before a run and deletion. Reads the
+/// settings file, so it blocks.
+fn models_directory() -> CommandResult<PathBuf> {
+    let settings = crate::commands::settings::load_settings_sync();
+    models_directory_from(settings.background_removal.models_directory.as_deref())
+}
+
+async fn ensure_models_directory() -> CommandResult<PathBuf> {
+    tokio::task::spawn_blocking(|| {
+        let dir = models_directory()?;
+        std::fs::create_dir_all(&dir).context("Failed to create models directory")?;
+        Ok(dir)
     })
     .await
-    .context("Task failed")??;
-    Ok(models_dir)
+    .context("Task failed")?
 }
 
 fn get_model_path(
     model_type: &LocalModelType,
     custom_path: Option<&str>,
+    models_dir: &Path,
 ) -> CommandResult<PathBuf> {
     if let LocalModelType::Custom = model_type {
         let path = custom_path.map(PathBuf::from).ok_or_else(|| {
@@ -289,7 +299,7 @@ fn get_model_path(
         ));
     };
 
-    Ok(get_models_directory()?.join(model_file_name(model.id)))
+    Ok(models_dir.join(model_file_name(model.id)))
 }
 
 /// File name of a built-in model, shared by download, lookup before background removal and both
@@ -333,7 +343,11 @@ pub(crate) async fn run_local_model_png(
         });
 
     let model_path = tokio::task::spawn_blocking(move || -> CommandResult<PathBuf> {
-        let model_path = get_model_path(&model_type, custom_model_path.as_deref())?;
+        let model_path = get_model_path(
+            &model_type,
+            custom_model_path.as_deref(),
+            &models_directory()?,
+        )?;
         if !model_path.exists() {
             return Err(CommandError::new(
                 ErrorCode::ModelNotFound,
@@ -919,6 +933,32 @@ fn resume_total_size(
     }
 }
 
+/// Bytes the volume must still take, with a 10% margin. A resumed `.part` grows to `total_size`,
+/// a restarted one is truncated first, so either way the growth is `total_size - partial_len`.
+fn space_to_grow(total_size: u64, partial_len: u64) -> u64 {
+    let growth = total_size.saturating_sub(partial_len);
+    growth.saturating_add(growth / 10)
+}
+
+/// An unknown free space lets the download start: the write fails on its own if it does not fit.
+async fn ensure_free_space(dir: &Path, required: u64) -> CommandResult<()> {
+    let dir = dir.to_path_buf();
+    let available = tokio::task::spawn_blocking(move || fs2::available_space(&dir))
+        .await
+        .context("Task failed")?;
+    if let Ok(available) = available
+        && available < required
+    {
+        return Err(CommandError::new(
+            ErrorCode::NotEnoughSpace,
+            format!("Not enough disk space: need {required} bytes, have {available} bytes"),
+        )
+        .with("requiredBytes", required.to_string())
+        .with("availableBytes", available.to_string()));
+    }
+    Ok(())
+}
+
 /// Allowance over the declared size after which reception stops. Exact equality cannot be
 /// required when resuming, but an endless stream must not be written to disk unbounded.
 const DOWNLOAD_OVERRUN_PERCENT: u64 = 105;
@@ -986,24 +1026,6 @@ pub async fn download_model(
     let filename = model_file_name(&model_id);
     let dest_path = models_dir.join(&filename);
 
-    let required_space = (model.size_bytes as f64 * 1.1) as u64;
-    let available_space = {
-        let dir = models_dir.clone();
-        tokio::task::spawn_blocking(move || fs2::available_space(&dir))
-            .await
-            .context("Task failed")?
-    };
-    if let Ok(available) = available_space
-        && available < required_space
-    {
-        return Err(CommandError::new(
-            ErrorCode::NotEnoughSpace,
-            format!("Not enough disk space: need {required_space} bytes, have {available} bytes"),
-        )
-        .with("requiredBytes", required_space.to_string())
-        .with("availableBytes", available.to_string()));
-    }
-
     let expected_digest = model.sha256;
 
     let client = reqwest::Client::builder()
@@ -1017,27 +1039,26 @@ pub async fn download_model(
 
     let mut request = client.get(model.download_url);
 
+    let partial_len = tokio::fs::metadata(&temp_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+
     // Resume only with `If-Range`, so the rest of an old version is never joined to a new one.
-    if tokio::fs::try_exists(&temp_path).await.unwrap_or(false) {
+    if partial_len > 0 {
         let stored_etag = tokio::fs::read_to_string(&etag_path).await.ok();
-        let partial_len = tokio::fs::metadata(&temp_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
 
         match stored_etag {
-            Some(etag) if partial_len > 0 && !etag.trim().is_empty() => {
+            Some(etag) if !etag.trim().is_empty() => {
                 downloaded = partial_len;
                 request = request
                     .header("Range", format!("bytes={}-", downloaded))
                     .header("If-Range", etag.trim().to_string());
             }
             _ => {
-                if partial_len > 0 {
-                    tracing::info!(
-                        "resuming {model_id} is impossible without an ETag, the download restarts"
-                    );
-                }
+                tracing::info!(
+                    "resuming {model_id} is impossible without an ETag, the download restarts"
+                );
             }
         }
     }
@@ -1053,6 +1074,14 @@ pub async fn download_model(
     if !is_partial {
         downloaded = 0;
     }
+
+    let content_length = if already_complete {
+        Some(0)
+    } else {
+        response.content_length()
+    };
+    let total_size = resume_total_size(is_partial, downloaded, content_length, model.size_bytes);
+    ensure_free_space(&models_dir, space_to_grow(total_size, partial_len)).await?;
 
     // The version tag is written before the data so an abort on the first chunk keeps it.
     if !is_partial {
@@ -1070,13 +1099,6 @@ pub async fn download_model(
             );
         }
     }
-
-    let content_length = if already_complete {
-        Some(0)
-    } else {
-        response.content_length()
-    };
-    let total_size = resume_total_size(is_partial, downloaded, content_length, model.size_bytes);
 
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -1226,7 +1248,7 @@ pub async fn list_available_models() -> CommandResult<Vec<ModelInfo>> {
 
 fn list_available_models_sync() -> CommandResult<Vec<ModelInfo>> {
     let mut models = get_available_models();
-    let Ok(models_dir) = get_models_directory() else {
+    let Ok(models_dir) = models_directory() else {
         return Ok(models);
     };
 
@@ -1242,16 +1264,14 @@ fn list_available_models_sync() -> CommandResult<Vec<ModelInfo>> {
 }
 
 #[tauri::command]
-pub async fn list_downloaded_models(custom_dir: Option<String>) -> CommandResult<Vec<ModelInfo>> {
-    tokio::task::spawn_blocking(move || list_downloaded_models_sync(custom_dir))
+pub async fn list_downloaded_models() -> CommandResult<Vec<ModelInfo>> {
+    tokio::task::spawn_blocking(list_downloaded_models_sync)
         .await
         .context("Task failed")?
 }
 
-fn list_downloaded_models_sync(custom_dir: Option<String>) -> CommandResult<Vec<ModelInfo>> {
-    let models_dir = custom_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| get_models_directory().unwrap_or_default());
+fn list_downloaded_models_sync() -> CommandResult<Vec<ModelInfo>> {
+    let models_dir = models_directory()?;
 
     if !models_dir.exists() {
         return Ok(Vec::new());
@@ -1316,7 +1336,7 @@ fn delete_model_sync(model_path: &str) -> CommandResult<()> {
         }
     }
 
-    let models_dir = get_models_directory()?;
+    let models_dir = models_directory()?;
     let canonical_models = models_dir
         .canonicalize()
         .context("Failed to resolve models directory")?;
@@ -1345,12 +1365,13 @@ pub async fn get_models_dir() -> CommandResult<String> {
 mod tests {
     use super::{
         BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, carve_result_url,
-        get_available_models, get_model_path, get_models_directory, model_file_name,
+        get_available_models, get_model_path, model_file_name, models_directory_from,
         next_poll_delay, preview_size, read_body_limited, refusal_text, result_byte_limit,
-        resume_total_size, run_local_model_png,
+        resume_total_size, run_local_model_png, space_to_grow,
     };
     use crate::error::ErrorCode;
     use crate::models::settings::{InferenceDevice, LocalModelType};
+    use std::path::{Path, PathBuf};
 
     fn reply(body: Vec<u8>) -> reqwest::Response {
         reqwest::Response::from(tauri::http::Response::new(body))
@@ -1462,18 +1483,37 @@ mod tests {
 
     #[test]
     fn every_catalogue_model_is_looked_up_where_the_download_puts_it() {
-        let models_dir = get_models_directory().expect("models directory");
+        let models_dir = Path::new("D:\\models");
         for model in get_available_models() {
             let model_type: LocalModelType =
                 serde_json::from_value(serde_json::Value::String(model.id.clone()))
                     .expect("model type");
             assert_eq!(
-                get_model_path(&model_type, None).expect("model path"),
+                get_model_path(&model_type, None, models_dir).expect("model path"),
                 models_dir.join(model_file_name(&model.id)),
                 "{}",
                 model.id
             );
         }
+    }
+
+    #[test]
+    fn the_chosen_models_folder_replaces_the_default_one() {
+        let default = models_directory_from(None).expect("default folder");
+        assert!(default.ends_with("models"));
+        assert_eq!(models_directory_from(Some("  ")).ok(), Some(default));
+        assert_eq!(
+            models_directory_from(Some("D:\\models")).ok(),
+            Some(PathBuf::from("D:\\models"))
+        );
+    }
+
+    #[test]
+    fn a_download_needs_room_only_for_what_is_not_on_disk_yet() {
+        assert_eq!(space_to_grow(1_000, 0), 1_100);
+        assert_eq!(space_to_grow(1_000, 900), 110);
+        assert_eq!(space_to_grow(1_000, 1_000), 0);
+        assert_eq!(space_to_grow(1_000, 2_000), 0);
     }
 
     #[test]

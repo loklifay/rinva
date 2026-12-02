@@ -137,9 +137,7 @@
         try {
             [availableModels, downloadedModels, modelsDir] = await Promise.all([
                 listAvailableModels(),
-                listDownloadedModels(
-                    settingsStore.state.backgroundRemoval.modelsDirectory ?? undefined
-                ),
+                listDownloadedModels(),
                 getModelsDir()
             ]);
         } catch (e) {
@@ -209,6 +207,8 @@
 
         if (selected) {
             settingsStore.updateBackgroundRemoval({ modelsDirectory: selected as string });
+            // The backend reads the folder from the saved settings.
+            await settingsStore.flush();
             await loadModels();
         }
     }

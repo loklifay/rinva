@@ -206,9 +206,7 @@
 
     async function loadDownloadedModels() {
         try {
-            downloadedModels = await listDownloadedModels(
-                settingsStore.state.backgroundRemoval.modelsDirectory ?? undefined
-            );
+            downloadedModels = await listDownloadedModels();
         } catch (e) {
             console.error('Failed to load downloaded models:', e);
             toast.warning($t('toast.modelListFailed'));

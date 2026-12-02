@@ -83,8 +83,9 @@ export async function listAvailableModels(): Promise<ModelInfo[]> {
     return await invoke<ModelInfo[]>('list_available_models');
 }
 
-export async function listDownloadedModels(customDir?: string): Promise<ModelInfo[]> {
-    return await invoke<ModelInfo[]>('list_downloaded_models', { customDir });
+/** Lists the models folder from the saved settings. Flush the settings after changing it. */
+export async function listDownloadedModels(): Promise<ModelInfo[]> {
+    return await invoke<ModelInfo[]>('list_downloaded_models');
 }
 
 export async function deleteModel(modelPath: string): Promise<void> {
