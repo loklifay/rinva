@@ -1,7 +1,7 @@
 //! Background removal: local models through the optional ONNX plugin, and cloud APIs
 //! (remove.bg, carve.photos).
 
-use crate::commands::cancel::BatchCancelState;
+use crate::commands::cancel::{BatchCancelState, CancelSignal};
 use crate::commands::file_ops::{ChosenDestination, ExistingDestination};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::ContentRevision;
@@ -16,8 +16,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use tauri::Emitter;
 
 /// The HTTP status goes into the params so the UI can tell a key rejection (401, 403) from a
@@ -393,12 +392,100 @@ async fn provider_api_key(provider: BackgroundRemovalProvider) -> CommandResult<
     Ok(key)
 }
 
-async fn remove_background_removebg(image_data: Vec<u8>, api_key: &str) -> CommandResult<Vec<u8>> {
+/// One client for both providers, so a batch reuses connections and TLS sessions. Model downloads
+/// have their own client with a longer timeout.
+fn cloud_client() -> CommandResult<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(180))
         .build()
         .context("Failed to build HTTP client")?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+/// Ceiling for a provider's JSON reply and for the error text kept from a refusal.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+/// Ceiling for the encoded result of a `width`×`height` frame: raw RGBA, a PNG filter byte per
+/// row and 1 MiB of container overhead. Providers return at most the resolution they were sent.
+fn result_byte_limit(width: u32, height: u32) -> usize {
+    let raw = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4)
+        .saturating_add(u64::from(height) + 1024 * 1024);
+    usize::try_from(raw.min(crate::utils::MAX_DECODE_ALLOC)).unwrap_or(usize::MAX)
+}
+
+/// Reads the body chunk by chunk and refuses it once it exceeds `limit`, so an oversized reply
+/// is never buffered whole.
+async fn read_body_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> CommandResult<Vec<u8>> {
+    let host = response_host(&response);
+    let too_large = || {
+        CommandError::new(
+            ErrorCode::ServerError,
+            format!("Response from {host} exceeds {limit} bytes"),
+        )
+    };
+    let declared = response.content_length().unwrap_or(0);
+    if declared > limit as u64 {
+        return Err(too_large());
+    }
+    let mut body = Vec::with_capacity(declared as usize);
+    while let Some(chunk) = response.chunk().await.context("Failed to read response")? {
+        if chunk.len() > limit - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn response_host(response: &reqwest::Response) -> String {
+    response.url().host_str().unwrap_or_default().to_string()
+}
+
+/// The start of a refusal's body for the error message. A failed read leaves it empty.
+async fn refusal_text(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_REPLY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_REPLY_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read the {} error body: {e}",
+                    response_host(&response)
+                );
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> CommandResult<T> {
+    let body = read_body_limited(response, MAX_REPLY_BYTES).await?;
+    serde_json::from_slice(&body).context("Failed to parse response")
+}
+
+async fn remove_background_removebg(
+    image_data: Vec<u8>,
+    api_key: &str,
+    result_limit: usize,
+) -> CommandResult<Vec<u8>> {
+    let client = cloud_client()?;
 
     let form = reqwest::multipart::Form::new()
         .part(
@@ -418,37 +505,31 @@ async fn remove_background_removebg(image_data: Vec<u8>, api_key: &str) -> Comma
         .await
         .context("Request failed")?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(api_rejected("remove.bg", status, &body));
+    let status = response.status();
+    if !status.is_success() {
+        return Err(api_rejected(
+            "remove.bg",
+            status,
+            &refusal_text(response).await,
+        ));
     }
 
-    response
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .context("Failed to read response")
+    read_body_limited(response, result_limit).await
 }
 
 async fn remove_background_carve(
     image_data: Vec<u8>,
     api_key: &str,
-    content_type: &str,
+    result_limit: usize,
     window: Option<&tauri::Window>,
-    cancel_token: Arc<AtomicBool>,
 ) -> CommandResult<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .context("Failed to build HTTP client")?;
+    let client = cloud_client()?;
 
     let form = reqwest::multipart::Form::new().part(
         "image",
         reqwest::multipart::Part::bytes(image_data)
             .file_name("image.png")
-            .mime_str(content_type)
+            .mime_str("image/png")
             .context("Failed to create form part")?,
     );
 
@@ -462,8 +543,11 @@ async fn remove_background_carve(
 
     let status = response.status();
     if status != reqwest::StatusCode::ACCEPTED {
-        let body = response.text().await.unwrap_or_default();
-        return Err(api_rejected("carve.photos", status, &body));
+        return Err(api_rejected(
+            "carve.photos",
+            status,
+            &refusal_text(response).await,
+        ));
     }
 
     #[derive(Deserialize)]
@@ -471,7 +555,7 @@ async fn remove_background_carve(
         image_id: String,
     }
 
-    let submit_resp: SubmitResponse = response.json().await.context("Failed to parse response")?;
+    let submit_resp: SubmitResponse = read_json(response).await?;
 
     let poll_url = format!(
         "https://api.carve.photos/api/v1/images/images/{}",
@@ -482,16 +566,8 @@ async fn remove_background_carve(
     let mut delay_secs: u64 = 3;
     let mut elapsed_secs: u64 = 0;
     for attempt in 0..max_attempts {
-        if cancel_token.load(Ordering::Relaxed) {
-            return Err(CommandError::new(ErrorCode::Cancelled, "Cancelled by user"));
-        }
-
         tokio::time::sleep(tokio::time::Duration::from_secs(delay_secs)).await;
         elapsed_secs += delay_secs;
-
-        if cancel_token.load(Ordering::Relaxed) {
-            return Err(CommandError::new(ErrorCode::Cancelled, "Cancelled by user"));
-        }
 
         if let Some(win) = window
             && let Err(e) = win.emit(
@@ -524,11 +600,7 @@ async fn remove_background_carve(
                     image_url: String,
                 }
 
-                let result: ResultResponse = poll_response
-                    .json()
-                    .await
-                    .context("Failed to parse result")?;
-
+                let result: ResultResponse = read_json(poll_response).await?;
                 let parsed_url = carve_result_url(&result.image_url)?;
 
                 let image_response = client
@@ -536,12 +608,16 @@ async fn remove_background_carve(
                     .send()
                     .await
                     .context("Failed to download result")?;
+                let image_status = image_response.status();
+                if !image_status.is_success() {
+                    return Err(api_rejected(
+                        "carve.photos",
+                        image_status,
+                        &refusal_text(image_response).await,
+                    ));
+                }
 
-                return image_response
-                    .bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .context("Failed to read image");
+                return read_body_limited(image_response, result_limit).await;
             }
             201 | 202 => {
                 continue;
@@ -559,14 +635,11 @@ async fn remove_background_carve(
                 ));
             }
             _ => {
-                let body = match poll_response.text().await {
-                    Ok(text) => text,
-                    Err(e) => {
-                        tracing::warn!("Failed to read carve.photos error body: {}", e);
-                        String::new()
-                    }
-                };
-                return Err(api_rejected("carve.photos", poll_status, &body));
+                return Err(api_rejected(
+                    "carve.photos",
+                    poll_status,
+                    &refusal_text(poll_response).await,
+                ));
             }
         }
     }
@@ -596,37 +669,48 @@ impl ProviderChoice {
         self,
         img: DynamicImage,
         window: &tauri::Window,
-        cancel: Arc<AtomicBool>,
+        cancel: &CancelSignal,
     ) -> CommandResult<image::RgbaImage> {
+        let result_limit = result_byte_limit(img.width(), img.height());
         match self.provider {
             BackgroundRemovalProvider::Local => {
                 let model = self.model_type.unwrap_or(LocalModelType::Rmbg14);
                 let dev = self.device.unwrap_or(InferenceDevice::Auto);
-                remove_background_local(img, model, self.custom_model_path, dev, cancel).await
+                remove_background_local(img, model, self.custom_model_path, dev, cancel.token())
+                    .await
             }
             BackgroundRemovalProvider::RemoveBg => {
                 let key = provider_api_key(self.provider).await?;
                 let png = encode_png(img).await?;
-                let result_bytes = remove_background_removebg(png, &key).await?;
+                let result_bytes = cancel
+                    .unless_cancelled(remove_background_removebg(png, &key, result_limit))
+                    .await?;
                 decode_rgba(result_bytes).await
             }
             BackgroundRemovalProvider::CarvePhotos => {
                 let key = provider_api_key(self.provider).await?;
                 let png = encode_png(img).await?;
-                let result_bytes =
-                    remove_background_carve(png, &key, "image/png", Some(window), cancel).await?;
+                let result_bytes = cancel
+                    .unless_cancelled(remove_background_carve(
+                        png,
+                        &key,
+                        result_limit,
+                        Some(window),
+                    ))
+                    .await?;
                 decode_rgba(result_bytes).await
             }
         }
     }
 }
 
-/// Encodes the result as PNG with the source's metadata, caches it and, if `output` is set,
-/// writes it to disk. Returns an `asset:` marker, not a data URL.
-async fn cache_result_png(
+/// Encodes the result as PNG with the source's metadata and returns an `asset:` marker. With
+/// `output` the marker names the written file, otherwise a copy in the preview cache.
+async fn publish_result_png(
     rgba: image::RgbaImage,
     metadata: CarriedMetadata,
     output: Option<(String, ContentRevision, ExistingDestination)>,
+    cancel: CancelSignal,
 ) -> CommandResult<String> {
     tokio::task::spawn_blocking(move || -> CommandResult<String> {
         let mut png_bytes = Vec::new();
@@ -639,6 +723,7 @@ async fn cache_result_png(
             .context("Failed to encode result")?;
 
         if let Some((out_path, source_revision, existing)) = output {
+            cancel.interrupted()?;
             let dest = crate::utils::resolve_output_path(&out_path)?;
             let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
             source_revision.ensure_current(destination.edit())?;
@@ -648,7 +733,10 @@ async fn cache_result_png(
                     .write_all(&png_bytes)
                     .map_err(|e| CommandError::from(e).context("Failed to save image"))
             })?;
+            let written =
+                crate::commands::image::asset_marker(Path::new(destination.edit().path()));
             destination.commit();
+            return Ok(written);
         }
 
         crate::commands::image::save_bytes_to_cache(
@@ -687,8 +775,9 @@ pub async fn remove_background(
 
     let output =
         output_path.map(|output| (output, existing.unwrap_or(ExistingDestination::Refuse)));
-    remove_background_with(path, output, async |img| {
-        choice.run(img, &window, cancel.token()).await
+    let signal = cancel.signal();
+    remove_background_with(path, output, signal.clone(), async |img| {
+        choice.run(img, &window, &signal).await
     })
     .await
 }
@@ -698,6 +787,7 @@ pub async fn remove_background(
 pub async fn remove_background_with(
     path: String,
     output: Option<(String, ExistingDestination)>,
+    cancel: CancelSignal,
     provider: impl AsyncFnOnce(DynamicImage) -> CommandResult<image::RgbaImage>,
 ) -> CommandResult<ImageData> {
     let writes_result = output.is_some();
@@ -723,7 +813,7 @@ pub async fn remove_background_with(
     let output = output
         .zip(revision)
         .map(|((out_path, existing), revision)| (out_path, revision, existing));
-    let asset_marker = cache_result_png(result_rgba, metadata, output).await?;
+    let asset_marker = publish_result_png(result_rgba, metadata, output, cancel).await?;
 
     Ok(ImageData {
         data: asset_marker,
@@ -785,9 +875,10 @@ pub async fn preview_remove_background(
         custom_model_path,
         device,
     };
-    let result_rgba = choice.run(preview_img, &window, cancel.token()).await?;
+    let signal = cancel.signal();
+    let result_rgba = choice.run(preview_img, &window, &signal).await?;
 
-    cache_result_png(result_rgba, CarriedMetadata::default(), None).await
+    publish_result_png(result_rgba, CarriedMetadata::default(), None, signal).await
 }
 
 /// On Windows, JPEG is downscaled by WIC while decoding (side >= `max_size`, then
@@ -875,23 +966,6 @@ async fn digest_of_partial(path: PathBuf) -> CommandResult<Sha256> {
     .context("Task failed")?
 }
 
-fn download_cancelled() -> CommandError {
-    CommandError::new(ErrorCode::Cancelled, "Model download cancelled")
-}
-
-/// Runs `work`, aborting it on download cancellation without waiting for the server. `work` never
-/// writes to the `.part` file, so an abandoned wait leaves it intact for resuming.
-async fn unless_cancelled<T>(
-    guard: &crate::commands::cancel::CancelGuard<'_>,
-    work: impl Future<Output = CommandResult<T>>,
-) -> CommandResult<T> {
-    tokio::select! {
-        biased;
-        () = guard.cancelled() => Err(download_cancelled()),
-        result = work => result,
-    }
-}
-
 #[tauri::command]
 pub async fn download_model(
     model_id: String,
@@ -902,6 +976,8 @@ pub async fn download_model(
 ) -> CommandResult<String> {
     let _claim = downloads.claim(&model_id)?;
     let guard = cancel.begin(request_id);
+    // Cancelled waits never write to `.part`, so it stays intact for resuming.
+    let signal = guard.signal();
 
     let model =
         builtin_model_by_id(&model_id).ok_or_else(|| format!("Unknown model: {}", model_id))?;
@@ -966,10 +1042,9 @@ pub async fn download_model(
         }
     }
 
-    let response = unless_cancelled(&guard, async {
-        request.send().await.context("Download failed")
-    })
-    .await?;
+    let response = signal
+        .unless_cancelled(async { request.send().await.context("Download failed") })
+        .await?;
 
     // A 416 on resume means `.part` is already complete (cancelled after the last chunk).
     let already_complete =
@@ -1007,7 +1082,9 @@ pub async fn download_model(
     use tokio::io::AsyncWriteExt;
 
     let mut hasher = if is_partial && downloaded > 0 {
-        unless_cancelled(&guard, digest_of_partial(temp_path.clone())).await?
+        signal
+            .unless_cancelled(digest_of_partial(temp_path.clone()))
+            .await?
     } else {
         Sha256::new()
     };
@@ -1036,10 +1113,11 @@ pub async fn download_model(
     let mut last_emit = std::time::Instant::now();
 
     loop {
-        let next = unless_cancelled(&guard, async {
-            Ok(tokio::time::timeout(chunk_timeout, stream.next()).await)
-        })
-        .await?;
+        let next = signal
+            .unless_cancelled(async {
+                Ok(tokio::time::timeout(chunk_timeout, stream.next()).await)
+            })
+            .await?;
         match next {
             Ok(Some(Ok(chunk))) => {
                 file.write_all(&chunk).await.context("Write error")?;
@@ -1130,9 +1208,7 @@ pub async fn download_model(
         .with("name", model_id));
     }
 
-    if guard.is_cancelled() {
-        return Err(download_cancelled());
-    }
+    signal.interrupted()?;
     tokio::fs::rename(&temp_path, &dest_path)
         .await
         .context("Failed to finalize download")?;
@@ -1268,12 +1344,46 @@ pub async fn get_models_dir() -> CommandResult<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_MODELS, MAX_POLL_DELAY_SECS, carve_result_url, get_available_models,
-        get_model_path, get_models_directory, model_file_name, next_poll_delay, preview_size,
+        BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, carve_result_url,
+        get_available_models, get_model_path, get_models_directory, model_file_name,
+        next_poll_delay, preview_size, read_body_limited, refusal_text, result_byte_limit,
         resume_total_size, run_local_model_png,
     };
     use crate::error::ErrorCode;
     use crate::models::settings::{InferenceDevice, LocalModelType};
+
+    fn reply(body: Vec<u8>) -> reqwest::Response {
+        reqwest::Response::from(tauri::http::Response::new(body))
+    }
+
+    #[tokio::test]
+    async fn a_reply_over_the_limit_is_refused() {
+        let error = read_body_limited(reply(vec![7; 11]), 10)
+            .await
+            .expect_err("an oversized reply must be refused");
+        assert_eq!(error.code(), ErrorCode::ServerError);
+
+        let body = read_body_limited(reply(vec![7; 10]), 10)
+            .await
+            .expect("a reply at the limit");
+        assert_eq!(body.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn refusal_text_keeps_only_the_start_of_a_long_body() {
+        let text = refusal_text(reply(vec![b'x'; MAX_REPLY_BYTES * 3])).await;
+        assert_eq!(text.len(), MAX_REPLY_BYTES);
+    }
+
+    #[test]
+    fn result_limit_follows_the_frame_up_to_the_decoder_budget() {
+        assert!(result_byte_limit(1000, 1000) > 4_000_000);
+        assert!(result_byte_limit(1000, 1000) < result_byte_limit(2000, 1000));
+        assert_eq!(
+            result_byte_limit(u32::MAX, u32::MAX) as u64,
+            crate::utils::MAX_DECODE_ALLOC
+        );
+    }
 
     #[test]
     fn only_https_urls_of_the_provider_are_followed() {

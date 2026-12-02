@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use image::GenericImageView;
+use rinva_lib::commands::cancel::CancelSignal;
 use rinva_lib::commands::file_ops::{
     ConvertOptions, ExistingDestination, convert_image_cancellable, save_image_as,
 };
@@ -1912,17 +1913,27 @@ async fn background_removal_writes_the_visible_frame_with_its_profile() {
     oriented_jpeg(&source);
     let dest = dir.path().join("photo_nobg.png");
 
-    remove_background_with(
+    let result = remove_background_with(
         source.to_string_lossy().to_string(),
         Some((
             dest.to_string_lossy().to_string(),
             ExistingDestination::Refuse,
         )),
+        CancelSignal::new(),
         async |frame| Ok(frame.to_rgba8()),
     )
     .await
     .expect("remove background");
 
+    let shown = result
+        .data
+        .strip_prefix("asset:")
+        .expect("the result is an asset marker");
+    assert_eq!(
+        std::fs::canonicalize(shown).expect("resolve shown file"),
+        std::fs::canonicalize(&dest).expect("resolve written file"),
+        "the written file is the result, not a cached copy"
+    );
     let (dimensions, icc, orientation) = decoded_facts(&dest);
     assert_eq!(dimensions, (20, 40));
     assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
@@ -1949,6 +1960,7 @@ async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provid
             dest.to_string_lossy().to_string(),
             ExistingDestination::Overwrite,
         )),
+        CancelSignal::new(),
         async |frame| {
             asked.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(frame.to_rgba8())
@@ -1959,6 +1971,37 @@ async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provid
 
     assert_eq!(error.code(), ErrorCode::FileExists);
     assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!dest.exists());
+}
+
+/// A provider can deliver its result after the user pressed "Cancel".
+#[tokio::test]
+async fn background_removal_cancelled_during_the_request_writes_nothing() {
+    use rinva_lib::commands::background::remove_background_with;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    let dest = dir.path().join("photo_nobg.png");
+    let cancel = CancelSignal::new();
+
+    let error = remove_background_with(
+        source.to_string_lossy().to_string(),
+        Some((
+            dest.to_string_lossy().to_string(),
+            ExistingDestination::Refuse,
+        )),
+        cancel.clone(),
+        async |frame| {
+            cancel.cancel();
+            Ok(frame.to_rgba8())
+        },
+    )
+    .await
+    .expect_err("a cancelled removal must not be saved");
+
+    assert_eq!(error.code(), ErrorCode::Cancelled);
     assert!(!dest.exists());
 }
 

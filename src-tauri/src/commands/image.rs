@@ -159,7 +159,7 @@ fn cleanup_rendered_cache() -> std::io::Result<()> {
     Ok(())
 }
 
-fn asset_marker(path: &Path) -> String {
+pub(crate) fn asset_marker(path: &Path) -> String {
     format!("asset:{}", path.to_string_lossy())
 }
 

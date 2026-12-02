@@ -239,6 +239,7 @@ async fn background_removal_over_the_original_keeps_a_rotation_saved_meanwhile()
     let error = remove_background_with(
         path.clone(),
         Some((path.clone(), overwrite)),
+        rinva_lib::commands::cancel::CancelSignal::new(),
         async |frame| {
             save_image_as(
                 path.clone(),

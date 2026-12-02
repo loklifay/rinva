@@ -50,9 +50,27 @@ impl CancelSignal {
         self.flag.load(Ordering::Relaxed)
     }
 
+    #[must_use]
+    pub fn token(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+
     /// Completes when the job is cancelled, including a cancellation before the call.
     pub fn cancelled(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
         self.signal.cancelled()
+    }
+
+    /// Runs `work` until it finishes or the job is cancelled. Dropping `work` aborts its network
+    /// requests and timers.
+    pub async fn unless_cancelled<T>(
+        &self,
+        work: impl Future<Output = CommandResult<T>>,
+    ) -> CommandResult<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(cancelled_error()),
+            result = work => result,
+        }
     }
 
     pub fn interrupted(&self) -> CommandResult<()> {
