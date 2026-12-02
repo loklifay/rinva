@@ -1541,6 +1541,24 @@ describe('galleryStore', () => {
             );
         });
 
+        it('a slow access check of a recent folder does not override a later open', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            let answerCheck: (accessible: boolean) => void = () => {};
+            vi.mocked(tauri.checkDirectoryAccessible).mockImplementationOnce(
+                () => new Promise<boolean>((resolve) => (answerCheck = resolve))
+            );
+            await mockStreaming((batch) => batch(batchEvent()), sampleImages.length);
+
+            const reopening = galleryStore.openDirectoryWithTimeout('C:\\slow');
+            await galleryStore.openDirectory('C:\\test');
+            answerCheck(true);
+
+            expect(await reopening).toBe(false);
+            expect(galleryStore.state.directory).toBe('C:\\test');
+            const listed = vi.mocked(tauri.listImagesStreaming).mock.calls.map((call) => call[1]);
+            expect(listed).not.toContain('C:\\slow');
+        });
+
         it('late messages of a failed listing do not overwrite the fallback result', async () => {
             const tauri = await import('#lib/services/tauri/index.js');
             let failed: Listener | null = null;

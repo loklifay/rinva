@@ -564,6 +564,12 @@ function createGalleryStore() {
 
     let currentOperationId = 0;
 
+    /**
+     * Bumped by every open before its first await. An open that awaits before
+     * [`beginOperation`] gives up if a later open was requested meanwhile.
+     */
+    let latestOpen = 0;
+
     function beginOperation(): number {
         state.pendingPath = null;
         return ++currentOperationId;
@@ -1092,6 +1098,7 @@ function createGalleryStore() {
         },
 
         async openDirectory(directory: string) {
+            latestOpen += 1;
             cleanupListeners();
             customPaths = null;
             state.typeFilter = NO_TYPE_FILTER;
@@ -1169,6 +1176,7 @@ function createGalleryStore() {
 
         /** The entry name is a caption, not a file-name hash; "Save as" suggests it. */
         openClipboard(entry: ImageEntry) {
+            latestOpen += 1;
             cleanupListeners();
             customPaths = null;
             state.typeFilter = NO_TYPE_FILTER;
@@ -1220,6 +1228,7 @@ function createGalleryStore() {
             filePath: string,
             opts?: { followExplorerSort?: boolean }
         ): Promise<boolean> {
+            const intent = ++latestOpen;
             if (state.directory && state.images.length > 0) {
                 if (state.recursive) {
                     const key = pathKey(filePath);
@@ -1231,9 +1240,11 @@ function createGalleryStore() {
                 }
 
                 const directory = await getDirectoryFromFile(filePath);
-                if (directory.toLowerCase() === state.directory.toLowerCase()) {
+                if (intent !== latestOpen) return false;
+                if (directory.toLowerCase() === state.directory?.toLowerCase()) {
                     if (opts?.followExplorerSort) {
                         await this.applyExplorerSort(directory, currentOperationId);
+                        if (intent !== latestOpen) return false;
                     }
 
                     const index = state.images.findIndex(
@@ -1252,7 +1263,10 @@ function createGalleryStore() {
         },
 
         async openFile(filePath: string, opts?: { followExplorerSort?: boolean }) {
-            if (await isArchivePath(filePath)) {
+            const intent = ++latestOpen;
+            const archive = await isArchivePath(filePath);
+            if (intent !== latestOpen) return;
+            if (archive) {
                 await this.openDirectory(filePath);
                 return;
             }
@@ -1495,6 +1509,7 @@ function createGalleryStore() {
                 return;
             }
 
+            latestOpen += 1;
             cleanupListeners();
             customPaths = null;
             state.typeFilter = NO_TYPE_FILTER;
@@ -1625,8 +1640,10 @@ function createGalleryStore() {
             directory: string,
             timeoutMs: number = 3000
         ): Promise<boolean> {
+            const intent = ++latestOpen;
             try {
                 const accessible = await checkDirectoryAccessible(directory, timeoutMs);
+                if (intent !== latestOpen) return false;
 
                 if (!accessible) {
                     logWarning(`Directory not accessible within ${timeoutMs}ms: ${directory}`);
