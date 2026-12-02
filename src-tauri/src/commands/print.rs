@@ -22,7 +22,7 @@ pub enum CaptionKind {
     DateTaken,
 }
 
-/// The frontend folds paper size into margins itself; `paperSize` in the JSON is ignored.
+/// The sheet arrives in millimeters next to the settings. `paperSize` in the JSON is ignored.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintSettings {
@@ -341,8 +341,9 @@ mod win {
         VERTRES,
     };
     use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DMORIENT_LANDSCAPE,
-        DMORIENT_PORTRAIT,
+        DEVMODEW, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE,
+        DM_PAPERWIDTH, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_A3, DMPAPER_A4, DMPAPER_A5,
+        DMPAPER_LEGAL, DMPAPER_LETTER, DMPAPER_USER,
     };
     use windows::Win32::Graphics::Printing::{
         ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
@@ -396,11 +397,52 @@ mod win {
         }
     }
 
-    /// The printer's DEVMODE with the orientation overridden; `CreateDCW` would otherwise print
-    /// in the default orientation and drop the user's choice.
-    fn devmode_with_orientation(
+    /// Standard sheets the dialog offers, portrait, in millimeters.
+    const STANDARD_PAPERS: [(u32, f64, f64); 5] = [
+        (DMPAPER_A3, 297.0, 420.0),
+        (DMPAPER_A4, 210.0, 297.0),
+        (DMPAPER_A5, 148.0, 210.0),
+        (DMPAPER_LETTER, 215.9, 279.4),
+        (DMPAPER_LEGAL, 215.9, 355.6),
+    ];
+
+    /// The dialog rounds Letter and Legal to whole millimeters.
+    const PAPER_MATCH_MM: f64 = 1.0;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PaperRequest {
+        /// A `DMPAPER_*` code.
+        Standard(i16),
+        /// Portrait width and length in tenths of a millimeter, the DEVMODE unit.
+        Custom { width: i16, length: i16 },
+    }
+
+    /// Driver request for a sheet of `paper_mm` in either orientation, `None` for a size no
+    /// DEVMODE can hold, which leaves the printer's paper as is.
+    fn paper_request((width_mm, height_mm): (f64, f64)) -> Option<PaperRequest> {
+        let tenths = |mm: f64| {
+            let value = (mm * 10.0).round();
+            (value >= 1.0 && value <= f64::from(i16::MAX)).then_some(value as i16)
+        };
+        // `min` and `max` skip `NaN`, so each side is checked before they pair the sides.
+        tenths(width_mm).zip(tenths(height_mm))?;
+        let (short, long) = (width_mm.min(height_mm), width_mm.max(height_mm));
+        let (width, length) = (tenths(short)?, tenths(long)?);
+        let standard = STANDARD_PAPERS.iter().find(|&&(_, paper_w, paper_h)| {
+            (short - paper_w).abs() <= PAPER_MATCH_MM && (long - paper_h).abs() <= PAPER_MATCH_MM
+        });
+        Some(match standard {
+            Some(&(code, ..)) => PaperRequest::Standard(code as i16),
+            None => PaperRequest::Custom { width, length },
+        })
+    }
+
+    /// The printer's DEVMODE with the dialog's orientation and paper. Without it `CreateDCW`
+    /// prints on the default sheet and drops the user's choice.
+    fn devmode_for_sheet(
         printer_name: &str,
         orientation: &str,
+        paper_mm: (f64, f64),
     ) -> Option<RawBuffer<DEVMODEW>> {
         let printer = to_wide(printer_name);
         let name_ptr = PCWSTR(printer.as_ptr());
@@ -409,7 +451,8 @@ mod win {
         // for every call. `PrinterGuard` closes the printer handle on every exit path. The
         // DEVMODE buffer has exactly the size `DocumentPropertiesW` reported and the alignment of
         // `DEVMODEW` (see [`RawBuffer`]), so driver writes and `*devmode` field access stay
-        // inside it.
+        // inside it. A printer DEVMODE holds the printer variant of the `Anonymous1` union, the
+        // one whose paper fields are written.
         unsafe {
             let mut handle = PRINTER_HANDLE::default();
             OpenPrinterW(name_ptr, &mut handle, None).ok()?;
@@ -435,7 +478,25 @@ mod win {
             };
             (*devmode).dmFields |= DM_ORIENTATION;
 
-            // A second pass through the driver reconciles orientation-dependent fields.
+            let printer_fields = &mut (*devmode).Anonymous1.Anonymous1;
+            match paper_request(paper_mm) {
+                Some(PaperRequest::Standard(code)) => {
+                    printer_fields.dmPaperSize = code;
+                    (*devmode).dmFields |= DM_PAPERSIZE;
+                    // Width and length override the code, so a custom size the driver kept is cleared.
+                    (*devmode).dmFields &= !(DM_PAPERWIDTH | DM_PAPERLENGTH);
+                }
+                Some(PaperRequest::Custom { width, length }) => {
+                    printer_fields.dmPaperSize = DMPAPER_USER as i16;
+                    printer_fields.dmPaperWidth = width;
+                    printer_fields.dmPaperLength = length;
+                    (*devmode).dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
+                }
+                None => {}
+            }
+
+            // A second pass through the driver reconciles the paper with orientation-dependent
+            // fields. The page metrics come from the resulting context, as the driver accepted it.
             if DocumentPropertiesW(
                 None,
                 handle,
@@ -631,14 +692,22 @@ mod win {
         CommandError::new(ErrorCode::PrintFailed, format!("{what} failed"))
     }
 
-    pub fn print_images(items: &[PrintItem], settings: &PrintSettings) -> CommandResult<()> {
+    /// `paper_mm` is in the printed orientation, as for the preview.
+    pub fn print_images(
+        items: &[PrintItem],
+        settings: &PrintSettings,
+        paper_mm: (f64, f64),
+    ) -> CommandResult<()> {
         let winspool = to_wide("WINSPOOL");
         let printer = to_wide(&settings.printer_name);
-        let devmode =
-            devmode_with_orientation(&settings.printer_name, &settings.layout.orientation);
+        let devmode = devmode_for_sheet(
+            &settings.printer_name,
+            &settings.layout.orientation,
+            paper_mm,
+        );
 
         // SAFETY: `winspool` and `printer` are NUL-terminated and outlive the function; `devmode`
-        // is the aligned buffer from [`devmode_with_orientation`] and is alive throughout.
+        // is the aligned buffer from [`devmode_for_sheet`] and is alive throughout.
         // `HdcGuard` releases the device context on every exit path.
         let dc = unsafe {
             CreateDCW(
@@ -760,6 +829,55 @@ mod win {
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dialog_sheets_map_to_driver_paper_codes() {
+            let codes = [
+                ((210.0, 297.0), DMPAPER_A4),
+                ((297.0, 420.0), DMPAPER_A3),
+                ((148.0, 210.0), DMPAPER_A5),
+                ((216.0, 279.0), DMPAPER_LETTER),
+                ((216.0, 356.0), DMPAPER_LEGAL),
+            ];
+            for (paper_mm, code) in codes {
+                assert_eq!(
+                    paper_request(paper_mm),
+                    Some(PaperRequest::Standard(code as i16)),
+                    "{paper_mm:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn landscape_sheet_asks_for_the_same_paper() {
+            assert_eq!(
+                paper_request((297.0, 210.0)),
+                Some(PaperRequest::Standard(DMPAPER_A4 as i16))
+            );
+        }
+
+        #[test]
+        fn sheet_without_a_code_is_asked_for_by_size() {
+            assert_eq!(
+                paper_request((150.0, 100.0)),
+                Some(PaperRequest::Custom {
+                    width: 1000,
+                    length: 1500
+                })
+            );
+        }
+
+        #[test]
+        fn impossible_sheet_keeps_the_printer_paper() {
+            for paper_mm in [(0.0, 297.0), (f64::NAN, 297.0), (210.0, 5000.0)] {
+                assert_eq!(paper_request(paper_mm), None, "{paper_mm:?}");
+            }
+        }
     }
 }
 
@@ -1256,8 +1374,8 @@ pub async fn preview_print_page(
     tokio::task::spawn_blocking(move || plan.lay_out(&items, &layout)).await?
 }
 
-/// The paper size matters only without a device context: GDI asks the printer, while `lp`
-/// receives pre-rendered sheets ([`sheets_pdf`]).
+/// GDI asks the driver for the paper and lays out the sheet it confirms, while `lp` receives
+/// sheets pre-rendered at the paper size ([`sheets_pdf`]).
 #[tauri::command]
 pub async fn print_images(
     items: Vec<PrintItem>,
@@ -1268,8 +1386,7 @@ pub async fn print_images(
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {
-            let _ = (paper_width, paper_height);
-            win::print_images(&items, &settings)
+            win::print_images(&items, &settings, (paper_width, paper_height))
         }
         #[cfg(not(target_os = "windows"))]
         {
