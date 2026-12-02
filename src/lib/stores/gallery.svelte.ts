@@ -102,6 +102,24 @@ function foldersOf(directory: string, entries: readonly ImageEntry[]): string[] 
     return [...folders.values()];
 }
 
+/**
+ * The exact spelling first. A case-insensitive match counts only when it is unique: a
+ * case-sensitive folder may hold both `A.jpg` and `a.jpg`. `-1` if there is no answer.
+ */
+function indexOfPath(images: readonly ImageEntry[], path: string): number {
+    const exact = images.findIndex((image) => image.path === path);
+    if (exact >= 0) return exact;
+
+    const key = pathKey(path);
+    let found = -1;
+    for (let index = 0; index < images.length; index += 1) {
+        if (pathKey(images[index].path) !== key) continue;
+        if (found >= 0) return -1;
+        found = index;
+    }
+    return found;
+}
+
 /** Name ranks from the backend's StrCmpLogicalW; `naturalCompare` is used until they are computed. */
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
 const nameRanks = new Map<string, number>();
@@ -991,7 +1009,7 @@ function createGalleryStore() {
             );
             state.totalCount = state.images.length;
             if (target !== null) {
-                const index = state.images.findIndex((img) => img.path === target);
+                const index = indexOfPath(state.images, target);
                 state.currentIndex = index >= 0 ? index : 0;
             }
             state.pendingPath = null;
@@ -1231,8 +1249,7 @@ function createGalleryStore() {
             const intent = ++latestOpen;
             if (state.directory && state.images.length > 0) {
                 if (state.recursive) {
-                    const key = pathKey(filePath);
-                    const index = state.images.findIndex((img) => pathKey(img.path) === key);
+                    const index = indexOfPath(state.images, filePath);
                     if (index >= 0) {
                         choose(index);
                         return true;
@@ -1247,10 +1264,7 @@ function createGalleryStore() {
                         if (intent !== latestOpen) return false;
                     }
 
-                    const index = state.images.findIndex(
-                        (img) => img.path.toLowerCase() === filePath.toLowerCase()
-                    );
-
+                    const index = indexOfPath(state.images, filePath);
                     if (index >= 0) {
                         choose(index);
                         return true;
@@ -1545,8 +1559,7 @@ function createGalleryStore() {
                 );
                 state.totalCount = state.images.length;
 
-                const first = filePaths[0].toLowerCase();
-                const firstIndex = state.images.findIndex((e) => e.path.toLowerCase() === first);
+                const firstIndex = indexOfPath(state.images, filePaths[0]);
                 state.currentIndex = firstIndex >= 0 ? firstIndex : 0;
 
                 void this.refreshNameRanks(opId);

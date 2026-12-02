@@ -203,6 +203,28 @@ describe('galleryStore', () => {
         });
     });
 
+    describe('names that differ only in case', () => {
+        const upper = { ...sampleImages[0], path: 'C:\\test\\A.png', name: 'A.png' };
+
+        it('an opened file lands on its exact spelling, not on the first folded match', async () => {
+            galleryStore.state.images = [upper, ...sampleImages];
+
+            expect(await galleryStore.navigateToFile('C:\\test\\a.png')).toBe(true);
+            expect(galleryStore.currentImage?.path).toBe('C:\\test\\a.png');
+        });
+
+        it('another spelling is accepted when only one file matches it', async () => {
+            expect(await galleryStore.navigateToFile('c:\\TEST\\D.WEBP')).toBe(true);
+            expect(galleryStore.currentImage?.path).toBe('C:\\test\\d.webp');
+        });
+
+        it('another spelling matching two files reopens the folder instead of guessing', async () => {
+            galleryStore.state.images = [upper, ...sampleImages];
+
+            expect(await galleryStore.navigateToFile('C:\\test\\A.PNG')).toBe(false);
+        });
+    });
+
     describe('currentImage', () => {
         it('returns image at currentIndex', () => {
             galleryStore.state.currentIndex = 2;
