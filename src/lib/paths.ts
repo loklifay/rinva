@@ -51,11 +51,14 @@ export function displayNameOf(path: string): string {
 
 /**
  * `file:` URI for `text/uri-list`; segments are escaped. `\\server\share` becomes
- * `file://server/share`.
+ * `file://server/share`. The `\\?\` and `\\?\UNC\` prefixes are dropped first.
  */
 export function fileUriOf(path: string): string {
-    const unc = /^[\\/]{2}(?![\\/])/.test(path);
-    const segments = path
+    const plain = path
+        .replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, '\\\\')
+        .replace(/^[\\/]{2}[?.][\\/]/, '');
+    const unc = /^[\\/]{2}(?![\\/])/.test(plain);
+    const segments = plain
         .split(/[\\/]/)
         .filter(Boolean)
         .map((segment, index) =>

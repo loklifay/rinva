@@ -111,6 +111,11 @@ describe('fileUriOf', () => {
     it('a network path puts the server in the host part', () => {
         expect(fileUriOf('\\\\server\\share\\a.jpg')).toBe('file://server/share/a.jpg');
     });
+
+    it('a verbatim prefix is dropped before the path is split', () => {
+        expect(fileUriOf('\\\\?\\C:\\Photos\\a.jpg')).toBe('file:///C:/Photos/a.jpg');
+        expect(fileUriOf('\\\\?\\UNC\\srv\\share\\a.jpg')).toBe('file://srv/share/a.jpg');
+    });
 });
 
 describe('pathKey / samePath', () => {
