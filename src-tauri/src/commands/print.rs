@@ -34,7 +34,7 @@ pub struct PrintSettings {
 
 /// Settings that determine sheet layout. The printer and grayscale are excluded: the preview
 /// receives only this set and is not recomputed when they change.
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintLayout {
     pub copies: u32,
@@ -131,7 +131,7 @@ impl PrintLayout {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintMargins {
     pub top: f64,
@@ -337,8 +337,8 @@ mod win {
         DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
         DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL,
         GetDeviceCaps, HDC, HGDIOBJ, HORZRES, LOGPIXELSX, LOGPIXELSY, OUT_DEFAULT_PRECIS,
-        PROOF_QUALITY, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT,
-        VERTRES,
+        PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, PROOF_QUALITY, SRCCOPY,
+        SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT, VERTRES,
     };
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE,
@@ -692,6 +692,51 @@ mod win {
         CommandError::new(ErrorCode::PrintFailed, format!("{what} failed"))
     }
 
+    /// Paper of a GDI context and the area the printer reaches on it, in device pixels. GDI
+    /// coordinates start at the corner of that area, not of the paper.
+    #[derive(Debug, Clone, Copy)]
+    struct DeviceSheet {
+        paper_width: f64,
+        paper_height: f64,
+        offset_x: f64,
+        offset_y: f64,
+        printable_width: f64,
+        printable_height: f64,
+        dpi_x: f64,
+        dpi_y: f64,
+    }
+
+    /// The preview's grid, with margins measured from the paper edge, moved into GDI
+    /// coordinates. A margin narrower than the printer's unprintable edge grows to it.
+    fn device_grid(sheet: DeviceSheet, layout: &PrintLayout) -> CommandResult<PageGrid> {
+        let mm_x = |px: f64| px.max(0.0) / sheet.dpi_x * 25.4;
+        let mm_y = |px: f64| px.max(0.0) / sheet.dpi_y * 25.4;
+        let right = sheet.paper_width - sheet.offset_x - sheet.printable_width;
+        let bottom = sheet.paper_height - sheet.offset_y - sheet.printable_height;
+        let requested = &layout.margins;
+        let on_paper = PrintLayout {
+            margins: PrintMargins {
+                left: requested.left.max(mm_x(sheet.offset_x)),
+                right: requested.right.max(mm_x(right)),
+                top: requested.top.max(mm_y(sheet.offset_y)),
+                bottom: requested.bottom.max(mm_y(bottom)),
+            },
+            ..layout.clone()
+        };
+        let paper = PageMetrics {
+            width_px: sheet.paper_width,
+            height_px: sheet.paper_height,
+            dpi_x: sheet.dpi_x,
+            dpi_y: sheet.dpi_y,
+        };
+        let mut grid = page_grid(paper, &on_paper)?;
+        for cell in &mut grid.cells {
+            cell.x -= sheet.offset_x;
+            cell.y -= sheet.offset_y;
+        }
+        Ok(grid)
+    }
+
     /// `paper_mm` is in the printed orientation, as for the preview.
     pub fn print_images(
         items: &[PrintItem],
@@ -726,17 +771,24 @@ mod win {
         let _dc_guard = HdcGuard(dc);
 
         // SAFETY: the device context was just created and is live.
-        let page = unsafe {
-            PageMetrics {
-                width_px: f64::from(GetDeviceCaps(Some(dc), HORZRES)),
-                height_px: f64::from(GetDeviceCaps(Some(dc), VERTRES)),
-                dpi_x: f64::from(GetDeviceCaps(Some(dc), LOGPIXELSX)),
-                dpi_y: f64::from(GetDeviceCaps(Some(dc), LOGPIXELSY)),
+        let sheet = unsafe {
+            let caps = |index| f64::from(GetDeviceCaps(Some(dc), index));
+            let (printable_width, printable_height) = (caps(HORZRES), caps(VERTRES));
+            DeviceSheet {
+                // Some virtual devices report no physical size: their printable area is the paper.
+                paper_width: caps(PHYSICALWIDTH).max(printable_width),
+                paper_height: caps(PHYSICALHEIGHT).max(printable_height),
+                offset_x: caps(PHYSICALOFFSETX),
+                offset_y: caps(PHYSICALOFFSETY),
+                printable_width,
+                printable_height,
+                dpi_x: caps(LOGPIXELSX),
+                dpi_y: caps(LOGPIXELSY),
             }
         };
-        let grid = page_grid(page, &settings.layout)?;
+        let grid = device_grid(sheet, &settings.layout)?;
         let pages = page_slots(items.len(), settings.layout.copies(), grid.cells.len());
-        let caption_font = (CAPTION_FONT_MM / 25.4 * page.dpi_y).round() as i32;
+        let caption_font = (CAPTION_FONT_MM / 25.4 * sheet.dpi_y).round() as i32;
 
         let doc_name = to_wide("Rinva Print");
         let doc_info = DOCINFOW {
@@ -870,6 +922,68 @@ mod win {
                     length: 1500
                 })
             );
+        }
+
+        /// A4 at 300 dpi with an unprintable edge of 50 px on the left and top, 30 px on the
+        /// right and bottom.
+        const SHEET: DeviceSheet = DeviceSheet {
+            paper_width: 2480.0,
+            paper_height: 3508.0,
+            offset_x: 50.0,
+            offset_y: 50.0,
+            printable_width: 2400.0,
+            printable_height: 3428.0,
+            dpi_x: 300.0,
+            dpi_y: 300.0,
+        };
+
+        fn single_cell(margin_mm: f64) -> PrintLayout {
+            PrintLayout {
+                copies: 1,
+                orientation: "portrait".to_string(),
+                scale_mode: "fit".to_string(),
+                custom_scale: 100.0,
+                center_on_page: true,
+                margins: PrintMargins {
+                    top: margin_mm,
+                    bottom: margin_mm,
+                    left: margin_mm,
+                    right: margin_mm,
+                },
+                rows: 1,
+                columns: 1,
+                gap: 0.0,
+                auto_rotate: false,
+                caption: CaptionKind::None,
+            }
+        }
+
+        fn close(left: f64, right: f64) -> bool {
+            (left - right).abs() < 0.01
+        }
+
+        #[test]
+        fn margins_are_measured_from_the_paper_edge() {
+            let margin = 10.0 / 25.4 * 300.0;
+
+            let grid = device_grid(SHEET, &single_cell(10.0)).expect("grid");
+
+            let cell = grid.cells[0];
+            assert!(close(cell.x, margin - 50.0), "{cell:?}");
+            assert!(close(cell.y, margin - 50.0), "{cell:?}");
+            assert!(close(cell.width, 2480.0 - 2.0 * margin), "{cell:?}");
+            assert!(close(cell.height, 3508.0 - 2.0 * margin), "{cell:?}");
+        }
+
+        #[test]
+        fn margins_narrower_than_the_unprintable_edge_grow_to_it() {
+            let grid = device_grid(SHEET, &single_cell(0.0)).expect("grid");
+
+            let cell = grid.cells[0];
+            assert!(close(cell.x, 0.0), "{cell:?}");
+            assert!(close(cell.y, 0.0), "{cell:?}");
+            assert!(close(cell.width, 2400.0), "{cell:?}");
+            assert!(close(cell.height, 3428.0), "{cell:?}");
         }
 
         #[test]
