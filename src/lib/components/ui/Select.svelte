@@ -114,8 +114,20 @@
         scrollActiveIntoView();
     }
 
-    function jumpToTyped(key: string): boolean {
-        if (key.length !== 1 || key === ' ') return false;
+    /**
+     * A printable character typed on its own. Shortcuts with Ctrl, Alt or Meta and unfinished IME
+     * input are not. AltGr reports Ctrl and Alt yet types a character.
+     */
+    function typedCharacter(event: KeyboardEvent): string | null {
+        const { key } = event;
+        if (event.isComposing || key.length !== 1 || key === ' ' || event.metaKey) return null;
+        if ((event.ctrlKey || event.altKey) && !event.getModifierState('AltGraph')) return null;
+        return key;
+    }
+
+    function jumpToTyped(event: KeyboardEvent): boolean {
+        const key = typedCharacter(event);
+        if (key === null) return false;
 
         if (typedTimer) clearTimeout(typedTimer);
         typedTimer = setTimeout(() => (typed = ''), 500);
@@ -145,7 +157,7 @@
                 void openList();
                 return;
             }
-            if (jumpToTyped(event.key)) event.preventDefault();
+            if (jumpToTyped(event)) event.preventDefault();
             return;
         }
 
@@ -178,7 +190,7 @@
             }
         }
 
-        if (jumpToTyped(event.key)) event.preventDefault();
+        if (jumpToTyped(event)) event.preventDefault();
     }
 
     $effect(() => {

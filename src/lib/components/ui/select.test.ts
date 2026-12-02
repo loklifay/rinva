@@ -29,8 +29,8 @@ describe('dropdown list', () => {
         return Array.from(target.querySelectorAll('[role="option"]'));
     }
 
-    function press(trigger: HTMLElement, key: string) {
-        trigger.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    function press(trigger: HTMLElement, key: string, init: KeyboardEventInit = {}) {
+        trigger.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...init }));
         flushSync();
     }
 
@@ -111,6 +111,28 @@ describe('dropdown list', () => {
         press(trigger, 'r');
 
         expect(trigger.getAttribute('aria-activedescendant')).toBe(options()[2].id);
+    });
+
+    it('a letter typed on a closed list selects the matching option', () => {
+        const changes: string[] = [];
+        const trigger = render({ onchange: (next: string) => changes.push(next) });
+
+        press(trigger, 'r');
+
+        expect(changes).toEqual(['ru']);
+    });
+
+    it('shortcuts and unfinished IME input do not search the options', () => {
+        const changes: string[] = [];
+        const trigger = render({ onchange: (next: string) => changes.push(next) });
+
+        press(trigger, 'r', { ctrlKey: true });
+        press(trigger, 's', { altKey: true });
+        press(trigger, 'r', { metaKey: true });
+        press(trigger, 'r', { isComposing: true });
+
+        expect(changes).toEqual([]);
+        expect(trigger.textContent?.trim()).toBe('English');
     });
 
     it('a disabled option is skipped and cannot be selected', () => {
