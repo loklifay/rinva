@@ -51,10 +51,8 @@ interface ReplacedFiles extends Pick<TransferDeps, 'trash'> {
 }
 
 /**
- * Undoes a transfer. A copy that replaced a file is first moved to a free name, so the
- * original can be restored from the trash to its path. Each result is touched only while it is
- * still the version the transfer produced (`revisions`, by target); a replaced or edited one
- * stops the undo with `file.outdated`.
+ * Undoes a transfer, moving a copy that replaced a file aside before restoring the original. A
+ * result changed by another program stops the undo with `file.outdated`.
  */
 async function undoTransfer(
     done: readonly TransferDone[],

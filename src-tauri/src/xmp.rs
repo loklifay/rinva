@@ -1583,6 +1583,7 @@ fn publish(
     let file_path = Path::new(edit.path());
     let times = crate::commands::exif::file_times(file_path);
 
+    edit.publishing();
     write_file_atomic(file_path, Durability::Synced, write)?;
 
     if let Some(times) = times {

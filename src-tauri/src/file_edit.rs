@@ -12,10 +12,11 @@
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::utils::path_compare_key;
 use parking_lot::{Condvar, Mutex};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Keys of paths being edited right now.
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -43,6 +44,9 @@ fn edit_key(path: &Path) -> String {
 pub struct FileEdit {
     path: String,
     key: String,
+    /// Set by [`FileEdit::publishing`]: the version before this edit's first publication over the
+    /// file, `None` when there was no file.
+    replaced: OnceLock<Option<FileRevision>>,
 }
 
 impl FileEdit {
@@ -58,6 +62,7 @@ impl FileEdit {
         FileEdit {
             path: path.to_string(),
             key,
+            replaced: OnceLock::new(),
         }
     }
 
@@ -69,13 +74,94 @@ impl FileEdit {
     pub fn targets(&self, path: &str) -> bool {
         self.key == edit_key(Path::new(path))
     }
+
+    /// Call right before writing over the file: the version it replaces and the one the edit
+    /// leaves are recorded as an own edit ([`OwnEdits::Accept`]).
+    pub(crate) fn publishing(&self) {
+        self.replaced.get_or_init(|| {
+            FileRevision::of_existing(Path::new(&self.path))
+                .ok()
+                .flatten()
+        });
+    }
 }
 
 impl Drop for FileEdit {
     fn drop(&mut self) {
+        // Taken while the edit is still held, so no queued edit of this process can interleave.
+        if let Some(Some(before)) = self.replaced.get()
+            && let Ok(after) = FileRevision::of(Path::new(&self.path))
+            && after != *before
+        {
+            record_own_edit(*before, after);
+        }
         ACTIVE.lock().remove(&self.key);
         FINISHED.notify_all();
     }
+}
+
+/// How long and how many own edits are remembered. Undo of a transfer lives in a toast, so an
+/// hour is generous, and the cap bounds memory when batch edits touch thousands of files.
+const OWN_EDITS_KEPT_FOR: Duration = Duration::from_secs(60 * 60);
+const OWN_EDITS_KEPT: usize = 4096;
+
+/// A version of a file this process replaced by its own publication, and the version it left.
+struct OwnEdit {
+    before: FileRevision,
+    after: FileRevision,
+    at: Instant,
+}
+
+/// Own edits, oldest first.
+static OWN_EDITS: LazyLock<Mutex<VecDeque<OwnEdit>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn record_own_edit(before: FileRevision, after: FileRevision) {
+    let mut edits = OWN_EDITS.lock();
+    forget_expired(&mut edits);
+    if edits.len() >= OWN_EDITS_KEPT {
+        edits.pop_front();
+    }
+    edits.push_back(OwnEdit {
+        before,
+        after,
+        at: Instant::now(),
+    });
+}
+
+fn forget_expired(edits: &mut VecDeque<OwnEdit>) {
+    while edits
+        .pop_front_if(|edit| edit.at.elapsed() > OWN_EDITS_KEPT_FOR)
+        .is_some()
+    {}
+}
+
+/// Whether own edits lead from `from` to `to`. A version reached twice ends the walk, since
+/// restoring file times can bring back an earlier version.
+fn own_edits_lead(from: FileRevision, to: FileRevision) -> bool {
+    let mut edits = OWN_EDITS.lock();
+    forget_expired(&mut edits);
+    let mut seen = vec![from];
+    let mut version = from;
+    while let Some(edit) = edits.iter().rev().find(|edit| edit.before == version) {
+        if edit.after == to {
+            return true;
+        }
+        if seen.contains(&edit.after) {
+            return false;
+        }
+        seen.push(edit.after);
+        version = edit.after;
+    }
+    false
+}
+
+/// Whether [`FileRevision::ensure_current`] accepts a version this process made from the expected
+/// one by its own edits (rating, captions, rotation and other writes under [`FileEdit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnEdits {
+    Accept,
+    Refuse,
 }
 
 /// Edit of several paths at once, for rename, move and delete. Paths are taken together to avoid
@@ -215,10 +301,11 @@ impl FileRevision {
         })
     }
 
-    /// Fails with `FileOutdated` if `path` is another file or version now. Call under the held
-    /// edit of `path`, so the check and the operation see the same file.
-    pub(crate) fn ensure_current(&self, path: &Path) -> CommandResult<()> {
-        if Self::of(path)? == *self {
+    /// Fails with `FileOutdated` if `path` is another file or version now, unless
+    /// `own_edits` accepts it. Call under the held edit of `path`.
+    pub(crate) fn ensure_current(&self, path: &Path, own_edits: OwnEdits) -> CommandResult<()> {
+        let current = Self::of(path)?;
+        if current == *self || (own_edits == OwnEdits::Accept && own_edits_lead(*self, current)) {
             return Ok(());
         }
         let name = path.file_name().map_or_else(
@@ -361,7 +448,7 @@ mod tests {
         let moved = dir.path().join("moved.jpg");
         std::fs::rename(&original, &moved).expect("move");
         revision
-            .ensure_current(&moved)
+            .ensure_current(&moved, OwnEdits::Refuse)
             .expect("the moved file is the same version");
 
         let replacement = dir.path().join("replacement.jpg");
@@ -369,7 +456,7 @@ mod tests {
         std::fs::rename(&replacement, &moved).expect("replace");
 
         let error = revision
-            .ensure_current(&moved)
+            .ensure_current(&moved, OwnEdits::Accept)
             .expect_err("a same-sized replacement is another file");
         assert_eq!(error.code(), ErrorCode::FileOutdated);
     }

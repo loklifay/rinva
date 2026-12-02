@@ -1,6 +1,6 @@
 use crate::commands::batch::FileFailure;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::FileRevision;
+use crate::file_edit::{FileRevision, OwnEdits};
 use crate::utils::path_compare_key;
 use crate::xmp::SidecarNaming;
 use parking_lot::RwLock;
@@ -69,7 +69,8 @@ struct Deletion {
     companions: Vec<std::path::PathBuf>,
 }
 
-/// With `expected`, another version of the file is refused, as in [`trash_image`].
+/// With `expected`, another version of the file is refused, as in [`trash_image`], but one made
+/// from it by this app's own edits is accepted: undoing a copy still trashes a copy rated since.
 #[tauri::command]
 pub async fn delete_with_restore_info(
     state: tauri::State<'_, DeletedItemsState>,
@@ -92,9 +93,10 @@ pub async fn delete_with_restore_info(
         let size = std::fs::metadata(&path_clone).map(|m| m.len()).unwrap_or(0);
 
         let started_at = unix_now();
-        let trashed = trash_image_with(&path_clone, expected.as_ref(), |target| {
-            trash::delete(target)
-        })?;
+        let expected = expected
+            .as_ref()
+            .map(|revision| (revision, OwnEdits::Accept));
+        let trashed = trash_image_with(&path_clone, expected, |target| trash::delete(target))?;
         Ok::<_, CommandError>((name, size, started_at, trashed))
     })
     .await
@@ -137,13 +139,13 @@ pub struct TrashOutcome {
     pub sidecar_failures: Vec<FileFailure>,
 }
 
-/// Returns the sidecars left in place ([`trash_companion`]). Runs under the file edit queue
-/// ([`crate::file_edit::FileEdit`]) so an earlier edit cannot publish the file back. With
-/// `expected`, another version of the file is refused before anything is trashed.
+/// Returns the sidecars left in place ([`trash_companion`]). Runs under the file edit queue so
+/// an earlier edit cannot publish the file back. With `expected`, other versions are refused.
 pub(crate) fn trash_image(
     path: &str,
     expected: Option<&FileRevision>,
 ) -> CommandResult<Vec<FileFailure>> {
+    let expected = expected.map(|revision| (revision, OwnEdits::Refuse));
     Ok(trash_image_with(path, expected, |target| trash::delete(target))?.failures)
 }
 
@@ -158,12 +160,12 @@ struct Trashed {
 /// strictly after it; [`companions_of`] relies on that order.
 fn trash_image_with(
     path: &str,
-    expected: Option<&FileRevision>,
+    expected: Option<(&FileRevision, OwnEdits)>,
     delete: impl Fn(&Path) -> Result<(), trash::Error>,
 ) -> CommandResult<Trashed> {
     let _edit = crate::file_edit::FileEdit::begin(path);
-    if let Some(expected) = expected {
-        expected.ensure_current(Path::new(path))?;
+    if let Some((expected, own_edits)) = expected {
+        expected.ensure_current(Path::new(path), own_edits)?;
     }
     let _own = crate::own_writes::begin([path]);
     let companions = crate::xmp::companions(path);
@@ -549,7 +551,8 @@ mod tests {
         let revision = FileRevision::of(&image).expect("revision");
         std::fs::write(&image, b"other pixels").expect("edit image");
 
-        let error = trash_image_with(&image.to_string_lossy(), Some(&revision), |target| {
+        let expected = Some((&revision, OwnEdits::Accept));
+        let error = trash_image_with(&image.to_string_lossy(), expected, |target| {
             std::fs::remove_file(target).map_err(|error| trash::Error::Unknown {
                 description: error.to_string(),
             })
@@ -559,6 +562,45 @@ mod tests {
 
         assert_eq!(error.code(), ErrorCode::FileOutdated);
         assert!(image.exists(), "the edited file must stay in place");
+    }
+
+    /// A scanned duplicate rated since is no longer the scanned file, while undoing a copy
+    /// still trashes a copy rated since.
+    #[test]
+    fn only_undo_accepts_a_file_rated_in_the_app_since_its_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("photo.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .save(&image)
+            .expect("write image");
+        let revision = FileRevision::of(&image).expect("revision");
+        let rated = crate::marks::Marks {
+            rating: 3,
+            label: None,
+        };
+        crate::marks::write(&image.to_string_lossy(), &rated).expect("rate");
+        let remove = |target: &Path| {
+            std::fs::remove_file(target).map_err(|error| trash::Error::Unknown {
+                description: error.to_string(),
+            })
+        };
+
+        let refused = trash_image_with(
+            &image.to_string_lossy(),
+            Some((&revision, OwnEdits::Refuse)),
+            remove,
+        )
+        .err()
+        .expect("a scanned duplicate rated since must stay");
+        assert_eq!(refused.code(), ErrorCode::FileOutdated);
+
+        trash_image_with(
+            &image.to_string_lossy(),
+            Some((&revision, OwnEdits::Accept)),
+            remove,
+        )
+        .expect("undo trashes a copy rated since");
+        assert!(!image.exists());
     }
 
     #[test]

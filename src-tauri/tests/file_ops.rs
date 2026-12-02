@@ -1137,6 +1137,50 @@ async fn moving_back_takes_the_moved_file_but_not_its_replacement() {
     assert!(!source.exists(), "nothing must arrive at the old place");
 }
 
+/// A rating written in the app publishes a new file in place of the moved one.
+#[tokio::test]
+async fn moving_back_takes_a_file_rated_in_the_app_but_not_its_later_replacement() {
+    use rinva_lib::commands::file_ops::move_file;
+    use rinva_lib::error::ErrorCode;
+    use rinva_lib::marks::{self, Marks};
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("photo.png");
+    write_source(&source);
+    let target = dest_dir.path().join("photo.png");
+    let path = |path: &std::path::Path| path.to_string_lossy().to_string();
+    let rating = |rating| Marks {
+        rating,
+        label: None,
+    };
+
+    let moved = move_file(path(&source), path(&target), None)
+        .await
+        .expect("move");
+    marks::write(&path(&target), &rating(2)).expect("rate");
+    marks::write(&path(&target), &rating(4)).expect("rate again");
+    let back = move_file(path(&target), path(&source), Some(moved.revision))
+        .await
+        .expect("a file rated in the app goes back");
+    assert_eq!(marks::read(&path(&source)), rating(4));
+
+    move_file(path(&source), path(&target), Some(back.revision))
+        .await
+        .expect("move again");
+    marks::write(&path(&target), &rating(5)).expect("rate");
+    let replacement = dest_dir.path().join("replacement.png");
+    std::fs::copy(&target, &replacement).expect("copy the rated file");
+    std::fs::rename(&replacement, &target).expect("replace the rated file");
+
+    let error = move_file(path(&target), path(&source), Some(back.revision))
+        .await
+        .expect_err("a file replaced by another program must not be moved back");
+
+    assert_eq!(error.code(), ErrorCode::FileOutdated);
+    assert!(!source.exists(), "nothing must arrive at the old place");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn a_move_whose_sidecar_cannot_move_leaves_both_in_place() {

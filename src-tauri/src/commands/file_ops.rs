@@ -3,7 +3,7 @@ use crate::atomic_write::{
 };
 use crate::commands::batch::FileFailure;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::{FileEdit, FileEditSet, FileRevision};
+use crate::file_edit::{FileEdit, FileEditSet, FileRevision, OwnEdits};
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder, PixelSource};
 use crate::utils::{
     apply_view_transform, canonicalize_normalized, ext_of, output_format, parse_hex_color,
@@ -114,7 +114,8 @@ pub struct Moved {
     pub sidecar_failures: Vec<FileFailure>,
 }
 
-/// With `expected`, a source that is no longer that version is refused before anything moves.
+/// With `expected`, a source that is no longer that version, or one made from it by this app's
+/// own edits, is refused before anything moves.
 #[tauri::command]
 pub async fn move_file(
     from: String,
@@ -128,7 +129,7 @@ pub async fn move_file(
         let target = resolve_output_path(&to)?;
         let (_edit, moves) = locked_with_sidecars(&[(PathBuf::from(&from), target.clone())])?;
         if let Some(expected) = expected {
-            expected.ensure_current(Path::new(&from))?;
+            expected.ensure_current(Path::new(&from), OwnEdits::Accept)?;
         }
         let sidecar_failures = match rename_together(&moves) {
             Ok(()) => Vec::new(),
@@ -768,6 +769,7 @@ pub(crate) fn set_file_times_sync(
 
     let path = Path::new(edit.path());
     let _own = crate::own_writes::begin([path]);
+    edit.publishing();
     // FILE_FLAG_BACKUP_SEMANTICS is required to open a handle on a directory.
     let file = OpenOptions::new()
         .write(true)
@@ -820,8 +822,9 @@ pub async fn set_file_dates(
             )
         })?;
 
-        let _edit = FileEdit::begin(&path);
+        let edit = FileEdit::begin(&path);
         let _own = crate::own_writes::begin([&path]);
+        edit.publishing();
         let times = FileTimes::new().set_modified(instant);
         std::fs::set_times(&path, times).context("Failed to set file times")?;
 
@@ -1399,6 +1402,7 @@ pub(crate) fn write_image_atomic<F>(edit: &FileEdit, encode: F) -> CommandResult
 where
     F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
 {
+    edit.publishing();
     write_file_atomic(edit.path(), Durability::Synced, encode)
 }
 
