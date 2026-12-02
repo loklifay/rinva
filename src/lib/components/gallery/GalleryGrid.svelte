@@ -631,6 +631,7 @@
             scrollToItem(shown.indices?.[next] ?? next);
         } else if (rateSelection(e)) {
             e.preventDefault();
+            e.stopPropagation();
         } else if (matchesShortcut(e, settingsStore.state.shortcuts.duplicateFile)) {
             e.preventDefault();
             e.stopPropagation();
