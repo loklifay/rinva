@@ -35,14 +35,18 @@ const mockPreview = vi.fn(
     (..._args: unknown[]) => new Promise<PrintPreviewPage>((resolve) => previews.push({ resolve }))
 );
 
+const thumbnails: { path: string; resolve: (result: { data: string }) => void }[] = [];
+
 vi.mock('#lib/services/tauri/index.js', () => ({
     getPrinters: () => Promise.resolve([{ name: 'Office', isDefault: true, isOnline: true }]),
     previewPrintPage: (...args: unknown[]) => mockPreview(...args),
-    generateThumbnail: () => new Promise(() => {}),
+    generateThumbnail: (path: string) =>
+        new Promise((resolve) => thumbnails.push({ path, resolve })),
     printImages: vi.fn()
 }));
 
-vi.mock('#lib/services/thumbnail-cache.js', () => ({ discardThumbUrl: vi.fn() }));
+const mockDiscard = vi.hoisted(() => vi.fn());
+vi.mock('#lib/services/thumbnail-cache.js', () => ({ discardThumbUrl: mockDiscard }));
 
 const ITEMS = [{ path: 'C:/a.png' }, { path: 'C:/b.png' }, { path: 'C:/c.png' }];
 
@@ -56,7 +60,9 @@ describe('print preview', () => {
 
     beforeEach(() => {
         previews.length = 0;
+        thumbnails.length = 0;
         mockPreview.mockClear();
+        mockDiscard.mockClear();
         target = document.createElement('div');
         document.body.append(target);
     });
@@ -73,11 +79,33 @@ describe('print preview', () => {
         await vi.waitFor(() => expect(mockPreview).toHaveBeenCalledTimes(1));
     }
 
-    async function answer(index: number, page: number, pageCount: number) {
-        previews[index].resolve({ page, pageCount, cells: [] });
+    async function answer(index: number, page: number, pageCount: number, shown: number[] = []) {
+        const cells = shown.map((item) => ({
+            item,
+            image: { x: 0, y: 0, width: 10, height: 10 },
+            rotated: false,
+            cover: false,
+            caption: null
+        }));
+        previews[index].resolve({ page, pageCount, cells });
         await Promise.resolve();
         await Promise.resolve();
         flushSync();
+    }
+
+    async function deliverThumbnail(path: string, url: string) {
+        thumbnails.find((request) => request.path === path)?.resolve({ data: url });
+        await Promise.resolve();
+        await Promise.resolve();
+        flushSync();
+    }
+
+    function button(label: string): HTMLButtonElement {
+        const found = Array.from(document.querySelectorAll('button')).find(
+            (node) => node.textContent?.trim() === label || node.title === label
+        );
+        if (!found) throw new Error(`button ${label} not found`);
+        return found;
     }
 
     function checkbox(label: string): HTMLInputElement {
@@ -135,5 +163,31 @@ describe('print preview', () => {
         flushSync();
 
         expect(mockPreview).toHaveBeenCalledTimes(2);
+    });
+
+    it('another sheet releases the thumbnails of the previous one', async () => {
+        await open();
+        await answer(0, 0, 2, [0]);
+        await deliverThumbnail('C:/a.png', 'blob:a');
+
+        button('print.nextPage').click();
+        flushSync();
+        await vi.waitFor(() => expect(mockPreview).toHaveBeenCalledTimes(2));
+        await answer(1, 1, 2, [1]);
+
+        expect(mockDiscard).toHaveBeenCalledWith('blob:a');
+        expect(thumbnails.map((request) => request.path)).toEqual(['C:/a.png', 'C:/b.png']);
+    });
+
+    it('closing releases the thumbnails and those still on the way', async () => {
+        await open();
+        await answer(0, 0, 1, [0, 1]);
+        await deliverThumbnail('C:/a.png', 'blob:a');
+
+        button('common.cancel').click();
+        flushSync();
+        await deliverThumbnail('C:/b.png', 'blob:b');
+
+        expect(mockDiscard.mock.calls.map(([url]) => url)).toEqual(['blob:a', 'blob:b']);
     });
 });

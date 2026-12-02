@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onDestroy } from 'svelte';
+    import { onDestroy, untrack } from 'svelte';
     import Button from '#lib/components/ui/Button.svelte';
     import IconButton from '#lib/components/ui/IconButton.svelte';
     import Modal from '#lib/components/ui/Modal.svelte';
@@ -68,8 +68,8 @@
     let pageIndex = $state(0);
     let previewError = $state<string | null>(null);
     let thumbs = $state<Record<string, string>>({});
-    /** Requested thumbnails, kept while a second request starts before the first finishes. */
-    const requestedThumbs: Record<string, true> = {};
+    /** Thumbnails requested for the shown sheet, so an edit does not request one twice. */
+    let requestedThumbs: Record<string, true> = {};
     let destroyed = false;
 
     const PAPER_SIZES: Record<string, { w: number; h: number }> = {
@@ -270,25 +270,49 @@
         requestPreview({ items, layout, paper, page: pageIndex });
     });
 
-    /** Thumbnails are decoded only for the shown sheet. */
-    $effect(() => {
-        for (const cell of shownPage) {
+    /**
+     * Images whose thumbnails are kept: those of the shown sheet while the dialog is open. The
+     * dialog stays mounted after closing, so a closed one keeps none.
+     */
+    const sheetPaths: string[] = $derived.by(() => {
+        if (!open || (items.length === 1 && previewData)) return [];
+        return shownPage.flatMap((cell) => {
             const path = items[cell.item]?.path;
-            if (!path || requestedThumbs[path] || (items.length === 1 && previewData)) {
-                continue;
-            }
-            requestedThumbs[path] = true;
-            generateThumbnail(path, 512, 512)
-                .then((result) => {
-                    if (destroyed || !result.data) {
-                        discardThumbUrl(result.data);
-                        return;
-                    }
-                    thumbs = { ...thumbs, [path]: result.data };
-                })
-                .catch(() => delete requestedThumbs[path]);
-        }
+            return path ? [path] : [];
+        });
     });
+
+    $effect(() => {
+        const wanted = sheetPaths;
+        untrack(() => {
+            const entries = Object.entries(thumbs);
+            const dropped = entries.filter(([path]) => !wanted.includes(path));
+            if (dropped.length > 0) {
+                for (const [, url] of dropped) discardThumbUrl(url);
+                thumbs = Object.fromEntries(entries.filter(([path]) => wanted.includes(path)));
+            }
+            requestedThumbs = Object.fromEntries(
+                Object.entries(requestedThumbs).filter(([path]) => wanted.includes(path))
+            );
+            for (const path of wanted) {
+                if (!requestedThumbs[path] && !thumbs[path]) requestThumb(path);
+            }
+        });
+    });
+
+    /** A reply for an image that left the sheet, or a second reply for one, is released at once. */
+    function requestThumb(path: string) {
+        requestedThumbs[path] = true;
+        generateThumbnail(path, 512, 512)
+            .then((result) => {
+                if (destroyed || !result.data || thumbs[path] || !sheetPaths.includes(path)) {
+                    discardThumbUrl(result.data);
+                    return;
+                }
+                thumbs = { ...thumbs, [path]: result.data };
+            })
+            .catch(() => delete requestedThumbs[path]);
+    }
 
     onDestroy(() => {
         destroyed = true;
