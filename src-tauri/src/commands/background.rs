@@ -642,6 +642,7 @@ async fn cache_result_png(
             let dest = crate::utils::resolve_output_path(&out_path)?;
             let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
             source_revision.ensure_current(destination.edit())?;
+            metadata.refuse_xmp_loss(destination.edit())?;
             crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
                 writer
                     .write_all(&png_bytes)

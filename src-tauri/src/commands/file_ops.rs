@@ -1457,6 +1457,7 @@ pub async fn save_image_as(
 
         // The angle is relative to the frame already rotated by EXIF.
         let PixelSource { image, metadata } = crate::pixel_source::read_frame(&source_path, frame)?;
+        metadata.refuse_xmp_loss(destination.edit())?;
         let img = apply_view_transform(image, rotation, flip_horizontal, flip_vertical, invert);
 
         let format = get_format_from_path(&dest_path)?;
@@ -1534,6 +1535,7 @@ pub async fn resize_image(
         // The sizes are for the frame already rotated by EXIF.
         let PixelSource { image, metadata } =
             crate::pixel_source::read_frame(&source_path, frame.unwrap_or(0))?;
+        metadata.refuse_xmp_loss(destination.edit())?;
         let (dst_w, dst_h) = resize_target(
             (image.width(), image.height()),
             (width, height),
@@ -1926,6 +1928,7 @@ pub async fn convert_image_cancellable(
         } else {
             crate::pixel_source::read(&source_path)?
         };
+        metadata.refuse_xmp_loss(destination.edit())?;
 
         stop.interrupted()?;
 

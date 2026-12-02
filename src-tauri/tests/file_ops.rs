@@ -1732,6 +1732,125 @@ async fn resizing_in_place_keeps_an_extended_xmp_packet() {
     assert_eq!(marks::read(&path_text), rated);
 }
 
+/// Adds an XMP `iTXt` chunk with `prefix` (compression flag, method, language, translated
+/// keyword) before `IEND`, after the pixels.
+fn append_png_packet(path: &Path, prefix: &[u8], text: &[u8]) {
+    let mut bytes = std::fs::read(path).expect("read png");
+    let iend = bytes.len() - 12;
+    let mut data = b"iTXtXML:com.adobe.xmp\0".to_vec();
+    data.extend_from_slice(prefix);
+    data.extend_from_slice(text);
+    let length = u32::try_from(data.len() - 4).expect("chunk length");
+    let mut chunk = length.to_be_bytes().to_vec();
+    chunk.extend_from_slice(&data);
+    chunk.extend_from_slice(&crc32fast::hash(&data).to_be_bytes());
+    bytes.splice(iend..iend, chunk);
+    std::fs::write(path, bytes).expect("write png");
+}
+
+/// Decoders stop reading metadata at the first `IDAT`, and other programs put the packet after it.
+#[tokio::test]
+async fn resizing_in_place_keeps_an_xmp_packet_after_the_pixels() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.png");
+    write_source(&path);
+    let keywords = vec!["sea".to_string(), "sunset".to_string()];
+    let packet = xmp::new_packet(&[(SUBJECT, Some(Value::Bag(keywords.clone())))]);
+    append_png_packet(&path, &[0, 0, 0, 0], packet.as_bytes());
+    let path_text = path.to_string_lossy().to_string();
+
+    resize_image(
+        path_text.clone(),
+        path_text.clone(),
+        ExistingDestination::Overwrite,
+        8,
+        8,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
+
+    let packet = xmp::read_packet(&path_text).expect("read packet");
+    assert_eq!(xmp::parse(&packet).list(SUBJECT), keywords.as_slice());
+}
+
+/// The writer drops every packet it recognizes, so a packet it cannot carry would be erased.
+#[tokio::test]
+async fn pixel_writes_over_a_file_whose_xmp_cannot_be_carried_are_refused() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::error::ErrorCode;
+    use rinva_lib::file_edit::FileEdit;
+    use rinva_lib::marks::{self, Marks};
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let compressed = dir.path().join("compressed.png");
+    write_source(&compressed);
+    append_png_packet(&compressed, &[1, 0, 0, 0], b"x\x9c\x03\x00");
+    // Its extended part is over the read limit, so only the main part could be carried.
+    let extended = dir.path().join("extended.jpg");
+    oriented_jpeg(&extended);
+    let keywords: Vec<String> = (0..60_000)
+        .map(|index| format!("keyword {index}"))
+        .collect();
+    let packet = xmp::new_packet(&[(SUBJECT, Some(Value::Bag(keywords)))]);
+    assert!(packet.len() > 1024 * 1024);
+    xmp::write_packet(&FileEdit::begin(&extended.to_string_lossy()), Some(&packet))
+        .expect("write packet");
+
+    for path in [&compressed, &extended] {
+        let before = std::fs::read(path).expect("read source");
+        let path_text = path.to_string_lossy().to_string();
+
+        let error = resize_image(
+            path_text.clone(),
+            path_text.clone(),
+            ExistingDestination::Overwrite,
+            8,
+            8,
+            true,
+            None,
+        )
+        .await
+        .expect_err("a packet that cannot be carried must not be erased");
+        let rated = Marks {
+            rating: 5,
+            label: None,
+        };
+        let rating = marks::write(&path_text, &rated).expect_err("nor erased by a rating");
+
+        assert_eq!(error.code(), ErrorCode::ExifReadFailed, "{path_text}");
+        assert_eq!(rating.code(), ErrorCode::ExifReadFailed, "{path_text}");
+        assert_eq!(std::fs::read(path).expect("re-read source"), before);
+
+        let copy = dir.path().join("copy.png");
+        resize_image(
+            path_text,
+            copy.to_string_lossy().to_string(),
+            ExistingDestination::Refuse,
+            8,
+            8,
+            true,
+            None,
+        )
+        .await
+        .expect("a new file may go without the packet");
+        std::fs::remove_file(&copy).expect("remove copy");
+    }
+}
+
 /// The orientation tag is not carried over; it would rotate the rotated frame twice.
 #[tokio::test]
 async fn conversion_writes_the_visible_frame_with_its_profile() {

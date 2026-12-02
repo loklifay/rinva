@@ -1757,6 +1757,9 @@ fn crop_image_sync(
 
     // The box is placed on the displayed frame, not on the file.
     let source = crate::pixel_source::read_frame(path, frame)?;
+    if let Some(edit) = &dest_edit {
+        source.metadata.refuse_xmp_loss(edit)?;
+    }
     let img = crate::utils::apply_view_transform(
         source.image,
         transform.rotation,

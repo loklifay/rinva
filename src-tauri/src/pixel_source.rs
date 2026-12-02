@@ -15,7 +15,8 @@
 //! [`crate::xmp`] can write an XMP packet into. IPTC IIM (`APP13`) is not carried: the encoder
 //! does not write it and captions are stored in XMP.
 
-use crate::error::{CommandError, CommandResult, ErrorContext};
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileEdit;
 use crate::utils::{
     ext_of, is_raw_format, limited_reader, raw_developed_image, raw_embedded_image,
     try_decode_with_formats,
@@ -40,6 +41,9 @@ pub(crate) struct CarriedMetadata {
     icc: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
     xmp: Option<String>,
+    /// Source whose XMP packet is not carried whole: unreadable, over the read limit, or with an
+    /// extended part that cannot be merged.
+    xmp_left_in: Option<String>,
 }
 
 /// Reads the source. Files the `image` crate cannot parse itself (see
@@ -136,13 +140,15 @@ fn developed_dimensions(_path: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// The XMP packet comes from [`crate::xmp`] and only falls back to the decoder, which for JPEG
-/// returns the main part without the extended one.
+/// The XMP packet comes from [`crate::xmp`] by the writer's rules, so a PNG packet after `IDAT`
+/// is carried too. It falls back to the decoder, which for JPEG returns the main part without
+/// the extended one.
 fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, CarriedMetadata) {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
     let exif = decoder.exif_metadata().ok().flatten();
-    let xmp = crate::xmp::read_embedded(path).or_else(|| {
+    let carried = crate::xmp::packet_to_carry(path);
+    let xmp = carried.packet.or_else(|| {
         decoder
             .xmp_metadata()
             .ok()
@@ -155,6 +161,7 @@ fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, Carr
             icc,
             exif: exif.map(upright_exif),
             xmp: xmp.map(|packet| upright_xmp(packet, orientation)),
+            xmp_left_in: (!carried.complete).then(|| path.to_string()),
         },
     )
 }
@@ -198,6 +205,26 @@ fn upright_xmp(packet: String, orientation: Orientation) -> String {
 impl CarriedMetadata {
     pub(crate) fn is_empty(&self) -> bool {
         self.icc.is_none() && self.exif.is_none() && self.xmp.is_none()
+    }
+
+    /// Fails if the result would replace its own source while part of the source's XMP is not
+    /// carried: the write would erase what could not be read. Another file may go without it.
+    pub(crate) fn refuse_xmp_loss(&self, edit: &FileEdit) -> CommandResult<()> {
+        match &self.xmp_left_in {
+            Some(source) if edit.targets(source) => {
+                let name = std::path::Path::new(source)
+                    .file_name()
+                    .map_or_else(|| source.into(), |name| name.to_string_lossy());
+                Err(CommandError::new(
+                    ErrorCode::ExifReadFailed,
+                    format!(
+                        "The XMP packet of {source} cannot be read whole, so it is left untouched"
+                    ),
+                )
+                .with("name", name))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Metadata without the profile, for pixels already converted to sRGB.

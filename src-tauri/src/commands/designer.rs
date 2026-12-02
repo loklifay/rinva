@@ -673,6 +673,7 @@ fn save_designer_sync(
     let safe_path = resolve_output_path(&args.path)?;
     let destination = ChosenDestination::claim(&safe_path.to_string_lossy(), args.existing)?;
     let metadata = args.metadata().read();
+    metadata.refuse_xmp_loss(destination.edit())?;
 
     let img = decode_bytes(data).context("Failed to load image")?;
 

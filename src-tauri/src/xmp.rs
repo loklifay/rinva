@@ -20,7 +20,7 @@ use crate::png_chunks;
 use crate::utils::{ext_of, is_supported_extension};
 use quick_xml::name::{LocalName, NamespaceResolver, QName, ResolveResult};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -468,7 +468,7 @@ fn next_packet_from(
     let existing = match embedded_for_edit(source)? {
         Embedded::Packet(packet) => Some(packet),
         Embedded::Absent => read_sidecar(path),
-        Embedded::Unreadable => {
+        Embedded::Partial(_) | Embedded::Unreadable => {
             return Err(CommandError::new(
                 ErrorCode::ExifReadFailed,
                 format!("The XMP packet of {path} cannot be read, so it is left untouched"),
@@ -484,11 +484,31 @@ fn next_packet_from(
 enum Embedded {
     Absent,
     Packet(String),
+    /// A JPEG standard part whose stored extended part cannot be merged (over the read limit or
+    /// incomplete): readable for display, but a rewrite would drop the extended part.
+    Partial(String),
     Unreadable,
 }
 
+/// The packet a pixel rewrite of `path` carries into its result, found as [`embedded_for_edit`]
+/// finds it, and whether it is all the file holds.
+pub(crate) struct CarriedPacket {
+    pub(crate) packet: Option<String>,
+    pub(crate) complete: bool,
+}
+
+pub(crate) fn packet_to_carry(path: &str) -> CarriedPacket {
+    let (packet, complete) = match embedded_for_edit(path) {
+        Ok(Embedded::Absent) => (None, true),
+        Ok(Embedded::Packet(packet)) => (Some(packet), true),
+        Ok(Embedded::Partial(packet)) => (Some(packet), false),
+        Ok(Embedded::Unreadable) | Err(_) => (None, false),
+    };
+    CarriedPacket { packet, complete }
+}
+
 /// The packet the writer replaces, found by the writer's own rules: unlike [`read_embedded`],
-/// a PNG is walked to its end and an oversized packet counts as present.
+/// a PNG is walked to its end and an oversized packet or extended part counts as present.
 fn embedded_for_edit(path: &str) -> CommandResult<Embedded> {
     match ext_of(path).as_str() {
         "jpg" | "jpeg" => Ok(jpeg::read(path)),
@@ -1148,12 +1168,13 @@ mod jpeg {
 
     pub(super) fn read_packet(path: &str) -> Option<String> {
         match read(path) {
-            Embedded::Packet(packet) => Some(packet),
+            Embedded::Packet(packet) | Embedded::Partial(packet) => Some(packet),
             Embedded::Absent | Embedded::Unreadable => None,
         }
     }
 
-    /// A standard part that is not UTF-8 is unreadable: the writer still drops its segment.
+    /// A standard part that is not UTF-8 is unreadable: the writer still drops its segment. A
+    /// stored extended part that cannot be merged leaves the packet partial.
     pub(super) fn read(path: &str) -> Embedded {
         scan(path).unwrap_or(Embedded::Absent)
     }
@@ -1186,10 +1207,20 @@ mod jpeg {
             }
         }
         let standard = standard?;
-        let merged = extended::guid(&standard)
-            .and_then(|guid| pieces.assemble(guid.as_bytes()))
+        let Some(guid) = extended::guid(&standard) else {
+            return Some(Embedded::Packet(standard));
+        };
+        // An extended part referenced but never stored has nothing to lose.
+        if !pieces.holds(guid.as_bytes()) {
+            return Some(Embedded::Packet(standard));
+        }
+        let merged = pieces
+            .assemble(guid.as_bytes())
             .and_then(|extended| extended::merge(&standard, &extended));
-        Some(Embedded::Packet(merged.unwrap_or(standard)))
+        Some(match merged {
+            Some(merged) => Embedded::Packet(merged),
+            None => Embedded::Partial(standard),
+        })
     }
 
     /// Extended-part pieces by GUID; which one is needed is known only from the standard part,
@@ -1198,6 +1229,8 @@ mod jpeg {
     struct Pieces {
         found: HashMap<Vec<u8>, Extension>,
         bytes: usize,
+        /// GUIDs with pieces skipped for the read limit.
+        dropped: HashSet<Vec<u8>>,
     }
 
     /// Declared extended-part length and its pieces with offsets.
@@ -1222,6 +1255,7 @@ mod jpeg {
             };
             let (length, offset) = (number(0), number(4));
             if length > MAX_PACKET_BYTES || self.bytes + data.len() > MAX_PACKET_BYTES {
+                self.dropped.insert(guid.to_vec());
                 return;
             }
             self.bytes += data.len();
@@ -1233,6 +1267,11 @@ mod jpeg {
                 })
                 .parts
                 .push((offset, data.to_vec()));
+        }
+
+        /// Whether the file stores any piece of this extended part, read or skipped.
+        fn holds(&self, guid: &[u8]) -> bool {
+            self.found.contains_key(guid) || self.dropped.contains(guid)
         }
 
         /// The whole extended part if its pieces cover the declared length end to end, with no
