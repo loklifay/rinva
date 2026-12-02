@@ -1541,6 +1541,27 @@ describe('galleryStore', () => {
             );
         });
 
+        it('late messages of a failed listing do not overwrite the fallback result', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            let failed: Listener | null = null;
+            vi.mocked(tauri.listImagesStreaming).mockImplementationOnce(
+                async (_requestId, _directory, _recursive, _batchSize, onEvent) => {
+                    failed = onEvent;
+                    throw new Error('channel closed');
+                }
+            );
+            vi.mocked(tauri.listImages).mockResolvedValueOnce(sampleImages.slice(0, 2));
+
+            await galleryStore.openDirectory('C:\\test');
+
+            failed!({ kind: 'batch', data: sampleImages.slice(2) });
+            failed!({ kind: 'progress', data: 99 });
+            expect(galleryStore.state.images.map((image) => image.path)).toEqual(
+                sampleImages.slice(0, 2).map((image) => image.path)
+            );
+            expect(galleryStore.state.totalCount).toBe(2);
+        });
+
         async function openFileStreaming(path: string) {
             const { listImagesStreaming } = await import('#lib/services/tauri/index.js');
             let listener: Listener | null = null;

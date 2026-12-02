@@ -856,23 +856,22 @@ function createGalleryStore() {
     const LISTING_TAIL_TIMEOUT = 2000;
 
     /**
-     * `complete` runs once; `false` means a later operation superseded this one. Batches
-     * publish at most once per frame. Completion waits for the command's return because
-     * Tauri does not order channel messages against the promise.
+     * `complete` runs once, `false` when superseded. It waits for the command's return, which
+     * Tauri does not order against channel messages, then closes the stream.
      */
     async function streamDirectory(
         directory: string,
         opId: number,
         complete: (images: ImageEntry[]) => void
     ): Promise<boolean> {
-        let completed = false;
+        let closed = false;
         let expectedTotal: number | null = null;
         let notifyCompleted: (() => void) | null = null;
         const received: ImageEntry[] = [];
         let searchedForPending = 0;
 
         const showReceived = (count: number) => {
-            if (completed || opId !== currentOperationId) return;
+            if (closed || opId !== currentOperationId) return;
             state.images = received.slice(0, count);
             state.totalCount = count;
             const pending = state.pendingPath;
@@ -887,8 +886,8 @@ function createGalleryStore() {
         const publication = coalesceFrame(showReceived, 0);
 
         const finish = () => {
-            if (completed || opId !== currentOperationId) return;
-            completed = true;
+            if (closed || opId !== currentOperationId) return;
+            closed = true;
             publication.cancel();
             complete(received);
             notifyCompleted?.();
@@ -899,7 +898,7 @@ function createGalleryStore() {
         };
 
         const onEvent = (event: ListingEvent) => {
-            if (opId !== currentOperationId) return;
+            if (closed || opId !== currentOperationId) return;
             switch (event.kind) {
                 case 'batch': {
                     const first = received.length === 0;
@@ -925,6 +924,7 @@ function createGalleryStore() {
         try {
             total = await listImagesStreaming(listingId, directory, state.recursive, 200, onEvent);
         } catch (e) {
+            closed = true;
             publication.cancel();
             throw e;
         }
@@ -934,7 +934,7 @@ function createGalleryStore() {
         expectedTotal = total;
         finishWhenComplete();
 
-        if (!completed) {
+        if (!closed) {
             // A stuck `loading` blocks all further directory sync.
             let tailTimer: ReturnType<typeof setTimeout> | null = null;
             await new Promise<void>((resolve) => {
@@ -945,7 +945,7 @@ function createGalleryStore() {
             if (tailTimer !== null) clearTimeout(tailTimer);
 
             if (opId !== currentOperationId) return false;
-            if (!completed) {
+            if (!closed) {
                 // The count is set from what was listed and cannot show incompleteness.
                 const shown = received.length;
                 logWarning(`Listing tail lost: got ${shown} of ${total} entries`);
