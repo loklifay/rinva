@@ -30,7 +30,7 @@ export interface BatchSaveArgs {
     quality: number | null;
     /** Source whose ICC, EXIF and XMP are copied into the result. */
     metadataFrom: string;
-    existing: 'refuse' | 'replace';
+    existing: 'refuse' | 'overwrite';
     requestId: number;
 }
 
@@ -114,7 +114,7 @@ export async function runActionBatch(
                         path: target,
                         quality,
                         metadataFrom: source,
-                        existing: overwrite ? 'replace' : 'refuse',
+                        existing: overwrite ? 'overwrite' : 'refuse',
                         requestId
                     });
                 await (deps.track ? deps.track(requestId, save) : save());

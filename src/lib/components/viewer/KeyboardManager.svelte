@@ -1,7 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { getCurrentWindow } from '@tauri-apps/api/window';
-    import { save } from '@tauri-apps/plugin-dialog';
     import { saveImageFilters } from '#lib/services/extensions.js';
     import { t } from '#lib/i18n/index.js';
     import { imageStore } from '#lib/stores/image.svelte.js';
@@ -29,7 +28,11 @@
         openWithChooserReporting,
         revealInExplorerReporting
     } from '#lib/services/file-actions.js';
-    import { duplicateFiles, writeResolvingConflict } from '#lib/services/file-transfer.svelte.js';
+    import {
+        chooseSaveTarget,
+        duplicateFiles,
+        writeResolvingConflict
+    } from '#lib/services/file-transfer.svelte.js';
     import { openFromClipboard } from '#lib/services/open-image.js';
 
     interface Props {
@@ -97,6 +100,7 @@
             await saveImageAs(
                 path,
                 path,
+                'overwrite',
                 view.rotation,
                 view.flipHorizontal,
                 view.flipVertical,
@@ -119,23 +123,27 @@
 
         onDialogOpen(true);
         try {
-            const destPath = await save({
+            const destination = await chooseSaveTarget({
                 defaultPath: besideCurrentImage(currentImage.name),
                 filters: await saveImageFilters($t('common.images'))
             });
 
-            if (destPath) {
+            if (destination) {
                 onFileOperationProgress(true);
-                const saved = await writeResolvingConflict(source, destPath, (target) =>
-                    saveImageAs(
-                        source,
-                        target,
-                        view.rotation,
-                        view.flipHorizontal,
-                        view.flipVertical,
-                        view.inverted,
-                        view.frameIndex
-                    )
+                const saved = await writeResolvingConflict(
+                    source,
+                    destination,
+                    (target, existing) =>
+                        saveImageAs(
+                            source,
+                            target,
+                            existing,
+                            view.rotation,
+                            view.flipHorizontal,
+                            view.flipVertical,
+                            view.inverted,
+                            view.frameIndex
+                        )
                 );
                 if (saved) toast.success($t('toast.imageSaved'));
             }

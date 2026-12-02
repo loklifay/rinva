@@ -5,10 +5,12 @@
     import { besideCurrentImage } from '#lib/services/file-actions.js';
     import { Modal, Button, Slider, StepperArrows } from '#lib/components/ui/index.js';
     import { resizeImage } from '#lib/services/tauri/index.js';
-    import { writeResolvingConflict } from '#lib/services/file-transfer.svelte.js';
+    import {
+        chooseSaveTarget,
+        writeResolvingConflict
+    } from '#lib/services/file-transfer.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText } from '#lib/errors.js';
-    import { save } from '@tauri-apps/plugin-dialog';
     import { saveImageFilters } from '#lib/services/extensions.js';
     import { MAX_IMAGE_SIDE } from '#lib/limits.js';
     import DimensionFields from './DimensionFields.svelte';
@@ -90,21 +92,25 @@
             const baseName = currentImage.name.replace(/\.[^.]+$/, '');
             const defaultName = `${baseName}_${order.width}x${order.height}.${ext}`;
 
-            const destPath = await save({
+            const destination = await chooseSaveTarget({
                 defaultPath: besideCurrentImage(defaultName),
                 filters: await saveImageFilters($t('common.images'))
             });
 
-            if (destPath) {
-                const resized = await writeResolvingConflict(order.path, destPath, (target) =>
-                    resizeImage(
-                        order.path,
-                        target,
-                        order.width,
-                        order.height,
-                        order.maintainAspect,
-                        order.frame
-                    )
+            if (destination) {
+                const resized = await writeResolvingConflict(
+                    order.path,
+                    destination,
+                    (target, existing) =>
+                        resizeImage(
+                            order.path,
+                            target,
+                            existing,
+                            order.width,
+                            order.height,
+                            order.maintainAspect,
+                            order.frame
+                        )
                 );
                 if (!resized) return;
                 open = false;

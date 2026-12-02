@@ -1,15 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { reportOwnWrites } from '#lib/services/own-writes.js';
+import type { ExistingDestination } from './fileService';
 
 export interface ConvertOptions {
     sourcePath: string;
     destPath: string;
-    /**
-     * When `destPath` already exists: `replace` means the system dialog confirmed the
-     * replacement and covers only a file present when the conversion starts; `refuse` fails
-     * with `file.exists` so the conflict dialog can ask.
-     */
-    existing: 'replace' | 'refuse';
+    existing: ExistingDestination;
     format: string;
     quality?: number;
     pngCompression?: number;
@@ -30,6 +26,7 @@ export interface FrameInfo {
 export interface TraceOptions {
     sourcePath: string;
     destPath: string;
+    existing: ExistingDestination;
     colorMode?: 'color' | 'binary';
     hierarchical?: 'stacked' | 'cutout';
     filterSpeckle?: number;

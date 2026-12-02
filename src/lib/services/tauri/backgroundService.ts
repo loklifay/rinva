@@ -7,6 +7,7 @@ import type {
     InferenceDevice
 } from '#lib/types/settings.js';
 import type { ImageData } from '#lib/types/index.js';
+import type { ExistingDestination } from './fileService';
 
 export type { ImageData };
 
@@ -29,6 +30,8 @@ export interface RemoveBackgroundOptions {
     customModelPath?: string;
     device?: InferenceDevice;
     outputPath?: string;
+    /** What writing to `outputPath` does with a file already there, `refuse` when omitted. */
+    existing?: ExistingDestination;
 }
 
 export interface PreviewRemoveBackgroundOptions extends RemoveBackgroundOptions {
@@ -48,7 +51,8 @@ export async function removeBackground(options: RemoveBackgroundOptions): Promis
         modelType: options.modelType,
         customModelPath: options.customModelPath,
         device: options.device,
-        outputPath: options.outputPath
+        outputPath: options.outputPath,
+        existing: options.existing
     });
 
     if (options.outputPath) reportOwnWrites([options.outputPath]);

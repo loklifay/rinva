@@ -1,13 +1,15 @@
 import { get } from 'svelte/store';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save, type SaveDialogOptions } from '@tauri-apps/plugin-dialog';
 import { t } from '#lib/i18n/index.js';
 import { errorText } from '#lib/errors.js';
 import {
     copyFile,
+    destinationRevision,
     duplicateFile,
     moveFile,
     renameFile,
     suggestFreeName,
+    type ExistingDestination,
     type FileRevision
 } from '#lib/services/tauri/index.js';
 import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
@@ -249,20 +251,40 @@ export async function renameResolvingConflict(
     );
 }
 
+/** A name to write under and what the write does with a file already there. */
+export interface SaveTarget {
+    path: string;
+    existing: ExistingDestination;
+}
+
 /**
- * Writes under a name from the system save dialog. The dialog confirms only the image;
- * an existing sidecar fails with `file.exists` and is asked about.
+ * Shows the system save dialog. The file under the chosen name is identified as soon as the
+ * dialog closes: the dialog's consent to replace covers that version only.
+ */
+export async function chooseSaveTarget(options: SaveDialogOptions): Promise<SaveTarget | null> {
+    const path = await save(options);
+    if (!path) return null;
+    const revision = await destinationRevision(path);
+    return { path, existing: revision === null ? 'refuse' : { replace: revision } };
+}
+
+/**
+ * Writes under a name from the save dialog, which confirms only the image it asked about. Any
+ * other file there fails with `file.exists` and is asked about.
  */
 export async function writeResolvingConflict(
     source: string,
-    destination: string,
-    write: (target: string) => Promise<unknown>
+    destination: SaveTarget,
+    write: (target: string, existing: ExistingDestination) => Promise<unknown>
 ): Promise<string | null> {
     const done = await performResolvingConflict(
-        { source, target: destination },
+        { source, target: destination.path },
         'save',
         async (_source, target) => {
-            await write(target);
+            await write(
+                target,
+                samePath(target, destination.path) ? destination.existing : 'refuse'
+            );
             return target;
         }
     );

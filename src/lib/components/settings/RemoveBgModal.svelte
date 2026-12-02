@@ -25,8 +25,10 @@
         sameRemovalParams,
         type RemovalParams
     } from '#lib/services/background-models.js';
-    import { writeResolvingConflict } from '#lib/services/file-transfer.svelte.js';
-    import { save } from '@tauri-apps/plugin-dialog';
+    import {
+        chooseSaveTarget,
+        writeResolvingConflict
+    } from '#lib/services/file-transfer.svelte.js';
     import { listen, type UnlistenFn } from '@tauri-apps/api/event';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText, isCancelled } from '#lib/errors.js';
@@ -264,14 +266,17 @@
             const baseName = currentImage.name.replace(/\.[^.]+$/, '');
             const defaultName = `${baseName}_nobg.png`;
 
-            const destPath = await save({
+            const destination = await chooseSaveTarget({
                 defaultPath: besideCurrentImage(defaultName),
                 filters: [{ name: 'PNG Image', extensions: ['png'] }]
             });
 
-            if (destPath) {
-                const removed = await writeResolvingConflict(params.path, destPath, (target) =>
-                    removeBackground({ ...params, requestId, outputPath: target })
+            if (destination) {
+                const removed = await writeResolvingConflict(
+                    params.path,
+                    destination,
+                    (target, existing) =>
+                        removeBackground({ ...params, requestId, outputPath: target, existing })
                 );
 
                 if (closed || !removed) return;

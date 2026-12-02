@@ -135,6 +135,7 @@ pub fn run() {
             copy_file,
             duplicate_file,
             suggest_free_name,
+            destination_revision,
             rename_file,
             is_directory,
             get_file_dates,

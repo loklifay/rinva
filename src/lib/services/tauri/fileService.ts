@@ -9,6 +9,18 @@ import type { FileFailure } from './metadataService';
  */
 export type FileRevision = string;
 
+/**
+ * What a write does with a file already under its name: `replace` covers only the version the
+ * save dialog asked about, `overwrite` any file (a write over its own source), and `refuse`
+ * fails with `file.exists`. A free name is reserved in each case.
+ */
+export type ExistingDestination = 'refuse' | 'overwrite' | { replace: FileRevision };
+
+/** Version of the file under a name from the save dialog, `null` when the name is free. */
+export async function destinationRevision(path: string): Promise<FileRevision | null> {
+    return await invoke<FileRevision | null>('destination_revision', { path });
+}
+
 /** `recursive` includes files of all subfolders except hidden folders and links. */
 export async function listImages(directory: string, recursive: boolean): Promise<ImageEntry[]> {
     return await invoke<ImageEntry[]>('list_images', { directory, recursive });
@@ -236,6 +248,7 @@ export async function clipboardHasImage(): Promise<boolean> {
 export async function saveImageAs(
     sourcePath: string,
     destPath: string,
+    existing: ExistingDestination,
     rotation: number,
     flipHorizontal: boolean,
     flipVertical: boolean,
@@ -245,6 +258,7 @@ export async function saveImageAs(
     await invoke('save_image_as', {
         sourcePath,
         destPath,
+        existing,
         rotation,
         flipHorizontal,
         flipVertical,
@@ -258,6 +272,7 @@ export async function saveImageAs(
 export async function resizeImage(
     sourcePath: string,
     destPath: string,
+    existing: ExistingDestination,
     width: number,
     height: number,
     maintainAspect: boolean,
@@ -266,6 +281,7 @@ export async function resizeImage(
     await invoke('resize_image', {
         sourcePath,
         destPath,
+        existing,
         width,
         height,
         maintainAspect,

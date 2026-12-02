@@ -20,6 +20,6 @@ export function documentSavePayload(
     path: string,
     write: DocumentWrite,
     quality: number | null = null
-): SavePayload {
+): Omit<SavePayload, 'existing'> {
     return { path, format: null, quality, ...carriedMetadata(imagePath, write) };
 }

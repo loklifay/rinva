@@ -54,6 +54,7 @@
                     await resizeImage(
                         path,
                         path,
+                        'overwrite',
                         target.width,
                         target.height,
                         target.maintainAspect

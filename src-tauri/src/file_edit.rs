@@ -166,6 +166,15 @@ impl FileRevision {
         Self::of_file(&file)
     }
 
+    /// `None` when nothing is at `path`.
+    pub fn of_existing(path: &Path) -> CommandResult<Option<Self>> {
+        match Self::open(path) {
+            Ok(file) => Self::of_file(&file).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(CommandError::from(error).context("Failed to open the file")),
+        }
+    }
+
     /// Opens a handle that reads only attributes: with access 0 this works even for a file another
     /// process holds without sharing.
     pub(crate) fn open(path: &Path) -> std::io::Result<std::fs::File> {

@@ -197,10 +197,8 @@ struct SaveArgs {
     /// Do not carry place names, for the same reason and by the same setting.
     #[serde(default)]
     strip_place_names: bool,
-    /// What to do when the name is taken; without the field the file is replaced, since "Save"
-    /// and "Export" write after a system dialog where the user already agreed.
-    #[serde(default)]
-    existing: Option<ExistingDestination>,
+    /// What to do when the name is taken.
+    existing: ExistingDestination,
     /// Cancellation key: a batch interrupted before this file is reached does not write it.
     #[serde(default)]
     request_id: Option<u64>,
@@ -673,10 +671,7 @@ fn save_designer_sync(
     let image_format = output_format(&args.format.clone().unwrap_or_else(|| ext_of(&args.path)))?;
 
     let safe_path = resolve_output_path(&args.path)?;
-    let destination = ChosenDestination::claim(
-        &safe_path.to_string_lossy(),
-        args.existing.unwrap_or(ExistingDestination::Replace),
-    )?;
+    let destination = ChosenDestination::claim(&safe_path.to_string_lossy(), args.existing)?;
     let metadata = args.metadata().read();
 
     let img = decode_bytes(data).context("Failed to load image")?;
@@ -876,7 +871,7 @@ mod tests {
             metadata_from: None,
             strip_gps: false,
             strip_place_names: false,
-            existing: None,
+            existing: ExistingDestination::Overwrite,
             request_id: None,
         };
         save_designer_sync(data, &args, None)
@@ -890,19 +885,19 @@ mod tests {
             metadata_from: Some(source.to_string_lossy().into_owned()),
             strip_gps: false,
             strip_place_names: false,
-            existing: Some(ExistingDestination::Refuse),
+            existing: ExistingDestination::Refuse,
             request_id: None,
         }
     }
 
-    /// Arguments of Save, Save As and Export: the name is already confirmed by a system dialog.
+    /// Arguments of Save and Export, which may replace a file under the name.
     fn document_args(
         path: &std::path::Path,
         source: &std::path::Path,
         strip_gps: bool,
     ) -> SaveArgs {
         SaveArgs {
-            existing: None,
+            existing: ExistingDestination::Overwrite,
             strip_gps,
             ..batch_args(path, source)
         }

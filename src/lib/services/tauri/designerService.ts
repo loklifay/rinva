@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { reportOwnWrites } from '#lib/services/own-writes.js';
 import type { Affine, ContentMoveMode, PngBytes } from '#lib/types/designer.js';
 import type { InferenceDevice, LocalModelType } from '#lib/types/settings.js';
+import type { ExistingDestination } from './fileService';
 
 /**
  * Bridge to the designer commands. Each takes a binary envelope
@@ -59,8 +60,7 @@ export interface SavePayload extends CarriedMetadata {
     path: string;
     format: string | null;
     quality: number | null;
-    /** Existing destination: `refuse` fails with `file.exists`; the default is to replace. */
-    existing?: 'refuse' | 'replace';
+    existing: ExistingDestination;
     /** Cancellation key (`cancelBatch`). */
     requestId?: number;
 }

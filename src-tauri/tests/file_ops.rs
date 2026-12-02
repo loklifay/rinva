@@ -7,7 +7,13 @@ use image::GenericImageView;
 use rinva_lib::commands::file_ops::{
     ConvertOptions, ExistingDestination, convert_image_cancellable, save_image_as,
 };
+use rinva_lib::file_edit::FileRevision;
 use std::path::Path;
+
+/// The answer of the system save dialog that confirmed replacing the file now at `path`.
+fn replacing(path: &Path) -> ExistingDestination {
+    ExistingDestination::Replace(FileRevision::of(path).expect("revision"))
+}
 
 fn tmp_leftovers(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
@@ -46,7 +52,7 @@ async fn conversion_to_a_readonly_destination_keeps_the_original() {
         ConvertOptions {
             source_path: source.to_string_lossy().to_string(),
             dest_path: dest.to_string_lossy().to_string(),
-            existing: ExistingDestination::Replace,
+            existing: replacing(&dest),
             format: "png".to_string(),
             quality: None,
             png_compression: None,
@@ -97,6 +103,7 @@ async fn rotating_a_jpeg_keeps_its_pixels_byte_for_byte() {
     save_image_as(
         source.to_string_lossy().to_string(),
         source.to_string_lossy().to_string(),
+        ExistingDestination::Overwrite,
         90,
         false,
         false,
@@ -150,6 +157,7 @@ async fn rotating_a_jpeg_with_xmp_before_exif_keeps_its_exif() {
     save_image_as(
         source.to_string_lossy().to_string(),
         dest.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
         90,
         false,
         false,
@@ -466,14 +474,24 @@ async fn pixel_writes_over_an_animation_are_refused() {
     let before = std::fs::read(&source).expect("read source");
     let path = source.to_string_lossy().to_string();
 
-    let saved = save_image_as(path.clone(), path.clone(), 90, false, false, false, None)
-        .await
-        .expect_err("a rotation over the animation must be refused");
-    let resized = resize_image(path.clone(), path.clone(), 4, 3, true, None)
+    let overwrite = ExistingDestination::Overwrite;
+    let saved = save_image_as(
+        path.clone(),
+        path.clone(),
+        overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("a rotation over the animation must be refused");
+    let resized = resize_image(path.clone(), path.clone(), overwrite, 4, 3, true, None)
         .await
         .expect_err("a resize over the animation must be refused");
     let converted = convert_image_cancellable(
-        convert_options(&source, &source, ExistingDestination::Replace),
+        convert_options(&source, &source, overwrite),
         Default::default(),
     )
     .await
@@ -495,6 +513,7 @@ async fn save_as_writes_the_frame_the_viewer_shows() {
     save_image_as(
         source.to_string_lossy().to_string(),
         dest.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
         0,
         false,
         false,
@@ -563,7 +582,7 @@ async fn conversion_does_not_overwrite_an_occupied_destination_unless_asked() {
     assert!(tmp_leftovers(dir.path()).is_empty());
 
     convert_image_cancellable(
-        convert_options(&source, &dest, ExistingDestination::Replace),
+        convert_options(&source, &dest, replacing(&dest)),
         Default::default(),
     )
     .await
@@ -572,6 +591,36 @@ async fn conversion_does_not_overwrite_an_occupied_destination_unless_asked() {
         image::open(&dest).expect("decode result").dimensions(),
         (16, 16)
     );
+}
+
+/// Another program may save under the chosen name after the save dialog closed.
+#[tokio::test]
+async fn a_replacement_covers_only_the_file_the_save_dialog_asked_about() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.bmp");
+    write_source(&source);
+    let dest = dir.path().join("photo.png");
+    std::fs::write(&dest, b"asked about").expect("write destination");
+    let existing = replacing(&dest);
+    let newer = dir.path().join("newer.png");
+    std::fs::write(&newer, b"saved meanwhile").expect("write newer file");
+    std::fs::rename(&newer, &dest).expect("replace destination");
+
+    let error = convert_image_cancellable(
+        convert_options(&source, &dest, existing),
+        Default::default(),
+    )
+    .await
+    .expect_err("a file the dialog did not ask about must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(
+        std::fs::read(&dest).expect("re-read destination"),
+        b"saved meanwhile"
+    );
+    assert!(tmp_leftovers(dir.path()).is_empty());
 }
 
 /// An orphan sidecar would pass to the result with foreign ratings, and consent to replace
@@ -587,7 +636,7 @@ async fn conversion_refuses_an_orphaned_sidecar_at_the_destination() {
     let orphan = dir.path().join("photo.png.xmp");
     std::fs::write(&orphan, b"orphaned marks").expect("write orphaned sidecar");
 
-    for existing in [ExistingDestination::Refuse, ExistingDestination::Replace] {
+    for existing in [ExistingDestination::Refuse, ExistingDestination::Overwrite] {
         let error = convert_image_cancellable(
             convert_options(&source, &dest, existing),
             Default::default(),
@@ -618,6 +667,7 @@ async fn saving_under_a_new_name_refuses_an_orphaned_sidecar() {
     let saved = save_image_as(
         source_text.clone(),
         dest_text.clone(),
+        ExistingDestination::Refuse,
         90,
         false,
         false,
@@ -626,9 +676,17 @@ async fn saving_under_a_new_name_refuses_an_orphaned_sidecar() {
     )
     .await
     .expect_err("an unowned sidecar must be refused");
-    let resized = resize_image(source_text, dest_text, 8, 8, true, None)
-        .await
-        .expect_err("an unowned sidecar must be refused");
+    let resized = resize_image(
+        source_text,
+        dest_text,
+        ExistingDestination::Refuse,
+        8,
+        8,
+        true,
+        None,
+    )
+    .await
+    .expect_err("an unowned sidecar must be refused");
 
     assert_eq!(saved.code(), ErrorCode::FileExists);
     assert_eq!(resized.code(), ErrorCode::FileExists);
@@ -1566,9 +1624,17 @@ async fn resizing_in_place_keeps_metadata_and_the_visible_orientation() {
     };
     marks::write(&path_text, &rated).expect("write marks");
 
-    resize_image(path_text.clone(), path_text.clone(), 10, 20, true, None)
-        .await
-        .expect("resize");
+    resize_image(
+        path_text.clone(),
+        path_text.clone(),
+        ExistingDestination::Overwrite,
+        10,
+        20,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
 
     let (dimensions, icc, orientation) = decoded_facts(&path);
     assert_eq!(dimensions, (10, 20));
@@ -1605,9 +1671,17 @@ async fn resizing_in_place_keeps_an_extended_xmp_packet() {
     };
     marks::write(&path_text, &rated).expect("write marks");
 
-    resize_image(path_text.clone(), path_text.clone(), 10, 20, true, None)
-        .await
-        .expect("resize");
+    resize_image(
+        path_text.clone(),
+        path_text.clone(),
+        ExistingDestination::Overwrite,
+        10,
+        20,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
 
     let packet = xmp::read_packet(&path_text).expect("read packet");
     assert_eq!(xmp::parse(&packet).list(SUBJECT), keywords.as_slice());
@@ -1677,7 +1751,10 @@ async fn background_removal_writes_the_visible_frame_with_its_profile() {
 
     remove_background_with(
         source.to_string_lossy().to_string(),
-        Some(dest.to_string_lossy().to_string()),
+        Some((
+            dest.to_string_lossy().to_string(),
+            ExistingDestination::Refuse,
+        )),
         async |frame| Ok(frame.to_rgba8()),
     )
     .await
@@ -1705,7 +1782,10 @@ async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provid
 
     let error = remove_background_with(
         source.to_string_lossy().to_string(),
-        Some(dest.to_string_lossy().to_string()),
+        Some((
+            dest.to_string_lossy().to_string(),
+            ExistingDestination::Overwrite,
+        )),
         async |frame| {
             asked.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(frame.to_rgba8())
@@ -1737,6 +1817,7 @@ async fn an_oversized_resize_is_refused_with_a_message() {
         let error = resize_image(
             source_text.clone(),
             dest_text.clone(),
+            ExistingDestination::Refuse,
             100_000,
             100_000,
             maintain_aspect,
@@ -1748,9 +1829,17 @@ async fn an_oversized_resize_is_refused_with_a_message() {
     }
     assert!(!dest.exists());
 
-    resize_image(source_text, dest_text, 100_000, 8, true, None)
-        .await
-        .expect("the frame is wider than the limit, but the image fits into it at 8×8");
+    resize_image(
+        source_text,
+        dest_text,
+        ExistingDestination::Refuse,
+        100_000,
+        8,
+        true,
+        None,
+    )
+    .await
+    .expect("the frame is wider than the limit, but the image fits into it at 8×8");
     assert_eq!(
         image::open(&dest).expect("decode result").dimensions(),
         (8, 8)
@@ -1772,9 +1861,17 @@ async fn resizing_keeps_sixteen_bits_per_channel() {
     .expect("write source");
     let path_text = path.to_string_lossy().to_string();
 
-    resize_image(path_text.clone(), path_text, 8, 8, false, None)
-        .await
-        .expect("resize");
+    resize_image(
+        path_text.clone(),
+        path_text,
+        ExistingDestination::Overwrite,
+        8,
+        8,
+        false,
+        None,
+    )
+    .await
+    .expect("resize");
 
     let result = image::open(&path).expect("decode result");
     assert_eq!(result.color(), image::ColorType::Rgb16);

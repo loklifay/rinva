@@ -13,10 +13,13 @@ vi.mock('#lib/i18n/index.js', () => ({
     locale: { subscribe: () => () => {} }
 }));
 
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }));
 
 let movedSidecarFailures: FileFailure[] = [];
 vi.mock('#lib/services/tauri/index.js', () => ({
+    destinationRevision: vi.fn(async (path: string) =>
+        occupied.has(path) ? `revision:${path}` : null
+    ),
     suggestFreeName: vi.fn(async () => 'photo (2).png'),
     copyFile: vi.fn(async (_source: string, target: string) => {
         if (occupied.has(target) && !trashed.includes(target)) {
@@ -77,11 +80,17 @@ vi.mock('#lib/stores/toast.svelte.js', () => ({
     }
 }));
 
-import { transferFiles, writeResolvingConflict } from './file-transfer.svelte';
+import {
+    chooseSaveTarget,
+    transferFiles,
+    writeResolvingConflict,
+    type SaveTarget
+} from './file-transfer.svelte';
 
 const SOURCE = 'C:\\photos\\photo.jpg';
 const DESTINATION = 'C:\\photos\\photo.png';
 const ORPHAN = 'C:\\photos\\photo.png.xmp';
+const ASKED: SaveTarget = { path: DESTINATION, existing: { replace: 'asked' } };
 
 function writeBesideOrphan() {
     const written: string[] = [];
@@ -94,6 +103,28 @@ function writeBesideOrphan() {
     return { write, written };
 }
 
+describe('choosing a name in the save dialog', () => {
+    it('allows replacing the version of the file there when the dialog closed', async () => {
+        const { save } = await import('@tauri-apps/plugin-dialog');
+        vi.mocked(save).mockResolvedValueOnce(DESTINATION);
+
+        expect(await chooseSaveTarget({})).toEqual({
+            path: DESTINATION,
+            existing: { replace: `revision:${DESTINATION}` }
+        });
+    });
+
+    it('refuses any file under a name that was free', async () => {
+        const { save } = await import('@tauri-apps/plugin-dialog');
+        vi.mocked(save).mockResolvedValueOnce('C:\\photos\\new.png');
+
+        expect(await chooseSaveTarget({})).toEqual({
+            path: 'C:\\photos\\new.png',
+            existing: 'refuse'
+        });
+    });
+});
+
 describe('writing under a name from the save dialog', () => {
     beforeEach(() => {
         trashed.length = 0;
@@ -104,7 +135,7 @@ describe('writing under a name from the save dialog', () => {
         answer = { action: 'replace', applyToAll: false };
         const { write, written } = writeBesideOrphan();
 
-        const saved = await writeResolvingConflict(SOURCE, DESTINATION, write);
+        const saved = await writeResolvingConflict(SOURCE, ASKED, write);
 
         expect(questions.map((question) => [question.source, question.target])).toEqual([
             [SOURCE, ORPHAN]
@@ -114,11 +145,28 @@ describe('writing under a name from the save dialog', () => {
         expect(saved).toBe(DESTINATION);
     });
 
+    it('replaces only the file the dialog asked about, and a new name only while it is free', async () => {
+        answer = { action: 'rename', newName: 'photo (2).png', applyToAll: false };
+        const write = vi.fn(async (target: string) => {
+            if (target === DESTINATION) {
+                throw { code: 'file.exists', params: { name: 'photo.png' }, detail: 'exists' };
+            }
+        });
+
+        const saved = await writeResolvingConflict(SOURCE, ASKED, write);
+
+        expect(write.mock.calls).toEqual([
+            [DESTINATION, { replace: 'asked' }],
+            ['C:\\photos\\photo (2).png', 'refuse']
+        ]);
+        expect(saved).toBe('C:\\photos\\photo (2).png');
+    });
+
     it('"Cancel" touches nothing', async () => {
         answer = { action: 'cancel' };
         const { write, written } = writeBesideOrphan();
 
-        const saved = await writeResolvingConflict(SOURCE, DESTINATION, write);
+        const saved = await writeResolvingConflict(SOURCE, ASKED, write);
 
         expect(saved).toBeNull();
         expect(trashed).toEqual([]);

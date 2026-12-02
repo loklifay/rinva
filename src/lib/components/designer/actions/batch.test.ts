@@ -139,7 +139,7 @@ describe('batch processing with an action', () => {
         );
 
         expect(backend.saved).toMatchObject([
-            { path: 'C:\\src\\a.jpg', existing: 'replace', metadataFrom: 'C:\\src\\a.jpg' }
+            { path: 'C:\\src\\a.jpg', existing: 'overwrite', metadataFrom: 'C:\\src\\a.jpg' }
         ]);
     });
 

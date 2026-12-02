@@ -299,8 +299,19 @@ describe('designerService envelope', () => {
         const cases: Array<[string, () => Promise<unknown>, unknown]> = [
             [
                 'save_designer_image',
-                () => saveDesignerImage(PNG, { path: 'C:\\out.png', format: null, quality: 90 }),
-                { path: 'C:\\out.png', format: null, quality: 90 }
+                () =>
+                    saveDesignerImage(PNG, {
+                        path: 'C:\\out.png',
+                        format: null,
+                        quality: 90,
+                        existing: { replace: '1.2.3.4' }
+                    }),
+                {
+                    path: 'C:\\out.png',
+                    format: null,
+                    quality: 90,
+                    existing: { replace: '1.2.3.4' }
+                }
             ],
             [
                 'select_object',

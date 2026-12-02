@@ -1414,10 +1414,12 @@ pub(crate) fn save_image_with_metadata(
 }
 
 /// Saves `frame` (page or animation frame, zero when `None`) as the viewer shows it.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn save_image_as(
     source_path: String,
     dest_path: String,
+    existing: ExistingDestination,
     rotation: i32,
     flip_horizontal: bool,
     flip_vertical: bool,
@@ -1431,7 +1433,7 @@ pub async fn save_image_as(
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
-        let destination = ChosenDestination::claim(&dest_path, ExistingDestination::Replace)?;
+        let destination = ChosenDestination::claim(&dest_path, existing)?;
         refuse_frame_loss(&source_path, destination.edit())?;
         let frame = frame.unwrap_or(0);
 
@@ -1503,6 +1505,7 @@ fn save_jpeg_losslessly(
 pub async fn resize_image(
     source_path: String,
     dest_path: String,
+    existing: ExistingDestination,
     width: u32,
     height: u32,
     maintain_aspect: bool,
@@ -1521,7 +1524,7 @@ pub async fn resize_image(
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
-        let destination = ChosenDestination::claim(&dest_path, ExistingDestination::Replace)?;
+        let destination = ChosenDestination::claim(&dest_path, existing)?;
         refuse_frame_loss(&source_path, destination.edit())?;
 
         // The sizes are for the frame already rotated by EXIF.
@@ -1755,15 +1758,27 @@ pub async fn open_in_explorer(path: String) -> CommandResult<()> {
     Ok(())
 }
 
-/// What to do when a file already exists under the destination name.
+/// What to do when a file already exists under the destination name. A free name is always
+/// reserved ([`ReservedPath`]), so a file created during the write is refused.
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ExistingDestination {
-    /// Replace a file present when the write starts: the system save dialog asked about it. A
-    /// file created after that is refused like with `Refuse`.
-    Replace,
-    /// Fail with `FileExists`, leaving the file alone ([`ReservedPath`] closes the race).
+    /// Replace the file the system save dialog asked about, taken by [`destination_revision`]
+    /// when it closed. Any other file under the name fails with `FileExists`.
+    Replace(FileRevision),
+    /// Replace whatever file is there: a write over its own source or the designer's document.
+    Overwrite,
+    /// Fail with `FileExists`, leaving the file alone.
     Refuse,
+}
+
+/// Version of the file under a name chosen in the system save dialog, `None` if the name is
+/// free. Taken right after the dialog closes and passed back as [`ExistingDestination::Replace`].
+#[tauri::command]
+pub async fn destination_revision(path: String) -> CommandResult<Option<FileRevision>> {
+    tokio::task::spawn_blocking(move || FileRevision::of_existing(&resolve_output_path(&path)?))
+        .await
+        .context("Task failed")?
 }
 
 #[derive(serde::Deserialize)]
@@ -1787,6 +1802,7 @@ pub struct ConvertOptions {
 pub struct TraceOptions {
     pub source_path: String,
     pub dest_path: String,
+    pub existing: ExistingDestination,
     pub color_mode: Option<String>,
     pub hierarchical: Option<String>,
     pub filter_speckle: Option<usize>,
@@ -1987,12 +2003,17 @@ pub(crate) fn edit_destination(path: &str) -> CommandResult<FileEdit> {
 }
 
 impl ExistingDestination {
-    /// Reserves the destination name unless a file to replace is already there. A replacement
-    /// covers only a file present when the write starts, the one the save dialog asked about.
+    /// Reserves the destination name unless a file to replace is already there.
     fn reserve(self, edit: &FileEdit) -> CommandResult<Option<ReservedPath>> {
         let path = Path::new(edit.path());
-        if self == Self::Replace && path.exists() {
-            return Ok(None);
+        match self {
+            Self::Overwrite if path.exists() => return Ok(None),
+            Self::Replace(asked) => match FileRevision::of_existing(path)? {
+                Some(current) if current == asked => return Ok(None),
+                Some(_) => return Err(name_taken(path)),
+                None => {}
+            },
+            Self::Overwrite | Self::Refuse => {}
         }
         ReservedPath::claim(path.to_path_buf()).map(Some)
     }
@@ -2108,8 +2129,7 @@ pub(crate) async fn trace_to_svg_cancellable(
 
     tokio::task::spawn_blocking(move || {
         let safe_dest = resolve_output_path(&options.dest_path)?;
-        let destination =
-            ChosenDestination::claim(&safe_dest.to_string_lossy(), ExistingDestination::Replace)?;
+        let destination = ChosenDestination::claim(&safe_dest.to_string_lossy(), options.existing)?;
 
         let color_mode = match options.color_mode.as_deref() {
             Some("binary") => ColorMode::Binary,
@@ -2576,15 +2596,15 @@ mod tests {
         );
     }
 
-    /// The save dialog asked only about a file present when it closed, so a free name is reserved
-    /// against another program saving there before the result is published.
+    /// A free name is reserved against another program saving there before the result is
+    /// published, even by a write allowed to replace a file.
     #[test]
     fn a_replacing_write_reserves_a_name_that_was_free() {
         let dir = tempfile::tempdir().expect("tempdir");
         let free = dir.path().join("free.png");
 
         let destination =
-            ChosenDestination::claim(&free.to_string_lossy(), ExistingDestination::Replace)
+            ChosenDestination::claim(&free.to_string_lossy(), ExistingDestination::Overwrite)
                 .expect("claim");
 
         assert_eq!(
@@ -2833,7 +2853,7 @@ mod tests {
             ConvertOptions {
                 source_path: source.to_string_lossy().to_string(),
                 dest_path: dest.to_string_lossy().to_string(),
-                existing: ExistingDestination::Replace,
+                existing: ExistingDestination::Replace(FileRevision::of(&dest).expect("revision")),
                 format: "png".to_string(),
                 quality: None,
                 png_compression: None,
@@ -3056,6 +3076,7 @@ mod tests {
             TraceOptions {
                 source_path: source.to_string_lossy().to_string(),
                 dest_path: dest.to_string_lossy().to_string(),
+                existing: ExistingDestination::Refuse,
                 color_mode: None,
                 hierarchical: None,
                 filter_speckle: None,
@@ -3111,6 +3132,7 @@ mod tests {
             TraceOptions {
                 source_path: source.to_string_lossy().to_string(),
                 dest_path: dest.to_string_lossy().to_string(),
+                existing: ExistingDestination::Refuse,
                 color_mode: None,
                 hierarchical: None,
                 filter_speckle: None,
@@ -3151,6 +3173,7 @@ mod tests {
             TraceOptions {
                 source_path: source.to_string_lossy().to_string(),
                 dest_path: dest.to_string_lossy().to_string(),
+                existing: ExistingDestination::Refuse,
                 color_mode: None,
                 hierarchical: None,
                 filter_speckle: None,
@@ -3185,6 +3208,7 @@ mod tests {
             TraceOptions {
                 source_path: source.to_string_lossy().to_string(),
                 dest_path: dest.to_string_lossy().to_string(),
+                existing: ExistingDestination::Replace(FileRevision::of(&dest).expect("revision")),
                 color_mode: None,
                 hierarchical: None,
                 filter_speckle: None,

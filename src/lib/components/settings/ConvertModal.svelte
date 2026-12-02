@@ -22,11 +22,13 @@
         getSvgInfo,
         type FrameInfo
     } from '#lib/services/tauri/index.js';
-    import { save } from '@tauri-apps/plugin-dialog';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText, isCancelled } from '#lib/errors.js';
     import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
-    import { writeResolvingConflict } from '#lib/services/file-transfer.svelte.js';
+    import {
+        chooseSaveTarget,
+        writeResolvingConflict
+    } from '#lib/services/file-transfer.svelte.js';
     import { HexDraft } from '#lib/components/ui/hexDraft.svelte.js';
 
     interface Props {
@@ -245,29 +247,30 @@
         try {
             const baseName = currentImage.name.replace(/\.[^.]+$/, '');
 
-            const destPath = await save({
+            const destination = await chooseSaveTarget({
                 defaultPath: besideCurrentImage(`${baseName}.${format}`),
                 filters: [{ name: getFormatName(format), extensions: [format] }]
             });
 
-            if (destPath) {
+            if (destination) {
                 const requestId = nextBatchId();
                 runningRequestId = requestId;
                 runningIsTrace = trace;
                 const converted = await writeResolvingConflict(
                     currentImage.path,
-                    destPath,
-                    (target) =>
+                    destination,
+                    (target, existing) =>
                         trace
                             ? traceToSvg(requestId, {
                                   sourcePath: currentImage.path,
                                   destPath: target,
+                                  existing,
                                   ...traceOptions
                               })
                             : convertImage(requestId, {
                                   sourcePath: currentImage.path,
                                   destPath: target,
-                                  existing: 'replace',
+                                  existing,
                                   format,
                                   ...codec,
                                   backgroundColor: background,

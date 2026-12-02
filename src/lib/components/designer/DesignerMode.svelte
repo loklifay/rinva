@@ -41,7 +41,11 @@
     import { pngToCanvas } from './png';
     import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
     import { logError } from '#lib/services/diagnostics.js';
-    import { writeResolvingConflict } from '#lib/services/file-transfer.svelte.js';
+    import {
+        chooseSaveTarget,
+        writeResolvingConflict,
+        type SaveTarget
+    } from '#lib/services/file-transfer.svelte.js';
     import { listen, type UnlistenFn } from '@tauri-apps/api/event';
     import { createListeners } from '#lib/services/listeners.js';
     import DesignerHeader from './DesignerHeader.svelte';
@@ -1383,16 +1387,16 @@
             return true;
         }
         const path = designerStore.state.imagePath;
-        return path ? writeImage(path) : handleSaveAs();
+        return path ? writeImage({ path, existing: 'overwrite' }) : handleSaveAs();
     }
 
     /** @returns whether the copy was saved; dismissing the dialog is not a save. */
     async function handleSaveAs(): Promise<boolean> {
         if (!canvasApi) return false;
 
-        let destPath: string | null;
+        let destination: SaveTarget | null;
         try {
-            destPath = await save({
+            destination = await chooseSaveTarget({
                 defaultPath: suggestionBase().replace(/\.[^.]+$/, '_edited.png'),
                 filters: await saveImageFilters($t('common.images'))
             });
@@ -1401,14 +1405,14 @@
             toast.error($t('toast.saveFailed'));
             return false;
         }
-        return destPath ? writeImage(destPath) : false;
+        return destination ? writeImage(destination) : false;
     }
 
     /**
      * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC and SVG
      * cannot be written in place and fall back to Save As.
      */
-    async function writeImage(path: string): Promise<boolean> {
+    async function writeImage(destination: SaveTarget): Promise<boolean> {
         const api = canvasApi;
         if (!api) return false;
         /** Whether it was written; a string is a format the backend cannot write in place. */
@@ -1418,8 +1422,14 @@
                 const png = await api.getCanvasPng();
                 const imagePath = designerStore.state.imagePath;
 
-                const saved = await writeResolvingConflict(imagePath ?? path, path, (target) =>
-                    saveDesignerImage(png, documentSavePayload(imagePath, target, { kind: 'save' }))
+                const saved = await writeResolvingConflict(
+                    imagePath ?? destination.path,
+                    destination,
+                    (target, existing) =>
+                        saveDesignerImage(png, {
+                            ...documentSavePayload(imagePath, target, { kind: 'save' }),
+                            existing
+                        })
                 );
                 if (!saved) return false;
 
@@ -1453,9 +1463,9 @@
         const api = canvasApi;
         if (!api) return false;
         recordCommand({ kind: 'export', ...options });
-        let path: string | null;
+        let chosen: SaveTarget | null;
         try {
-            path = await save({
+            chosen = await chooseSaveTarget({
                 defaultPath: exportPath(suggestionBase(), options.format),
                 filters: [
                     {
@@ -1469,8 +1479,8 @@
             toast.error($t('toast.saveFailed'));
             return false;
         }
-        if (!path) return false;
-        const destination = path;
+        if (!chosen) return false;
+        const destination = chosen;
         const exported = await runExclusive(async () => {
             try {
                 const png = await exportPng(snapshot, designerStore.state.revision, () =>
@@ -1478,18 +1488,18 @@
                 );
                 const imagePath = designerStore.state.imagePath;
                 const written = await writeResolvingConflict(
-                    imagePath ?? destination,
+                    imagePath ?? destination.path,
                     destination,
-                    (target) =>
-                        saveDesignerImage(
-                            png,
-                            documentSavePayload(
+                    (target, existing) =>
+                        saveDesignerImage(png, {
+                            ...documentSavePayload(
                                 imagePath,
                                 target,
                                 exportWrite(),
                                 exportQuality(options)
-                            )
-                        )
+                            ),
+                            existing
+                        })
                 );
                 if (!written) return false;
                 toast.success($t('designer.export.done'));

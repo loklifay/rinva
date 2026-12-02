@@ -672,6 +672,7 @@ pub async fn remove_background(
     custom_model_path: Option<String>,
     device: Option<InferenceDevice>,
     output_path: Option<String>,
+    existing: Option<ExistingDestination>,
 ) -> CommandResult<ImageData> {
     crate::archive::ensure_ready(&path).await?;
 
@@ -683,7 +684,9 @@ pub async fn remove_background(
         device,
     };
 
-    remove_background_with(path, output_path, async |img| {
+    let output =
+        output_path.map(|output| (output, existing.unwrap_or(ExistingDestination::Refuse)));
+    remove_background_with(path, output, async |img| {
         choice.run(img, &window, cancel.token()).await
     })
     .await
@@ -693,26 +696,21 @@ pub async fn remove_background(
 /// sidecar is rejected early to save a cloud request; the check before the write decides.
 pub async fn remove_background_with(
     path: String,
-    output_path: Option<String>,
+    output: Option<(String, ExistingDestination)>,
     provider: impl AsyncFnOnce(DynamicImage) -> CommandResult<image::RgbaImage>,
 ) -> CommandResult<ImageData> {
-    let writes_result = output_path.is_some();
-    let early_destination = output_path.clone();
-    let (source, revision, existing) = tokio::task::spawn_blocking(move || {
-        let mut existing = ExistingDestination::Refuse;
+    let writes_result = output.is_some();
+    let early_destination = output.as_ref().map(|(path, _)| path.clone());
+    let (source, revision) = tokio::task::spawn_blocking(move || {
         if let Some(destination) = early_destination {
             let destination = crate::utils::resolve_output_path(&destination)?;
             crate::commands::file_ops::refuse_unclaimed_sidecar(&destination)?;
-            // The save dialog asked about this file; one created during the request is refused.
-            if destination.exists() {
-                existing = ExistingDestination::Replace;
-            }
         }
         let revision = writes_result
             .then(|| ContentRevision::read(&path))
             .transpose()?;
         let source = crate::pixel_source::read(&path).context("Failed to open image")?;
-        Ok::<_, CommandError>((source, revision, existing))
+        Ok::<_, CommandError>((source, revision))
     })
     .await
     .context("Task failed")??;
@@ -721,9 +719,9 @@ pub async fn remove_background_with(
 
     let result_rgba = provider(image).await?;
 
-    let output = output_path
+    let output = output
         .zip(revision)
-        .map(|(out_path, revision)| (out_path, revision, existing));
+        .map(|((out_path, existing), revision)| (out_path, revision, existing));
     let asset_marker = cache_result_png(result_rgba, metadata, output).await?;
 
     Ok(ImageData {
