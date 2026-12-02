@@ -6,12 +6,15 @@
 
 use super::envelope::unpack_call;
 use crate::atomic_write::{Durability, TempExtension, TempFile, publish_temp};
-use crate::commands::file_ops::{ChosenDestination, ExistingDestination, refuse_unclaimed_sidecar};
+use crate::commands::file_ops::{
+    ChosenDestination, ExistingDestination, claim_numbered_sibling, refuse_unclaimed_sidecar,
+};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileEdit;
 use crate::timelapse::{TimelapseEncoder, TimelapseFormat};
 use crate::utils::resolve_output_path;
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -66,7 +69,9 @@ impl Output {
         })
     }
 
-    fn publish(self) -> CommandResult<u64> {
+    /// A recording is minutes of work, so a name taken meanwhile does not lose it: the file goes
+    /// to the first free `name (N).ext` instead.
+    fn publish(self) -> CommandResult<Published> {
         let Self {
             encoder,
             file,
@@ -76,12 +81,34 @@ impl Output {
         } = self;
         encoder.finish().context("Failed to save image")?;
         let size = file.metadata().context("Failed to save image")?.len();
-        let chosen = ChosenDestination::claim(&destination.to_string_lossy(), existing)?;
-        chosen.edit().publishing();
-        publish_temp(temp, file, Durability::Synced, &destination)?;
-        chosen.commit();
-        Ok(size)
+        match ChosenDestination::claim(&destination.to_string_lossy(), existing) {
+            Ok(chosen) => {
+                chosen.edit().publishing();
+                publish_temp(temp, file, Durability::Synced, &destination)?;
+                chosen.commit();
+                Ok(Published {
+                    path: destination.to_string_lossy().into_owned(),
+                    size,
+                })
+            }
+            Err(error) if error.code() == ErrorCode::FileExists => {
+                let reserved = claim_numbered_sibling(&destination)?;
+                let path = reserved.path().to_string_lossy().into_owned();
+                let _edit = FileEdit::begin(&path);
+                publish_temp(temp, file, Durability::Synced, reserved.path())?;
+                reserved.commit();
+                Ok(Published { path, size })
+            }
+            Err(error) => Err(error),
+        }
     }
+}
+
+/// Where a finished recording was published and its size in bytes.
+#[derive(Debug, Serialize)]
+pub struct Published {
+    pub path: String,
+    pub size: u64,
 }
 
 fn not_recording() -> CommandError {
@@ -183,12 +210,11 @@ pub async fn add_timelapse_frame(
     .context("Task error")?
 }
 
-/// Returns the file size in bytes.
 #[tauri::command]
 pub async fn finish_timelapse(
     state: tauri::State<'_, TimelapseState>,
     id: u64,
-) -> CommandResult<u64> {
+) -> CommandResult<Published> {
     let recording = state.take(id).ok_or_else(not_recording)?;
     tokio::task::spawn_blocking(move || {
         let output = recording.output.lock().take().ok_or_else(not_recording)?;
@@ -272,11 +298,12 @@ mod tests {
         )
         .expect("open");
         output.encoder.push(&[255; 64], 100).expect("frame");
-        let size = output.publish().expect("publish");
+        let published = output.publish().expect("publish");
 
         assert_eq!(entries(dir.path()), ["timelapse.png"]);
+        assert_eq!(published.path, dest.to_string_lossy());
         let written = std::fs::read(&dest).expect("read");
-        assert_eq!(written.len() as u64, size);
+        assert_eq!(written.len() as u64, published.size);
         assert!(written.starts_with(b"\x89PNG"));
     }
 
@@ -306,11 +333,21 @@ mod tests {
             std::fs::write(&newer, b"saved meanwhile").expect("write newer");
             std::fs::rename(&newer, dest).expect("save under the name");
 
-            let error = output.publish().expect_err("the new file must be kept");
+            let published = output.publish().expect("the recording must not be lost");
 
-            assert_eq!(error.code(), ErrorCode::FileExists);
             assert_eq!(std::fs::read(dest).expect("read"), b"saved meanwhile");
+            let numbered = dest.with_file_name(format!(
+                "{} (2).gif",
+                dest.file_stem().expect("stem").to_string_lossy()
+            ));
+            assert_eq!(published.path, numbered.to_string_lossy());
+            let written = std::fs::read(&numbered).expect("read the recording");
+            assert_eq!(written.len() as u64, published.size);
+            assert!(written.starts_with(b"GIF89a"));
         }
-        assert_eq!(entries(dir.path()), ["asked.gif", "free.gif"]);
+        assert_eq!(
+            entries(dir.path()),
+            ["asked (2).gif", "asked.gif", "free (2).gif", "free.gif"]
+        );
     }
 }

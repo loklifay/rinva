@@ -1310,6 +1310,7 @@
             "submit": "Record…",
             "working": "Recording timelapse…",
             "done": "Timelapse saved: {size}",
+            "doneRenamed": "The name was taken meanwhile, so the timelapse is saved as “{name}”: {size}",
             "cancelled": "Timelapse recording cancelled",
             "failed": "Could not record the timelapse"
         },

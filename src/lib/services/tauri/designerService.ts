@@ -362,11 +362,17 @@ export async function addTimelapseFrame(
     await invoke('add_timelapse_frame', packCall({ id, delayMs }, [bytes]));
 }
 
-/** Resolves to the file size in bytes. */
-export async function finishTimelapse(id: number, path: string): Promise<number> {
-    const size = await invoke<number>('finish_timelapse', { id });
-    reportOwnWrites([path]);
-    return size;
+/** Where the recording was published and its size in bytes. */
+export interface PublishedTimelapse {
+    /** The chosen path, or the first free `name (N).ext` if the name was taken meanwhile. */
+    path: string;
+    size: number;
+}
+
+export async function finishTimelapse(id: number): Promise<PublishedTimelapse> {
+    const published = await invoke<PublishedTimelapse>('finish_timelapse', { id });
+    reportOwnWrites([published.path]);
+    return published;
 }
 
 /** Abandons the recording: the partial file is removed and the destination is untouched. */

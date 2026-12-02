@@ -327,6 +327,11 @@ fn numbered_siblings(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .map(move |candidate| path.with_file_name(format!("{base} ({candidate}){extension}")))
 }
 
+/// Reserves the first free `name (N).ext` next to `path`.
+pub(crate) fn claim_numbered_sibling(path: &Path) -> CommandResult<ReservedPath> {
+    ReservedPath::claim_first_free(numbered_siblings(path), || no_free_name(path))
+}
+
 fn no_free_name(path: &Path) -> CommandError {
     CommandError::new(
         ErrorCode::NoFreeName,

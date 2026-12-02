@@ -123,6 +123,7 @@
         defaultTimelapseOptions,
         playTimelapse,
         timelapseDelays,
+        timelapseDoneMessage,
         timelapseExtension,
         timelapsePath,
         timelapseSize,
@@ -1579,13 +1580,14 @@
                     toast.info($t('designer.timelapse.cancelled'));
                     return;
                 }
-                const bytes = await finishTimelapse(id, destination);
+                const published = await finishTimelapse(id);
                 showTimelapse = false;
-                toast.success(
-                    $t('designer.timelapse.done', {
-                        values: { size: formatFileSize(bytes, $locale ?? undefined) }
-                    })
+                const message = timelapseDoneMessage(
+                    destination,
+                    published,
+                    formatFileSize(published.size, $locale ?? undefined)
                 );
+                toast.success($t(message.key, { values: message.values }));
             } catch (error) {
                 logError('Timelapse failed', error);
                 await abortTimelapse(id).catch((abortError: unknown) =>
