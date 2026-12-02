@@ -126,8 +126,8 @@
 </script>
 
 <div class="tag-input" class:disabled>
-    <span class="tag-label" id="tag-label-{label}">{label}</span>
-    <ul class="tags underline-field" aria-labelledby="tag-label-{label}">
+    <span class="tag-label" id="{uid}-label">{label}</span>
+    <ul class="tags underline-field" aria-labelledby="{uid}-label">
         {#each value as item, index (item)}
             <li class="tag">
                 <span class="tag-text">{item}</span>
@@ -179,7 +179,7 @@
                 aria-activedescendant={listOpen && activeIndex >= 0
                     ? optionId(activeIndex)
                     : undefined}
-                aria-labelledby="tag-label-{label}"
+                aria-labelledby="{uid}-label"
                 oninput={handleInput}
                 onkeydown={handleKeydown}
                 onblur={commit}
@@ -189,7 +189,7 @@
                     id="{uid}-suggestions"
                     class="tag-suggestions"
                     role="listbox"
-                    aria-labelledby="tag-label-{label}"
+                    aria-labelledby="{uid}-label"
                 >
                     {#each matches as word, index (word)}
                         <!-- pointerdown, not click: the field blur would add a fragment first. -->

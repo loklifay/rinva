@@ -6,13 +6,15 @@
         partial?: string[];
         suggestions?: string[];
         disabled?: boolean;
+        label?: string;
     }
 
     let {
         value = $bindable(['sea', 'sunset']),
         partial = $bindable([]),
         suggestions = [],
-        disabled = false
+        disabled = false,
+        label = 'Keywords'
     }: Props = $props();
 </script>
 
@@ -20,7 +22,7 @@
     {value}
     {partial}
     {suggestions}
-    label="Keywords"
+    {label}
     placeholder="Enter or comma"
     promoteLabel="Make common"
     {disabled}

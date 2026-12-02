@@ -112,12 +112,15 @@ describe('multi-value field', () => {
     });
 
     it('chips are announced as a list and the remove button has an accessible name', () => {
-        render();
+        render({ label: 'Search keywords' });
 
         const list = target.querySelector('ul');
-        expect(list?.getAttribute('aria-labelledby')).toBe('tag-label-Keywords');
+        const labelIds = (list?.getAttribute('aria-labelledby') ?? '').split(/\s+/);
+        expect(labelIds.map((id) => document.getElementById(id)?.textContent)).toEqual([
+            'Search keywords'
+        ]);
         const remove = target.querySelectorAll('.tag-remove')[0];
-        expect(remove.getAttribute('aria-label')).toBe('Keywords: sea');
+        expect(remove.getAttribute('aria-label')).toBe('Search keywords: sea');
     });
 
     function suggestions(): string[] {
