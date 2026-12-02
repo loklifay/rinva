@@ -10,14 +10,12 @@
     } from '#lib/components/ui/index.js';
     import { locale, t } from '#lib/i18n/index.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
-    import { listen } from '@tauri-apps/api/event';
-    import { createListeners } from '#lib/services/listeners.js';
+    import { modelDownloads } from '#lib/stores/modelDownloads.svelte.js';
     import { open } from '@tauri-apps/plugin-dialog';
-    import { onMount } from 'svelte';
+    import { onMount, untrack } from 'svelte';
     import {
         listAvailableModels,
         listDownloadedModels,
-        downloadModel,
         deleteModel,
         getModelsDir,
         isLocalProcessingAvailable,
@@ -25,9 +23,8 @@
     } from '#lib/services/tauri/backgroundService.js';
     import { formatFileSize } from '#lib/utils.js';
     import type { BackgroundRemovalProvider } from '#lib/types/index.js';
-    import { errorText, isCancelled } from '#lib/errors.js';
+    import { errorText } from '#lib/errors.js';
     import { toast } from '#lib/stores/toast.svelte.js';
-    import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
     import { localModelOptions } from '#lib/services/background-models.js';
     import SettingsSection from '../SettingsSection.svelte';
     import SettingRow from '../SettingRow.svelte';
@@ -99,9 +96,6 @@
         )
     );
     let modelsDir = $state<string>('');
-    let downloadingModel = $state<string | null>(null);
-    let downloadProgress = $state<number>(0);
-    let downloadRequestId: number | null = null;
     let loading = $state(false);
     let error = $state<string | null>(null);
     let localProcessingAvailable = $state<boolean | null>(null);
@@ -109,26 +103,15 @@
     let removeBgShortcut = $derived((settingsStore.state.shortcuts.removeBackground ?? '').trim());
 
     onMount(() => {
-        const listeners = createListeners();
-        void listeners.add(
-            () =>
-                listen<{ modelId: string; progress: number }>(
-                    'model-download-progress',
-                    (event) => {
-                        if (event.payload.modelId === downloadingModel) {
-                            downloadProgress = event.payload.progress;
-                        }
-                    }
-                ),
-            (e) => console.error('Failed to listen for model-download-progress:', e)
-        );
+        void isLocalProcessingAvailable().then((available) => {
+            localProcessingAvailable = available;
+        });
+    });
 
-        void (async () => {
-            localProcessingAvailable = await isLocalProcessingAvailable();
-            await loadModels();
-        })();
-
-        return () => listeners.dispose();
+    // Also reloads after a download that finished while the tab was closed.
+    $effect(() => {
+        void modelDownloads.completed;
+        untrack(() => void loadModels());
     });
 
     async function loadModels() {
@@ -145,31 +128,6 @@
         } finally {
             loading = false;
         }
-    }
-
-    async function handleDownloadModel(modelId: string) {
-        downloadingModel = modelId;
-        downloadProgress = 0;
-        error = null;
-        const requestId = nextBatchId();
-        downloadRequestId = requestId;
-
-        try {
-            await downloadModel(requestId, modelId);
-            settingsStore.addBackgroundRemovalDownloadedModel(modelId);
-            await loadModels();
-        } catch (e) {
-            // A partial download is kept and the next attempt resumes it.
-            if (!isCancelled(e)) error = errorText(e);
-        } finally {
-            downloadingModel = null;
-            downloadProgress = 0;
-            downloadRequestId = null;
-        }
-    }
-
-    function handleCancelDownload() {
-        if (downloadRequestId !== null) cancelBatch(downloadRequestId);
     }
 
     async function handleDeleteModel(model: ModelInfo) {
@@ -306,8 +264,8 @@
     </SettingsSection>
 
     <SettingsSection title={$t('settings.bgRemovalDownloadModels')} icon="download">
-        {#if error}
-            <div class="error-box">{error}</div>
+        {#if error ?? modelDownloads.failure}
+            <div class="error-box">{error ?? modelDownloads.failure}</div>
         {/if}
 
         <div class="models-list">
@@ -321,19 +279,20 @@
                         </span>
                     </div>
                     <div class="model-actions">
-                        {#if downloadingModel === model.id}
+                        {#if modelDownloads.isActive(model.id)}
+                            {@const progress = modelDownloads.progress(model.id)}
                             <div
                                 class="download-progress"
                                 role="progressbar"
                                 aria-valuemin={0}
                                 aria-valuemax={100}
-                                aria-valuenow={downloadProgress}
+                                aria-valuenow={progress}
                                 aria-label={model.name}
                             >
-                                <div class="progress-bar" style="width: {downloadProgress}%"></div>
-                                <span class="progress-text">{downloadProgress}%</span>
+                                <div class="progress-bar" style="width: {progress}%"></div>
+                                <span class="progress-text">{progress}%</span>
                             </div>
-                            <Button size="sm" onclick={handleCancelDownload}>
+                            <Button size="sm" onclick={() => modelDownloads.cancel(model.id)}>
                                 {$t('common.cancel')}
                             </Button>
                         {:else if model.downloaded}
@@ -348,7 +307,10 @@
                         {:else}
                             <IconButton
                                 size={28}
-                                onclick={() => handleDownloadModel(model.id)}
+                                onclick={() => {
+                                    error = null;
+                                    void modelDownloads.start(model.id);
+                                }}
                                 disabled={loading}
                                 title={$t('settings.bgRemovalDownload')}
                             >
