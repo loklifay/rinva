@@ -1530,9 +1530,9 @@
         const steps = timelapseSteps(history, historyIndex, options);
         if (steps.length < 2) return;
         const extension = timelapseExtension(options.format);
-        let path: string | null;
+        let chosen: SaveTarget | null;
         try {
-            path = await save({
+            chosen = await chooseSaveTarget({
                 defaultPath: timelapsePath(suggestionBase(), options.format),
                 filters: [{ name: options.format.toUpperCase(), extensions: [extension] }]
             });
@@ -1541,8 +1541,9 @@
             toast.error($t('toast.saveFailed'));
             return;
         }
-        if (!path) return;
-        const destination = path;
+        if (!chosen) return;
+        const destination = chosen.path;
+        const existing = chosen.existing;
         const size = timelapseSize(canvasWidth, canvasHeight, options.longSide);
         const frame = new OffscreenCanvas(size.width, size.height);
         const frameCtx = frame.getContext('2d', { willReadFrequently: true });
@@ -1557,6 +1558,7 @@
                 await beginTimelapse({
                     id,
                     path: destination,
+                    existing,
                     format: options.format,
                     width: size.width,
                     height: size.height,

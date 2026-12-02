@@ -6,7 +6,7 @@
 
 use super::envelope::unpack_call;
 use crate::atomic_write::{Durability, TempExtension, TempFile, publish_temp};
-use crate::commands::file_ops::{edit_destination, refuse_unclaimed_sidecar};
+use crate::commands::file_ops::{ChosenDestination, ExistingDestination, refuse_unclaimed_sidecar};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::timelapse::{TimelapseEncoder, TimelapseFormat};
 use crate::utils::resolve_output_path;
@@ -37,11 +37,15 @@ struct Output {
     file: File,
     temp: TempFile,
     destination: PathBuf,
+    /// Applied at publication, minutes after the save dialog: a file put under the name
+    /// meanwhile is refused.
+    existing: ExistingDestination,
 }
 
 impl Output {
     fn open(
         path: &str,
+        existing: ExistingDestination,
         format: TimelapseFormat,
         width: u32,
         height: u32,
@@ -58,6 +62,7 @@ impl Output {
             file: sync,
             temp,
             destination,
+            existing,
         })
     }
 
@@ -67,11 +72,13 @@ impl Output {
             file,
             temp,
             destination,
+            existing,
         } = self;
         encoder.finish().context("Failed to save image")?;
         let size = file.metadata().context("Failed to save image")?.len();
-        let _edit = edit_destination(&destination.to_string_lossy())?;
+        let chosen = ChosenDestination::claim(&destination.to_string_lossy(), existing)?;
         publish_temp(temp, file, Durability::Synced, &destination)?;
+        chosen.commit();
         Ok(size)
     }
 }
@@ -100,22 +107,40 @@ impl TimelapseState {
     }
 }
 
-/// `frames` is the number of frames to come; APNG stores it in the header.
-#[tauri::command]
-pub async fn begin_timelapse(
-    state: tauri::State<'_, TimelapseState>,
+/// Parameters of [`begin_timelapse`]. `frames` is the number of frames to come: APNG stores it in
+/// the header.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TimelapseStart {
     id: u64,
     path: String,
+    existing: ExistingDestination,
     format: TimelapseFormat,
     width: u32,
     height: u32,
     frames: u32,
+}
+
+#[tauri::command]
+pub async fn begin_timelapse(
+    state: tauri::State<'_, TimelapseState>,
+    start: TimelapseStart,
 ) -> CommandResult<()> {
+    let TimelapseStart {
+        id,
+        path,
+        existing,
+        format,
+        width,
+        height,
+        frames,
+    } = start;
     crate::read_only::deny_write(&path)?;
-    let output =
-        tokio::task::spawn_blocking(move || Output::open(&path, format, width, height, frames))
-            .await
-            .context("Task error")??;
+    let output = tokio::task::spawn_blocking(move || {
+        Output::open(&path, existing, format, width, height, frames)
+    })
+    .await
+    .context("Task error")??;
     let recording = Arc::new(Recording {
         id,
         output: Mutex::new(Some(output)),
@@ -210,13 +235,24 @@ mod tests {
         let dest = dir.path().join("timelapse.gif");
         std::fs::write(&dest, b"previous").expect("write previous");
 
-        let mut output =
-            Output::open(&dest.to_string_lossy(), TimelapseFormat::Gif, 4, 4, 1).expect("open");
+        let mut output = Output::open(
+            &dest.to_string_lossy(),
+            replacing(&dest),
+            TimelapseFormat::Gif,
+            4,
+            4,
+            1,
+        )
+        .expect("open");
         output.encoder.push(&[255; 64], 100).expect("frame");
         drop(output);
 
         assert_eq!(entries(dir.path()), ["timelapse.gif"]);
         assert_eq!(std::fs::read(&dest).expect("read"), b"previous");
+    }
+
+    fn replacing(path: &std::path::Path) -> ExistingDestination {
+        ExistingDestination::Replace(crate::file_edit::FileRevision::of(path).expect("revision"))
     }
 
     #[test]
@@ -225,8 +261,15 @@ mod tests {
         let dest = dir.path().join("timelapse.png");
         std::fs::write(&dest, b"previous").expect("write previous");
 
-        let mut output =
-            Output::open(&dest.to_string_lossy(), TimelapseFormat::Apng, 4, 4, 1).expect("open");
+        let mut output = Output::open(
+            &dest.to_string_lossy(),
+            replacing(&dest),
+            TimelapseFormat::Apng,
+            4,
+            4,
+            1,
+        )
+        .expect("open");
         output.encoder.push(&[255; 64], 100).expect("frame");
         let size = output.publish().expect("publish");
 
@@ -234,5 +277,39 @@ mod tests {
         let written = std::fs::read(&dest).expect("read");
         assert_eq!(written.len() as u64, size);
         assert!(written.starts_with(b"\x89PNG"));
+    }
+
+    /// A recording takes minutes, and another program may save under the chosen name meanwhile.
+    #[test]
+    fn a_file_saved_under_the_name_during_recording_is_not_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let free = dir.path().join("free.gif");
+        let asked = dir.path().join("asked.gif");
+        std::fs::write(&asked, b"asked about").expect("write asked");
+
+        for (dest, existing) in [
+            (&free, ExistingDestination::Refuse),
+            (&asked, replacing(&asked)),
+        ] {
+            let mut output = Output::open(
+                &dest.to_string_lossy(),
+                existing,
+                TimelapseFormat::Gif,
+                4,
+                4,
+                1,
+            )
+            .expect("open");
+            output.encoder.push(&[255; 64], 100).expect("frame");
+            let newer = dir.path().join("newer.gif");
+            std::fs::write(&newer, b"saved meanwhile").expect("write newer");
+            std::fs::rename(&newer, dest).expect("save under the name");
+
+            let error = output.publish().expect_err("the new file must be kept");
+
+            assert_eq!(error.code(), ErrorCode::FileExists);
+            assert_eq!(std::fs::read(dest).expect("read"), b"saved meanwhile");
+        }
+        assert_eq!(entries(dir.path()), ["asked.gif", "free.gif"]);
     }
 }

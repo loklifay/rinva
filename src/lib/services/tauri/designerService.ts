@@ -338,6 +338,8 @@ export interface TimelapseStart {
     /** Recording id; frames, finish and abort refer to it. */
     id: number;
     path: string;
+    /** Applied when the recording is published, not when it begins. */
+    existing: ExistingDestination;
     format: 'gif' | 'apng';
     width: number;
     height: number;
@@ -347,7 +349,7 @@ export interface TimelapseStart {
 
 /** Frames are encoded as they arrive; the file takes its final name in [`finishTimelapse`]. */
 export async function beginTimelapse(start: TimelapseStart): Promise<void> {
-    await invoke('begin_timelapse', { ...start });
+    await invoke('begin_timelapse', { start });
 }
 
 /** A frame is non-premultiplied RGBA of the timelapse size, as `getImageData` returns it. */

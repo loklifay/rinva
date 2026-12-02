@@ -6,6 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 import { invoke } from '@tauri-apps/api/core';
 import {
+    beginTimelapse,
     colorizeLineart,
     contentAwareFill,
     contentAwareMove,
@@ -340,6 +341,25 @@ describe('designerService envelope', () => {
             expect(actual.args).toEqual(expectedArgs);
             expect(Array.from(actual.image)).toEqual(Array.from(PNG));
         }
+    });
+});
+
+describe('timelapse recording', () => {
+    it('sends the start parameters as one object, with the answer of the save dialog', async () => {
+        mockedInvoke.mockClear();
+        const start = {
+            id: 7,
+            path: 'C:\\timelapse.gif',
+            existing: { replace: '1.2.3.4' },
+            format: 'gif',
+            width: 4,
+            height: 3,
+            frames: 2
+        } as const;
+
+        await beginTimelapse(start);
+
+        expect(mockedInvoke.mock.calls).toEqual([['begin_timelapse', { start }]]);
     });
 });
 
