@@ -31,6 +31,7 @@ mod app_icon;
 mod bmff_metadata;
 mod explorer_sort;
 mod frame_geometry;
+mod frame_rewrite;
 mod grid_cut;
 mod interface_zoom;
 mod jpeg_segments;

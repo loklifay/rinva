@@ -471,7 +471,8 @@
             "loadTimeout": "The image took too long to open",
             "regionOutOfBounds": "The selected area is outside the image",
             "rawCodecMissing": "This RAW has no embedded preview and nothing can develop it — install “Raw Image Extension” from the Microsoft Store",
-            "framesWouldBeLost": "“{name}” has several pages or frames, and saving over it would keep only one — save to a new file instead"
+            "framesWouldBeLost": "“{name}” has several pages or frames, and saving over it would keep only one — save to a new file instead",
+            "pagesDifferInSize": "The pages of “{name}” differ in size, so one crop area cannot fit them all — crop the page into a new file instead"
         },
         "exif": {
             "readFailed": "Could not read the existing metadata — it was left untouched",

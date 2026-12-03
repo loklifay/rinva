@@ -42,7 +42,7 @@ impl FrameInfo {
 }
 
 /// Frame cap when walking a container, so crafted files terminate.
-const MAX_FRAMES: u32 = 65_536;
+pub(crate) const MAX_FRAMES: u32 = 65_536;
 
 /// Frames or pages in a file, read from the container without decoding pixels.
 pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
@@ -158,6 +158,12 @@ impl Animation {
             canvas_bytes: u64::from(width) * u64::from(height) * 4,
         }))
     }
+}
+
+/// Frames of an animation, each composed on the full canvas as [`extract_frame`] returns it, under
+/// [`decode_limits`]. `None` if the format has no animation frames.
+pub(crate) fn composed_frames(path: &str) -> CommandResult<Option<Frames<'static>>> {
+    Ok(Animation::open(path)?.map(|animation| animation.frames))
 }
 
 /// Next frame; `wanted` is the index being sought, used in the error text.

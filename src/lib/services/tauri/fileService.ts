@@ -251,7 +251,10 @@ export async function clipboardHasImage(): Promise<boolean> {
     return await invoke<boolean>('clipboard_has_image');
 }
 
-/** `frame` is the page or animation frame to save; the backend refuses one over a multi-frame source. */
+/**
+ * `frame` is the page or animation frame to save. Over its own source with several frames or
+ * pages, the backend transforms all of them.
+ */
 export async function saveImageAs(
     sourcePath: string,
     destPath: string,

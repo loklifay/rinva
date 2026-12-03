@@ -139,6 +139,44 @@ impl Orientation {
     pub const fn swaps_axes(self) -> bool {
         self.quarters % 2 == 1
     }
+
+    pub fn inverse(self) -> Self {
+        if self.mirrored {
+            return self;
+        }
+        Self {
+            quarters: (4 - self.quarters) % 4,
+            mirrored: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn dimensions(self, (width, height): (u32, u32)) -> (u32, u32) {
+        if self.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// Where pixel `(x, y)` of a `width`×`height` image lands, which must lie inside the image.
+    #[must_use]
+    pub fn map_point(self, (x, y): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
+        let (mut x, mut y, mut width, mut height) = (x, y, width, height);
+        if self.mirrored {
+            x = width - 1 - x;
+        }
+        for _ in 0..self.quarters {
+            (x, y, width, height) = (height - 1 - y, x, height, width);
+        }
+        (x, y)
+    }
+}
+
+impl From<image::metadata::Orientation> for Orientation {
+    fn from(orientation: image::metadata::Orientation) -> Self {
+        Self::from_exif(orientation.to_exif())
+    }
 }
 
 /// Brings the image to what the viewer shows, for commands working on the on-screen result

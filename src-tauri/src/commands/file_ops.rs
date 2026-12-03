@@ -4,6 +4,9 @@ use crate::atomic_write::{
 use crate::commands::batch::FileFailure;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::{FileEdit, FileEditSet, FileRevision, OwnEdits};
+use crate::frame_rewrite::{
+    Encoding, ExactEdit, FrameEdit, replaces_frames, rewrite as rewrite_frames,
+};
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder, PixelSource};
 use crate::utils::{
     apply_view_transform, canonicalize_normalized, ext_of, output_format, parse_hex_color,
@@ -1432,7 +1435,8 @@ pub(crate) fn save_image_with_metadata(
     write_image_atomic(edit, |writer| metadata.encode(img, format, writer))
 }
 
-/// Saves `frame` (page or animation frame, zero when `None`) as the viewer shows it.
+/// Saves `frame` (page or animation frame, zero when `None`) as the viewer shows it. Over its own
+/// source with several frames or pages, every one of them is transformed instead.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn save_image_as(
@@ -1453,7 +1457,39 @@ pub async fn save_image_as(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, existing)?;
-        refuse_frame_loss(&source_path, destination.edit())?;
+        if replaces_frames(&source_path, destination.edit())? {
+            let transform = |image| {
+                Ok(apply_view_transform(
+                    image,
+                    rotation,
+                    flip_horizontal,
+                    flip_vertical,
+                    invert,
+                ))
+            };
+            let change = FrameEdit {
+                exact: Some(ExactEdit {
+                    orientation: crate::utils::Orientation::from_view(
+                        rotation,
+                        flip_horizontal,
+                        flip_vertical,
+                    ),
+                    invert,
+                    crop: None,
+                }),
+                frame: &transform,
+                same_size_pages: false,
+            };
+            rewrite_frames(
+                &source_path,
+                destination.edit(),
+                &change,
+                Encoding::default(),
+                None,
+            )?;
+            destination.commit();
+            return Ok(());
+        }
         let frame = frame.unwrap_or(0);
 
         if frame == 0
@@ -1520,7 +1556,8 @@ fn save_jpeg_losslessly(
     Ok(true)
 }
 
-/// Resizes `frame` (page or animation frame, zero when `None`).
+/// Resizes `frame` (page or animation frame, zero when `None`). Over its own source with several
+/// frames or pages, every one of them is resized instead.
 #[tauri::command]
 pub async fn resize_image(
     source_path: String,
@@ -1535,8 +1572,6 @@ pub async fn resize_image(
     crate::read_only::deny_write(&dest_path)?;
 
     tokio::task::spawn_blocking(move || {
-        use fast_image_resize as fir;
-
         if !maintain_aspect {
             ensure_resize_fits(width, height, 4)?;
         }
@@ -1545,30 +1580,29 @@ pub async fn resize_image(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, existing)?;
-        refuse_frame_loss(&source_path, destination.edit())?;
+        if replaces_frames(&source_path, destination.edit())? {
+            let resize = |image| resized(image, (width, height), maintain_aspect);
+            let change = FrameEdit {
+                exact: None,
+                frame: &resize,
+                same_size_pages: false,
+            };
+            rewrite_frames(
+                &source_path,
+                destination.edit(),
+                &change,
+                Encoding::default(),
+                None,
+            )?;
+            destination.commit();
+            return Ok(());
+        }
 
         // The sizes are for the frame already rotated by EXIF.
         let PixelSource { image, metadata } =
             crate::pixel_source::read_frame(&source_path, frame.unwrap_or(0))?;
         metadata.refuse_xmp_loss(destination.edit())?;
-        let (dst_w, dst_h) = resize_target(
-            (image.width(), image.height()),
-            (width, height),
-            maintain_aspect,
-        );
-        ensure_resize_fits(dst_w, dst_h, u64::from(image.color().bytes_per_pixel()))?;
-
-        // Not via RGBA8: 16-bit channels would be cut to eight.
-        let mut resized = DynamicImage::new(dst_w, dst_h, image.color());
-        fir::Resizer::new()
-            .resize(
-                &image,
-                &mut resized,
-                &fir::ResizeOptions::new()
-                    .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3)),
-            )
-            .context("Failed to resize")?;
-        drop(image);
+        let resized = resized(image, (width, height), maintain_aspect)?;
 
         let format = get_format_from_path(&dest_path)?;
         let final_img = without_unsupported_alpha(resized, format, || Ok(WHITE))?;
@@ -1578,6 +1612,31 @@ pub async fn resize_image(
         Ok(())
     })
     .await?
+}
+
+/// The frame resized to `requested` per [`resize_target`].
+fn resized(
+    image: DynamicImage,
+    requested: (u32, u32),
+    maintain_aspect: bool,
+) -> CommandResult<DynamicImage> {
+    use fast_image_resize as fir;
+
+    let (width, height) =
+        resize_target((image.width(), image.height()), requested, maintain_aspect);
+    ensure_resize_fits(width, height, u64::from(image.color().bytes_per_pixel()))?;
+
+    // Not via RGBA8: 16-bit channels would be cut to eight.
+    let mut resized = DynamicImage::new(width, height, image.color());
+    fir::Resizer::new()
+        .resize(
+            &image,
+            &mut resized,
+            &fir::ResizeOptions::new()
+                .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3)),
+        )
+        .context("Failed to resize")?;
+    Ok(resized)
 }
 
 /// Result dimensions. A zero side becomes one, and with aspect preserved the frame is fitted
@@ -1836,51 +1895,18 @@ pub struct TraceOptions {
 }
 
 /// Streams frames one by one, with [`crate::utils::decode_limits`] checked before allocation.
-/// Timestamps are `i32` milliseconds; an overflowing delay sum is an error.
 fn encode_gif_to_animated_webp(
     path: &str,
     quality: f32,
     stop: &crate::commands::cancel::StopToken,
 ) -> CommandResult<Vec<u8>> {
-    use image::codecs::gif::GifDecoder;
-    use image::{AnimationDecoder, ImageDecoder};
-    use std::fs::File;
-
-    let file = File::open(path).context("Failed to open GIF")?;
-    let mut decoder =
-        GifDecoder::new(std::io::BufReader::new(file)).context("Failed to read GIF")?;
-    decoder.set_limits(crate::utils::decode_limits())?;
-    let (w, h) = decoder.dimensions();
-
-    // `true` enables mixed mode: libwebp compresses a frame losslessly when that is smaller.
-    let mut encoder = webpx::AnimationEncoder::with_options(w, h, true, 0)
-        .context("Failed to create WebP animation encoder")?;
-    encoder.set_quality(quality);
-
-    let mut timestamp: i32 = 0;
-    let mut frames = 0usize;
-    for frame in decoder.into_frames() {
-        stop.interrupted()?;
+    let frames = crate::frames::composed_frames(path)?.ok_or("GIF has no frames")?;
+    let frames = frames.map(|frame| {
         let frame = frame.context("Failed to decode GIF frames")?;
-        encoder
-            .add_frame_rgba(frame.buffer().as_raw(), timestamp)
-            .context("Failed to add WebP frame")?;
-        frames += 1;
         let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = num
-            .checked_div(den)
-            .map_or(100, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
-        timestamp = timestamp
-            .checked_add(delay_ms.max(1))
-            .ok_or("GIF animation is too long for WebP")?;
-    }
-    if frames == 0 {
-        return Err("GIF has no frames".into());
-    }
-
-    encoder
-        .finish(timestamp)
-        .context("Failed to finish WebP animation")
+        Ok((frame.into_buffer(), num.checked_div(den).unwrap_or(100)))
+    });
+    crate::frame_rewrite::animated_webp(frames, Some(quality), 0, Some(stop))
 }
 
 #[tauri::command]
@@ -1914,7 +1940,35 @@ pub async fn convert_image_cancellable(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, options.existing)?;
-        refuse_frame_loss(&source_path, destination.edit())?;
+        // Over its own source the whole file is converted, whatever frame the dialog showed.
+        if replaces_frames(&source_path, destination.edit())? {
+            if !crate::frame_rewrite::keeps_container(&source_path, target_format) {
+                return Err(frames_would_be_lost(&source_path));
+            }
+            let encoding = Encoding {
+                webp_quality: Some(options.quality.unwrap_or(80)),
+                png_compression: match options.png_compression.unwrap_or(6) {
+                    0..=2 => png::Compression::Fast,
+                    3..=6 => png::Compression::Balanced,
+                    _ => png::Compression::High,
+                },
+            };
+            let unchanged: fn(DynamicImage) -> CommandResult<DynamicImage> = Ok;
+            let change = FrameEdit {
+                exact: Some(ExactEdit::UNCHANGED),
+                frame: &unchanged,
+                same_size_pages: false,
+            };
+            rewrite_frames(
+                &source_path,
+                destination.edit(),
+                &change,
+                encoding,
+                Some(&stop),
+            )?;
+            destination.commit();
+            return Ok(());
+        }
         let source_ext = ext_of(&source_path);
 
         if source_ext == "gif" && format == "webp" && options.frame.is_none() {
@@ -2052,17 +2106,21 @@ pub(crate) struct ChosenDestination {
 /// Refuses a single-frame result over its own source when the source has several pages or
 /// animation frames. Checked under the held edit, before any pixels are read.
 pub(crate) fn refuse_frame_loss(source: &str, edit: &FileEdit) -> CommandResult<()> {
-    if !edit.targets(source) || crate::frames::frame_info(source)?.frame_count <= 1 {
-        return Ok(());
+    if replaces_frames(source, edit)? {
+        return Err(frames_would_be_lost(source));
     }
+    Ok(())
+}
+
+fn frames_would_be_lost(source: &str) -> CommandError {
     let name = Path::new(source)
         .file_name()
         .map_or_else(|| source.into(), |name| name.to_string_lossy());
-    Err(CommandError::new(
+    CommandError::new(
         ErrorCode::FramesWouldBeLost,
         format!("Writing one frame over {source} would drop its other frames"),
     )
-    .with("name", name))
+    .with("name", name)
 }
 
 impl ChosenDestination {

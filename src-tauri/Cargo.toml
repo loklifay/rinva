@@ -67,9 +67,13 @@ quick-xml = "0.42"
 # PNG chunk CRC-32; already in the graph through the `png` decoder.
 crc32fast = "1"
 # The designer timelapse writes only the changed rectangle per frame; `image` writes whole
-# GIF frames and no APNG. Same versions as `image` already uses.
+# GIF frames and no APNG. Turning animations over themselves (`frame_rewrite.rs`) reads and
+# writes stored frames with their offsets and palettes. Same versions as `image` already uses.
 gif = "0.14"
 png = "0.18"
+# Multi-page TIFF writing (`frame_rewrite.rs`): `image` encodes one page per file. Same version
+# and features as `image` already uses.
+tiff = "0.11"
 # Palette for timelapse GIF frames. 2.x although `image` and `gif` use 1.1: 1.x
 # `NeuQuant::index_of` skips palette entry 0 and uses a composite training sampling step.
 # Costs a second, dependency-free copy of the crate.

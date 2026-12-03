@@ -23,6 +23,7 @@ expression: keys
   "image.regionOutOfBounds",
   "image.rawCodecMissing",
   "image.framesWouldBeLost",
+  "image.pagesDifferInSize",
   "exif.readFailed",
   "exif.writeFailed",
   "exif.dateTakenMissing",

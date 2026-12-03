@@ -1730,38 +1730,15 @@ fn claim_crop_sibling(source: &str) -> CommandResult<ReservedPath> {
     })
 }
 
-/// The destination edit is taken before reading: a replacing crop writes into the source.
-fn crop_image_sync(
-    path: &str,
-    region: CropRegion,
-    transform: ViewTransform,
-    dest_path: Option<String>,
-    frame: u32,
-) -> CommandResult<String> {
-    let ext = ext_of(path);
-
-    let straighten_degrees = transform.straighten_degrees;
-    if !straighten_degrees.is_finite()
-        || straighten_degrees.abs() > crate::straighten::MAX_ANGLE_DEGREES
-    {
-        return Err(format!("Straighten angle {straighten_degrees} is out of range").into());
-    }
-
-    let dest_edit = dest_path
-        .as_deref()
-        .map(crate::commands::file_ops::edit_destination)
-        .transpose()?;
-    if let Some(edit) = &dest_edit {
-        crate::commands::file_ops::refuse_frame_loss(path, edit)?;
-    }
-
-    // The box is placed on the displayed frame, not on the file.
-    let source = crate::pixel_source::read_frame(path, frame)?;
-    if let Some(edit) = &dest_edit {
-        source.metadata.refuse_xmp_loss(edit)?;
-    }
+/// Cuts `region` from the frame turned, flipped and inverted as the viewer shows it, then
+/// straightened.
+fn crop_shown(
+    image: DynamicImage,
+    region: &CropRegion,
+    transform: &ViewTransform,
+) -> CommandResult<DynamicImage> {
     let img = crate::utils::apply_view_transform(
-        source.image,
+        image,
         transform.rotation,
         transform.flip_horizontal,
         transform.flip_vertical,
@@ -1783,19 +1760,72 @@ fn crop_image_sync(
         ));
     }
 
-    let (img, region) = if straighten_degrees == 0.0 {
-        (img, region)
-    } else {
-        let straightened = crate::straighten::straighten(&img, straighten_degrees);
-        let region = straightened_region(
-            &region,
-            (img.width(), img.height()),
-            (straightened.width(), straightened.height()),
-        );
-        (straightened, region)
-    };
+    if transform.straighten_degrees == 0.0 {
+        return Ok(img.crop_imm(region.x, region.y, region.width, region.height));
+    }
+    let straightened = crate::straighten::straighten(&img, transform.straighten_degrees);
+    let region = straightened_region(
+        region,
+        (img.width(), img.height()),
+        (straightened.width(), straightened.height()),
+    );
+    Ok(straightened.crop_imm(region.x, region.y, region.width, region.height))
+}
 
-    let cropped = img.crop_imm(region.x, region.y, region.width, region.height);
+/// The destination edit is taken before reading: a replacing crop writes into the source. Over
+/// a source with several frames or pages, the box is cut from every one of them.
+fn crop_image_sync(
+    path: &str,
+    region: CropRegion,
+    transform: ViewTransform,
+    dest_path: Option<String>,
+    frame: u32,
+) -> CommandResult<String> {
+    let ext = ext_of(path);
+
+    let straighten_degrees = transform.straighten_degrees;
+    if !straighten_degrees.is_finite()
+        || straighten_degrees.abs() > crate::straighten::MAX_ANGLE_DEGREES
+    {
+        return Err(format!("Straighten angle {straighten_degrees} is out of range").into());
+    }
+
+    let dest_edit = dest_path
+        .as_deref()
+        .map(crate::commands::file_ops::edit_destination)
+        .transpose()?;
+    if let Some(edit) = &dest_edit
+        && crate::frame_rewrite::replaces_frames(path, edit)?
+    {
+        let crop = |image| crop_shown(image, &region, &transform);
+        let change = crate::frame_rewrite::FrameEdit {
+            exact: (straighten_degrees == 0.0).then_some(crate::frame_rewrite::ExactEdit {
+                orientation: crate::utils::Orientation::from_view(
+                    transform.rotation,
+                    transform.flip_horizontal,
+                    transform.flip_vertical,
+                ),
+                invert: transform.invert,
+                crop: Some(crate::frame_rewrite::Rect {
+                    x: region.x,
+                    y: region.y,
+                    width: region.width,
+                    height: region.height,
+                }),
+            }),
+            frame: &crop,
+            same_size_pages: true,
+        };
+        crate::frame_rewrite::rewrite(path, edit, &change, Default::default(), None)?;
+        return Ok(edit.path().to_string());
+    }
+
+    // The box is placed on the displayed frame, not on the file.
+    let source = crate::pixel_source::read_frame(path, frame)?;
+    if let Some(edit) = &dest_edit {
+        source.metadata.refuse_xmp_loss(edit)?;
+    }
+    let cropped = crop_shown(source.image, &region, &transform)?;
 
     let save_ext = dest_path
         .as_deref()
@@ -2447,25 +2477,35 @@ mod tests {
         );
     }
 
+    /// The box from the shown frame applies to the whole animation.
     #[test]
-    fn a_crop_over_an_animation_is_refused() {
+    fn a_crop_over_an_animation_crops_every_frame() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let source = dir.path().join("animated.gif");
         write_two_frame_gif(&source);
-        let before = std::fs::read(&source).expect("read source");
         let path = source.to_str().expect("source to str").to_string();
 
-        let error = crop_image_sync(
+        crop_image_sync(
             &path,
-            region(0, 0, 4, 4),
+            region(0, 0, 4, 3),
             untransformed(),
             Some(path.clone()),
             1,
         )
-        .expect_err("a crop over the animation must be refused");
+        .expect("crop over the animation");
 
-        assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
-        assert_eq!(std::fs::read(&source).expect("re-read source"), before);
+        assert_eq!(
+            crate::frames::frame_info(&path).expect("info").frame_count,
+            2
+        );
+        for (index, color) in [[200u8, 0, 0, 255], [0, 0, 200, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = crate::frames::extract_frame(&path, index as u32).expect("frame");
+            assert_eq!((frame.width(), frame.height()), (4, 3));
+            assert_eq!(frame.to_rgba8().get_pixel(3, 2).0, color);
+        }
     }
 
     /// An uncompressed TIFF: files of the same dimensions and different colors have equal length.

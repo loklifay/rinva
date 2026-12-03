@@ -38,6 +38,8 @@ pub enum ErrorCode {
     RawCodecMissing,
     /// Writing one frame over a file with several pages or animation frames would drop the rest.
     FramesWouldBeLost,
+    /// One crop box cannot fit every page: the pages of the file differ in size.
+    PagesDifferInSize,
 
     ExifReadFailed,
     ExifWriteFailed,
@@ -119,6 +121,7 @@ impl ErrorCode {
             Self::RegionOutOfBounds => "image.regionOutOfBounds",
             Self::RawCodecMissing => "image.rawCodecMissing",
             Self::FramesWouldBeLost => "image.framesWouldBeLost",
+            Self::PagesDifferInSize => "image.pagesDifferInSize",
             Self::ExifReadFailed => "exif.readFailed",
             Self::ExifWriteFailed => "exif.writeFailed",
             Self::DateTakenMissing => "exif.dateTakenMissing",
@@ -155,7 +158,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -176,6 +179,7 @@ impl ErrorCode {
         Self::RegionOutOfBounds,
         Self::RawCodecMissing,
         Self::FramesWouldBeLost,
+        Self::PagesDifferInSize,
         Self::ExifReadFailed,
         Self::ExifWriteFailed,
         Self::DateTakenMissing,
@@ -542,6 +546,48 @@ impl From<gif::EncodingError> for CommandError {
         match error {
             gif::EncodingError::Io(io) => Self::from(io),
             other => Self::new(ErrorCode::EncodeFailed, other.to_string()),
+        }
+    }
+}
+
+impl From<gif::DecodingError> for CommandError {
+    fn from(error: gif::DecodingError) -> Self {
+        match error {
+            gif::DecodingError::Io(io) => Self::from(io),
+            gif::DecodingError::MemoryLimit | gif::DecodingError::OutOfMemory => {
+                Self::new(ErrorCode::ImageTooLarge, error.to_string())
+            }
+            other => Self::new(ErrorCode::DecodeFailed, other.to_string()),
+        }
+    }
+}
+
+impl From<png::DecodingError> for CommandError {
+    fn from(error: png::DecodingError) -> Self {
+        match error {
+            png::DecodingError::IoError(io) => Self::from(io),
+            png::DecodingError::LimitsExceeded => {
+                Self::new(ErrorCode::ImageTooLarge, error.to_string())
+            }
+            other @ (png::DecodingError::Format(_) | png::DecodingError::Parameter(_)) => {
+                Self::new(ErrorCode::DecodeFailed, other.to_string())
+            }
+        }
+    }
+}
+
+/// Read side of `tiff`: the writer maps its own failures to [`ErrorCode::EncodeFailed`].
+impl From<tiff::TiffError> for CommandError {
+    fn from(error: tiff::TiffError) -> Self {
+        match error {
+            tiff::TiffError::IoError(io) => Self::from(io),
+            tiff::TiffError::LimitsExceeded => {
+                Self::new(ErrorCode::ImageTooLarge, error.to_string())
+            }
+            tiff::TiffError::UnsupportedError(_) => {
+                Self::new(ErrorCode::UnsupportedFormat, error.to_string())
+            }
+            other => Self::new(ErrorCode::DecodeFailed, other.to_string()),
         }
     }
 }

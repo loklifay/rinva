@@ -463,44 +463,25 @@ async fn a_gif_converts_to_an_animated_webp_with_every_frame() {
     assert_eq!(frames[0].buffer().dimensions(), (8, 6));
 }
 
-/// The result has one frame, so writing it over the animation would drop the others.
+/// A PNG holds the frames only as APNG, which the conversion does not write from a GIF, so the
+/// result would have one frame.
 #[tokio::test]
-async fn pixel_writes_over_an_animation_are_refused() {
-    use rinva_lib::commands::file_ops::resize_image;
+async fn conversion_over_an_animation_into_another_format_is_refused() {
     use rinva_lib::error::ErrorCode;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let source = dir.path().join("animation.gif");
     write_gif(&source, 8, 6, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
     let before = std::fs::read(&source).expect("read source");
-    let path = source.to_string_lossy().to_string();
 
-    let overwrite = ExistingDestination::Overwrite;
-    let saved = save_image_as(
-        path.clone(),
-        path.clone(),
-        overwrite,
-        90,
-        false,
-        false,
-        false,
-        None,
-    )
-    .await
-    .expect_err("a rotation over the animation must be refused");
-    let resized = resize_image(path.clone(), path.clone(), overwrite, 4, 3, true, None)
-        .await
-        .expect_err("a resize over the animation must be refused");
-    let converted = convert_image_cancellable(
-        convert_options(&source, &source, overwrite),
+    let error = convert_image_cancellable(
+        convert_options(&source, &source, ExistingDestination::Overwrite),
         Default::default(),
     )
     .await
     .expect_err("a conversion over the animation must be refused");
 
-    for error in [saved, resized, converted] {
-        assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
-    }
+    assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
     assert_eq!(std::fs::read(&source).expect("re-read source"), before);
 }
 

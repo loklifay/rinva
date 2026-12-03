@@ -82,20 +82,28 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
 /// Source metadata only, without decoding pixels, for designer output already rotated per EXIF.
 /// Same limits as [`read`].
 pub(crate) fn read_metadata(path: &str) -> CarriedMetadata {
+    read_oriented_metadata(path).1
+}
+
+/// [`read_metadata`] with the orientation the carried metadata no longer records, for writers
+/// that turn the pixels themselves.
+pub(crate) fn read_oriented_metadata(path: &str) -> (Orientation, CarriedMetadata) {
+    let nothing = (Orientation::NoTransforms, CarriedMetadata::default());
     let ext = ext_of(path);
     if is_raw_format(&ext) {
-        return CarriedMetadata::default();
+        return nothing;
     }
+    // Foreign codecs hand over upright pixels, so no orientation is left to apply.
     if let Some(metadata) = foreign_codec_metadata(path, &ext) {
-        return metadata;
+        return (Orientation::NoTransforms, metadata);
     }
     let Ok(reader) = limited_reader(path) else {
-        return CarriedMetadata::default();
+        return nothing;
     };
     let Ok(mut decoder) = reader.into_decoder() else {
-        return CarriedMetadata::default();
+        return nothing;
     };
-    carried_by(path, &mut decoder).1
+    carried_by(path, &mut decoder)
 }
 
 /// RAW frame the viewer shows: the embedded preview when large enough, otherwise the developed
@@ -221,7 +229,7 @@ fn exif_without_gps(mut chunk: Vec<u8>) -> Option<Vec<u8>> {
     Some(chunk)
 }
 
-fn upright_xmp(packet: String, orientation: Orientation) -> String {
+pub(crate) fn upright_xmp(packet: String, orientation: Orientation) -> String {
     if orientation == Orientation::NoTransforms {
         return packet;
     }
@@ -293,12 +301,33 @@ impl CarriedMetadata {
         if let Some(icc) = &self.icc {
             let _ = encoder.set_icc_profile(icc.clone());
         }
-        if let Some(exif) = &self.exif {
-            let mut exif = exif.clone();
-            if let Some(mut block) = ExifBlock::new(&mut exif) {
-                let _ = block.set_pixel_dimensions(width, height);
-            }
+        if let Some(exif) = self.exif_for(width, height) {
             let _ = encoder.set_exif_metadata(exif);
+        }
+    }
+
+    pub(crate) fn icc(&self) -> Option<&[u8]> {
+        self.icc.as_deref()
+    }
+
+    /// The EXIF block with the pixel dimensions of a `width`×`height` frame.
+    pub(crate) fn exif_for(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+        let mut exif = self.exif.clone()?;
+        if let Some(mut block) = ExifBlock::new(&mut exif) {
+            let _ = block.set_pixel_dimensions(width, height);
+        }
+        Some(exif)
+    }
+
+    pub(crate) fn has_xmp(&self) -> bool {
+        self.xmp.is_some()
+    }
+
+    /// Inserts the XMP packet into an encoded JPEG or PNG, other containers come back unchanged.
+    pub(crate) fn with_xmp(&self, format: ImageFormat, encoded: Vec<u8>) -> CommandResult<Vec<u8>> {
+        match &self.xmp {
+            Some(packet) => crate::xmp::embed_packet(format, encoded, packet),
+            None => Ok(encoded),
         }
     }
 
@@ -354,11 +383,7 @@ impl CarriedMetadata {
                 image.write_with_encoder(tiff)
             });
         written.map_err(save_failed)?;
-        let encoded = encoded.into_inner();
-        let bytes = match &self.xmp {
-            Some(packet) => crate::xmp::embed_packet(encoder.format(), encoded, packet)?,
-            None => encoded,
-        };
+        let bytes = self.with_xmp(encoder.format(), encoded.into_inner())?;
         writer.write_all(&bytes).context("Failed to write image")
     }
 

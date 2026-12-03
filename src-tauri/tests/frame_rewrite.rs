@@ -1,0 +1,812 @@
+//! Edits over files with several frames or pages: each frame shows the edit of its source
+//! frame, with delays, loop count, palettes and page metadata kept.
+
+// Test data is built in helper functions, which the `clippy.toml` relaxation does not cover.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, Rgba, RgbaImage};
+use rinva_lib::commands::file_ops::{
+    ConvertOptions, ExistingDestination, convert_image_cancellable, resize_image, save_image_as,
+};
+use rinva_lib::commands::image::crop_image;
+use rinva_lib::error::ErrorCode;
+use rinva_lib::utils::apply_view_transform;
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+
+const WIDTH: u32 = 10;
+const HEIGHT: u32 = 6;
+/// A finite count, so a copied loop count differs from the endless default.
+const PLAYS: u32 = 3;
+const PROFILE: &[u8] = b"not a real ICC profile, carried as bytes";
+const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>"#;
+
+struct Step {
+    image: RgbaImage,
+    x: u32,
+    y: u32,
+}
+
+fn patch(width: u32, height: u32, color: [u8; 4]) -> RgbaImage {
+    RgbaImage::from_pixel(width, height, Rgba(color))
+}
+
+/// Every pixel differs, so a wrong turn or offset shows.
+fn backdrop() -> RgbaImage {
+    RgbaImage::from_fn(WIDTH, HEIGHT, |x, y| {
+        Rgba([x as u8 * 25, y as u8 * 40, 90, 255])
+    })
+}
+
+/// Patches over a full first frame. The last one sits in the top-right corner, which the crop
+/// tests leave out.
+fn steps() -> Vec<Step> {
+    [
+        (backdrop(), 0, 0),
+        (patch(3, 2, [200, 30, 30, 255]), 6, 1),
+        (patch(2, 4, [30, 200, 30, 255]), 1, 2),
+        (patch(3, 3, [0, 0, 0, 0]), 7, 3),
+        (patch(2, 1, [30, 30, 200, 255]), 8, 0),
+    ]
+    .into_iter()
+    .map(|(image, x, y)| Step { image, x, y })
+    .collect()
+}
+
+const GIF_DISPOSAL: [gif::DisposalMethod; 5] = [
+    gif::DisposalMethod::Keep,
+    gif::DisposalMethod::Background,
+    gif::DisposalMethod::Previous,
+    gif::DisposalMethod::Keep,
+    gif::DisposalMethod::Keep,
+];
+
+const APNG_OPS: [(png::BlendOp, png::DisposeOp); 5] = [
+    (png::BlendOp::Source, png::DisposeOp::None),
+    (png::BlendOp::Over, png::DisposeOp::Background),
+    (png::BlendOp::Over, png::DisposeOp::Previous),
+    (png::BlendOp::Source, png::DisposeOp::None),
+    (png::BlendOp::Over, png::DisposeOp::None),
+];
+
+/// Each frame has its own palette.
+fn write_gif(path: &Path) {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut bytes, WIDTH as u16, HEIGHT as u16, &[]).unwrap();
+        encoder
+            .set_repeat(gif::Repeat::Finite(PLAYS as u16 - 1))
+            .unwrap();
+        for (index, step) in steps().into_iter().enumerate() {
+            let (width, height) = step.image.dimensions();
+            let mut pixels = step.image.into_raw();
+            let mut frame = gif::Frame::from_rgba(width as u16, height as u16, &mut pixels);
+            frame.left = step.x as u16;
+            frame.top = step.y as u16;
+            frame.dispose = GIF_DISPOSAL[index];
+            frame.delay = (index as u16 + 1) * 10;
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// `opaque` drops alpha: such a layout has no pixel that shows nothing.
+fn write_apng(path: &Path, opaque: bool) {
+    let mut bytes = Vec::new();
+    {
+        let mut info = png::Info::with_size(WIDTH, HEIGHT);
+        info.color_type = if opaque {
+            png::ColorType::Rgb
+        } else {
+            png::ColorType::Rgba
+        };
+        info.bit_depth = png::BitDepth::Eight;
+        info.icc_profile = Some(Cow::Borrowed(PROFILE));
+        let mut encoder = png::Encoder::with_info(&mut bytes, info).unwrap();
+        encoder.set_animated(5, PLAYS).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for (index, step) in steps().into_iter().enumerate() {
+            let (blend, dispose) = APNG_OPS[index];
+            let (width, height) = step.image.dimensions();
+            writer.set_frame_delay(index as u16 + 1, 10).unwrap();
+            writer.set_blend_op(blend).unwrap();
+            writer.set_dispose_op(dispose).unwrap();
+            writer.reset_frame_position().unwrap();
+            writer.set_frame_dimension(width, height).unwrap();
+            writer.set_frame_position(step.x, step.y).unwrap();
+            let data: Vec<u8> = if opaque {
+                step.image
+                    .pixels()
+                    .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                    .collect()
+            } else {
+                step.image.into_raw()
+            };
+            writer.write_image_data(&data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn write_webp(path: &Path) {
+    let mut canvas = RgbaImage::new(WIDTH, HEIGHT);
+    let mut encoder = webpx::AnimationEncoder::with_options(WIDTH, HEIGHT, false, PLAYS).unwrap();
+    encoder.set_lossless(true);
+    let mut timestamp = 0;
+    for (index, step) in steps().into_iter().enumerate() {
+        image::imageops::replace(
+            &mut canvas,
+            &step.image,
+            i64::from(step.x),
+            i64::from(step.y),
+        );
+        encoder.add_frame_rgba(canvas.as_raw(), timestamp).unwrap();
+        timestamp += (index as i32 + 1) * 100;
+    }
+    std::fs::write(path, encoder.finish(timestamp).unwrap()).unwrap();
+}
+
+fn animations(dir: &Path) -> [PathBuf; 3] {
+    let gif = dir.join("animation.gif");
+    write_gif(&gif);
+    let apng = dir.join("animation.png");
+    write_apng(&apng, false);
+    let webp = dir.join("animation.webp");
+    write_webp(&webp);
+    [gif, apng, webp]
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn ext(path: &Path) -> String {
+    path.extension().unwrap().to_string_lossy().into_owned()
+}
+
+/// Frames as a player shows them, with their delays in milliseconds. WebP is composed by libwebp:
+/// the `image` decoder blends frames with an error of one level.
+fn composed(path: &Path) -> Vec<(RgbaImage, u32)> {
+    let reader = BufReader::new(File::open(path).unwrap());
+    let frames = match ext(path).as_str() {
+        "gif" => image::codecs::gif::GifDecoder::new(reader)
+            .unwrap()
+            .into_frames()
+            .collect_frames(),
+        "png" => image::codecs::png::PngDecoder::new(reader)
+            .unwrap()
+            .apng()
+            .unwrap()
+            .into_frames()
+            .collect_frames(),
+        _ => {
+            return webpx::AnimationDecoder::new(&std::fs::read(path).unwrap())
+                .unwrap()
+                .decode_all()
+                .unwrap()
+                .into_iter()
+                .map(|frame| {
+                    let image = RgbaImage::from_raw(frame.width, frame.height, frame.data);
+                    (image.unwrap(), frame.duration_ms)
+                })
+                .collect();
+        }
+    }
+    .unwrap();
+    frames
+        .into_iter()
+        .map(|frame| {
+            let (numerator, denominator) = frame.delay().numer_denom_ms();
+            (frame.into_buffer(), numerator / denominator)
+        })
+        .collect()
+}
+
+/// Times the animation plays, zero for endlessly.
+fn plays(path: &Path) -> u32 {
+    match ext(path).as_str() {
+        "gif" => match gif::DecodeOptions::new()
+            .read_info(File::open(path).unwrap())
+            .unwrap()
+            .repeat()
+        {
+            gif::Repeat::Infinite => 0,
+            gif::Repeat::Finite(repeats) => u32::from(repeats) + 1,
+        },
+        "png" => {
+            let reader = png::Decoder::new(BufReader::new(File::open(path).unwrap()))
+                .read_info()
+                .unwrap();
+            reader.info().animation_control().unwrap().num_plays
+        }
+        _ => {
+            webpx::AnimationDecoder::new(&std::fs::read(path).unwrap())
+                .unwrap()
+                .info()
+                .loop_count
+        }
+    }
+}
+
+/// Fully transparent pixels match whatever color they carry.
+fn assert_shows(actual: &RgbaImage, expected: &RgbaImage, context: &str) {
+    assert_eq!(actual.dimensions(), expected.dimensions(), "{context}");
+    for ((x, y, shown), wanted) in actual.enumerate_pixels().zip(expected.pixels()) {
+        if shown[3] == 0 && wanted[3] == 0 {
+            continue;
+        }
+        assert_eq!(shown, wanted, "{context}: pixel ({x}, {y})");
+    }
+}
+
+/// Compares frame by frame: the count, each delay and what each frame shows.
+fn assert_frames(path: &Path, actual: &[(RgbaImage, u32)], expected: &[(RgbaImage, u32)]) {
+    assert_eq!(actual.len(), expected.len(), "{path:?}: frame count");
+    for (index, ((shown, delay), (wanted, wanted_delay))) in actual.iter().zip(expected).enumerate()
+    {
+        assert_eq!(delay, wanted_delay, "{path:?}: delay of frame {index}");
+        assert_shows(shown, wanted, &format!("{path:?}: frame {index}"));
+    }
+}
+
+/// libwebp merges a frame equal to the one before into a longer one, so WebP is compared by what
+/// plays when.
+fn merged(frames: &[(RgbaImage, u32)]) -> Vec<(RgbaImage, u32)> {
+    let mut merged: Vec<(RgbaImage, u32)> = Vec::new();
+    for (frame, delay) in frames {
+        let shows_the_same = merged.last().is_some_and(|(last, _)| {
+            last.pixels()
+                .zip(frame.pixels())
+                .all(|(a, b)| a == b || (a[3] == 0 && b[3] == 0))
+        });
+        match merged.last_mut() {
+            Some((_, last_delay)) if shows_the_same => *last_delay += delay,
+            _ => merged.push((frame.clone(), *delay)),
+        }
+    }
+    merged
+}
+
+fn edited(
+    frames: &[(RgbaImage, u32)],
+    edit: impl Fn(DynamicImage) -> DynamicImage,
+) -> Vec<(RgbaImage, u32)> {
+    frames
+        .iter()
+        .map(|(frame, delay)| {
+            (
+                edit(DynamicImage::ImageRgba8(frame.clone())).into_rgba8(),
+                *delay,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn turning_an_animation_turns_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in animations(dir.path()) {
+        let before = composed(&path);
+
+        save_image_as(
+            text(&path),
+            text(&path),
+            ExistingDestination::Overwrite,
+            90,
+            true,
+            false,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let expected = edited(&before, |frame| {
+            apply_view_transform(frame, 90, true, false, true)
+        });
+        assert_frames(&path, &composed(&path), &expected);
+        assert_eq!(plays(&path), PLAYS, "{path:?}");
+    }
+}
+
+fn stored_gif(path: &Path) -> Vec<gif::Frame<'static>> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    options
+        .read_info(File::open(path).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Turned frames keep their own size, palette, transparency and disposal.
+#[tokio::test]
+async fn a_turned_gif_keeps_its_stored_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("animation.gif");
+    write_gif(&path);
+    let before = stored_gif(&path);
+
+    save_image_as(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        270,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let after = stored_gif(&path);
+    assert_eq!(after.len(), before.len());
+    for (turned, stored) in after.iter().zip(&before) {
+        assert_eq!((turned.width, turned.height), (stored.height, stored.width));
+        assert_eq!(turned.palette, stored.palette);
+        assert_eq!(turned.transparent, stored.transparent);
+        assert_eq!(turned.dispose, stored.dispose);
+        assert_eq!(turned.delay, stored.delay);
+    }
+}
+
+fn stored_apng(path: &Path) -> Vec<png::FrameControl> {
+    let mut reader = png::Decoder::new(BufReader::new(File::open(path).unwrap()))
+        .read_info()
+        .unwrap();
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+    let frames = reader.info().animation_control().unwrap().num_frames;
+    (0..frames)
+        .map(|_| {
+            reader.next_frame(&mut buffer).unwrap();
+            *reader.info().frame_control().unwrap()
+        })
+        .collect()
+}
+
+fn icc_profile(path: &Path) -> Option<Vec<u8>> {
+    let reader = BufReader::new(File::open(path).unwrap());
+    image::codecs::png::PngDecoder::new(reader)
+        .unwrap()
+        .icc_profile()
+        .unwrap()
+}
+
+/// Turned frames keep their own size, delay, blending and disposal, and the file its profile.
+#[tokio::test]
+async fn a_turned_apng_keeps_its_stored_frames_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("animation.png");
+    write_apng(&path, false);
+    let before = stored_apng(&path);
+
+    save_image_as(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let after = stored_apng(&path);
+    assert_eq!(after.len(), before.len());
+    for (turned, stored) in after.iter().zip(&before) {
+        assert_eq!((turned.width, turned.height), (stored.height, stored.width));
+        assert_eq!(
+            (turned.delay_num, turned.delay_den),
+            (stored.delay_num, stored.delay_den)
+        );
+        assert_eq!(turned.blend_op, stored.blend_op);
+        assert_eq!(turned.dispose_op, stored.dispose_op);
+    }
+    assert_eq!(icc_profile(&path).as_deref(), Some(PROFILE));
+}
+
+/// The resizing `resize_image` does: Lanczos3 on premultiplied alpha.
+fn resized(frame: DynamicImage, width: u32, height: u32) -> DynamicImage {
+    use fast_image_resize as fir;
+
+    let mut target = DynamicImage::new(width, height, frame.color());
+    fir::Resizer::new()
+        .resize(
+            &frame,
+            &mut target,
+            &fir::ResizeOptions::new()
+                .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3)),
+        )
+        .unwrap();
+    target
+}
+
+/// GIF keeps one bit of alpha: below half a pixel is empty.
+fn gif_alpha(frame: DynamicImage) -> DynamicImage {
+    let mut frame = frame.into_rgba8();
+    for pixel in frame.pixels_mut() {
+        *pixel = if pixel[3] < 128 {
+            Rgba([0, 0, 0, 0])
+        } else {
+            Rgba([pixel[0], pixel[1], pixel[2], 255])
+        };
+    }
+    DynamicImage::ImageRgba8(frame)
+}
+
+#[tokio::test]
+async fn resizing_an_animation_resizes_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in animations(dir.path()) {
+        let before = composed(&path);
+
+        resize_image(
+            text(&path),
+            text(&path),
+            ExistingDestination::Overwrite,
+            5,
+            5,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let gif = ext(&path) == "gif";
+        let expected = edited(&before, |frame| {
+            let frame = resized(frame, 5, 3);
+            if gif { gif_alpha(frame) } else { frame }
+        });
+        assert_frames(&path, &composed(&path), &expected);
+        assert_eq!(plays(&path), PLAYS, "{path:?}");
+    }
+}
+
+/// The last frame changes only the corner outside the box: GIF and APNG keep it as an empty
+/// frame with its delay, WebP lengthens the frame before.
+#[tokio::test]
+async fn cropping_an_animation_keeps_frames_that_leave_the_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let opaque = dir.path().join("opaque.png");
+    write_apng(&opaque, true);
+    for path in animations(dir.path()).into_iter().chain([opaque]) {
+        let before = composed(&path);
+
+        let saved = crop_image(
+            text(&path),
+            0,
+            1,
+            5,
+            8,
+            90,
+            false,
+            false,
+            false,
+            Some(text(&path)),
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(saved, text(&path));
+        let expected = edited(&before, |frame| {
+            apply_view_transform(frame, 90, false, false, false).crop_imm(0, 1, 5, 8)
+        });
+        let after = composed(&path);
+        if ext(&path) == "webp" {
+            assert_eq!(merged(&after).len(), before.len() - 1, "{path:?}");
+            assert_frames(&path, &merged(&after), &merged(&expected));
+        } else {
+            assert_frames(&path, &after, &expected);
+        }
+        assert_eq!(plays(&path), PLAYS, "{path:?}");
+    }
+}
+
+async fn straightened_crop(path: &Path) {
+    crop_image(
+        text(path),
+        1,
+        1,
+        6,
+        4,
+        0,
+        false,
+        false,
+        false,
+        Some(text(path)),
+        None,
+        Some(3.0),
+    )
+    .await
+    .unwrap();
+}
+
+/// Each frame matches the same crop of that frame saved alone.
+#[tokio::test]
+async fn a_straightened_crop_applies_to_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("animation.png");
+    write_apng(&path, false);
+    let before = composed(&path);
+
+    straightened_crop(&path).await;
+
+    let mut expected = Vec::new();
+    for (index, (frame, delay)) in before.iter().enumerate() {
+        let single = dir.path().join(format!("frame{index}.png"));
+        frame.save(&single).unwrap();
+        straightened_crop(&single).await;
+        expected.push((image::open(&single).unwrap().into_rgba8(), *delay));
+    }
+    assert_frames(&path, &composed(&path), &expected);
+    assert_eq!(icc_profile(&path).as_deref(), Some(PROFILE));
+}
+
+fn convert_over(path: &Path, frame: Option<u32>) -> ConvertOptions {
+    ConvertOptions {
+        source_path: text(path),
+        dest_path: text(path),
+        existing: ExistingDestination::Overwrite,
+        format: ext(path),
+        quality: Some(90),
+        png_compression: Some(9),
+        background_color: None,
+        frame,
+        svg_width: None,
+        svg_height: None,
+    }
+}
+
+/// The dialog shows one frame, yet a conversion over the file into its own format keeps all.
+#[tokio::test]
+async fn converting_an_animation_into_its_own_format_keeps_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in animations(dir.path()) {
+        let before = composed(&path);
+
+        convert_image_cancellable(convert_over(&path, Some(1)), Default::default())
+            .await
+            .unwrap();
+
+        let after = composed(&path);
+        if ext(&path) == "webp" {
+            // Lossy at the requested quality: only the timing and the canvas are exact.
+            assert_eq!(after.len(), before.len());
+            for ((frame, delay), (source, source_delay)) in after.iter().zip(&before) {
+                assert_eq!(frame.dimensions(), source.dimensions());
+                assert_eq!(delay, source_delay);
+            }
+        } else {
+            assert_frames(&path, &after, &before);
+        }
+        assert_eq!(plays(&path), PLAYS, "{path:?}");
+    }
+}
+
+/// The decoder fails on the last frame, after the earlier ones were already written.
+#[tokio::test]
+async fn a_failure_on_a_late_frame_leaves_the_file_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("truncated.gif");
+    write_gif(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() - 4);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let error = save_image_as(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("a truncated frame must fail the write");
+
+    assert_eq!(error.code(), ErrorCode::DecodeFailed);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["truncated.gif"]);
+}
+
+/// A TIFF page as the `tiff` crate stores it.
+struct TiffPage {
+    size: (u32, u32),
+    samples: tiff::decoder::DecodingResult,
+    icc: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
+}
+
+const TAG_XMP: tiff::tags::Tag = tiff::tags::Tag::Unknown(700);
+
+/// An 8-bit RGB page with a profile and XMP, then a 16-bit gray page of `second` size.
+fn write_tiff(path: &Path, second: (u32, u32)) {
+    use tiff::encoder::colortype;
+
+    let mut encoder = tiff::encoder::TiffEncoder::new(File::create(path).unwrap()).unwrap();
+    let rgb = DynamicImage::ImageRgba8(backdrop()).into_rgb8();
+    let mut page = encoder.new_image::<colortype::RGB8>(WIDTH, HEIGHT).unwrap();
+    page.encoder()
+        .write_tag(tiff::tags::Tag::IccProfile, PROFILE)
+        .unwrap();
+    page.encoder().write_tag(TAG_XMP, XMP.as_bytes()).unwrap();
+    page.write_data(rgb.as_raw()).unwrap();
+
+    let gray: Vec<u16> = (0..second.0 * second.1)
+        .map(|index| (index * 997) as u16)
+        .collect();
+    encoder
+        .write_image::<colortype::Gray16>(second.0, second.1, &gray)
+        .unwrap();
+}
+
+fn tiff_pages(path: &Path) -> Vec<TiffPage> {
+    let mut decoder =
+        tiff::decoder::Decoder::new(BufReader::new(File::open(path).unwrap())).unwrap();
+    let mut pages = Vec::new();
+    loop {
+        pages.push(TiffPage {
+            size: decoder.dimensions().unwrap(),
+            icc: decoder.get_tag_u8_vec(tiff::tags::Tag::IccProfile).ok(),
+            xmp: decoder.get_tag_u8_vec(TAG_XMP).ok(),
+            samples: decoder.read_image().unwrap(),
+        });
+        if !decoder.more_images() {
+            return pages;
+        }
+        decoder.next_image().unwrap();
+    }
+}
+
+/// The page as an image, keeping its sample type.
+fn page_image(page: &TiffPage) -> DynamicImage {
+    let (width, height) = page.size;
+    match &page.samples {
+        tiff::decoder::DecodingResult::U8(samples) => {
+            image::RgbImage::from_raw(width, height, samples.clone()).map(DynamicImage::ImageRgb8)
+        }
+        tiff::decoder::DecodingResult::U16(samples) => {
+            image::ImageBuffer::from_raw(width, height, samples.clone())
+                .map(DynamicImage::ImageLuma16)
+        }
+        _ => None,
+    }
+    .expect("an 8-bit RGB or a 16-bit gray page")
+}
+
+/// Each page is turned with its sample type, and keeps its own profile and XMP.
+#[tokio::test]
+async fn turning_a_tiff_turns_every_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.tiff");
+    write_tiff(&path, (WIDTH, HEIGHT));
+    let before = tiff_pages(&path);
+
+    save_image_as(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let after = tiff_pages(&path);
+    assert_eq!(after.len(), 2);
+    for (turned, page) in after.iter().zip(&before) {
+        let expected = page_image(page).rotate90().flipv();
+        assert_eq!(page_image(turned), expected);
+        assert_eq!(turned.icc, page.icc);
+        assert_eq!(turned.xmp, page.xmp);
+    }
+    assert_eq!(after[0].icc.as_deref(), Some(PROFILE));
+    assert_eq!(after[0].xmp.as_deref(), Some(XMP.as_bytes()));
+}
+
+/// Each page is fitted into the box by its own proportions.
+#[tokio::test]
+async fn resizing_a_tiff_fits_every_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.tiff");
+    write_tiff(&path, (4, 8));
+
+    resize_image(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        5,
+        5,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let after = tiff_pages(&path);
+    let sizes: Vec<(u32, u32)> = after.iter().map(|page| page.size).collect();
+    assert_eq!(sizes, [(5, 3), (3, 5)]);
+    assert!(matches!(
+        after[1].samples,
+        tiff::decoder::DecodingResult::U16(_)
+    ));
+}
+
+#[tokio::test]
+async fn cropping_a_tiff_crops_every_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.tiff");
+    write_tiff(&path, (WIDTH, HEIGHT));
+    let before = tiff_pages(&path);
+
+    crop_image(
+        text(&path),
+        1,
+        2,
+        4,
+        3,
+        0,
+        false,
+        false,
+        false,
+        Some(text(&path)),
+        Some(1),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let after = tiff_pages(&path);
+    assert_eq!(after.len(), 2);
+    for (cropped, page) in after.iter().zip(&before) {
+        assert_eq!(page_image(cropped), page_image(page).crop_imm(1, 2, 4, 3));
+    }
+}
+
+/// One box fits only pages of one size, so the file stays as it was.
+#[tokio::test]
+async fn cropping_a_tiff_with_pages_of_different_sizes_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.tiff");
+    write_tiff(&path, (4, 8));
+    let bytes = std::fs::read(&path).unwrap();
+
+    let error = crop_image(
+        text(&path),
+        0,
+        0,
+        4,
+        4,
+        0,
+        false,
+        false,
+        false,
+        Some(text(&path)),
+        Some(0),
+        None,
+    )
+    .await
+    .expect_err("pages of different sizes must be refused");
+
+    assert_eq!(error.code(), ErrorCode::PagesDifferInSize);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}

@@ -1,4 +1,5 @@
-//! Process timelapse from designer history steps, as an animated GIF or APNG.
+//! Process timelapse from designer history steps as an animated GIF or APNG, also used for
+//! animations edited whole (`frame_rewrite`).
 //!
 //! Frames are streamed to the writer; only two stay in memory: the one the player shows and the
 //! one waiting for its successor. Only the rectangle that differs from the shown frame is written.
@@ -65,6 +66,21 @@ pub struct TimelapseEncoder<W: Write> {
     shown: Option<Vec<Pixel>>,
     /// Held back until the next frame reveals whether it is a repeat or erases anything.
     pending: Option<Pending>,
+    keeps_repeats: bool,
+}
+
+/// Container fields besides the canvas, for re-encoding an existing animation.
+#[derive(Default)]
+pub struct AnimationHeader {
+    /// Times the animation plays, zero for endlessly.
+    pub plays: u32,
+    /// APNG only.
+    pub icc: Option<Vec<u8>>,
+    /// APNG only.
+    pub exif: Option<Vec<u8>>,
+    /// A GIF frame equal to the one before stays an empty frame of its own, as in APNG, so the
+    /// frame count and delays do not change.
+    pub keeps_repeats: bool,
 }
 
 impl<W: Write> TimelapseEncoder<W> {
@@ -77,6 +93,24 @@ impl<W: Write> TimelapseEncoder<W> {
         height: u32,
         frames: u32,
     ) -> CommandResult<Self> {
+        Self::with_header(
+            writer,
+            format,
+            width,
+            height,
+            frames,
+            AnimationHeader::default(),
+        )
+    }
+
+    pub fn with_header(
+        writer: W,
+        format: TimelapseFormat,
+        width: u32,
+        height: u32,
+        frames: u32,
+        header: AnimationHeader,
+    ) -> CommandResult<Self> {
         if width == 0 || height == 0 {
             return Err("Timelapse frame has no pixels".into());
         }
@@ -85,14 +119,17 @@ impl<W: Write> TimelapseEncoder<W> {
             TimelapseFormat::Gif => {
                 let side = |value: u32| u16::try_from(value).map_err(|_| "GIF side exceeds 65535");
                 let mut encoder = gif::Encoder::new(writer, side(width)?, side(height)?, &[])?;
-                encoder.set_repeat(gif::Repeat::Infinite)?;
+                encoder.set_repeat(gif_repeat(header.plays))?;
                 Sink::Gif(encoder)
             }
             TimelapseFormat::Apng => {
-                let mut encoder = png::Encoder::new(writer, width, height);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.set_animated(frames, 0)?;
+                let mut info = png::Info::with_size(width, height);
+                info.color_type = png::ColorType::Rgba;
+                info.bit_depth = png::BitDepth::Eight;
+                info.icc_profile = header.icc.map(Cow::Owned);
+                info.exif_metadata = header.exif.map(Cow::Owned);
+                let mut encoder = png::Encoder::with_info(writer, info)?;
+                encoder.set_animated(frames, header.plays)?;
                 encoder.validate_sequence(true);
                 Sink::Apng(encoder.write_header()?)
             }
@@ -103,6 +140,7 @@ impl<W: Write> TimelapseEncoder<W> {
             sink,
             shown: None,
             pending: None,
+            keeps_repeats: header.keeps_repeats,
         })
     }
 
@@ -155,7 +193,7 @@ impl<W: Write> TimelapseEncoder<W> {
     /// GIF merges a repeat into a longer frame; APNG has declared its frame count, so a repeat is
     /// an empty frame.
     fn merges_repeats(&self) -> bool {
-        matches!(self.sink, Sink::Gif(_))
+        matches!(self.sink, Sink::Gif(_)) && !self.keeps_repeats
     }
 
     /// Writes a frame once `next` is known (`None` for the last). GIF transparency also means
@@ -252,6 +290,22 @@ fn erases(frame: &[Pixel], next: &[Pixel]) -> bool {
         .iter()
         .zip(next)
         .any(|(before, after)| before[3] != 0 && after[3] == 0)
+}
+
+/// The NETSCAPE loop count is the number of repeats after the first play.
+fn gif_repeat(plays: u32) -> gif::Repeat {
+    match plays.checked_sub(1) {
+        None => gif::Repeat::Infinite,
+        Some(repeats) => gif::Repeat::Finite(u16::try_from(repeats).unwrap_or(u16::MAX)),
+    }
+}
+
+/// Inverse of [`gif_repeat`].
+pub(crate) fn gif_plays(repeat: gif::Repeat) -> u32 {
+    match repeat {
+        gif::Repeat::Infinite => 0,
+        gif::Repeat::Finite(repeats) => u32::from(repeats) + 1,
+    }
 }
 
 fn gif_delay(delay_ms: u32) -> u16 {
