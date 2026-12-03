@@ -30,8 +30,19 @@ import { layerPixels, multiplyAffine, translation } from './vectorLayers';
  * on a scaled-down object.
  */
 
+const surfaces = new WeakMap<OffscreenCanvas, SharedSurface>();
+
+/**
+ * One surface per canvas: layers linked to one file share the canvas read from it, and a project
+ * stores a surface once per id.
+ */
 export function sharedSurface(canvas: OffscreenCanvas): SharedSurface {
-    return { id: crypto.randomUUID(), canvas };
+    let surface = surfaces.get(canvas);
+    if (!surface) {
+        surface = { id: crypto.randomUUID(), canvas };
+        surfaces.set(canvas, surface);
+    }
+    return surface;
 }
 
 export function newSmartObject(source: OffscreenCanvas, transform: Affine): SmartObjectData {

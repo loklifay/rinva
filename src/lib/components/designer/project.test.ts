@@ -895,6 +895,29 @@ describe('file layers in a project', () => {
         expect(smart?.link).toEqual({ path: 'D:\\moved\\art\\logo.png' });
         expect(smart?.source.canvas).toMatchObject({ width: 4, height: 2 });
     });
+
+    it('layers linked to one file store its content once', async () => {
+        for (const name of ['Logo', 'Logo again']) {
+            designerStore.addVectorLayer(name, {
+                kind: 'smart',
+                smart: {
+                    ...newSmartObject(new OffscreenCanvas(WIDTH, HEIGHT), [1, 0, 0, 1, 0, 0]),
+                    link: { path: FILE }
+                }
+            });
+        }
+        vi.mocked(decodeFileImage).mockResolvedValue(fileImage(4, 2));
+        await updateLinkedLayers([FILE], vi.fn());
+
+        await saveProject('C:\\work\\poster.rinva');
+
+        const [, manifest, blobs] = vi.mocked(saveDesignerProject).mock.lastCall!;
+        const sources = (manifest as ProjectManifest).layers.flatMap((layer) =>
+            layer.smart ? [layer.smart.source] : []
+        );
+        expect(sources).toEqual(['smart/0.png', 'smart/0.png']);
+        expect(blobs.filter((blob) => blob.name.startsWith('smart/'))).toHaveLength(1);
+    });
 });
 
 describe('clone layers in a project', () => {
