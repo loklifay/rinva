@@ -84,7 +84,8 @@ export async function runActionBatch(
     options: ActionBatchOptions,
     deps: ActionBatchDeps
 ): Promise<ActionBatchOutcome> {
-    const rendered = new Map<string, PngBytes>();
+    /** PNG of the current file, kept for a conflict retry. The next file replaces it. */
+    let rendered: { source: string; png: PngBytes } | null = null;
     const stop: { halted: TransferFailure | null } = { halted: null };
     const overwrite = options.destination.kind === 'overwrite';
     const quality =
@@ -99,12 +100,13 @@ export async function runActionBatch(
         operation: 'convert',
         perform: async (source, target) => {
             try {
-                let png = rendered.get(source);
+                let png = rendered?.source === source ? rendered.png : null;
                 if (!png) {
+                    rendered = null;
                     png = await deps.render(source, options.steps).catch((error: unknown) => {
                         throw deps.stopped() ? cancelled() : error;
                     });
-                    rendered.set(source, png);
+                    rendered = { source, png };
                 }
                 if (deps.stopped()) throw cancelled();
                 const requestId = deps.nextRequestId();
@@ -118,10 +120,10 @@ export async function runActionBatch(
                         requestId
                     });
                 await (deps.track ? deps.track(requestId, save) : save());
-                rendered.delete(source);
+                rendered = null;
                 return target;
             } catch (error) {
-                if (!isFileExists(error)) rendered.delete(source);
+                if (!isFileExists(error)) rendered = null;
                 if (options.onError === 'stop' && !isFileExists(error) && !isCancelled(error)) {
                     stop.halted = { source, error, stranded: [] };
                 }
