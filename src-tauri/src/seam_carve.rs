@@ -79,9 +79,13 @@ pub fn content_aware_scale(
         return Err(ScaleError::Cancelled);
     }
     let wide = carve_width(source, carved_width, &mut ticker).ok_or(ScaleError::Cancelled)?;
-    let carved = carve_width(wide.transposed(), carved_height, &mut ticker)
-        .ok_or(ScaleError::Cancelled)?
-        .transposed();
+    let carved = if carved_height == wide.height {
+        wide
+    } else {
+        carve_width(wide.transposed(), carved_height, &mut ticker)
+            .ok_or(ScaleError::Cancelled)?
+            .transposed()
+    };
     carved.into_image(width, height)
 }
 
@@ -141,7 +145,7 @@ impl Plane {
         }
     }
 
-    fn transposed(&self) -> Self {
+    fn transposed(self) -> Self {
         Self {
             width: self.height,
             height: self.width,
