@@ -278,6 +278,18 @@ function orderingOf(
                 comparison = a.modified - b.modified;
                 break;
 
+            case 'taken': {
+                const takenA = captureDatesStore.of(a.path) ?? null;
+                const takenB = captureDatesStore.of(b.path) ?? null;
+                // Undated and not yet read files go last in both directions, so the dated
+                // sequence stays at the top while dates arrive.
+                if ((takenA === null) !== (takenB === null)) return takenA === null ? 1 : -1;
+                comparison =
+                    takenA !== null && takenB !== null ? takenA - takenB : a.modified - b.modified;
+                if (comparison === 0) comparison = compareNames(a, b);
+                break;
+            }
+
             case 'type': {
                 const typeDiff = typeRankOf(a) - typeRankOf(b);
                 comparison = typeDiff !== 0 ? typeDiff : compareNames(a, b);

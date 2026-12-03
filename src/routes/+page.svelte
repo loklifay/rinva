@@ -10,6 +10,7 @@
     import { imageStore } from '#lib/stores/image.svelte.js';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { marksStore } from '#lib/stores/marks.svelte.js';
+    import { captureDatesStore } from '#lib/stores/captureDates.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { designerSession, setDesignerSource } from '#lib/stores/designerSession.svelte.js';
     import { trashStore, type DeletionRef } from '#lib/stores/trash.svelte.js';
@@ -671,6 +672,20 @@
     $effect(() => {
         void marksStore.ratingRevision;
         if (galleryStore.state.sortBy === 'rating') untrack(() => galleryStore.resort());
+    });
+
+    /** Capture date sort, like the rating sort, is also available from the viewer. */
+    $effect(() => {
+        if (galleryStore.state.sortBy !== 'taken') {
+            captureDatesStore.stop('sort');
+            return;
+        }
+        captureDatesStore.load('sort', galleryStore.state.directory, galleryStore.state.images);
+    });
+
+    $effect(() => {
+        void captureDatesStore.revision;
+        if (galleryStore.state.sortBy === 'taken') untrack(() => galleryStore.resort());
     });
 
     /**

@@ -2390,6 +2390,7 @@
         "sortBy": "Sort by",
         "byName": "Name",
         "byDate": "Date",
+        "byDateTaken": "Date taken",
         "byType": "Type",
         "bySize": "Size",
         "byRating": "Rating",

@@ -162,12 +162,16 @@
 
     $effect(() => {
         if (needsCaptureDates(propertyFilter)) {
-            captureDatesStore.load(galleryStore.state.directory, galleryStore.state.images);
+            captureDatesStore.load(
+                'filter',
+                galleryStore.state.directory,
+                galleryStore.state.images
+            );
         } else {
-            captureDatesStore.stop();
+            captureDatesStore.stop('filter');
         }
     });
-    onDestroy(() => captureDatesStore.stop());
+    onDestroy(() => captureDatesStore.stop('filter'));
 
     /**
      * Filter on what is known immediately; a separate stage so a batch of dates and dimensions

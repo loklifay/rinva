@@ -995,6 +995,7 @@
         "sortBy": "Сортировать по",
         "byName": "Имени",
         "byDate": "Дате",
+        "byDateTaken": "Дате съёмки",
         "byType": "Типу",
         "bySize": "Размеру",
         "byRating": "Оценке",

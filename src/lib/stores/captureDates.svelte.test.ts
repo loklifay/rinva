@@ -19,7 +19,8 @@ const images = [{ path: 'D:\\a\\1.jpg' }, { path: 'D:\\a\\2.png' }];
 
 describe('folder capture dates', () => {
     beforeEach(() => {
-        captureDatesStore.stop();
+        captureDatesStore.stop('filter');
+        captureDatesStore.stop('sort');
         vi.mocked(getCaptureDatesBatch).mockReset();
         vi.mocked(cancelBatch).mockClear();
     });
@@ -27,7 +28,7 @@ describe('folder capture dates', () => {
     it('an EXIF date is read as local time, a missing one as `null`', async () => {
         vi.mocked(getCaptureDatesBatch).mockResolvedValue(['2024-01-15T10:30:00', null]);
 
-        captureDatesStore.load('D:\\a', images);
+        captureDatesStore.load('filter', 'D:\\a', images);
 
         await vi.waitFor(() => expect(captureDatesStore.of('D:\\a\\2.png')).toBeNull());
         expect(captureDatesStore.of('D:\\a\\1.jpg')).toBe(new Date(2024, 0, 15, 10, 30).getTime());
@@ -41,8 +42,8 @@ describe('folder capture dates', () => {
             })
         );
 
-        captureDatesStore.load('D:\\b', [{ path: 'D:\\b\\1.jpg' }]);
-        captureDatesStore.stop();
+        captureDatesStore.load('filter', 'D:\\b', [{ path: 'D:\\b\\1.jpg' }]);
+        captureDatesStore.stop('filter');
         release(['2024-01-15T10:30:00']);
         await Promise.resolve();
         await Promise.resolve();
@@ -51,9 +52,30 @@ describe('folder capture dates', () => {
         expect(captureDatesStore.of('D:\\b\\1.jpg')).toBeUndefined();
     });
 
+    it('the pass goes on while another user still needs the dates', async () => {
+        let release: (dates: (string | null)[]) => void = () => {};
+        vi.mocked(getCaptureDatesBatch).mockReturnValue(
+            new Promise((resolve) => {
+                release = resolve;
+            })
+        );
+
+        captureDatesStore.load('filter', 'D:\\h', [{ path: 'D:\\h\\1.jpg' }]);
+        captureDatesStore.load('sort', 'D:\\h', [{ path: 'D:\\h\\1.jpg' }]);
+        captureDatesStore.stop('filter');
+        release(['2024-01-15T10:30:00']);
+
+        await vi.waitFor(() =>
+            expect(captureDatesStore.of('D:\\h\\1.jpg')).toBe(
+                new Date(2024, 0, 15, 10, 30).getTime()
+            )
+        );
+        expect(cancelBatch).not.toHaveBeenCalled();
+    });
+
     it('a modified file is re-read', async () => {
         vi.mocked(getCaptureDatesBatch).mockResolvedValueOnce(['2024-01-15T10:30:00']);
-        captureDatesStore.load('D:\\c', [{ path: 'D:\\c\\1.jpg' }]);
+        captureDatesStore.load('filter', 'D:\\c', [{ path: 'D:\\c\\1.jpg' }]);
         await vi.waitFor(() =>
             expect(captureDatesStore.of('D:\\c\\1.jpg')).toBe(
                 new Date(2024, 0, 15, 10, 30).getTime()
@@ -90,7 +112,7 @@ describe('folder capture dates', () => {
                 })
             );
 
-        captureDatesStore.load('D:\\d', [{ path: 'D:\\d\\1.jpg' }]);
+        captureDatesStore.load('filter', 'D:\\d', [{ path: 'D:\\d\\1.jpg' }]);
         captureDatesStore.invalidate('D:\\d\\1.jpg');
         releaseOld(['2024-01-15T10:30:00']);
 
@@ -113,12 +135,12 @@ describe('folder capture dates', () => {
             )
             .mockReturnValueOnce(new Promise(() => {}));
 
-        captureDatesStore.load('D:\\e', [{ path: 'D:\\e\\1.jpg' }]);
-        captureDatesStore.load('D:\\f', [{ path: 'D:\\f\\1.jpg' }]);
+        captureDatesStore.load('filter', 'D:\\e', [{ path: 'D:\\e\\1.jpg' }]);
+        captureDatesStore.load('filter', 'D:\\f', [{ path: 'D:\\f\\1.jpg' }]);
         releaseOld(['2024-01-15T10:30:00']);
         await vi.waitFor(() => expect(getCaptureDatesBatch).toHaveBeenCalledTimes(2));
         await Promise.resolve();
-        captureDatesStore.stop();
+        captureDatesStore.stop('filter');
 
         expect(cancelBatch).toHaveBeenLastCalledWith(2);
     });
@@ -129,7 +151,7 @@ describe('folder capture dates', () => {
             chunk.map(() => null)
         );
 
-        captureDatesStore.load('D:\\g', paths);
+        captureDatesStore.load('filter', 'D:\\g', paths);
 
         await vi.waitFor(() => expect(captureDatesStore.of('D:\\g\\449.jpg')).toBeNull());
         const chunks = vi.mocked(getCaptureDatesBatch).mock.calls.map(([, chunk]) => chunk);

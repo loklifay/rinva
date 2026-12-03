@@ -556,7 +556,7 @@ describe('galleryStore', () => {
             const { captureDatesStore } = await import('./captureDates.svelte');
             const path = 'C:\\test\\b.jpg';
             vi.mocked(tauri.getCaptureDatesBatch).mockResolvedValueOnce(['2024-01-15T10:30:00']);
-            captureDatesStore.load('C:\\test', [{ path }]);
+            captureDatesStore.load('filter', 'C:\\test', [{ path }]);
             await vi.waitFor(() =>
                 expect(captureDatesStore.of(path)).toBe(new Date(2024, 0, 15, 10, 30).getTime())
             );
@@ -568,7 +568,7 @@ describe('galleryStore', () => {
             await vi.waitFor(() =>
                 expect(captureDatesStore.of(path)).toBe(new Date(2025, 2, 1, 8).getTime())
             );
-            captureDatesStore.stop();
+            captureDatesStore.stop('filter');
         });
 
         it('gives a reported file a new entry even when the listing looks the same', async () => {
@@ -905,6 +905,38 @@ describe('galleryStore', () => {
             expect(galleryStore.state.images[0].name).toBe('c.gif');
             expect(galleryStore.state.images[4].name).toBe('d.webp');
         });
+
+        // a.png and c.gif have no capture date, e.bmp is not read yet.
+        it.each([
+            ['asc', ['d.webp', 'b.jpg', 'c.gif', 'a.png', 'e.bmp']],
+            ['desc', ['b.jpg', 'd.webp', 'e.bmp', 'a.png', 'c.gif']]
+        ] as const)(
+            'sorts by capture date %s with undated files last by modification date',
+            async (order, names) => {
+                const tauri = await import('#lib/services/tauri/index.js');
+                const { captureDatesStore } = await import('./captureDates.svelte');
+                const read = ['C:\\test\\a.png', 'C:\\test\\b.jpg', 'C:\\test\\c.gif'];
+                vi.mocked(tauri.getCaptureDatesBatch).mockResolvedValueOnce([
+                    null,
+                    '2024-05-01T10:00:00',
+                    null,
+                    '2023-01-01T08:00:00'
+                ]);
+                // A folder key of its own drops dates read by other tests.
+                captureDatesStore.load('sort', `C:\\sorted-${order}`, [
+                    ...read.map((path) => ({ path })),
+                    { path: 'C:\\test\\d.webp' }
+                ]);
+                await vi.waitFor(() =>
+                    expect(captureDatesStore.of('C:\\test\\d.webp')).toBeDefined()
+                );
+                captureDatesStore.stop('sort');
+
+                galleryStore.sort('taken', order);
+
+                expect(galleryStore.state.images.map((image) => image.name)).toEqual(names);
+            }
+        );
 
         it('keeps the list unchanged when the order did not change', () => {
             galleryStore.sort('name', 'asc');

@@ -6,7 +6,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplorerSort {
-    pub by: &'static str,          // name | date | type | size
+    pub by: &'static str,          // name | date | taken | type | size
     pub order: &'static str,       // asc | desc
     pub group_by: &'static str,    // none | name | date | type | size
     pub group_order: &'static str, // asc | desc
@@ -200,10 +200,17 @@ mod imp {
 
     // System.ItemNameDisplay / System.Size / System.DateModified
     const FMTID_STORAGE: GUID = GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
+    // System.Photo.DateTaken: EXIF tag 36867, DateTimeOriginal.
+    const FMTID_PHOTO_DATE_TAKEN: GUID = GUID::from_u128(0x14B81DA1_0135_4D31_96D9_6CBFC9671A99);
+    const PID_PHOTO_DATE_TAKEN: u32 = 36867;
 
-    /// `date` sorts by modification time only. Creation time, `System.ItemDate` and the capture
-    /// date order differently, so they are unsupported and the folder keeps its own order.
+    /// `date` is the modification time, `taken` the capture date. Creation time and
+    /// `System.ItemDate`, which places undated photos by creation or modification time instead
+    /// of last, have no matching key, so the folder keeps its own order.
     pub(super) fn map_sort_column(key: &PROPERTYKEY) -> Option<&'static str> {
+        if key.fmtid == FMTID_PHOTO_DATE_TAKEN && key.pid == PID_PHOTO_DATE_TAKEN {
+            return Some("taken");
+        }
         if key.fmtid != FMTID_STORAGE {
             return None;
         }
@@ -216,6 +223,11 @@ mod imp {
             14 => Some("date"),
             _ => None,
         }
+    }
+
+    /// Grouping has no capture date mode, so such a column yields no groups.
+    pub(super) fn map_group_column(key: &PROPERTYKEY) -> Option<&'static str> {
+        map_sort_column(key).filter(|&by| by != "taken")
     }
 
     /// Runs `work` in this thread's COM STA apartment; `CoUninitialize` follows a successful init.
@@ -404,7 +416,7 @@ mod imp {
                 ascending.as_bool()
             );
             let (group_by, group_order) =
-                match group_ok.then(|| map_sort_column(&group_key)).flatten() {
+                match group_ok.then(|| map_group_column(&group_key)).flatten() {
                     Some(key) => (key, if ascending.as_bool() { "asc" } else { "desc" }),
                     None => ("none", "desc"),
                 };
@@ -468,7 +480,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn only_the_modification_date_follows_the_explorer_date_column() {
+    fn explorer_date_columns_map_to_modification_and_capture_dates_only() {
         use windows::Win32::Foundation::PROPERTYKEY;
         use windows::core::GUID;
 
@@ -485,7 +497,9 @@ mod tests {
         assert_eq!(imp::map_sort_column(&modified), Some("date"));
         assert_eq!(imp::map_sort_column(&created), None);
         assert_eq!(imp::map_sort_column(&item_date), None);
-        assert_eq!(imp::map_sort_column(&date_taken), None);
+        assert_eq!(imp::map_sort_column(&date_taken), Some("taken"));
+        assert_eq!(imp::map_group_column(&date_taken), None);
+        assert_eq!(imp::map_group_column(&modified), Some("date"));
     }
 
     #[test]

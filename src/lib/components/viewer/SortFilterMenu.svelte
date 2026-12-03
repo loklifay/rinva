@@ -210,6 +210,7 @@
             >
                 <ToggleOption value="name">{$t('sort.byName')}</ToggleOption>
                 <ToggleOption value="date">{$t('sort.byDate')}</ToggleOption>
+                <ToggleOption value="taken">{$t('sort.byDateTaken')}</ToggleOption>
                 <ToggleOption value="type">{$t('sort.byType')}</ToggleOption>
                 <ToggleOption value="size">{$t('sort.bySize')}</ToggleOption>
                 {#if showRatings}

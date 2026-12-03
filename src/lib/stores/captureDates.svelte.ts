@@ -6,9 +6,12 @@ import { getCaptureDatesBatch } from '#lib/services/tauri/index.js';
 /** Paths per call, so the grid fills in chunks rather than only at the end of the pass. */
 const BATCH_SIZE = 200;
 
+/** Who needs the folder's dates: the gallery date filter or the sort by capture date. */
+export type CaptureDateUser = 'filter' | 'sort';
+
 /**
- * Capture dates of the open folder for the gallery date filter, read only while the filter
- * is on and kept until the folder changes. The map is not reactive; `revision` signals updates.
+ * Capture dates of the open folder, read only while some user needs them and kept until the
+ * folder changes. The map is not reactive, `revision` signals updates.
  */
 function createCaptureDatesStore() {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- the update signal is `revision`, not the map
@@ -18,7 +21,8 @@ function createCaptureDatesStore() {
     let latestPaths: string[] = [];
     let generation = 0;
     let running = false;
-    let active = false;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal pass state, never in markup
+    const users = new Set<CaptureDateUser>();
     let requestId: number | null = null;
 
     /** Paths whose date may be outdated; a late reply for them is discarded. */
@@ -36,10 +40,9 @@ function createCaptureDatesStore() {
         inFlight = [];
     }
 
-    function stop() {
+    function halt() {
         generation += 1;
         running = false;
-        active = false;
         requeueInFlight();
         if (requestId !== null) cancelBatch(requestId);
         requestId = null;
@@ -98,16 +101,20 @@ function createCaptureDatesStore() {
         },
 
         /** A running pass picks up paths that arrive later from the listing. */
-        load(nextDirectory: string | null, images: readonly { path: string }[]) {
+        load(
+            user: CaptureDateUser,
+            nextDirectory: string | null,
+            images: readonly { path: string }[]
+        ) {
             if (!nextDirectory) return;
             if (nextDirectory !== directory) {
-                stop();
+                halt();
                 entries.clear();
                 stale.clear();
                 directory = nextDirectory;
                 bumpRevision();
             }
-            active = true;
+            users.add(user);
             latestPaths = images.map((image) => image.path);
             if (!running) void run(generation);
         },
@@ -119,10 +126,14 @@ function createCaptureDatesStore() {
         invalidate(path: string) {
             if (!entries.has(path) && !inFlight.includes(path)) return;
             stale.add(path);
-            if (active && !running) void run(generation);
+            if (users.size > 0 && !running) void run(generation);
         },
 
-        stop
+        /** The pass stops once no user needs it. Read dates are kept. */
+        stop(user: CaptureDateUser) {
+            if (!users.delete(user) || users.size > 0) return;
+            halt();
+        }
     };
 }
 

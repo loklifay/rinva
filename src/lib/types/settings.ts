@@ -4,7 +4,8 @@ export type Theme = 'light' | 'dark' | 'system';
 /** Taskbar and tray icon tone; `auto` follows the Windows taskbar theme. */
 export type AppIconStyle = 'auto' | 'light' | 'dark';
 export type BackgroundType = 'transparent' | 'checkerboard' | 'color';
-export type SortBy = 'name' | 'date' | 'type' | 'size' | 'rating';
+/** `date` is the modification date, `taken` the capture date from EXIF or XMP. */
+export type SortBy = 'name' | 'date' | 'taken' | 'type' | 'size' | 'rating';
 export type SortOrder = 'asc' | 'desc';
 export type GroupBy = 'none' | 'name' | 'date' | 'type' | 'size';
 export type SlideshowTransition = 'fade' | 'slide' | 'none';

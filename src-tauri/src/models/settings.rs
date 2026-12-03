@@ -41,7 +41,10 @@ pub enum BackgroundType {
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum SortBy {
+    /// Modification date.
     Date,
+    /// Capture date from EXIF or XMP (see [`crate::date_taken::read`]).
+    Taken,
     /// Localized file type name, as in the Explorer "Type" column (see
     /// [`crate::commands::directory::get_type_names`]).
     Type,
