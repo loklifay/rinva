@@ -1,6 +1,7 @@
 use super::envelope::{pack_reply_with, unpack_call, unpack_call_checked};
 use crate::commands::file_ops::{ChosenDestination, ExistingDestination};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileRevision;
 use crate::lineart;
 use crate::models::settings::{InferenceDevice, LocalModelType};
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder};
@@ -643,11 +644,12 @@ pub async fn select_object(
     Ok(Response::new(mask))
 }
 
+/// Returns the version written, which the next Save of the document replaces.
 #[tauri::command]
 pub async fn save_designer_image(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
     request: Request<'_>,
-) -> CommandResult<()> {
+) -> CommandResult<FileRevision> {
     let (args, data): (SaveArgs, Vec<u8>) = unpack_call(&request)?;
     let guard = args.request_id.map(|id| cancel.begin(id));
     let stop = guard
@@ -667,7 +669,7 @@ fn save_designer_sync(
     data: &[u8],
     args: &SaveArgs,
     stop: Option<&crate::commands::cancel::StopToken>,
-) -> CommandResult<()> {
+) -> CommandResult<FileRevision> {
     let image_format = output_format(&args.format.clone().unwrap_or_else(|| ext_of(&args.path)))?;
 
     let safe_path = resolve_output_path(&args.path)?;
@@ -686,8 +688,9 @@ fn save_designer_sync(
     crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
         encode_designer_image(&img, image_format, args.quality, &metadata, writer)
     })?;
+    let written = FileRevision::of(std::path::Path::new(destination.edit().path()))?;
     destination.commit();
-    Ok(())
+    Ok(written)
 }
 
 /// Shared by save and measure so the size estimate counts the metadata the save writes. IPC
@@ -864,7 +867,7 @@ mod tests {
         path: &str,
         format: Option<String>,
         quality: Option<u8>,
-    ) -> CommandResult<()> {
+    ) -> CommandResult<FileRevision> {
         let args = SaveArgs {
             path: path.to_string(),
             format,
@@ -1107,6 +1110,58 @@ mod tests {
         let packet = crate::xmp::read_packet(&path).expect("xmp packet");
         assert!(packet.contains("exif:GPSLatitude"), "{packet}");
         assert!(packet.contains("Haifa"), "{packet}");
+    }
+
+    #[test]
+    fn saving_the_document_refuses_a_file_changed_after_it_was_opened() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.jpg");
+        described_jpeg(&source);
+        let opened = FileRevision::of(&source).expect("revision");
+        std::fs::write(&source, b"edited in another program").expect("edit outside");
+
+        let error = save_designer_sync(
+            &visible_frame_png(),
+            &SaveArgs {
+                existing: ExistingDestination::Replace(opened),
+                ..document_args(&source, &source, false)
+            },
+            None,
+        )
+        .expect_err("an outside edit must not be overwritten");
+
+        assert_eq!(error.code(), ErrorCode::FileExists);
+        assert_eq!(
+            std::fs::read(&source).expect("re-read source"),
+            b"edited in another program"
+        );
+    }
+
+    #[test]
+    fn saving_the_document_accepts_the_apps_own_edit_after_it_was_opened() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.jpg");
+        described_jpeg(&source);
+        let opened = FileRevision::of(&source).expect("revision");
+        let path = source.to_string_lossy();
+        let rerated = crate::marks::Marks {
+            rating: 2,
+            label: None,
+        };
+        crate::marks::write(&path, &rerated).expect("rate in the app");
+
+        let written = save_designer_sync(
+            &visible_frame_png(),
+            &SaveArgs {
+                existing: ExistingDestination::Replace(opened),
+                ..document_args(&source, &source, false)
+            },
+            None,
+        )
+        .expect("save over the app's own edit");
+
+        assert_eq!(written, FileRevision::of(&source).expect("revision"));
+        assert_eq!(crate::marks::read(&path), rerated);
     }
 
     #[test]

@@ -43,6 +43,8 @@
     );
 
     const targetName = $derived(fileNameOf(question.target));
+    /** The incoming side is unsaved pixels with no file to preview. */
+    const changed = $derived(question.operation === 'saveChanged');
     const trimmedName = $derived(newName.trim());
     const renameAllowed = $derived(
         trimmedName.length > 0 && trimmedName.toLowerCase() !== targetName.toLowerCase()
@@ -127,7 +129,7 @@
 <!-- The close icon and Escape cancel the batch. Focus is on "Skip" so Enter loses nothing. -->
 <Modal
     bind:open
-    title={$t('fileTransfer.conflictTitle')}
+    title={$t(changed ? 'fileTransfer.changedTitle' : 'fileTransfer.conflictTitle')}
     icon="copy"
     tone="warning"
     compact
@@ -135,12 +137,18 @@
 >
     <div class="conflict">
         <p class="conflict-message">
-            {$t('fileTransfer.conflictMessage', { values: { name: targetName } })}
+            {$t(changed ? 'fileTransfer.changedMessage' : 'fileTransfer.conflictMessage', {
+                values: { name: targetName }
+            })}
         </p>
 
         <div class="sides">
-            {@render sideCard('existing', $t('fileTransfer.existing'))}
-            {@render sideCard('incoming', $t('fileTransfer.incoming'))}
+            {#if changed}
+                {@render sideCard('existing', $t('fileTransfer.changedExisting'))}
+            {:else}
+                {@render sideCard('existing', $t('fileTransfer.existing'))}
+                {@render sideCard('incoming', $t('fileTransfer.incoming'))}
+            {/if}
         </div>
 
         <label class="rename-field">

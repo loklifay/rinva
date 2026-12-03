@@ -1772,8 +1772,8 @@ pub async fn open_in_explorer(path: String) -> CommandResult<()> {
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ExistingDestination {
-    /// Replace the file the system save dialog asked about, taken by [`destination_revision`]
-    /// when it closed. Any other file under the name fails with `FileExists`.
+    /// Replace the version the save dialog asked about ([`destination_revision`]) or the
+    /// designer opened, also after this app's edits. Any other file fails with `FileExists`.
     Replace(FileRevision),
     /// Replace whatever file is there: a write over its own source or the designer's document.
     Overwrite,
@@ -2019,7 +2019,7 @@ impl ExistingDestination {
         match self {
             Self::Overwrite if path.exists() => return Ok(None),
             Self::Replace(asked) => match FileRevision::of_existing(path)? {
-                Some(current) if current == asked => return Ok(None),
+                Some(current) if asked.leads_to(current, OwnEdits::Accept) => return Ok(None),
                 Some(_) => return Err(name_taken(path)),
                 None => {}
             },

@@ -10,9 +10,8 @@ import type { FileFailure } from './metadataService';
 export type FileRevision = string;
 
 /**
- * What a write does with a file already under its name: `replace` covers only the version the
- * save dialog asked about, `overwrite` any file (a write over its own source), and `refuse`
- * fails with `file.exists`. A free name is reserved in each case.
+ * What a write does with a file under its name: `replace` covers only the version the dialog or
+ * the designer saw, `overwrite` any file, `refuse` fails with `file.exists`.
  */
 export type ExistingDestination = 'refuse' | 'overwrite' | { replace: FileRevision };
 

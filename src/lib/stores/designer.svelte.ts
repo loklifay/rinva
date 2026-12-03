@@ -41,6 +41,8 @@ import {
     panForZoomAt,
     type ViewState
 } from '#lib/components/designer/viewTransform.js';
+import type { ExistingDestination, FileRevision } from '#lib/services/tauri/fileService.js';
+import { samePath } from '#lib/paths.js';
 import { actualPixel } from './uiScale.svelte';
 import { designerSession, linkDesignerDocument, setDesignerActive } from './designerSession.svelte';
 
@@ -157,6 +159,8 @@ function createDesignerStore() {
     let savedRevision = $state<number | null>(0);
     /** Revision after each entry, kept outside the entry: it tracks saved state, not content. */
     let entryRevisions = new WeakMap<HistoryEntry, number>();
+    /** Version of the document's file when it was opened or last saved; `null` means absent. */
+    let documentFile: { path: string; revision: FileRevision | null } | null = null;
 
     /**
      * Called by every setter of state that a history entry describes; an edit not yet
@@ -474,6 +478,7 @@ function createDesignerStore() {
             state.canvasWidth = width;
             state.canvasHeight = height;
             state.imagePath = imagePath;
+            documentFile = null;
             state.projectPath = null;
             touch();
             savedRevision = revision;
@@ -514,6 +519,7 @@ function createDesignerStore() {
             state.active = false;
             state.originalImageData = null;
             state.imagePath = null;
+            documentFile = null;
             state.projectPath = null;
             state.selection = null;
             state.quickMask = false;
@@ -884,6 +890,20 @@ function createDesignerStore() {
 
         setImagePath(path: string) {
             state.imagePath = path;
+        },
+
+        /** `revision` is the file's version when its pixels were read or written, `null` if absent. */
+        setFileRevision(path: string, revision: FileRevision | null) {
+            documentFile = { path, revision };
+        },
+
+        /**
+         * What Save may replace at `path`: only the version this document read or wrote.
+         * Others, unknown ones included, are asked about.
+         */
+        saveOver(path: string): ExistingDestination {
+            const known = documentFile && samePath(documentFile.path, path) ? documentFile : null;
+            return known?.revision ? { replace: known.revision } : 'refuse';
         },
 
         setProjectPath(path: string) {

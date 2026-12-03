@@ -1,6 +1,7 @@
 import { createQuestionQueue } from './questionQueue.svelte';
 
-export type ConflictOperation = 'copy' | 'move' | 'rename' | 'convert' | 'save';
+/** `saveChanged`: Save over the document's own file, which another program changed meanwhile. */
+export type ConflictOperation = 'copy' | 'move' | 'rename' | 'convert' | 'save' | 'saveChanged';
 
 export interface ConflictQuestion {
     source: string;

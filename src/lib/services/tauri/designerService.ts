@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { reportOwnWrites } from '#lib/services/own-writes.js';
 import type { Affine, ContentMoveMode, PngBytes } from '#lib/types/designer.js';
 import type { InferenceDevice, LocalModelType } from '#lib/types/settings.js';
-import type { ExistingDestination } from './fileService';
+import type { ExistingDestination, FileRevision } from './fileService';
 
 /**
  * Bridge to the designer commands. Each takes a binary envelope
@@ -317,9 +317,11 @@ export async function contentAwareScale(
     return new Uint8ClampedArray(reply);
 }
 
-export async function saveDesignerImage(png: PngBytes, args: SavePayload): Promise<void> {
-    await invoke('save_designer_image', packCall(args, [png]));
+/** Returns the version written, which the next Save of the document may replace. */
+export async function saveDesignerImage(png: PngBytes, args: SavePayload): Promise<FileRevision> {
+    const written = await invoke<FileRevision>('save_designer_image', packCall(args, [png]));
     reportOwnWrites([args.path]);
+    return written;
 }
 
 export interface MeasurePayload extends CarriedMetadata {

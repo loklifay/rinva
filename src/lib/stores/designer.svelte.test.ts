@@ -316,6 +316,29 @@ describe('leaving the mode', () => {
     });
 });
 
+describe('saving over the document file', () => {
+    it('replaces only the version the document was read from', () => {
+        designerStore.setFileRevision('C:/photos/cat.png', '1.2.3.4');
+
+        expect(designerStore.saveOver('C:/photos/cat.png')).toEqual({ replace: '1.2.3.4' });
+        expect(designerStore.saveOver('C:/photos/dog.png')).toBe('refuse');
+    });
+
+    it('treats a file that was absent when read as foreign', () => {
+        designerStore.setFileRevision('C:/photos/cat.png', null);
+
+        expect(designerStore.saveOver('C:/photos/cat.png')).toBe('refuse');
+    });
+
+    it('forgets the version with the document', () => {
+        designerStore.setFileRevision('C:/photos/cat.png', '1.2.3.4');
+
+        newDocument();
+
+        expect(designerStore.saveOver('C:/photos/cat.png')).toBe('refuse');
+    });
+});
+
 describe('multi-layer selection', () => {
     it('a plain pick keeps a single layer selected', () => {
         designerStore.addLayer('Layer 2');

@@ -301,11 +301,16 @@ impl FileRevision {
         })
     }
 
+    /// Whether `current` is this version or, with [`OwnEdits::Accept`], one this process made
+    /// from it by its own edits.
+    pub(crate) fn leads_to(self, current: FileRevision, own_edits: OwnEdits) -> bool {
+        current == self || (own_edits == OwnEdits::Accept && own_edits_lead(self, current))
+    }
+
     /// Fails with `FileOutdated` if `path` is another file or version now, unless
     /// `own_edits` accepts it. Call under the held edit of `path`.
     pub(crate) fn ensure_current(&self, path: &Path, own_edits: OwnEdits) -> CommandResult<()> {
-        let current = Self::of(path)?;
-        if current == *self || (own_edits == OwnEdits::Accept && own_edits_lead(*self, current)) {
+        if self.leads_to(Self::of(path)?, own_edits) {
             return Ok(());
         }
         let name = path.file_name().map_or_else(

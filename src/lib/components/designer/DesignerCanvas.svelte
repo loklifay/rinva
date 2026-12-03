@@ -46,6 +46,7 @@
     } from './canvasCompositor';
     import { unionRect } from './pixelRect';
     import { convertToBase64, fitZoomToContainer, loadImageElement } from './imageLoader';
+    import { destinationRevision } from '#lib/services/tauri/index.js';
     import { createHistoryOps } from './history/historyOps';
     import { bumpAllLayerPixels, bumpLayerPixels } from './pixelRevisions';
     import { withCloneDamage } from './cloneLayers';
@@ -725,29 +726,46 @@
         centerOn(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
     }
 
+    /** Bumped by each [`loadImage`]; a decode that finishes after a newer load is dropped. */
+    let imageLoadGeneration = 0;
+
     /**
-     * Creates a document from an image. The path is captured up front with the data: the
-     * viewer may move to another file during decoding, and this document must not get that path.
+     * Creates a document from an image. The file version is taken before its pixels are read, so
+     * a race makes Save ask needlessly but never overwrite an unseen change.
      */
     async function loadImage() {
         if (!mainCanvas || !mainCtx) return;
 
+        const generation = ++imageLoadGeneration;
         const path = imagePath;
+        const data = imageData;
         const savePath = readOnly ? null : path;
-        let imageSource = imageData;
-        if (!imageData.startsWith('data:')) {
+        const opened = savePath
+            ? await destinationRevision(savePath).catch(() => undefined)
+            : undefined;
+        let imageSource = data;
+        if (!data.startsWith('data:')) {
             try {
-                imageSource = await convertToBase64(imageData, path);
+                imageSource = await convertToBase64(data, path);
             } catch {
-                toast.error($t('designer.loadFailed'));
+                if (generation === imageLoadGeneration) toast.error($t('designer.loadFailed'));
                 return;
             }
         }
+        if (generation !== imageLoadGeneration) return;
 
         loadImageElement(
             imageSource,
-            (img) => applyImageToCanvases(img, imageSource, path, savePath),
-            () => toast.error($t('designer.loadFailed'))
+            (img) => {
+                if (generation !== imageLoadGeneration) return;
+                applyImageToCanvases(img, imageSource, path, savePath);
+                if (savePath && opened !== undefined) {
+                    designerStore.setFileRevision(savePath, opened);
+                }
+            },
+            () => {
+                if (generation === imageLoadGeneration) toast.error($t('designer.loadFailed'));
+            }
         );
     }
 

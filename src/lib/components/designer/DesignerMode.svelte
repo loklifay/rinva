@@ -25,8 +25,10 @@
         saveDesignerImage,
         toggleWindowFullscreen,
         watchContentFillProgress,
-        watchLinkedFiles
+        watchLinkedFiles,
+        type FileRevision
     } from '#lib/services/tauri/index.js';
+    import type { ConflictOperation } from '#lib/stores/conflict.svelte.js';
     import {
         embedLinkedLayer,
         layerLink,
@@ -1388,7 +1390,9 @@
             return true;
         }
         const path = designerStore.state.imagePath;
-        return path ? writeImage({ path, existing: 'overwrite' }) : handleSaveAs();
+        return path
+            ? writeImage({ path, existing: designerStore.saveOver(path) }, 'saveChanged')
+            : handleSaveAs();
     }
 
     /** @returns whether the copy was saved; dismissing the dialog is not a save. */
@@ -1413,7 +1417,10 @@
      * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC and SVG
      * cannot be written in place and fall back to Save As.
      */
-    async function writeImage(destination: SaveTarget): Promise<boolean> {
+    async function writeImage(
+        destination: SaveTarget,
+        operation: ConflictOperation = 'save'
+    ): Promise<boolean> {
         const api = canvasApi;
         if (!api) return false;
         /** Whether it was written; a string is a format the backend cannot write in place. */
@@ -1423,18 +1430,22 @@
                 const png = await api.getCanvasPng();
                 const imagePath = designerStore.state.imagePath;
 
+                let written: FileRevision | null = null;
                 const saved = await writeResolvingConflict(
                     imagePath ?? destination.path,
                     destination,
-                    (target, existing) =>
-                        saveDesignerImage(png, {
+                    async (target, existing) => {
+                        written = await saveDesignerImage(png, {
                             ...documentSavePayload(imagePath, target, { kind: 'save' }),
                             existing
-                        })
+                        });
+                    },
+                    operation
                 );
                 if (!saved) return false;
 
                 designerStore.setImagePath(saved);
+                designerStore.setFileRevision(saved, written);
                 designerStore.markSaved(revision);
                 toast.success($t('toast.imageSaved'));
                 return true;

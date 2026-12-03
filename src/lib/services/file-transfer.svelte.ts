@@ -273,11 +273,12 @@ export async function chooseSaveTarget(options: SaveDialogOptions): Promise<Save
 export async function writeResolvingConflict(
     source: string,
     destination: SaveTarget,
-    write: (target: string, existing: ExistingDestination) => Promise<unknown>
+    write: (target: string, existing: ExistingDestination) => Promise<unknown>,
+    operation: ConflictOperation = 'save'
 ): Promise<string | null> {
     const done = await performResolvingConflict(
         { source, target: destination.path },
-        'save',
+        operation,
         async (_source, target) => {
             await write(
                 target,
