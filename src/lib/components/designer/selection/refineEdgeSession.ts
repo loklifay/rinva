@@ -71,7 +71,7 @@ export function createRefineEdgeSession(
         const reads = refineReadsImage(plain);
         if (reads && guide === undefined) guide = readGuide();
         const colors = reads ? (guide ?? null) : null;
-        const promise = pool
+        const work = pool
             .run(
                 layout,
                 (tile) => ({
@@ -88,7 +88,6 @@ export function createRefineEdgeSession(
                 }
             )
             .then((done) => {
-                if (running?.promise === promise) running = null;
                 if (!done) return false;
                 const wanted = new Set(layout.map((tile) => tile.index));
                 for (const [index, tile] of changed) {
@@ -98,6 +97,9 @@ export function createRefineEdgeSession(
                 completed = key;
                 return true;
             });
+        const promise = work.finally(() => {
+            if (running?.promise === promise) running = null;
+        });
         running = { key, promise };
         return promise;
     }

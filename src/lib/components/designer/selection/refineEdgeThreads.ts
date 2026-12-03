@@ -103,7 +103,13 @@ export function createTilePool(size = threadCount()): TilePool {
             nextId += 1;
             slot.busy = { id: nextId, run, tile };
             const request: RefineRequest = { id: nextId, job };
-            slot.worker.postMessage(request, transferables(job));
+            try {
+                slot.worker.postMessage(request, transferables(job));
+            } catch (error) {
+                slot.busy = null;
+                fail(error instanceof Error ? error : new Error(String(error)));
+                return;
+            }
         }
     }
 
@@ -113,17 +119,34 @@ export function createTilePool(size = threadCount()): TilePool {
         run?.reject(error);
     }
 
-    for (let i = 0; i < size; i++) {
-        let worker: Worker;
+    function spawn(): Worker | null {
         try {
-            worker = new Worker(new URL('./refineEdge.worker.ts', import.meta.url), {
+            return new Worker(new URL('./refineEdge.worker.ts', import.meta.url), {
                 type: 'module'
             });
         } catch {
-            break;
+            return null;
         }
-        const slot: Slot = { worker, busy: null };
-        worker.onmessage = ({ data }: MessageEvent<RefineReply>) => {
+    }
+
+    /**
+     * A worker that raised `error` is not trusted to reply again. One failing a job gets a
+     * successor, an idle one is dropped: a script that cannot load would otherwise respawn forever.
+     */
+    function replace(slot: Slot): void {
+        const successor = slot.busy ? spawn() : null;
+        slot.worker.terminate();
+        slot.busy = null;
+        if (successor) {
+            slot.worker = successor;
+            listen(slot);
+        } else {
+            slots.splice(slots.indexOf(slot), 1);
+        }
+    }
+
+    function listen(slot: Slot): void {
+        slot.worker.onmessage = ({ data }: MessageEvent<RefineReply>) => {
             const busy = slot.busy;
             slot.busy = null;
             if (busy && busy.id === data.id && busy.run === current) {
@@ -137,14 +160,28 @@ export function createTilePool(size = threadCount()): TilePool {
             }
             if (!disposed) pump();
         };
-        worker.onerror = (event) => fail(new Error(`Refine edge worker failed: ${event.message}`));
+        slot.worker.onerror = (event) => {
+            const failed = slot.busy?.run === current;
+            replace(slot);
+            if (failed) fail(new Error(`Refine edge worker failed: ${event.message}`));
+            if (!disposed) pump();
+        };
+    }
+
+    for (let i = 0; i < size; i++) {
+        const worker = spawn();
+        if (!worker) break;
+        const slot: Slot = { worker, busy: null };
+        listen(slot);
         slots.push(slot);
     }
     if (slots.length === 0) return createInlinePool();
+    const inline = createInlinePool();
 
     return {
         run(tiles, prepare, onResult) {
             if (current) finish(current, false);
+            if (slots.length === 0) return inline.run(tiles, prepare, onResult);
             return new Promise<boolean>((resolve, reject) => {
                 if (disposed) {
                     resolve(false);

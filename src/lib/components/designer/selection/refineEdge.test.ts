@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createMask } from './mask';
 import {
     REFINE_EDGE_DEFAULTS,
@@ -14,6 +14,13 @@ import {
     type RgbaImage
 } from './refineEdge';
 import { createRefineEdgeSession } from './refineEdgeSession';
+import {
+    createTilePool,
+    runRefineJob,
+    type RefineReply,
+    type RefineRequest,
+    type TilePool
+} from './refineEdgeThreads';
 import type { SelectionMask } from '#lib/types/designer.js';
 
 // Stripes with a vertical edge: coverage depends only on the column, so one row shows the edge.
@@ -404,5 +411,72 @@ describe('dialog session', () => {
         await session.preview(options({ radius: 4 }));
         await session.preview(options({ radius: 8 }));
         expect(reads).toBe(1);
+    });
+
+    it('a failed computation does not block the same settings from running again', async () => {
+        const width = REFINE_TILE * 2;
+        const mask = circleMask(width, width, REFINE_TILE / 2);
+        let failures = 1;
+        const pool: TilePool = {
+            run: async () => {
+                if (failures-- > 0) throw new Error('worker failed');
+                return true;
+            },
+            dispose: () => {}
+        };
+        const session = createRefineEdgeSession(mask, () => null, () => {}, pool);
+
+        await expect(session.preview(options({ feather: 4 }))).rejects.toThrow('worker failed');
+        await expect(session.preview(options({ feather: 4 }))).resolves.toBe(true);
+    });
+});
+
+describe('worker pool', () => {
+    /** Runs jobs on the main thread. The first job sent to a worker can be made to crash it. */
+    class FakeWorker {
+        static crashNext = false;
+        static created = 0;
+        onmessage: ((event: { data: RefineReply }) => void) | null = null;
+        onerror: ((event: { message: string }) => void) | null = null;
+
+        constructor() {
+            FakeWorker.created += 1;
+        }
+
+        postMessage(request: RefineRequest): void {
+            const crash = FakeWorker.crashNext;
+            FakeWorker.crashNext = false;
+            queueMicrotask(() => {
+                if (crash) this.onerror?.({ message: 'crashed' });
+                else
+                    this.onmessage?.({ data: { id: request.id, data: runRefineJob(request.job) } });
+            });
+        }
+
+        terminate(): void {}
+    }
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('replaces a crashed worker and keeps taking jobs', async () => {
+        vi.stubGlobal('Worker', FakeWorker);
+        FakeWorker.created = 0;
+        const width = REFINE_TILE * 2;
+        const mask = circleMask(width, width, REFINE_TILE / 2);
+        const session = createRefineEdgeSession(
+            mask,
+            () => null,
+            () => {},
+            createTilePool(1)
+        );
+
+        FakeWorker.crashNext = true;
+        await expect(session.preview(options({ feather: 4 }))).rejects.toThrow('crashed');
+
+        await expect(session.preview(options({ feather: 4 }))).resolves.toBe(true);
+        expect(FakeWorker.created).toBe(2);
+        session.dispose();
     });
 });
