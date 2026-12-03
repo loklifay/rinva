@@ -161,6 +161,24 @@ fn gif_merges_a_repeated_frame_into_a_longer_one() {
     assert_eq!(delays, [200, 2100]);
 }
 
+/// 40 fps is 2.5 cs a frame: rounding each frame alone would stretch the clip by a fifth.
+#[test]
+fn gif_lasts_as_long_as_the_delays_sent() {
+    let first = canvas([200, 40, 40, 255]);
+    let second = canvas([20, 20, 220, 255]);
+    let frames: Vec<(RgbaImage, u32)> = (0..8)
+        .map(|index| {
+            let frame = if index % 2 == 0 { &first } else { &second };
+            (frame.clone(), 25)
+        })
+        .collect();
+
+    let shown = played(TimelapseFormat::Gif, &encode(TimelapseFormat::Gif, &frames));
+
+    let delays: Vec<u32> = shown.iter().map(|(_, delay)| *delay).collect();
+    assert_eq!(delays, [30, 20, 30, 20, 30, 20, 30, 20]);
+}
+
 #[test]
 fn gif_quantizes_a_frame_with_more_colors_than_its_palette() {
     let mut gradient = RgbaImage::new(WIDTH, HEIGHT);

@@ -1,8 +1,8 @@
 //! Process timelapse from designer history steps as an animated GIF or APNG, also used for
 //! animations edited whole (`frame_rewrite`).
 //!
-//! Frames are streamed to the writer; only two stay in memory: the one the player shows and the
-//! one waiting for its successor. Only the rectangle that differs from the shown frame is written.
+//! Frames stream to the writer, keeping only the shown one and the one waiting for its
+//! successor. Only the rectangle that differs from the shown frame is written.
 
 use crate::error::CommandResult;
 use crate::utils::ensure_max_dimensions;
@@ -30,7 +30,7 @@ const NEUQUANT_SAMPLE: i32 = 10;
 const GIF_COLORS: usize = 255;
 
 /// Browsers replace delays under 2 cs with 10 cs.
-const GIF_MIN_DELAY_CS: u32 = 2;
+const GIF_MIN_DELAY_CS: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -49,8 +49,29 @@ const EMPTY_FRAME: Rect = Rect {
 };
 
 enum Sink<W: Write> {
-    Gif(gif::Encoder<W>),
+    Gif(gif::Encoder<W>, GifClock),
     Apng(png::Writer<W>),
+}
+
+/// Converts millisecond delays to GIF centiseconds by rounding the running total, so the clip
+/// lasts as long as the sum of the delays sent and not one rounding error per frame longer.
+#[derive(Default)]
+struct GifClock {
+    elapsed_ms: u64,
+    written_cs: u64,
+}
+
+impl GifClock {
+    fn delay(&mut self, delay_ms: u32) -> u16 {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(u64::from(delay_ms));
+        let target_cs = self.elapsed_ms.saturating_add(5) / 10;
+        let centiseconds = target_cs
+            .saturating_sub(self.written_cs)
+            .max(GIF_MIN_DELAY_CS);
+        let centiseconds = u16::try_from(centiseconds).unwrap_or(u16::MAX);
+        self.written_cs = self.written_cs.saturating_add(u64::from(centiseconds));
+        centiseconds
+    }
 }
 
 struct Pending {
@@ -120,7 +141,7 @@ impl<W: Write> TimelapseEncoder<W> {
                 let side = |value: u32| u16::try_from(value).map_err(|_| "GIF side exceeds 65535");
                 let mut encoder = gif::Encoder::new(writer, side(width)?, side(height)?, &[])?;
                 encoder.set_repeat(gif_repeat(header.plays))?;
-                Sink::Gif(encoder)
+                Sink::Gif(encoder, GifClock::default())
             }
             TimelapseFormat::Apng => {
                 let mut info = png::Info::with_size(width, height);
@@ -157,7 +178,7 @@ impl<W: Write> TimelapseEncoder<W> {
             .into());
         }
         let pixels: Vec<Pixel> = match self.sink {
-            Sink::Gif(_) => pixels.iter().map(gif_pixel).collect(),
+            Sink::Gif(..) => pixels.iter().map(gif_pixel).collect(),
             Sink::Apng(_) => pixels.to_vec(),
         };
 
@@ -181,7 +202,7 @@ impl<W: Write> TimelapseEncoder<W> {
             self.write(last, None)?;
         }
         match self.sink {
-            Sink::Gif(encoder) => {
+            Sink::Gif(encoder, _) => {
                 let mut writer = encoder.into_inner()?;
                 writer.flush()?;
             }
@@ -193,7 +214,7 @@ impl<W: Write> TimelapseEncoder<W> {
     /// GIF merges a repeat into a longer frame; APNG has declared its frame count, so a repeat is
     /// an empty frame.
     fn merges_repeats(&self) -> bool {
-        matches!(self.sink, Sink::Gif(_)) && !self.keeps_repeats
+        matches!(self.sink, Sink::Gif(..)) && !self.keeps_repeats
     }
 
     /// Writes a frame once `next` is known (`None` for the last). GIF transparency also means
@@ -214,7 +235,7 @@ impl<W: Write> TimelapseEncoder<W> {
             height,
         };
         match sink {
-            Sink::Gif(encoder) => {
+            Sink::Gif(encoder, clock) => {
                 let clears = next.is_some_and(|next| erases(&frame.pixels, next));
                 let rect = match shown.as_deref() {
                     Some(before) if !clears => changed_rect(before, &frame.pixels, width),
@@ -227,7 +248,7 @@ impl<W: Write> TimelapseEncoder<W> {
                     rect.unwrap_or(EMPTY_FRAME),
                     rect.is_none(),
                 )?;
-                gif_frame.delay = gif_delay(frame.delay_ms);
+                gif_frame.delay = clock.delay(frame.delay_ms);
                 gif_frame.dispose = if clears {
                     gif::DisposalMethod::Background
                 } else {
@@ -306,11 +327,6 @@ pub(crate) fn gif_plays(repeat: gif::Repeat) -> u32 {
         gif::Repeat::Infinite => 0,
         gif::Repeat::Finite(repeats) => u32::from(repeats) + 1,
     }
-}
-
-fn gif_delay(delay_ms: u32) -> u16 {
-    let centiseconds = delay_ms.saturating_add(5) / 10;
-    u16::try_from(centiseconds.max(GIF_MIN_DELAY_CS)).unwrap_or(u16::MAX)
 }
 
 /// Smallest rectangle outside which `after` equals `before`; `None` if the frames are identical.
