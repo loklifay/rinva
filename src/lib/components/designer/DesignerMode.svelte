@@ -29,6 +29,8 @@
         type FileRevision
     } from '#lib/services/tauri/index.js';
     import type { ConflictOperation } from '#lib/stores/conflict.svelte.js';
+    import { registerDraftCleanup } from '#lib/stores/designerSession.svelte.js';
+    import { createDraftKeeper } from './draftKeeper';
     import {
         embedLinkedLayer,
         layerLink,
@@ -586,7 +588,7 @@
                     saved: true
                 });
                 // The draft belongs to the replaced document, whose edits were discarded.
-                void dropRecovery(designerStore.state.revision);
+                void dropRecovery(designerStore.state.revision, true);
                 toast.success($t('designer.project.opened'));
             } catch (error) {
                 logError('Open project failed', error);
@@ -608,6 +610,7 @@
     async function autosave() {
         if (autosaveBusy || designerStore.state.isProcessing) return;
         if (!designerStore.state.hasUnsavedChanges || !designerStore.state.active) return;
+        if (draftKeeper.holding) return;
         const revision = designerStore.state.revision;
         if (revision === autosavedRevision) return;
         autosaveBusy = true;
@@ -626,11 +629,26 @@
         }
     }
 
-    /** `covered` is the revision the draft is no longer needed for. Autosave resumes after it. */
-    function dropRecovery(covered: number): Promise<void> {
+    const draftKeeper = createDraftKeeper(() =>
+        discardRecovery().catch((error) => logError('Draft cleanup failed', error))
+    );
+
+    /**
+     * Deletes the draft through its queue when `clean` ([`createDraftKeeper`]). `covered` is the
+     * revision it is no longer needed for. Autosave resumes after it.
+     */
+    function dropRecovery(covered: number, clean: boolean): Promise<void> {
+        const dropping = draftKeeper.dropIfCovered(clean);
+        if (!dropping) return Promise.resolve();
         autosavedRevision = covered;
-        return discardRecovery().catch((error) => logError('Draft cleanup failed', error));
+        return dropping;
     }
+
+    $effect(() =>
+        registerDraftCleanup(() =>
+            dropRecovery(designerStore.state.revision, !designerStore.state.hasUnsavedChanges)
+        )
+    );
 
     async function restoreRecovery() {
         const stamp = recoverySavedAt;
@@ -640,6 +658,7 @@
             try {
                 const document = await readRecovery();
                 canvasApi?.loadProject(document, recoveryOrigin(document, imagePath));
+                draftKeeper.decided();
                 toast.success($t('designer.recovery.restored'));
             } catch (error) {
                 logError('Recovery failed', error);
@@ -650,7 +669,8 @@
 
     function dismissRecovery() {
         recoverySavedAt = null;
-        void dropRecovery(designerStore.state.revision);
+        draftKeeper.decided();
+        void dropRecovery(designerStore.state.revision, true);
     }
 
     async function handleSaveProjectAs(): Promise<boolean> {
@@ -667,7 +687,7 @@
                 const written = await saveProject(path);
                 designerStore.setProjectPath(path);
                 designerStore.markSaved(written);
-                void dropRecovery(written);
+                void dropRecovery(written, !designerStore.state.hasUnsavedChanges);
                 toast.success($t('designer.project.saved'));
                 return true;
             } catch (error) {
@@ -1340,7 +1360,7 @@
 
     /** Quitting the app waits for the queued cleanup (`designerSession.draftSettled`). */
     function doExit() {
-        void dropRecovery(designerStore.state.revision);
+        void dropRecovery(designerStore.state.revision, true);
         designerStore.deactivate();
         onExit?.();
     }
@@ -1377,7 +1397,7 @@
             doExit();
             return;
         }
-        await dropRecovery(designerStore.state.revision);
+        await dropRecovery(designerStore.state.revision, true);
         answer(true);
     }
 
@@ -1454,6 +1474,7 @@
                 designerStore.setImagePath(saved);
                 designerStore.setFileRevision(saved, written);
                 designerStore.markSaved(revision);
+                void dropRecovery(revision, !designerStore.state.hasUnsavedChanges);
                 toast.success($t('toast.imageSaved'));
                 return true;
             } catch (error) {
@@ -2244,7 +2265,10 @@
         void designerLibrary.load();
 
         recoveryTimestamp()
-            .then((stamp) => (recoverySavedAt = stamp))
+            .then((stamp) => {
+                recoverySavedAt = stamp;
+                draftKeeper.checked(stamp !== null);
+            })
             .catch((error) => logError('Recovery check failed', error));
     });
 

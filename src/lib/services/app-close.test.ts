@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { designerStore } from '#lib/stores/designer.svelte.js';
-import { trackDraftWork } from '#lib/stores/designerSession.svelte.js';
+import { registerDraftCleanup, trackDraftWork } from '#lib/stores/designerSession.svelte.js';
 import { createAppClose, type AppCloseDeps } from './app-close';
 import { registerDesignerLeave } from './designer-leave';
 
@@ -105,6 +105,29 @@ describe('quitting from the tray', () => {
         expect(quit).not.toHaveBeenCalled();
         finishCleanup();
         await quitting;
+
+        expect(quit).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets the open designer delete the draft of its clean document before quitting', async () => {
+        let finishCleanup: () => void = () => {};
+        const cleanup = vi.fn(
+            () =>
+                new Promise<void>((resolve) => {
+                    trackDraftWork(new Promise<void>((done) => (finishCleanup = done)));
+                    resolve();
+                })
+        );
+        const unregisterCleanup = registerDraftCleanup(cleanup);
+        const { quit, appClose } = closer();
+
+        const quitting = appClose.onQuit(1);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(cleanup).toHaveBeenCalledTimes(1);
+        expect(quit).not.toHaveBeenCalled();
+        finishCleanup();
+        await quitting;
+        unregisterCleanup();
 
         expect(quit).toHaveBeenCalledTimes(1);
     });

@@ -26,6 +26,9 @@ let document: DesignerDocument | null = null;
 /** The last queued draft write or cleanup. They run in order, so it settles after all of them. */
 let draftWork: Promise<unknown> = Promise.resolve();
 
+/** Set by the mounted designer: deletes the draft when its document is clean. */
+let draftCleanup: (() => Promise<void>) | null = null;
+
 export const designerSession = {
     get active(): boolean {
         return session.active;
@@ -45,13 +48,21 @@ export const designerSession = {
     },
 
     /**
-     * Resolves when queued draft writes and cleanups end. Quitting earlier could leave a
-     * discarded draft on disk.
+     * Resolves when queued draft writes and cleanups end, after the open designer has queued
+     * the deletion of a draft its clean document no longer needs.
      */
     async draftSettled(): Promise<void> {
+        await draftCleanup?.();
         await draftWork.catch(() => undefined);
     }
 };
+
+export function registerDraftCleanup(next: () => Promise<void>): () => void {
+    draftCleanup = next;
+    return () => {
+        if (draftCleanup === next) draftCleanup = null;
+    };
+}
 
 export function trackDraftWork(work: Promise<unknown>): void {
     draftWork = work;
