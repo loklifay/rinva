@@ -37,7 +37,8 @@ export function createColorTracker() {
     let hasPointer = false;
 
     let rafId: number | null = null;
-    let inFlight = false;
+    /** Batch ID of the request that holds the single slot. A closed session's request does not. */
+    let inFlightId: number | null = null;
     let pending = false;
     let lastUpdateTime = 0;
     /** Incremented on each eyedropper close; a previous session's response is not published. */
@@ -47,14 +48,14 @@ export function createColorTracker() {
     function schedule() {
         if (!state?.enabled || !state.imagePath || !hasPointer) return;
         pending = true;
-        if (rafId !== null || inFlight) return;
+        if (rafId !== null || inFlightId !== null) return;
         rafId = requestAnimationFrame(flush);
     }
 
     /** Requests at most every `UPDATE_INTERVAL_MS`, but the last one is always sent. */
     function flush() {
         rafId = null;
-        if (!pending || inFlight) return;
+        if (!pending || inFlightId !== null) return;
 
         if (performance.now() - lastUpdateTime < UPDATE_INTERVAL_MS) {
             rafId = requestAnimationFrame(flush);
@@ -89,7 +90,7 @@ export function createColorTracker() {
         const isCurrent = () =>
             session === generation && state?.imagePath === path && state.frameIndex === frameIndex;
 
-        inFlight = true;
+        inFlightId = id;
         request = { id, path, frameIndex };
         try {
             const [r, g, b, a] = await getPixelColor(path, source.x, source.y, frameIndex, id);
@@ -105,8 +106,10 @@ export function createColorTracker() {
             }
         } finally {
             if (request?.id === id) request = null;
-            inFlight = false;
-            if (pending) schedule();
+            if (inFlightId === id) {
+                inFlightId = null;
+                if (pending) schedule();
+            }
         }
     }
 
@@ -156,7 +159,7 @@ export function createColorTracker() {
         if (rafId !== null) cancelAnimationFrame(rafId);
         rafId = null;
         pending = false;
-        inFlight = false;
+        inFlightId = null;
         lastUpdateTime = 0;
         state = null;
         currentColor = null;
