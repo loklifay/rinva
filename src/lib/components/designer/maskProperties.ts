@@ -1,4 +1,5 @@
 import type { Layer, PixelRect } from '#lib/types/designer.js';
+import { registerScratch } from './scratchBuffers';
 
 /** Mask density and feather; they never touch mask pixels and apply to a copy at compositing. */
 
@@ -135,6 +136,7 @@ export interface RefinedMask {
 }
 
 let readBuffer: OffscreenCanvas | null = null;
+registerScratch(() => (readBuffer = null));
 
 function readCoverage(raw: CanvasImageSource, region: PixelRect): Uint8Array | null {
     if (!readBuffer || readBuffer.width < region.width || readBuffer.height < region.height) {

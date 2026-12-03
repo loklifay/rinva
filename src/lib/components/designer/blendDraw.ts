@@ -2,9 +2,11 @@ import { blendModeToComposite } from './blendCatalog';
 import type { BlendMode, PixelRect } from '#lib/types/designer.js';
 import { blendPixels, dissolvePixels, isCustomBlend, type DocumentOrigin } from './customBlend';
 import { drawPlaced, type PlacedPixels } from './placedPixels';
+import { registerScratch } from './scratchBuffers';
 
 /** Canvas for the source pixels of a per-pixel mode, sized to the compositing area. */
 let blendScratch: OffscreenCanvasRenderingContext2D | null = null;
+registerScratch(() => (blendScratch = null));
 
 function blendSource(
     content: PlacedPixels,

@@ -40,11 +40,13 @@
     import { QUICK_MASK_ID, paintQuickMaskFilm } from './quickMask';
     import {
         compositeLayersToMain,
+        getCompositeBlobUrl,
         getCompositeDataUrl,
         getCompositePng,
-        releaseDocumentPool,
         type CompositeDamage
     } from './canvasCompositor';
+    import { releaseScratchBuffers } from './scratchBuffers';
+    import { logError } from '#lib/services/diagnostics.js';
     import { unionRect } from './pixelRect';
     import {
         fitZoomToContainer,
@@ -663,6 +665,7 @@
 
         mainCtx.drawImage(img, 0, 0, w, h);
         historyOps.reset();
+        originalGeneration += 1;
         designerStore.activate(imageSource, w, h, savePath);
 
         designerStore.initLayers(w, h, img, $t('layers.background'));
@@ -690,6 +693,12 @@
         designerStore.setPan(-docWidth / 2, -docHeight / 2);
     }
 
+    /**
+     * Bumped whenever the document is replaced or the canvas goes away: a project original encoded
+     * for an earlier document is freed instead of shown.
+     */
+    let originalGeneration = 0;
+
     /** Loads a document from a project file; the project itself is the comparison original. */
     function loadProject(document: ProjectDocument, origin: DocumentOrigin) {
         pointer.invalidate();
@@ -699,7 +708,15 @@
         fitView(document.canvasWidth, document.canvasHeight);
 
         compositeNow();
-        designerStore.setOriginalImage(getCompositeDataUrl(mainCanvas, canvasWidth, canvasHeight));
+        const generation = ++originalGeneration;
+        designerStore.setOriginalImage(null);
+        getCompositeBlobUrl(mainCanvas, canvasWidth, canvasHeight).then(
+            (url) => {
+                if (generation === originalGeneration) designerStore.setOriginalImage(url);
+                else releaseImageUrl(url);
+            },
+            (error: unknown) => logError('Project original failed to encode', error)
+        );
         saveHistoryState('open');
     }
 
@@ -1869,7 +1886,8 @@
         stopAutoScroll();
         gpu?.destroy();
         gpu = null;
-        releaseDocumentPool();
+        originalGeneration += 1;
+        releaseScratchBuffers();
     });
 
     $effect(() => {

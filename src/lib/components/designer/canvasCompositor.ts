@@ -19,6 +19,7 @@ import {
     type StyleScratch
 } from './layerStyles';
 import { withLiveStroke } from './strokeComposite';
+import { registerScratch } from './scratchBuffers';
 import { colorizedPixels } from './colorizeMask';
 import { layerPixels, pruneVectorRasters } from './vectorLayers';
 import { layerPixelRevision } from './pixelRevisions';
@@ -123,11 +124,7 @@ export function compositeBounds(
  * Pool for the on-screen composite and export. Flattens of another size keep their own pools.
  */
 const documentPool = createCompositePool();
-
-/** Drops the document pool when the designer canvas goes away; the next composite refills it. */
-export function releaseDocumentPool(): void {
-    Object.assign(documentPool, createCompositePool());
-}
+registerScratch(() => Object.assign(documentPool, createCompositePool()));
 
 /**
  * Where the flatten gets layer pixels and at what scale it draws them.
@@ -1029,13 +1026,25 @@ export async function getCompositePng(
     const full = buildComposite(mainCanvas, canvasWidth, canvasHeight);
     if (!full) throw new Error('Designer canvas is not ready');
     const composite = size ? resampled(full, size.width, size.height) : full;
+    return new Uint8Array(await (await pngBlob(composite)).arrayBuffer());
+}
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-        composite.toBlob(resolve, 'image/png')
-    );
+/** Blob URL of the flattened document for display. The caller frees it with `releaseImageUrl`. */
+export async function getCompositeBlobUrl(
+    mainCanvas: HTMLCanvasElement | undefined,
+    canvasWidth: number,
+    canvasHeight: number
+): Promise<string> {
+    const composite = buildComposite(mainCanvas, canvasWidth, canvasHeight);
+    if (!composite) throw new Error('Designer canvas is not ready');
+    return URL.createObjectURL(await pngBlob(composite));
+}
+
+/** `toBlob` copies the pixels when called, so later drawing does not reach the PNG. */
+async function pngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
     if (!blob) throw new Error('Failed to encode the designer canvas as PNG');
-
-    return new Uint8Array(await blob.arrayBuffer());
+    return blob;
 }
 
 /**

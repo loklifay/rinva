@@ -529,7 +529,7 @@ function createDesignerStore() {
         },
 
         /** Frame for "compare with original"; for a project, its state at open time. */
-        setOriginalImage(url: string) {
+        setOriginalImage(url: string | null) {
             replaceOriginal(url);
         },
 

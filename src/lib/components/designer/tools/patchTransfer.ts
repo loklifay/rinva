@@ -1,6 +1,7 @@
 /** Image patch transfer under the brush, shared by the healing brush and patch tools. */
 import type { LazyPixels } from './lazyPixels';
 import { clampChannel } from '../colorMath';
+import { registerScratch } from '../scratchBuffers';
 
 export interface StrokePixels {
     /** Layer at stroke start; samples come from it and the edge is matched to it. */
@@ -79,6 +80,10 @@ export interface PatchTransfer {
 /** Shared by all stamps (hundreds per mouse move); recreated only when the radius changes. */
 let patchCanvas: OffscreenCanvas | null = null;
 let patchCanvasCtx: OffscreenCanvasRenderingContext2D | null = null;
+registerScratch(() => {
+    patchCanvas = null;
+    patchCanvasCtx = null;
+});
 
 function patchSurface(box: number): OffscreenCanvasRenderingContext2D | null {
     if (!patchCanvas || patchCanvas.width !== box || patchCanvas.height !== box) {

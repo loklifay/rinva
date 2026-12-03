@@ -3,6 +3,7 @@ import { hexToRgb } from '#lib/utils.js';
 import { dissolvePixels, type DocumentOrigin } from './customBlend';
 import { QUICK_MASK_ID } from './quickMask';
 import { selectionAlphaCanvas } from './selection';
+import { registerScratch } from './scratchBuffers';
 
 /** Stroke surfaces are document-sized and start at the document origin. */
 const DOCUMENT_ORIGIN: DocumentOrigin = { x: 0, y: 0, scale: 1 };
@@ -94,6 +95,7 @@ function applyOpacityMap(
 }
 
 let scratch: OffscreenCanvas | null = null;
+registerScratch(() => (scratch = null));
 
 function scratchContext(width: number, height: number): OffscreenCanvasRenderingContext2D | null {
     if (!scratch || scratch.width !== width || scratch.height !== height) {

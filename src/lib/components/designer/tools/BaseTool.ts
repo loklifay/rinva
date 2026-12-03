@@ -29,6 +29,7 @@ import {
     type SensorSample
 } from '../brushDynamics';
 import { wrapShifts } from '../wrapAround';
+import { registerScratch } from '../scratchBuffers';
 import { DabWalker, type Dab } from './dabWalker';
 
 export interface ToolContext {
@@ -81,6 +82,7 @@ const MAX_STROKE_STEPS = 4_000;
 const MIN_PRESSURE_SCALE = 0.05;
 
 let ceilingCanvas: OffscreenCanvas | null = null;
+registerScratch(() => (ceilingCanvas = null));
 
 /** Zero-ceiling (black) opacity map; one canvas shared by all tools. */
 function ceilingMap(width: number, height: number): OffscreenCanvasRenderingContext2D | null {
