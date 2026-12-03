@@ -437,9 +437,19 @@ pub fn update_jpeg_with(
     edits: &[(Property, Option<Value>)],
     rewrite: impl FnOnce(&[u8], &mut dyn Write) -> CommandResult<()>,
 ) -> CommandResult<()> {
-    let path = edit.path();
-    let packet = next_packet(path, edits)?;
-    let (mut reader, _length) = open_source(path)?;
+    update_jpeg_from(edit, Path::new(edit.path()), edits, rewrite)
+}
+
+/// [`update_jpeg_with`] of a JPEG staged in `source`, as in [`update_from`].
+pub(crate) fn update_jpeg_from(
+    edit: &FileEdit,
+    source: &Path,
+    edits: &[(Property, Option<Value>)],
+    rewrite: impl FnOnce(&[u8], &mut dyn Write) -> CommandResult<()>,
+) -> CommandResult<()> {
+    let source_text = source.to_string_lossy();
+    let packet = next_packet_from(edit.path(), &source_text, edits)?;
+    let (mut reader, _length) = open_source(&source_text)?;
     publish(edit, move |writer| {
         let mut head = Vec::new();
         let unwritten = jpeg::write_head(&mut reader, packet.as_deref(), &mut head)?;

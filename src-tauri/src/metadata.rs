@@ -15,7 +15,7 @@
 //! Only fields that differ from what was read are written, so editing the title does not rewrite
 //! an EXIF description and a batch edit does not spread one value over files that differ.
 
-use crate::commands::exif::write_metadata_atomically;
+use crate::commands::exif::StagedExif;
 use crate::error::CommandResult;
 use crate::file_edit::FileEdit;
 use crate::iptc::{self, field};
@@ -374,8 +374,8 @@ impl ExifFallback {
     }
 }
 
-/// Writes the captions; empty fields remove the entry. The EXIF mirror goes first because
-/// `little_exif` expects EXIF in the first `APP1` segment, which an XMP packet would take.
+/// Writes the captions. Empty fields remove the entry. The EXIF mirror is staged before the packet
+/// because `little_exif` expects EXIF in the first `APP1` segment, and both land in one publish.
 pub fn write(path: &str, metadata: &Metadata) -> CommandResult<()> {
     rewrite(path, |_| metadata.clone())
 }
@@ -432,10 +432,12 @@ fn write_changes(
     if let Some(digest) = digest {
         edits.push((LEGACY_IPTC_DIGEST, Some(Value::Simple(hex(&digest)))));
     }
-    mirror_to_exif(edit, current, next);
-    match rewrite {
-        Some(rewrite) => xmp::update_jpeg_with(edit, &edits, |jpeg, out| rewrite.write(jpeg, out)),
-        None => xmp::update(edit, &edits),
+    match (exif_mirror(edit, current, next), rewrite) {
+        (Some(mirror), rewrite) => mirror.publish_with_xmp(edit, move |_| edits, rewrite.as_ref()),
+        (None, Some(rewrite)) => {
+            xmp::update_jpeg_with(edit, &edits, |jpeg, out| rewrite.write(jpeg, out))
+        }
+        (None, None) => xmp::update(edit, &edits),
     }
 }
 
@@ -527,9 +529,9 @@ impl MetadataPatch {
     }
 }
 
-/// Writes changed description, author and copyright to the tags Windows Explorer reads, so camera
-/// placeholders stay. Failure leaves only the Explorer columns out of sync.
-fn mirror_to_exif(edit: &FileEdit, current: &Metadata, metadata: &Metadata) {
+/// A JPEG copy with the captions in the tags Explorer reads. Without it only the Explorer
+/// columns lag, and the captions go to XMP alone.
+fn exif_mirror(edit: &FileEdit, current: &Metadata, metadata: &Metadata) -> Option<StagedExif> {
     use little_exif::exif_tag::ExifTag;
 
     let path = edit.path();
@@ -543,13 +545,9 @@ fn mirror_to_exif(edit: &FileEdit, current: &Metadata, metadata: &Metadata) {
     if current.copyright != metadata.copyright {
         tags.push(ExifTag::Copyright(metadata.copyright.clone()));
     }
-    if tags.is_empty() {
-        return;
-    }
-
     // Explorer does not index these columns for other containers.
-    if !matches!(ext_of(path).as_str(), "jpg" | "jpeg") {
-        return;
+    if tags.is_empty() || !matches!(ext_of(path).as_str(), "jpg" | "jpeg") {
+        return None;
     }
 
     let file_path = std::path::Path::new(path);
@@ -559,12 +557,12 @@ fn mirror_to_exif(edit: &FileEdit, current: &Metadata, metadata: &Metadata) {
         && metadata.creators.is_empty()
         && metadata.copyright.is_empty();
     if nothing_to_mirror && crate::commands::exif::read_sync(path).is_none() {
-        return;
+        return None;
     }
     let Ok(mut exif) = crate::commands::exif::open_for_write(file_path) else {
         // Writing from scratch would erase tags that failed to parse.
         tracing::warn!("captions not mirrored into EXIF {path}: metadata is unreadable");
-        return;
+        return None;
     };
 
     // A removed caption is written as an empty string because `little_exif` cannot remove a tag.
@@ -572,9 +570,9 @@ fn mirror_to_exif(edit: &FileEdit, current: &Metadata, metadata: &Metadata) {
         exif.set_tag(tag);
     }
 
-    if let Err(error) = write_metadata_atomically(&mut exif, edit) {
-        tracing::warn!("captions not mirrored into EXIF {path}: {error}");
-    }
+    StagedExif::new(&mut exif, edit)
+        .inspect_err(|error| tracing::warn!("captions not mirrored into EXIF {path}: {error}"))
+        .ok()
 }
 
 #[cfg(test)]
@@ -825,6 +823,53 @@ mod tests {
         // The tag holds one string, so authors are joined with a semicolon.
         assert_eq!(exif.artist.as_deref(), Some("Иванова; Петров"));
         assert_eq!(exif.copyright.as_deref(), Some("© 2026"));
+    }
+
+    /// A standard XMP segment that is not UTF-8 makes the packet unsafe to edit, so the XMP half
+    /// of the write fails after the EXIF mirror is staged.
+    #[test]
+    fn a_failed_xmp_caption_write_leaves_the_exif_mirror_unchanged() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = sample(dir.path(), "photo.jpg");
+        set_exif_tags(
+            &path,
+            &[little_exif::exif_tag::ExifTag::ImageDescription(
+                "Пристань".into(),
+            )],
+        );
+        let bytes = std::fs::read(&path).expect("read jpeg");
+        let exif_end = crate::jpeg_segments::in_memory(&bytes)
+            .find(|(marker, _)| *marker == 0xE1)
+            .map(|(_, segment)| segment.end)
+            .expect("EXIF segment");
+        let payload = b"http://ns.adobe.com/xap/1.0/\0\xFF\xFE";
+        let mut segment = vec![0xFF, 0xE1];
+        segment.extend_from_slice(&(payload.len() as u16 + 2).to_be_bytes());
+        segment.extend_from_slice(payload);
+        let mut unreadable = bytes.clone();
+        unreadable.splice(exif_end..exif_end, segment);
+        std::fs::write(&path, &unreadable).expect("write unreadable packet");
+
+        let written = write(
+            &path,
+            &Metadata {
+                description: "Закат".into(),
+                ..Metadata::default()
+            },
+        );
+
+        assert!(written.is_err(), "the packet cannot be edited");
+        assert!(
+            std::fs::read(&path).expect("read jpeg") == unreadable,
+            "the file must stay byte for byte as it was"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("list dir").count(),
+            1,
+            "the staged copy must be removed"
+        );
+        let exif = crate::commands::exif::read_sync(&path).expect("EXIF is present");
+        assert_eq!(exif.description.as_deref(), Some("Пристань"));
     }
 
     #[test]

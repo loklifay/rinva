@@ -435,16 +435,8 @@ pub(crate) fn open_for_write(file_path: &Path) -> CommandResult<Metadata> {
     }
 }
 
-/// Writes through a [`TempFile`] with the destination's extension, which `little_exif` uses to
-/// pick the format.
-pub(crate) fn write_metadata_atomically(
-    metadata: &mut Metadata,
-    edit: &FileEdit,
-) -> CommandResult<()> {
-    write_metadata_from(Path::new(edit.path()), metadata, edit)
-}
-
-/// Like [`write_metadata_atomically`], but copies `source` (and its times) to the edit's path.
+/// Writes `source` with `metadata` to the edit's path through a [`TempFile`] with the
+/// destination's extension, which `little_exif` uses to pick the format.
 fn write_metadata_from(
     source: &Path,
     metadata: &mut Metadata,
@@ -491,36 +483,76 @@ fn publish_staged(
     Ok(())
 }
 
+/// XMP property changes derived from the packet they apply to.
+type XmpEdits = Vec<(xmp::Property, Option<xmp::Value>)>;
+
 /// Writes EXIF with the XMP properties `xmp_edits` derives from it. A JPEG or PNG is published
 /// once with both, other formats get the sidecar between staging and publishing.
 pub(crate) fn write_metadata_with_xmp(
     metadata: &mut Metadata,
     edit: &FileEdit,
-    xmp_edits: impl FnOnce(&xmp::Properties) -> Vec<(xmp::Property, Option<xmp::Value>)>,
+    xmp_edits: impl FnOnce(&xmp::Properties) -> XmpEdits,
 ) -> CommandResult<()> {
+    let staged = StagedExif::new(metadata, edit)?;
     let path = edit.path();
-    let file_path = Path::new(path);
-    let original_times = file_times(file_path);
-    let staged = stage_metadata(file_path, metadata, file_path)?;
-    let properties_of =
-        |packet: Option<String>| packet.map(|packet| xmp::parse(&packet)).unwrap_or_default();
-
-    if !matches!(ext_of(path).as_str(), "jpg" | "jpeg" | "png") {
-        let edits = xmp_edits(&properties_of(xmp::read_packet(path)));
-        if edits.is_empty() {
-            return publish_staged(staged, edit, original_times);
-        }
-        xmp::update(edit, &edits)?;
-        return publish_staged(staged, edit, original_times)
-            .map_err(|error| error.context("XMP sidecar is updated, EXIF is not"));
+    if matches!(ext_of(path).as_str(), "jpg" | "jpeg" | "png") {
+        return staged.publish_with_xmp(edit, xmp_edits, None);
     }
 
-    // `little_exif` rewrites the PNG packet too, so the edits start from the staged copy.
-    let edits = xmp_edits(&properties_of(xmp::read_packet_from(path, staged.path())));
+    let edits = xmp_edits(&properties_of(xmp::read_packet(path)));
     if edits.is_empty() {
-        return publish_staged(staged, edit, original_times);
+        return staged.publish(edit);
     }
-    xmp::update_from(edit, staged.path(), &edits)
+    xmp::update(edit, &edits)?;
+    staged
+        .publish(edit)
+        .map_err(|error| error.context("XMP sidecar is updated, EXIF is not"))
+}
+
+fn properties_of(packet: Option<String>) -> xmp::Properties {
+    packet.map(|packet| xmp::parse(&packet)).unwrap_or_default()
+}
+
+/// A copy of the edit's file with EXIF written into it, not yet published.
+pub(crate) struct StagedExif {
+    copy: TempFile,
+    original_times: Option<FileTimes>,
+}
+
+impl StagedExif {
+    pub(crate) fn new(metadata: &mut Metadata, edit: &FileEdit) -> CommandResult<Self> {
+        let file_path = Path::new(edit.path());
+        // Replacing by rename brings in the copy's times.
+        let original_times = file_times(file_path);
+        let copy = stage_metadata(file_path, metadata, file_path)?;
+        Ok(Self {
+            copy,
+            original_times,
+        })
+    }
+
+    fn publish(self, edit: &FileEdit) -> CommandResult<()> {
+        publish_staged(self.copy, edit, self.original_times)
+    }
+
+    /// Publishes a JPEG or PNG copy once, with the XMP properties `xmp_edits` derives from the
+    /// copy's own packet (`little_exif` rewrites it in a PNG) and a JPEG's rebuilt `iim` block.
+    pub(crate) fn publish_with_xmp(
+        self,
+        edit: &FileEdit,
+        xmp_edits: impl FnOnce(&xmp::Properties) -> XmpEdits,
+        iim: Option<&crate::iptc::Rewrite>,
+    ) -> CommandResult<()> {
+        let staged = self.copy.path();
+        let edits = xmp_edits(&properties_of(xmp::read_packet_from(edit.path(), staged)));
+        match iim {
+            Some(iim) => {
+                xmp::update_jpeg_from(edit, staged, &edits, |jpeg, out| iim.write(jpeg, out))
+            }
+            None if edits.is_empty() => self.publish(edit),
+            None => xmp::update_from(edit, staged, &edits),
+        }
+    }
 }
 
 /// EXIF orientation of the file; a missing or corrupt value counts as 1.
