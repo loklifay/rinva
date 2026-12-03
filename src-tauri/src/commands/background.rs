@@ -315,10 +315,14 @@ async fn remove_background_local(
     device: InferenceDevice,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> CommandResult<image::RgbaImage> {
-    let image_data = encode_png(img).await?;
-    let result =
-        run_local_model_png(image_data, model_type, custom_model_path, device, cancel).await?;
-    decode_rgba(result).await
+    run_local_model(
+        move || Ok(img.into_rgba8()),
+        model_type,
+        custom_model_path,
+        device,
+        cancel,
+    )
+    .await
 }
 
 /// Runs a local model over a PNG. The output is a PNG of the same size whose alpha is the model
@@ -330,6 +334,24 @@ pub(crate) async fn run_local_model_png(
     device: InferenceDevice,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> CommandResult<Vec<u8>> {
+    let decode = move || {
+        crate::utils::decode_bytes(&image_data)
+            .map(DynamicImage::into_rgba8)
+            .map_err(|e| CommandError::from(format!("Failed to decode image: {e}")))
+    };
+    let result = run_local_model(decode, model_type, custom_model_path, device, cancel).await?;
+    encode_png(DynamicImage::ImageRgba8(result)).await
+}
+
+/// Runs a local model over the frame `load` produces. The frame is built on the blocking thread
+/// that also waits for the plugin.
+async fn run_local_model(
+    load: impl FnOnce() -> CommandResult<image::RgbaImage> + Send + 'static,
+    model_type: LocalModelType,
+    custom_model_path: Option<String>,
+    device: InferenceDevice,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> CommandResult<image::RgbaImage> {
     if !onnx_bridge::is_available() {
         return Err(CommandError::new(
             ErrorCode::PluginUnavailable,
@@ -342,7 +364,9 @@ pub(crate) async fn run_local_model_png(
             (model.input_size, model.preprocessing)
         });
 
-    let model_path = tokio::task::spawn_blocking(move || -> CommandResult<PathBuf> {
+    let use_gpu = matches!(device, InferenceDevice::Auto | InferenceDevice::Gpu);
+
+    tokio::task::spawn_blocking(move || {
         let model_path = get_model_path(
             &model_type,
             custom_model_path.as_deref(),
@@ -355,22 +379,13 @@ pub(crate) async fn run_local_model_png(
             )
             .with("name", model_path.display().to_string()));
         }
-        Ok(model_path)
-    })
-    .await
-    .context("Task failed")??;
-
-    let use_gpu = matches!(device, InferenceDevice::Auto | InferenceDevice::Gpu);
-
-    tokio::task::spawn_blocking(move || {
-        onnx_bridge::remove_background(
-            image_data,
-            &model_path,
+        let run = onnx_bridge::ModelRun {
+            model_path: &model_path,
             input_size,
             use_gpu,
             preprocessing,
-            cancel,
-        )
+        };
+        onnx_bridge::remove_background(load()?, &run, cancel)
     })
     .await
     .context("Task failed")?

@@ -19,8 +19,8 @@ use std::time::SystemTime;
 
 mod abi;
 pub use abi::{
-    API_VERSION, CANCELLED, InferenceParams, OUTPUT_CLAMP, OUTPUT_MIN_MAX, OUTPUT_SIGMOID_MIN_MAX,
-    OnnxResult, Preprocessing,
+    API_VERSION, CANCELLED, InferenceParams, MaskResult, OUTPUT_CLAMP, OUTPUT_MIN_MAX,
+    OUTPUT_SIGMOID_MIN_MAX, OnnxResult, PixelParams, Preprocessing,
 };
 
 #[repr(C)]
@@ -316,21 +316,15 @@ fn run_watched<T>(
     })
 }
 
-fn remove_background_internal(
-    image_data: &[u8],
+/// Runs the cached session over a prepared input and returns its first output as
+/// `[batch, channel, height, width]`.
+fn infer(
     model_path: &Path,
-    input_size: u32,
     use_directml: bool,
     cancel_flag: CancelFlag,
-    preprocessing: &Preprocessing,
-) -> Result<Vec<u8>, String> {
-    validate_preprocessing(preprocessing)?;
-    let img = image::load_from_memory_with_format(image_data, ImageFormat::Png)
-        .map_err(|e| format!("Failed to decode image: {}", e))?;
-
-    let input = preprocess_image(&img, input_size, preprocessing);
-
-    let mut mask = with_session(model_path, use_directml, |session| {
+    input: Array4<f32>,
+) -> Result<Array4<f32>, String> {
+    with_session(model_path, use_directml, |session| {
         let input_tensor = Value::from_array(input)
             .map_err(|e| format!("Failed to create input tensor: {}", e))?;
 
@@ -381,7 +375,23 @@ fn remove_background_internal(
         } else {
             Err(format!("Unexpected output shape: {:?}", shape_dims))
         }
-    })?;
+    })
+}
+
+fn remove_background_internal(
+    image_data: &[u8],
+    model_path: &Path,
+    input_size: u32,
+    use_directml: bool,
+    cancel_flag: CancelFlag,
+    preprocessing: &Preprocessing,
+) -> Result<Vec<u8>, String> {
+    validate_preprocessing(preprocessing)?;
+    let img = image::load_from_memory_with_format(image_data, ImageFormat::Png)
+        .map_err(|e| format!("Failed to decode image: {}", e))?;
+
+    let input = preprocess_image(&img, input_size, preprocessing);
+    let mut mask = infer(model_path, use_directml, cancel_flag, input)?;
     normalize_mask(&mut mask, preprocessing.output);
 
     let result = apply_mask(&img, &mask);
@@ -392,6 +402,172 @@ fn remove_background_internal(
         .map_err(|e| format!("Failed to encode result: {}", e))?;
 
     Ok(output_buffer.into_inner())
+}
+
+/// Largest frame side accepted from the host, the host's own decoding limit.
+const MAX_FRAME_SIDE: u32 = 16384;
+
+/// Copies `height` rows of `width` RGBA pixels from a buffer whose rows start `stride` bytes
+/// apart. The last row may end without padding.
+fn frame_from_rows(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<RgbaImage, String> {
+    if width == 0 || height == 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
+        return Err(format!("Invalid frame size: {width}x{height}"));
+    }
+    let row_len = width as usize * 4;
+    let needed = stride
+        .checked_mul(height as usize - 1)
+        .and_then(|rows| rows.checked_add(row_len));
+    if stride < row_len || needed.is_none_or(|needed| pixels.len() < needed) {
+        return Err(format!(
+            "Pixel buffer of {} bytes does not hold {width}x{height} at stride {stride}",
+            pixels.len()
+        ));
+    }
+    let mut packed = Vec::with_capacity(row_len * height as usize);
+    for row in pixels.chunks(stride).take(height as usize) {
+        packed.extend_from_slice(&row[..row_len]);
+    }
+    RgbaImage::from_raw(width, height, packed).ok_or_else(|| "Pixel buffer mismatch".to_string())
+}
+
+/// A 0..1 mask plane as bytes, in the network's resolution.
+struct ByteMask {
+    width: u32,
+    height: u32,
+    values: Vec<u8>,
+}
+
+/// Prepares the frame, runs `infer` and turns the first output plane into a byte mask.
+fn compute_mask(
+    frame: &DynamicImage,
+    input_size: u32,
+    preprocessing: &Preprocessing,
+    infer: impl FnOnce(Array4<f32>) -> Result<Array4<f32>, String>,
+) -> Result<ByteMask, String> {
+    validate_preprocessing(preprocessing)?;
+    let mut mask = infer(preprocess_image(frame, input_size, preprocessing))?;
+    normalize_mask(&mut mask, preprocessing.output);
+
+    let (height, width) = (mask.shape()[2], mask.shape()[3]);
+    let plane = mask
+        .as_slice()
+        .map(|data| &data[..width * height])
+        .ok_or("Mask is not contiguous")?;
+    let size =
+        |side: usize| u32::try_from(side).map_err(|_| format!("Mask side {side} is too large"));
+    Ok(ByteMask {
+        width: size(width)?,
+        height: size(height)?,
+        values: plane
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect(),
+    })
+}
+
+fn create_mask_result(mask: ByteMask) -> MaskResult {
+    let (mask_ptr, mask_len) = leak_buffer(mask.values);
+    MaskResult {
+        success: true,
+        mask_ptr,
+        mask_len,
+        width: mask.width,
+        height: mask.height,
+        error_ptr: ptr::null_mut(),
+        error_len: 0,
+    }
+}
+
+fn create_mask_error(error: String) -> MaskResult {
+    let (error_ptr, error_len) = leak_buffer(error.into_bytes());
+    MaskResult {
+        success: false,
+        mask_ptr: ptr::null_mut(),
+        mask_len: 0,
+        width: 0,
+        height: 0,
+        error_ptr,
+        error_len,
+    }
+}
+
+/// Computes the object mask of raw RGBA pixels. Neither side encodes or decodes the full frame,
+/// and the host applies the mask itself. Free the result with [`onnx_free_mask`].
+///
+/// # Safety
+/// - `params` is a valid pointer to a [`PixelParams`]
+/// - `params.pixels_ptr` points to `params.pixels_len` readable bytes that outlive the call
+/// - `params.model_path` is a valid NUL-terminated UTF-8 string
+/// - `cancel_flag` is null or a valid pointer to a `u32` that outlives the call
+/// - `preprocessing` is a valid pointer to a [`Preprocessing`] that outlives the call
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn onnx_compute_mask(
+    params: *const PixelParams,
+    cancel_flag: *const u32,
+    preprocessing: *const Preprocessing,
+) -> MaskResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if params.is_null() || preprocessing.is_null() {
+            return create_mask_error("Null params pointer".to_string());
+        }
+        // SAFETY: both pointers are non-null, and by contract valid, aligned and alive for the
+        // call. `Preprocessing` holds only numbers and `validate_preprocessing` checks them.
+        let (params, preprocessing) = unsafe { (&*params, &*preprocessing) };
+        if params.pixels_ptr.is_null() || params.model_path.is_null() {
+            return create_mask_error("Null pixel or model path pointer".to_string());
+        }
+        // SAFETY: the pointer is non-null and by contract addresses `pixels_len` bytes that stay
+        // alive and unchanged for the call.
+        let pixels = unsafe { slice::from_raw_parts(params.pixels_ptr, params.pixels_len) };
+        // SAFETY: the pointer is non-null and by contract a NUL-terminated string alive for the
+        // call.
+        let Ok(model_path) = (unsafe { CStr::from_ptr(params.model_path) }).to_str() else {
+            return create_mask_error("Invalid model path encoding".to_string());
+        };
+        let model_path = Path::new(model_path);
+        if !model_path.exists() {
+            return create_mask_error(format!("Model not found: {}", model_path.display()));
+        }
+
+        let mask =
+            frame_from_rows(pixels, params.width, params.height, params.stride).and_then(|frame| {
+                compute_mask(
+                    &DynamicImage::ImageRgba8(frame),
+                    params.input_size,
+                    preprocessing,
+                    |input| {
+                        infer(
+                            model_path,
+                            params.use_directml,
+                            CancelFlag(cancel_flag),
+                            input,
+                        )
+                    },
+                )
+            });
+        match mask {
+            Ok(mask) => create_mask_result(mask),
+            Err(e) => create_mask_error(e),
+        }
+    }))
+    .unwrap_or_else(|_| create_mask_error("Internal panic in ONNX plugin".to_string()))
+}
+
+/// # Safety
+/// - `result` must have been returned by `onnx_compute_mask`
+/// - This function must be called exactly once for each result
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn onnx_free_mask(result: MaskResult) {
+    // SAFETY: `leak_buffer` allocated both buffers, and by contract the result is freed once.
+    unsafe {
+        free_buffer(result.mask_ptr, result.mask_len);
+        free_buffer(result.error_ptr, result.error_len);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -742,6 +918,64 @@ mod tests {
 
         let alphas: Vec<u8> = result.pixels().map(|pixel| pixel.0[3]).collect();
         assert_eq!(alphas, vec![0, 128]);
+    }
+
+    /// Two 1×2 rows, each followed by four padding bytes.
+    #[test]
+    fn test_frame_skips_row_padding() {
+        let pixels = [
+            1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16,
+        ];
+
+        let frame = frame_from_rows(&pixels, 2, 2, 12).expect("frame");
+
+        assert_eq!(
+            frame.into_raw(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+    }
+
+    #[test]
+    fn test_short_or_narrow_pixel_buffer_is_refused() {
+        assert!(frame_from_rows(&[0; 15], 2, 2, 8).is_err());
+        assert!(frame_from_rows(&[0; 16], 2, 2, 4).is_err());
+        assert!(frame_from_rows(&[], 0, 1, 0).is_err());
+    }
+
+    #[test]
+    fn test_mask_comes_in_network_resolution_as_bytes() {
+        let frame = DynamicImage::ImageRgba8(RgbaImage::from_pixel(7, 5, image::Rgba([0; 4])));
+        let preprocessing = Preprocessing {
+            output: OUTPUT_MIN_MAX,
+            ..Preprocessing::NONE
+        };
+
+        let mask = compute_mask(&frame, 4, &preprocessing, |input| {
+            assert_eq!(input.shape(), &[1, 3, 4, 4]);
+            Array4::from_shape_vec((1, 1, 1, 3), vec![2.0, 3.0, 4.0]).map_err(|e| e.to_string())
+        })
+        .expect("mask");
+
+        assert_eq!((mask.width, mask.height), (3, 1));
+        assert_eq!(mask.values, vec![0, 128, 255]);
+    }
+
+    #[test]
+    fn test_mask_error_reaches_the_host_intact() {
+        // SAFETY: null pointers are part of the contract and are refused before any read.
+        let result = unsafe { onnx_compute_mask(ptr::null(), ptr::null(), ptr::null()) };
+
+        assert!(!result.success);
+        // SAFETY: the pointer and length come from one error `Box<[u8]>` that lives until it is
+        // freed below.
+        let message =
+            unsafe { std::slice::from_raw_parts(result.error_ptr, result.error_len) }.to_vec();
+        assert_eq!(
+            String::from_utf8(message).as_deref(),
+            Ok("Null params pointer")
+        );
+        // SAFETY: the result comes from `onnx_compute_mask` and is freed once.
+        unsafe { onnx_free_mask(result) };
     }
 
     #[test]

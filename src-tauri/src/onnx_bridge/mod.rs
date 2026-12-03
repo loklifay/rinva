@@ -3,11 +3,12 @@
 pub mod types;
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use libloading::Library;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use types::*;
 
 const MAX_RESULT_SIZE: usize = 256 * 1024 * 1024;
@@ -127,103 +128,190 @@ pub fn is_available() -> bool {
     load_library().is_some()
 }
 
-/// Removes the image background with an ONNX model and returns a transparent PNG. `image_data`
-/// must be PNG; `input_size` is the model input size (e.g. 320); `use_gpu` enables DirectML.
+/// Background-removal exports of the plugin. Older builds lack the optional ones and run without
+/// the mask path, model preparation or cancellation.
+#[derive(Clone, Copy)]
+struct Exports {
+    mask: Option<(OnnxComputeMaskFn, OnnxFreeMaskFn)>,
+    preprocessed: Option<OnnxRemoveBackgroundPreprocessedFn>,
+    cancellable: Option<OnnxRemoveBackgroundCancellableFn>,
+    legacy: OnnxRemoveBackgroundFn,
+    free_result: OnnxFreeResultFn,
+}
+
+impl Exports {
+    fn resolve(lib: &'static Library) -> CommandResult<Self> {
+        // SAFETY: the library lives until process exit (`OnceLock`), the symbol names are
+        // NUL-terminated ASCII literals and the types match the onnx-plugin export signatures.
+        // Dereferencing a `Symbol` copies the function pointer, which stays valid because the
+        // library is never unloaded.
+        unsafe {
+            let compute_mask = lib
+                .get::<OnnxComputeMaskFn>(b"onnx_compute_mask")
+                .ok()
+                .map(|symbol| *symbol);
+            let free_mask = lib
+                .get::<OnnxFreeMaskFn>(b"onnx_free_mask")
+                .ok()
+                .map(|symbol| *symbol);
+            Ok(Self {
+                mask: compute_mask.zip(free_mask),
+                preprocessed: lib
+                    .get::<OnnxRemoveBackgroundPreprocessedFn>(
+                        b"onnx_remove_background_preprocessed",
+                    )
+                    .ok()
+                    .map(|symbol| *symbol),
+                cancellable: lib
+                    .get::<OnnxRemoveBackgroundCancellableFn>(b"onnx_remove_background_cancellable")
+                    .ok()
+                    .map(|symbol| *symbol),
+                legacy: *lib
+                    .get::<OnnxRemoveBackgroundFn>(b"onnx_remove_background")
+                    .context("Failed to get onnx_remove_background")?,
+                free_result: *lib
+                    .get::<OnnxFreeResultFn>(b"onnx_free_result")
+                    .context("Failed to get onnx_free_result")?,
+            })
+        }
+    }
+}
+
+/// What the model runs with: `input_size` is the network's input side (e.g. 320), `use_gpu`
+/// enables DirectML.
+#[derive(Clone)]
+pub struct ModelRun<'a> {
+    pub model_path: &'a Path,
+    pub input_size: u32,
+    pub use_gpu: bool,
+    pub preprocessing: Preprocessing,
+}
+
+/// Removes the background of an RGBA frame: its alpha is multiplied by the model mask.
 pub fn remove_background(
-    image_data: Vec<u8>,
-    model_path: &Path,
-    input_size: u32,
-    use_gpu: bool,
-    preprocessing: Preprocessing,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> CommandResult<Vec<u8>> {
+    image: RgbaImage,
+    run: &ModelRun<'_>,
+    cancel: Arc<AtomicBool>,
+) -> CommandResult<RgbaImage> {
     let lib = load_library().ok_or_else(|| {
         CommandError::new(ErrorCode::PluginUnavailable, "ONNX plugin not available")
     })?;
+    remove_background_with(Exports::resolve(lib)?, image, run, &cancel)
+}
 
-    // SAFETY: the library lives until process exit (`OnceLock`), the symbol names are
-    // NUL-terminated ASCII literals and the types match the onnx-plugin export signatures.
-    // Dereferencing a `Symbol` copies the function pointer, which stays valid because the library
-    // is never unloaded.
-    //
-    // Older plugin builds lack the newer symbols and run without model preparation or cancellation.
-    let preprocessed_fn: Option<OnnxRemoveBackgroundPreprocessedFn> = unsafe {
-        lib.get::<OnnxRemoveBackgroundPreprocessedFn>(b"onnx_remove_background_preprocessed")
-            .ok()
-            .map(|symbol| *symbol)
+/// The mask path passes raw pixels and gets the mask back. A plugin without it gets the whole
+/// frame as PNG and returns the cut-out as PNG.
+fn remove_background_with(
+    exports: Exports,
+    image: RgbaImage,
+    run: &ModelRun<'_>,
+    cancel: &AtomicBool,
+) -> CommandResult<RgbaImage> {
+    let model_path = run
+        .model_path
+        .to_str()
+        .ok_or("Invalid model path encoding")?;
+    let model_path = CString::new(model_path).map_err(|_| "Model path contains null byte")?;
+    let (input_size, use_directml, preprocessing) =
+        (run.input_size, run.use_gpu, run.preprocessing);
+
+    let Some((compute_mask, free_mask)) = exports.mask else {
+        let png = encode_png(&image)?;
+        let result = call_plugin(
+            cancel,
+            move |stop_flag| {
+                let params = InferenceParams {
+                    image_ptr: png.as_ptr(),
+                    image_len: png.len(),
+                    model_path: model_path.as_ptr(),
+                    input_size,
+                    use_directml,
+                };
+                // SAFETY: the pointers in `params` reference buffers owned by this closure and
+                // alive for the whole call, `preprocessing` is a copy owned by it too and
+                // `stop_flag` outlives the call (see `call_plugin`). The plugin only reads them
+                // and catches panics on its side.
+                unsafe {
+                    match (exports.preprocessed, exports.cancellable) {
+                        (Some(call), _) => call(&params, stop_flag, &preprocessing),
+                        (None, Some(call)) => call(&params, stop_flag),
+                        (None, None) => (exports.legacy)(&params),
+                    }
+                }
+            },
+            move |late| free_png_result(exports.free_result, late),
+        )?;
+        let png = take_png_result(result, exports.free_result)?;
+        return crate::utils::decode_bytes(&png)
+            .map(DynamicImage::into_rgba8)
+            .map_err(|e| CommandError::from(format!("Failed to decode plugin result: {e}")));
     };
 
-    // SAFETY: same conditions as above for this symbol.
-    let cancellable_fn: Option<OnnxRemoveBackgroundCancellableFn> = unsafe {
-        lib.get::<OnnxRemoveBackgroundCancellableFn>(b"onnx_remove_background_cancellable")
-            .ok()
-            .map(|symbol| *symbol)
-    };
+    let image = Arc::new(image);
+    let pixels = Arc::clone(&image);
+    let result = call_plugin(
+        cancel,
+        move |stop_flag| {
+            let params = PixelParams {
+                pixels_ptr: pixels.as_ptr(),
+                pixels_len: pixels.len(),
+                width: pixels.width(),
+                height: pixels.height(),
+                stride: pixels.width() as usize * 4,
+                model_path: model_path.as_ptr(),
+                input_size,
+                use_directml,
+            };
+            // SAFETY: the pixel buffer and the model path are owned by this closure and alive
+            // for the whole call, `preprocessing` is a copy owned by it and `stop_flag` outlives
+            // the call (see `call_plugin`). The plugin only reads them and catches its panics.
+            let result = unsafe { compute_mask(&params, stop_flag, &preprocessing) };
+            // The caller unwraps the shared frame once the result arrives.
+            drop(pixels);
+            result
+        },
+        move |late| free_mask_result(free_mask, late),
+    )?;
+    let mask = take_mask_result(result, free_mask)?;
+    let image = Arc::try_unwrap(image).unwrap_or_else(|shared| (*shared).clone());
+    Ok(apply_mask(image, &mask))
+}
 
-    // SAFETY: same conditions as above for the fallback symbol.
-    let remove_bg_fn: OnnxRemoveBackgroundFn = unsafe {
-        *lib.get::<OnnxRemoveBackgroundFn>(b"onnx_remove_background")
-            .context("Failed to get onnx_remove_background")?
-    };
+fn encode_png(image: &RgbaImage) -> CommandResult<Vec<u8>> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, ImageFormat::Png)
+        .context("Failed to encode image for the plugin")?;
+    Ok(png.into_inner())
+}
 
-    // SAFETY: same conditions as above for this symbol.
-    let free_result_fn: OnnxFreeResultFn = unsafe {
-        *lib.get::<OnnxFreeResultFn>(b"onnx_free_result")
-            .context("Failed to get onnx_free_result")?
-    };
-
-    /// Frees a result through the plugin, which allocated it.
-    ///
-    /// # Safety
-    ///
-    /// `result` must come from `onnx_remove_background` and must not be freed twice.
-    fn free(free_result_fn: OnnxFreeResultFn, result: OnnxResult) {
-        // SAFETY: the plugin filled the pointers inside `result` and owns that memory; the call
-        // happens exactly once per result.
-        unsafe { free_result_fn(result) }
-    }
-
-    let model_path_str = model_path.to_str().ok_or("Invalid model path encoding")?;
-    let model_path_cstr =
-        CString::new(model_path_str).map_err(|_| "Model path contains null byte")?;
+/// Runs `call` with the plugin's stop flag on a worker thread that holds [`FfiSlot`]. A result
+/// that arrives after the caller gave up goes to `release`.
+fn call_plugin<R: Send + 'static>(
+    cancel: &AtomicBool,
+    call: impl FnOnce(*const u32) -> R + Send + 'static,
+    release: impl FnOnce(R) + Send + 'static,
+) -> CommandResult<R> {
+    let started = std::time::Instant::now();
+    let slot = FfiSlot::wait(cancel, started, FFI_TIMEOUT)?;
 
     // The plugin reads the flag from its watchdog thread throughout inference.
-    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let plugin_flag = std::sync::Arc::clone(&stop_flag);
-
-    let started = std::time::Instant::now();
-    let slot = FfiSlot::wait(&cancel, started, FFI_TIMEOUT)?;
+    let stop_flag = Arc::new(AtomicU32::new(0));
+    let plugin_flag = Arc::clone(&stop_flag);
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _slot = slot;
-        let params = InferenceParams {
-            image_ptr: image_data.as_ptr(),
-            image_len: image_data.len(),
-            model_path: model_path_cstr.as_ptr(),
-            input_size,
-            use_directml: use_gpu,
-        };
-        // SAFETY: all pointers in `params` reference buffers moved into this thread and alive
-        // for the whole call; `preprocessing` is a local copy on this thread's stack. The
-        // cancellation flag is held by an `Arc` clone captured by this closure, so the cell stays
-        // alive for the call. The plugin only reads them and catches panics on its side.
-        let r = unsafe {
-            match (preprocessed_fn, cancellable_fn) {
-                (Some(call), _) => call(&params, plugin_flag.as_ptr(), &preprocessing),
-                (None, Some(call)) => call(&params, plugin_flag.as_ptr()),
-                (None, None) => remove_bg_fn(&params),
-            }
-        };
-        if let Err(std::sync::mpsc::SendError(r)) = tx.send(r) {
+        let result = call(plugin_flag.as_ptr());
+        if let Err(std::sync::mpsc::SendError(result)) = tx.send(result) {
             // The receiver timed out; the plugin's memory must still be freed.
-            free(free_result_fn, r);
+            release(result);
         }
     });
 
-    let result = loop {
+    loop {
         match rx.recv_timeout(CANCEL_POLL) {
-            Ok(result) => break result,
+            Ok(result) => return Ok(result),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(CommandError::new(
                     ErrorCode::Internal,
@@ -244,66 +332,111 @@ pub fn remove_background(
                 }
             }
         }
-    };
-
-    if result.success {
-        let data = if !result.data_ptr.is_null() && result.data_len > 0 {
-            if result.data_len > MAX_RESULT_SIZE {
-                let len = result.data_len;
-                free(free_result_fn, result);
-                return Err(CommandError::new(
-                    ErrorCode::Internal,
-                    format!("DLL returned suspiciously large data: {len} bytes"),
-                ));
-            }
-            if (result.data_ptr as usize)
-                .checked_add(result.data_len)
-                .is_none()
-            {
-                free(free_result_fn, result);
-                return Err(CommandError::new(
-                    ErrorCode::Internal,
-                    "DLL returned invalid data pointer range (overflow)",
-                ));
-            }
-            // SAFETY: the pointer is non-null, the length is at most MAX_RESULT_SIZE and
-            // `ptr + len` does not wrap, all checked above. With `success = true` the plugin
-            // contract promises a valid buffer of that length, and the copy is taken before it is
-            // freed.
-            unsafe { std::slice::from_raw_parts(result.data_ptr, result.data_len).to_vec() }
-        } else {
-            Vec::new()
-        };
-        free(free_result_fn, result);
-        Ok(data)
-    } else {
-        let error = if !result.error_ptr.is_null() && result.error_len > 0 {
-            let len = result.error_len.min(MAX_ERROR_SIZE);
-            if (result.error_ptr as usize).checked_add(len).is_none() {
-                free(free_result_fn, result);
-                return Err(CommandError::new(
-                    ErrorCode::Internal,
-                    "DLL returned invalid error pointer range",
-                ));
-            }
-            // SAFETY: the pointer is non-null, the length is capped at MAX_ERROR_SIZE and
-            // `ptr + len` does not wrap. The string is copied before the result is freed, so no
-            // dangling reference remains.
-            unsafe {
-                String::from_utf8_lossy(std::slice::from_raw_parts(result.error_ptr, len))
-                    .to_string()
-            }
-        } else {
-            "Unknown error".to_string()
-        };
-        free(free_result_fn, result);
-        // No error code crosses the FFI boundary, so the plugin reports cancellation as an agreed
-        // string.
-        if error == CANCELLED {
-            return Err(inference_cancelled());
-        }
-        Err(CommandError::new(ErrorCode::Internal, error))
     }
+}
+
+fn free_png_result(free: OnnxFreeResultFn, result: OnnxResult) {
+    // SAFETY: the plugin allocated the buffers inside `result`, and every result is freed once:
+    // either here or after it is read.
+    unsafe { free(result) }
+}
+
+fn free_mask_result(free: OnnxFreeMaskFn, result: MaskResult) {
+    // SAFETY: the plugin allocated the buffers inside `result`, and every result is freed once:
+    // either here or after it is read.
+    unsafe { free(result) }
+}
+
+/// Copies a plugin-owned buffer after checking its bounds.
+fn copy_plugin_bytes(ptr: *const u8, len: usize, limit: usize) -> CommandResult<Vec<u8>> {
+    if ptr.is_null() || len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > limit || (ptr as usize).checked_add(len).is_none() {
+        return Err(CommandError::new(
+            ErrorCode::Internal,
+            format!("DLL returned an invalid buffer of {len} bytes"),
+        ));
+    }
+    // SAFETY: the pointer is non-null, the length is within `limit` and `ptr + len` does not
+    // wrap. The plugin contract promises a readable buffer of that length until the result is
+    // freed, and the copy is taken before that.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+}
+
+/// No error code crosses the FFI boundary, so the plugin reports cancellation as an agreed string.
+fn plugin_error(ptr: *const u8, len: usize) -> CommandError {
+    let text = match copy_plugin_bytes(ptr, len.min(MAX_ERROR_SIZE), MAX_ERROR_SIZE) {
+        Ok(bytes) if bytes.is_empty() => "Unknown error".to_string(),
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => return error,
+    };
+    if text == CANCELLED {
+        return inference_cancelled();
+    }
+    CommandError::new(ErrorCode::Internal, text)
+}
+
+fn take_png_result(result: OnnxResult, free: OnnxFreeResultFn) -> CommandResult<Vec<u8>> {
+    let outcome = if result.success {
+        copy_plugin_bytes(result.data_ptr, result.data_len, MAX_RESULT_SIZE)
+    } else {
+        Err(plugin_error(result.error_ptr, result.error_len))
+    };
+    free_png_result(free, result);
+    outcome
+}
+
+/// Object mask in the network's resolution, one byte per pixel, rows packed.
+struct Mask {
+    width: usize,
+    height: usize,
+    values: Vec<u8>,
+}
+
+fn take_mask_result(result: MaskResult, free: OnnxFreeMaskFn) -> CommandResult<Mask> {
+    let outcome = if result.success {
+        let (width, height) = (result.width as usize, result.height as usize);
+        if width == 0 || height == 0 || width.checked_mul(height) != Some(result.mask_len) {
+            Err(CommandError::new(
+                ErrorCode::Internal,
+                format!(
+                    "DLL returned a mask of {} bytes for {width}x{height}",
+                    result.mask_len
+                ),
+            ))
+        } else {
+            copy_plugin_bytes(result.mask_ptr, result.mask_len, MAX_RESULT_SIZE).map(|values| {
+                Mask {
+                    width,
+                    height,
+                    values,
+                }
+            })
+        }
+    } else {
+        Err(plugin_error(result.error_ptr, result.error_len))
+    };
+    free_mask_result(free, result);
+    outcome
+}
+
+/// Multiplies the frame's alpha by the mask stretched over the frame (nearest neighbour), so
+/// already transparent pixels stay transparent.
+fn apply_mask(mut image: RgbaImage, mask: &Mask) -> RgbaImage {
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let columns: Vec<usize> = (0..width)
+        .map(|x| (x * mask.width / width).min(mask.width - 1))
+        .collect();
+    for (y, row) in image.rows_mut().enumerate() {
+        let mask_y = (y * mask.height / height).min(mask.height - 1);
+        let mask_row = &mask.values[mask_y * mask.width..][..mask.width];
+        for (pixel, &column) in row.zip(&columns) {
+            pixel[3] = (u16::from(mask_row[column]) * u16::from(pixel[3]) / 255) as u8;
+        }
+    }
+    image
 }
 
 #[cfg(test)]
@@ -322,20 +455,20 @@ mod tests {
 
     #[test]
     fn remove_background_fails_without_dll() {
-        let result = remove_background(
-            vec![1, 2, 3],
-            Path::new("model.onnx"),
-            320,
-            false,
-            Preprocessing::NONE,
-            Default::default(),
+        let run = ModelRun {
+            model_path: Path::new("model.onnx"),
+            input_size: 320,
+            use_gpu: false,
+            preprocessing: Preprocessing::NONE,
+        };
+        let result = remove_background(RgbaImage::new(1, 1), &run, Default::default());
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some(ErrorCode::PluginUnavailable)
         );
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::PluginUnavailable);
     }
 
-    /// One test drives the process-wide slot, so parallel tests cannot see each other's claim.
+    /// The slot is process-wide: a claim here waits for other tests instead of failing.
     #[test]
     fn a_queued_job_gives_up_without_reaching_the_plugin() {
         let idle = AtomicBool::new(false);
@@ -355,5 +488,174 @@ mod tests {
 
         drop(running);
         assert!(FfiSlot::wait(&idle, std::time::Instant::now(), long).is_ok());
+    }
+
+    /// Hands a buffer out the way the plugin does.
+    fn leak(bytes: Vec<u8>) -> (*mut u8, usize) {
+        let len = bytes.len();
+        (Box::into_raw(bytes.into_boxed_slice()).cast::<u8>(), len)
+    }
+
+    /// # Safety
+    /// `ptr` and `len` come from [`leak`] and are released once.
+    unsafe fn release(ptr: *mut u8, len: usize) {
+        if !ptr.is_null() {
+            // SAFETY: by the function contract the pair describes a leaked `Box<[u8]>`.
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+        }
+    }
+
+    /// A plugin without the mask export: returns a 2×1 cut-out, left half transparent.
+    unsafe extern "C-unwind" fn png_plugin(
+        _params: *const InferenceParams,
+        _stop_flag: *const u32,
+        _preprocessing: *const Preprocessing,
+    ) -> OnnxResult {
+        let cut_out = RgbaImage::from_vec(2, 1, vec![9, 9, 9, 0, 9, 9, 9, 255]).expect("frame");
+        let (data_ptr, data_len) = leak(encode_png(&cut_out).expect("encode"));
+        OnnxResult {
+            success: true,
+            data_ptr,
+            data_len,
+            error_ptr: std::ptr::null_mut(),
+            error_len: 0,
+        }
+    }
+
+    unsafe extern "C-unwind" fn legacy_plugin(_params: *const InferenceParams) -> OnnxResult {
+        unreachable_plugin_call()
+    }
+
+    fn unreachable_plugin_call() -> OnnxResult {
+        let (error_ptr, error_len) = leak(b"the host chose the wrong export".to_vec());
+        OnnxResult {
+            success: false,
+            data_ptr: std::ptr::null_mut(),
+            data_len: 0,
+            error_ptr,
+            error_len,
+        }
+    }
+
+    unsafe extern "C-unwind" fn free_png(result: OnnxResult) {
+        // SAFETY: the fake plugin leaked both buffers and the host frees each result once.
+        unsafe {
+            release(result.data_ptr, result.data_len);
+            release(result.error_ptr, result.error_len);
+        }
+    }
+
+    /// Reads the frame it is given and returns a 2×1 mask: background left, object right.
+    unsafe extern "C-unwind" fn mask_plugin(
+        params: *const PixelParams,
+        _stop_flag: *const u32,
+        _preprocessing: *const Preprocessing,
+    ) -> MaskResult {
+        // SAFETY: the host passes a valid `PixelParams` for the call.
+        let params = unsafe { &*params };
+        assert_eq!(params.stride, params.width as usize * 4);
+        assert_eq!(
+            params.pixels_len,
+            params.stride * params.height as usize,
+            "the whole frame is passed"
+        );
+        let (mask_ptr, mask_len) = leak(vec![0, 255]);
+        MaskResult {
+            success: true,
+            mask_ptr,
+            mask_len,
+            width: 2,
+            height: 1,
+            error_ptr: std::ptr::null_mut(),
+            error_len: 0,
+        }
+    }
+
+    unsafe extern "C-unwind" fn free_mask(result: MaskResult) {
+        // SAFETY: the fake plugin leaked both buffers and the host frees each result once.
+        unsafe {
+            release(result.mask_ptr, result.mask_len);
+            release(result.error_ptr, result.error_len);
+        }
+    }
+
+    fn exports(mask: bool) -> Exports {
+        Exports {
+            mask: mask.then_some((
+                mask_plugin as OnnxComputeMaskFn,
+                free_mask as OnnxFreeMaskFn,
+            )),
+            preprocessed: Some(png_plugin),
+            cancellable: None,
+            legacy: legacy_plugin,
+            free_result: free_png,
+        }
+    }
+
+    fn run() -> ModelRun<'static> {
+        ModelRun {
+            model_path: Path::new("model.onnx"),
+            input_size: 320,
+            use_gpu: false,
+            preprocessing: Preprocessing::NONE,
+        }
+    }
+
+    fn alphas(image: &RgbaImage) -> Vec<u8> {
+        image.pixels().map(|pixel| pixel.0[3]).collect()
+    }
+
+    #[test]
+    fn a_plugin_without_the_mask_export_gets_the_frame_as_png() {
+        let frame = RgbaImage::from_pixel(2, 1, image::Rgba([9, 9, 9, 255]));
+
+        let result = remove_background_with(exports(false), frame, &run(), &AtomicBool::new(false))
+            .expect("png path");
+
+        assert_eq!(alphas(&result), vec![0, 255]);
+    }
+
+    #[test]
+    fn the_mask_from_the_plugin_is_stretched_over_the_frame() {
+        let frame = RgbaImage::from_pixel(4, 2, image::Rgba([9, 9, 9, 200]));
+
+        let result = remove_background_with(exports(true), frame, &run(), &AtomicBool::new(false))
+            .expect("mask path");
+
+        assert_eq!(alphas(&result), vec![0, 0, 200, 200, 0, 0, 200, 200]);
+    }
+
+    #[test]
+    fn a_half_mask_scales_the_frame_alpha() {
+        let frame = RgbaImage::from_vec(2, 1, vec![1, 2, 3, 255, 1, 2, 3, 0]).expect("frame");
+        let mask = Mask {
+            width: 1,
+            height: 1,
+            values: vec![128],
+        };
+
+        let result = apply_mask(frame, &mask);
+
+        assert_eq!(result.into_raw(), vec![1, 2, 3, 128, 1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn a_mask_that_does_not_match_its_size_is_refused() {
+        let (mask_ptr, mask_len) = leak(vec![0; 3]);
+        let result = MaskResult {
+            success: true,
+            mask_ptr,
+            mask_len,
+            width: 2,
+            height: 2,
+            error_ptr: std::ptr::null_mut(),
+            error_len: 0,
+        };
+
+        let error = take_mask_result(result, free_mask)
+            .err()
+            .expect("a short mask must be refused");
+
+        assert_eq!(error.code(), ErrorCode::Internal);
     }
 }
