@@ -25,6 +25,7 @@
     import { BOX_RATIO, createThumbnailScheduler, type SchedulerItem } from './thumbnailScheduler';
     import { commandTargets, resolveItemClick } from './gridSelection';
     import { isFocusKey, nextFocus, scrollToShow } from './gridKeyboard';
+    import { rateGridTargets } from './gridRating';
     import { anchoredScrollTop, createDimensionFlush } from './gridViewport';
     import { coalesceFrame } from '#lib/frameThrottle.js';
     import {
@@ -624,10 +625,19 @@
             focusRing = true;
             if (e.target !== containerRef) containerRef?.focus({ preventScroll: true });
             scrollToItem(shown.indices?.[next] ?? next);
-        } else if (rateSelection(e)) {
-            e.preventDefault();
-            e.stopPropagation();
-        } else if (matchesShortcut(e, settingsStore.state.shortcuts.duplicateFile)) {
+            return;
+        }
+        if (
+            rateGridTargets(
+                e,
+                settingsStore.state.shortcuts,
+                () => commandTargets(selectedImages, shown.paths, focusedPath),
+                (path, rating) => void marksStore.applyRating(path, rating)
+            )
+        ) {
+            return;
+        }
+        if (matchesShortcut(e, settingsStore.state.shortcuts.duplicateFile)) {
             e.preventDefault();
             e.stopPropagation();
             const targets = commandTargets(selectedImages, shown.paths, focusedPath);
@@ -647,22 +657,6 @@
                 onClose?.();
             }
         }
-    }
-
-    function rateSelection(e: KeyboardEvent): boolean {
-        const shortcuts = settingsStore.state.shortcuts;
-        const rating = [0, 1, 2, 3, 4, 5].find((value) =>
-            matchesShortcut(e, shortcuts[`rating${value}` as keyof typeof shortcuts])
-        );
-        if (rating === undefined) return false;
-
-        const targets = commandTargets(selectedImages, shown.paths, focusedPath);
-        if (targets.length === 0) return false;
-
-        for (const path of targets) {
-            void marksStore.applyRating(path, rating);
-        }
-        return true;
     }
 
     function scrollToItem(index: number) {

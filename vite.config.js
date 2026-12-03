@@ -34,6 +34,7 @@ const DOM_TESTS = [
     'src/lib/components/gallery/duplicatesModal.test.ts',
     'src/lib/components/gallery/galleryDelete.test.ts',
     'src/lib/components/gallery/galleryPreview.test.ts',
+    'src/lib/components/gallery/gridRating.test.ts',
     'src/lib/components/settings/aboutModal.test.ts',
     'src/lib/components/settings/batchRename.test.ts',
     'src/lib/components/settings/backgroundRemovalTab.test.ts',
