@@ -12,7 +12,7 @@ import {
     type ProjectBlob,
     type RecoveryBlob
 } from '#lib/services/tauri/index.js';
-import { createMask, maskToCanvas, selectionAlphaCanvas, selectionFromMask } from './selection';
+import { canvasToMask, maskToCanvas, selectionAlphaCanvas, selectionFromMask } from './selection';
 import type {
     ColorizeMask,
     DocumentOrigin,
@@ -527,34 +527,17 @@ async function documentFrom(
     }
 
     const selectionCanvas = await surface(manifest.selection?.mask);
-    let selection = null;
-    if (selectionCanvas && manifest.selection) {
-        const context = selectionCanvas.getContext('2d', { willReadFrequently: true });
-        const pixels = context?.getImageData(
-            0,
-            0,
-            selectionCanvas.width,
-            selectionCanvas.height
-        ).data;
-        if (pixels) {
-            const data = new Uint8Array(selectionCanvas.width * selectionCanvas.height);
-            for (let i = 0; i < data.length; i++) data[i] = pixels[i * 4 + 3];
-            selection = selectionFromMask(
-                { width: selectionCanvas.width, height: selectionCanvas.height, data },
-                manifest.selection.antiAlias
-            );
-        }
-    }
+    const selectionMask = selectionCanvas && canvasToMask(selectionCanvas);
+    const selection =
+        selectionMask && manifest.selection
+            ? selectionFromMask(selectionMask, manifest.selection.antiAlias)
+            : null;
 
     const savedSelections: SavedSelection[] = [];
     for (const item of manifest.saved ?? []) {
         const canvas = await surface(item.mask);
-        const context = canvas?.getContext('2d', { willReadFrequently: true });
-        if (!canvas || !context) continue;
-        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-        const mask = createMask(canvas.width, canvas.height);
-        for (let i = 0; i < mask.data.length; i++) mask.data[i] = pixels[i * 4 + 3];
-        savedSelections.push({ id: crypto.randomUUID(), name: item.name, mask });
+        const mask = canvas && canvasToMask(canvas);
+        if (mask) savedSelections.push({ id: crypto.randomUUID(), name: item.name, mask });
     }
 
     return {
