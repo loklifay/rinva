@@ -196,6 +196,7 @@ pub fn run() {
             select_object,
             save_designer_image,
             measure_designer_image,
+            release_designer_measure,
             begin_timelapse,
             add_timelapse_frame,
             finish_timelapse,
@@ -247,6 +248,7 @@ pub fn run() {
         ])
         .manage(commands::cancel::BatchCancelState::default())
         .manage(commands::timelapse::TimelapseState::default())
+        .manage(commands::designer::MeasureSourceState::default())
         .manage(commands::background::ModelDownloadState::default())
         .manage(commands::trash_restore::DeletedItemsState::default())
         .manage(commands::watcher::WatcherState::default())

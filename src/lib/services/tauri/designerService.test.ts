@@ -329,8 +329,12 @@ describe('designerService envelope', () => {
             ],
             [
                 'measure_designer_image',
-                () => measureDesignerImage(PNG, { format: 'webp', quality: 75 }),
-                { format: 'webp', quality: 75 }
+                () =>
+                    measureDesignerImage(
+                        { key: 'export:7', png: PNG },
+                        { format: 'webp', quality: 75 }
+                    ),
+                { format: 'webp', quality: 75, source: 'export:7' }
             ]
         ];
 

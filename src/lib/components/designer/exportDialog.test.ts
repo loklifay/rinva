@@ -33,9 +33,11 @@ vi.mock('#lib/i18n/index.js', () => ({
 
 const measured: { resolve: (bytes: number) => void }[] = [];
 const mockMeasure = vi.fn(() => new Promise<number>((resolve) => measured.push({ resolve })));
+const mockRelease = vi.fn(() => Promise.resolve());
 
 vi.mock('#lib/services/tauri/index.js', () => ({
-    measureDesignerImage: (...args: unknown[]) => mockMeasure(...(args as []))
+    measureDesignerImage: (...args: unknown[]) => mockMeasure(...(args as [])),
+    releaseDesignerMeasure: () => mockRelease()
 }));
 
 vi.mock('#lib/services/diagnostics.js', () => ({ logWarning: vi.fn() }));
@@ -124,12 +126,48 @@ describe('export size measurement', () => {
         expect(mockMeasure).toHaveBeenCalledTimes(1);
     });
 
+    it('a format change measures the kept flatten without sending it again', async () => {
+        getPng.mockResolvedValue(PNG);
+        open();
+        await vi.advanceTimersByTimeAsync(300);
+        measured[0].resolve(10);
+        await vi.advanceTimersByTimeAsync(0);
+
+        Array.from(document.querySelectorAll('button'))
+            .find((button) => button.textContent?.trim() === 'PNG')
+            ?.click();
+        flushSync();
+        await vi.advanceTimersByTimeAsync(300);
+
+        const sources = mockMeasure.mock.calls.map((call) => (call as unknown[])[0]);
+        expect(sources).toEqual([
+            { key: expect.any(String), png: PNG },
+            { key: (sources[0] as { key: string }).key, png: null }
+        ]);
+    });
+
+    it('closing frees the flatten the backend keeps', async () => {
+        getPng.mockResolvedValue(PNG);
+        mockRelease.mockClear();
+        open();
+        await vi.advanceTimersByTimeAsync(300);
+
+        unmount(instance!);
+        instance = undefined;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockRelease).not.toHaveBeenCalled();
+
+        measured[0].resolve(10);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockRelease).toHaveBeenCalledTimes(1);
+    });
+
     it('the measurement counts the metadata that the export will carry', async () => {
         getPng.mockResolvedValue(PNG);
         open({ metadataFrom: 'D:\\Photos\\cat.jpg', stripGps: true, stripPlaceNames: true });
         await vi.advanceTimersByTimeAsync(300);
 
-        expect(mockMeasure).toHaveBeenCalledWith(PNG, {
+        expect(mockMeasure).toHaveBeenCalledWith(expect.objectContaining({ png: PNG }), {
             format: 'jpg',
             quality: 90,
             metadataFrom: 'D:\\Photos\\cat.jpg',

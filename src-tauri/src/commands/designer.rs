@@ -11,6 +11,7 @@ use crate::utils::{
 use image::{DynamicImage, ImageFormat};
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Seek, Write};
+use std::sync::Arc;
 use tauri::Emitter;
 use tauri::ipc::{Request, Response};
 
@@ -786,6 +787,8 @@ fn encode_designer_image<W: Write + Seek>(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MeasureArgs {
+    /// Key of the image in the tail. An empty tail measures the kept image with this key.
+    source: String,
     /// Format extension without a dot, chosen the same way as in a save.
     format: String,
     quality: Option<u8>,
@@ -798,31 +801,83 @@ struct MeasureArgs {
     strip_place_names: bool,
 }
 
-/// Encodes in memory with the save encoder and returns the byte size.
+/// The last decoded image the export dialog measured, so a new format or quality does not
+/// resend and decode it. One image at most, dropped when the dialog closes.
+#[derive(Default)]
+pub struct MeasureSourceState(parking_lot::Mutex<Option<(String, Arc<DynamicImage>)>>);
+
+impl MeasureSourceState {
+    fn get(&self, key: &str) -> Option<Arc<DynamicImage>> {
+        let kept = self.0.lock();
+        kept.as_ref()
+            .filter(|(kept_key, _)| kept_key == key)
+            .map(|(_, image)| Arc::clone(image))
+    }
+
+    fn keep(&self, key: String, image: Arc<DynamicImage>) {
+        *self.0.lock() = Some((key, image));
+    }
+
+    fn release(&self) {
+        *self.0.lock() = None;
+    }
+}
+
+/// Encodes in memory with the save encoder and returns the byte size. `None` asks for the
+/// image: the tail is empty and the kept image has another key.
 #[tauri::command]
-pub async fn measure_designer_image(request: Request<'_>) -> CommandResult<u64> {
-    let (args, data): (MeasureArgs, Vec<u8>) = unpack_call(&request)?;
+pub async fn measure_designer_image(
+    request: Request<'_>,
+    kept: tauri::State<'_, MeasureSourceState>,
+) -> CommandResult<Option<u64>> {
+    let (mut args, data): (MeasureArgs, Vec<u8>) = unpack_call(&request)?;
+    let source = std::mem::take(&mut args.source);
+    let reused = if data.is_empty() {
+        let Some(image) = kept.get(&source) else {
+            return Ok(None);
+        };
+        Some(image)
+    } else {
+        None
+    };
     args.metadata().prepare().await?;
-    tokio::task::spawn_blocking(move || {
+    let (image, length) = tokio::task::spawn_blocking(move || {
+        let image = match reused {
+            Some(image) => image,
+            None => Arc::new(decode_measure_source(&data)?),
+        };
         let metadata = args.metadata().read();
-        measure_designer_sync(&data, &args.format, args.quality, &metadata)
+        let length = measure_designer_sync(&image, &args.format, args.quality, &metadata)?;
+        Ok::<_, CommandError>((image, length))
     })
     .await
-    .context("Task error")?
+    .context("Task error")??;
+    kept.keep(source, image);
+    Ok(Some(length))
+}
+
+/// Drops the image kept for measuring. The export dialog calls it on close.
+#[tauri::command]
+pub fn release_designer_measure(kept: tauri::State<'_, MeasureSourceState>) {
+    kept.release();
+}
+
+fn decode_measure_source(data: &[u8]) -> CommandResult<DynamicImage> {
+    let img = decode_bytes(data).context("Failed to load image")?;
+    ensure_max_dimensions(img.width(), img.height())?;
+    Ok(img)
 }
 
 fn measure_designer_sync(
-    data: &[u8],
+    img: &DynamicImage,
     format: &str,
     quality: Option<u8>,
     metadata: &CarriedMetadata,
 ) -> CommandResult<u64> {
     let image_format = output_format(format)?;
-    let img = decode_bytes(data).context("Failed to load image")?;
-    ensure_max_dimensions(img.width(), img.height())?;
     let mut counter = LengthCounter::default();
     encode_designer_image(
-        &img,
+        img,
         image_format,
         quality,
         metadata,
@@ -1507,6 +1562,7 @@ mod tests {
             |x, y| Rgba([(x * 8) as u8, (y * 8) as u8, 128, 255]),
         )))
         .expect("encode source png");
+        let image = decode_measure_source(&png).expect("decode source png");
 
         for (name, format, quality) in [
             ("out.jpg", "jpg", Some(40)),
@@ -1520,7 +1576,7 @@ mod tests {
             save_plain(&png, dest.to_str().expect("dest"), None, quality).expect("save");
 
             let measured =
-                measure_designer_sync(&png, format, quality, &CarriedMetadata::default())
+                measure_designer_sync(&image, format, quality, &CarriedMetadata::default())
                     .expect("measure");
             let written = std::fs::metadata(&dest).expect("written metadata").len();
             assert_eq!(measured, written, "{name}");
@@ -1546,6 +1602,7 @@ mod tests {
             .expect("export");
 
             let measure = MeasureArgs {
+                source: "frame".to_string(),
                 format: "jpg".to_string(),
                 quality: Some(90),
                 metadata_from: Some(source.to_string_lossy().into_owned()),
@@ -1553,7 +1610,7 @@ mod tests {
                 strip_place_names: strip,
             };
             let measured = measure_designer_sync(
-                &visible_frame_png(),
+                &decode_measure_source(&visible_frame_png()).expect("decode frame"),
                 &measure.format,
                 measure.quality,
                 &measure.metadata().read(),
@@ -1576,12 +1633,29 @@ mod tests {
             |x, y| Rgba([(x * 4) as u8, (y * 4) as u8, ((x ^ y) * 4) as u8, 255]),
         )))
         .expect("encode source png");
+        let image = decode_measure_source(&png).expect("decode source png");
 
         let none = CarriedMetadata::default();
-        let lossless = measure_designer_sync(&png, "webp", None, &none).expect("lossless");
-        let lossy = measure_designer_sync(&png, "webp", Some(10), &none).expect("lossy");
+        let lossless = measure_designer_sync(&image, "webp", None, &none).expect("lossless");
+        let lossy = measure_designer_sync(&image, "webp", Some(10), &none).expect("lossy");
 
         assert!(lossy < lossless, "{lossy} >= {lossless}");
+    }
+
+    #[test]
+    fn measuring_reuses_only_the_image_kept_under_its_key() {
+        let kept = MeasureSourceState::default();
+        let image = Arc::new(DynamicImage::new_rgba8(2, 2));
+        kept.keep("first".to_string(), Arc::clone(&image));
+
+        assert!(
+            kept.get("first")
+                .is_some_and(|found| Arc::ptr_eq(&found, &image))
+        );
+        assert!(kept.get("second").is_none());
+
+        kept.release();
+        assert!(kept.get("first").is_none());
     }
 
     #[test]

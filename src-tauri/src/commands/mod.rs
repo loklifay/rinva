@@ -35,7 +35,7 @@ pub use content_scale::content_aware_scale_layer;
 pub use crypto::{decrypt_secret, encrypt_secret};
 pub use designer::{
     colorize_lineart, content_aware_fill, content_aware_move, fill_region, measure_designer_image,
-    remove_object, save_designer_image, select_object,
+    release_designer_measure, remove_object, save_designer_image, select_object,
 };
 pub use directory::{
     check_directory_accessible, entries_for_paths, get_directory_from_file,

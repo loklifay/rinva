@@ -332,9 +332,23 @@ export interface MeasurePayload extends CarriedMetadata {
     quality: number | null;
 }
 
-/** Size in bytes of the file a save with the same params would produce. */
-export function measureDesignerImage(png: PngBytes, args: MeasurePayload): Promise<number> {
-    return invoke<number>('measure_designer_image', packCall(args, [png]));
+/**
+ * Size in bytes of the file a save would produce. `png: null` measures the image kept under
+ * `source.key` again, and `null` comes back when the backend needs the bytes.
+ */
+export function measureDesignerImage(
+    source: { key: string; png: PngBytes | null },
+    args: MeasurePayload
+): Promise<number | null> {
+    return invoke<number | null>(
+        'measure_designer_image',
+        packCall({ ...args, source: source.key }, source.png ? [source.png] : [])
+    );
+}
+
+/** Frees the image {@link measureDesignerImage} keeps. */
+export function releaseDesignerMeasure(): Promise<void> {
+    return invoke('release_designer_measure');
 }
 
 export interface TimelapseStart {

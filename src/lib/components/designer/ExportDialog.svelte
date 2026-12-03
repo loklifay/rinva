@@ -8,7 +8,12 @@
         ToggleOption
     } from '#lib/components/ui/index.js';
     import { locale, t } from '#lib/i18n/index.js';
-    import { measureDesignerImage, type CarriedMetadata } from '#lib/services/tauri/index.js';
+    import {
+        measureDesignerImage,
+        releaseDesignerMeasure,
+        type CarriedMetadata,
+        type MeasurePayload
+    } from '#lib/services/tauri/index.js';
     import { logWarning } from '#lib/services/diagnostics.js';
     import { formatFileSize } from '#lib/utils.js';
     import type { PngBytes } from '#lib/types/designer.js';
@@ -79,6 +84,10 @@
      * Measurement in flight. The next one waits, since the backend encoder cannot be cancelled.
      */
     let measuring: Promise<unknown> = Promise.resolve();
+    /** Distinguishes the flattens of this opening from those of earlier ones in backend keys. */
+    let opening = '';
+    /** Key of the flatten the backend keeps decoded. Measuring it again sends no bytes. */
+    let sentKey: string | null = null;
 
     const FORMAT_LABELS: Record<ExportFormat, string> = { png: 'PNG', jpg: 'JPEG', webp: 'WebP' };
 
@@ -88,10 +97,16 @@
             if (initial) options = { ...initial };
             scaleInput = String(options.scale);
         });
+        opening = crypto.randomUUID();
         return () => {
             lastPng = null;
+            sentKey = null;
             if (measureTimer) clearTimeout(measureTimer);
             measureTicket += 1;
+            // After the measurement in flight, which would otherwise keep its image again.
+            measuring = measuring
+                .then(() => releaseDesignerMeasure())
+                .catch((error: unknown) => logWarning('Export measurement release failed', error));
         };
     });
 
@@ -99,8 +114,7 @@
         return `${at}:${target.width}x${target.height}`;
     }
 
-    function pngFor(target: { width: number; height: number }): Promise<PngBytes> {
-        const at = untrack(() => revision);
+    function pngFor(target: { width: number; height: number }, at: number): Promise<PngBytes> {
         const key = snapshotKey(target, at);
         if (lastPng?.key === key) return lastPng.snapshot.png;
         const png = getPng(target);
@@ -110,6 +124,22 @@
             if (lastPng === entry) lastPng = null;
         });
         return png;
+    }
+
+    async function measure(
+        target: { width: number; height: number },
+        args: MeasurePayload
+    ): Promise<number> {
+        const at = untrack(() => revision);
+        const key = `${opening}:${snapshotKey(target, at)}`;
+        if (sentKey === key) {
+            const bytes = await measureDesignerImage({ key, png: null }, args);
+            if (bytes !== null) return bytes;
+        }
+        const bytes = await measureDesignerImage({ key, png: await pngFor(target, at) }, args);
+        if (bytes === null) throw new Error('The backend did not measure the sent flatten');
+        sentKey = key;
+        return bytes;
     }
 
     /**
@@ -131,11 +161,7 @@
             if (ticket !== measureTicket) return;
             const run = (async () => {
                 try {
-                    const bytes = await measureDesignerImage(await pngFor(target), {
-                        format,
-                        quality,
-                        ...carried
-                    });
+                    const bytes = await measure(target, { format, quality, ...carried });
                     if (ticket === measureTicket) estimate = { bytes };
                 } catch (error) {
                     logWarning('Export size estimate failed', error);
