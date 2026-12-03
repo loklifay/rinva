@@ -228,6 +228,33 @@ fn span_fill_covers_the_same_area_as_a_pixel_walk() {
 }
 
 #[test]
+fn non_contiguous_fill_covers_every_similar_pixel() {
+    const ISLANDS: [&str; 4] = ["..#..", "#####", "..#..", "..#.."];
+    let scene = Scene::new(&ISLANDS);
+
+    let coverage = fill_region(
+        scene.view(),
+        &FillRequest {
+            x: 0,
+            y: 0,
+            tolerance: 32,
+            contiguous: false,
+            gap: 0,
+            expand: 0,
+        },
+    )
+    .expect("point inside the scene");
+
+    let painted: Vec<bool> = coverage.alpha.iter().map(|&value| value == 255).collect();
+    let paper: Vec<bool> = ISLANDS
+        .iter()
+        .flat_map(|row| row.chars().map(|cell| cell == '.'))
+        .collect();
+    assert_eq!((coverage.rect.width, coverage.rect.height), (5, 4));
+    assert_eq!(painted, paper);
+}
+
+#[test]
 fn fill_outside_the_image_is_refused() {
     let scene = Scene::new(&SOFT_LINE);
     let request = FillRequest {

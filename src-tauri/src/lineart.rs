@@ -129,23 +129,25 @@ pub fn fill_region(image: Pixels<'_>, request: &FillRequest) -> Option<Coverage>
     }
     let start = y * width + x;
     let seed = pixels[start];
-    let differences: Vec<u8> = pixels
-        .par_iter()
-        .map(|pixel| difference(*pixel, seed))
-        .collect();
-    let inside = |index: usize| differences[index] <= tolerance;
+    // Computed per visited pixel: a small contiguous area must not cost a pass over the image.
+    let difference_at = |index: usize| difference(pixels[index], seed);
 
     let region = if contiguous {
-        let region = flood(width, height, start, inside);
+        let region = flood(width, height, start, |index| {
+            difference_at(index) <= tolerance
+        });
         if gap > 0 {
             close_gaps(region, width, height, start, gap)
         } else {
             region
         }
     } else {
-        (0..width * height).map(inside).collect()
+        pixels
+            .par_iter()
+            .map(|pixel| difference(*pixel, seed) <= tolerance)
+            .collect()
     };
-    Some(grow(&region, &differences, width, height, expand))
+    Some(grow(&region, difference_at, width, height, expand))
 }
 
 /// Connected area around `start`, filled in row spans; only a span's neighbors above and below
@@ -296,7 +298,7 @@ fn close_gaps(
 /// differs from the sample at least as much, so expansion stops mid-line and thin lines do not leak.
 fn grow(
     region: &[bool],
-    differences: &[u8],
+    difference_at: impl Fn(usize) -> u8,
     width: usize,
     height: usize,
     expand: usize,
@@ -333,9 +335,9 @@ fn grow(
     let mut at = 0;
     while let Some(&pixel) = wave.get(at) {
         at += 1;
-        let level = differences[window.global(pixel, width)];
+        let level = difference_at(window.global(pixel, width));
         for next in neighbours(pixel, window.width, window.height) {
-            if alpha[next] != 0 || differences[window.global(next, width)] < level {
+            if alpha[next] != 0 || difference_at(window.global(next, width)) < level {
                 continue;
             }
             let share = (reach - distances[next].sqrt()).clamp(0.0, 1.0);
