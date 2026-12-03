@@ -11,11 +11,12 @@ export interface AppCloseDeps {
 }
 
 /**
- * Settles what ending the process would lose: unsaved designer edits and pending settings
- * writes. `false` means the user chose to stay.
+ * Settles what ending the process would lose: unsaved designer edits, queued draft writes and
+ * cleanups, and pending settings writes. `false` means the user chose to stay.
  */
 export async function prepareAppExit(flushSettings: () => Promise<void>): Promise<boolean> {
     if (!(await mayLeaveDesignerDocument())) return false;
+    await designerSession.draftSettled();
     await flushSettings();
     return true;
 }

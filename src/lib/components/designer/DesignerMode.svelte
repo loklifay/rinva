@@ -585,6 +585,8 @@
                     projectPath: path,
                     saved: true
                 });
+                // The draft belongs to the replaced document, whose edits were discarded.
+                void dropRecovery(designerStore.state.revision);
                 toast.success($t('designer.project.opened'));
             } catch (error) {
                 logError('Open project failed', error);
@@ -624,9 +626,10 @@
         }
     }
 
-    function dropRecovery(): Promise<void> {
-        autosavedRevision = null;
-        return discardRecovery();
+    /** `covered` is the revision the draft is no longer needed for; autosave resumes after it. */
+    function dropRecovery(covered: number): Promise<void> {
+        autosavedRevision = covered;
+        return discardRecovery().catch((error) => logError('Draft cleanup failed', error));
     }
 
     async function restoreRecovery() {
@@ -647,7 +650,7 @@
 
     function dismissRecovery() {
         recoverySavedAt = null;
-        void dropRecovery();
+        void dropRecovery(designerStore.state.revision);
     }
 
     async function handleSaveProjectAs(): Promise<boolean> {
@@ -664,7 +667,7 @@
                 const written = await saveProject(path);
                 designerStore.setProjectPath(path);
                 designerStore.markSaved(written);
-                void dropRecovery();
+                void dropRecovery(written);
                 toast.success($t('designer.project.saved'));
                 return true;
             } catch (error) {
@@ -678,7 +681,7 @@
 
     async function handleSaveProjectAndExit() {
         if (!(await handleSaveProject())) return;
-        finishExit();
+        await finishExit();
     }
 
     /** Whether the document has content that flattening to PNG would lose. */
@@ -1335,8 +1338,9 @@
         }
     }
 
+    /** Quitting the app waits for the queued cleanup (`designerSession.draftSettled`). */
     function doExit() {
-        void dropRecovery();
+        void dropRecovery(designerStore.state.revision);
         designerStore.deactivate();
         onExit?.();
     }
@@ -1364,23 +1368,26 @@
         if (!showExitConfirm) settleLeave(false);
     });
 
-    function finishExit() {
+    /** The app is told to leave only after the draft is gone, or it may outlive the process. */
+    async function finishExit() {
+        const answer = leaveAnswer;
+        leaveAnswer = null;
         showExitConfirm = false;
-        if (leaveAnswer) {
-            void dropRecovery();
-            settleLeave(true);
-        } else {
+        if (!answer) {
             doExit();
+            return;
         }
+        await dropRecovery(designerStore.state.revision);
+        answer(true);
     }
 
-    function handleDiscardAndExit() {
-        finishExit();
+    async function handleDiscardAndExit() {
+        await finishExit();
     }
 
     async function handleSaveAndExit() {
         if (!(await handleSave())) return;
-        finishExit();
+        await finishExit();
     }
 
     /** @returns whether saving succeeded; having nothing to save also counts as success. */

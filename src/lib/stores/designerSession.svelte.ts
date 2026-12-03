@@ -23,6 +23,9 @@ let source = $state.raw<DesignerSource | null>(null);
 /** The document is linked when the designer store loads; until then the mode is inactive. */
 let document: DesignerDocument | null = null;
 
+/** The last queued draft write or cleanup; they run in order, so it settles after all of them. */
+let draftWork: Promise<unknown> = Promise.resolve();
+
 export const designerSession = {
     get active(): boolean {
         return session.active;
@@ -39,8 +42,17 @@ export const designerSession = {
 
     deactivate(): void {
         document?.deactivate();
+    },
+
+    /** Resolves when queued draft writes and cleanups end; quitting earlier could revive a discarded draft. */
+    async draftSettled(): Promise<void> {
+        await draftWork.catch(() => undefined);
     }
 };
+
+export function trackDraftWork(work: Promise<unknown>): void {
+    draftWork = work;
+}
 
 export function setDesignerSource(next: DesignerSource | null): void {
     source = next;

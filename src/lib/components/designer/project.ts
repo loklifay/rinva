@@ -1,4 +1,5 @@
 import { designerStore } from '#lib/stores/designer.svelte.js';
+import { trackDraftWork } from '#lib/stores/designerSession.svelte.js';
 import {
     clearDesignerRecovery,
     designerRecoverySavedAt,
@@ -336,6 +337,7 @@ let recoveryQueue: Promise<unknown> = Promise.resolve();
 function enqueueRecovery<T>(task: () => Promise<T>): Promise<T> {
     const run = recoveryQueue.then(task);
     recoveryQueue = run.catch(() => undefined);
+    trackDraftWork(recoveryQueue);
     return run;
 }
 
