@@ -1,19 +1,18 @@
 import { transformImage } from '#lib/services/tauri/index.js';
 
-export async function convertToBase64(url: string, imagePath: string): Promise<string> {
+/**
+ * Same-origin URL for the image, since an asset URL would taint the canvas. The result belongs
+ * to the caller, who frees it with {@link releaseImageUrl}.
+ */
+export async function sameOriginImageUrl(url: string, imagePath: string): Promise<string> {
     if (url.startsWith('data:')) {
         return url;
     }
 
     try {
         const response = await fetch(url);
-        const blob = await response.blob();
-        return await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve(reader.result as string);
-            reader.onerror = reject;
-            reader.readAsDataURL(blob);
-        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return URL.createObjectURL(await response.blob());
     } catch (e) {
         console.error('Failed to load image via fetch:', e);
     }
@@ -25,6 +24,11 @@ export async function convertToBase64(url: string, imagePath: string): Promise<s
         console.error('Failed to load image for editor:', error);
         throw error;
     }
+}
+
+/** Frees a URL from {@link sameOriginImageUrl}. Data URLs need no release. */
+export function releaseImageUrl(url: string | null): void {
+    if (url?.startsWith('blob:')) URL.revokeObjectURL(url);
 }
 
 export function fitZoomToContainer(

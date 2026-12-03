@@ -55,6 +55,7 @@ import {
     type VectorParams
 } from '#lib/components/designer/vectorLayers.js';
 import { pruneSmartContents } from '#lib/components/designer/smartObjects.js';
+import { releaseImageUrl } from '#lib/components/designer/imageLoader.js';
 import { edgeOrder, groupedOrder, steppedOrder } from '#lib/components/designer/layerDrag.js';
 import { fitSelection } from '#lib/components/designer/selection/mask.js';
 import { mergeLayerPixels } from '#lib/components/designer/history/tiles.js';
@@ -456,6 +457,12 @@ function createDesignerStore() {
         refreshHistoryMemory();
     }
 
+    /** The comparison original belongs to the open document and is freed with it. */
+    function replaceOriginal(url: string | null): void {
+        if (state.originalImageData !== url) releaseImageUrl(state.originalImageData);
+        state.originalImageData = url;
+    }
+
     function clearHistory(): void {
         state.history = [];
         state.historyIndex = -1;
@@ -481,7 +488,7 @@ function createDesignerStore() {
         ) {
             this.openDocument(width, height, imagePath);
             state.active = true;
-            state.originalImageData = imageData;
+            replaceOriginal(imageData);
         },
 
         /** Does not enter designer mode; batch processing uses this store while the designer is closed. */
@@ -522,14 +529,14 @@ function createDesignerStore() {
         },
 
         /** Frame for "compare with original"; for a project, its state at open time. */
-        setOriginalImage(dataUrl: string) {
-            state.originalImageData = dataUrl;
+        setOriginalImage(url: string) {
+            replaceOriginal(url);
         },
 
         /** Also drops the per-layer rasters the composite derived from the closed document. */
         deactivate() {
             state.active = false;
-            state.originalImageData = null;
+            replaceOriginal(null);
             state.imagePath = null;
             documentFile = null;
             state.projectPath = null;

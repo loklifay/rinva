@@ -1,7 +1,7 @@
 import { loadImage } from '#lib/services/tauri/index.js';
 import { isReadableExtension, readableExtensions } from '#lib/services/extensions.js';
 import type { DialogFilter } from '#lib/services/extensions.js';
-import { convertToBase64, loadImageElement } from './imageLoader';
+import { loadImageElement, releaseImageUrl, sameOriginImageUrl } from './imageLoader';
 
 /** Place-file dialog filters: the formats the viewer opens. */
 export async function placeFileFilters(label: string): Promise<DialogFilter[]> {
@@ -14,8 +14,8 @@ export async function isPlaceableFile(path: string): Promise<boolean> {
 }
 
 /**
- * Decodes like the viewer, from a data URL; an asset URL would taint the canvas. `admit` sees the
- * size before the pixels are read and rejects the file by returning `false`.
+ * Decodes like the viewer, from a same-origin URL, since an asset URL would taint the canvas.
+ * `admit` sees the size before the pixels are read and rejects the file by returning `false`.
  */
 export async function decodeFileImage(
     path: string,
@@ -25,8 +25,10 @@ export async function decodeFileImage(
     if (!admit(image.width, image.height)) {
         throw new Error(`${path} (${image.width}×${image.height}) does not fit the memory budget`);
     }
-    const source = await convertToBase64(image.data, path);
-    return new Promise((resolve, reject) => {
+    const source = await sameOriginImageUrl(image.data, path);
+    // The decoded element keeps its pixels after the URL is revoked.
+    const decoded = new Promise<HTMLImageElement>((resolve, reject) => {
         loadImageElement(source, resolve, () => reject(new Error(`cannot decode ${path}`)));
     });
+    return decoded.finally(() => releaseImageUrl(source));
 }

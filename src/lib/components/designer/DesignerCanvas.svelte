@@ -46,7 +46,12 @@
         type CompositeDamage
     } from './canvasCompositor';
     import { unionRect } from './pixelRect';
-    import { convertToBase64, fitZoomToContainer, loadImageElement } from './imageLoader';
+    import {
+        fitZoomToContainer,
+        loadImageElement,
+        releaseImageUrl,
+        sameOriginImageUrl
+    } from './imageLoader';
     import { destinationRevision } from '#lib/services/tauri/index.js';
     import { createHistoryOps } from './history/historyOps';
     import { bumpAllLayerPixels, bumpLayerPixels } from './pixelRevisions';
@@ -630,7 +635,10 @@
         path: string,
         savePath: string | null
     ) {
-        if (!mainCanvas || !mainCtx) return;
+        if (!mainCanvas || !mainCtx) {
+            releaseImageUrl(imageSource);
+            return;
+        }
 
         pointer.invalidate();
         // An SVG without width/height reports 300×150, so the size comes from the backend.
@@ -744,27 +752,32 @@
         const opened = savePath
             ? await destinationRevision(savePath).catch(() => undefined)
             : undefined;
-        let imageSource = data;
-        if (!data.startsWith('data:')) {
-            try {
-                imageSource = await convertToBase64(data, path);
-            } catch {
-                if (generation === imageLoadGeneration) toast.error($t('designer.loadFailed'));
-                return;
-            }
+        let imageSource: string;
+        try {
+            imageSource = await sameOriginImageUrl(data, path);
+        } catch {
+            if (generation === imageLoadGeneration) toast.error($t('designer.loadFailed'));
+            return;
         }
-        if (generation !== imageLoadGeneration) return;
+        if (generation !== imageLoadGeneration) {
+            releaseImageUrl(imageSource);
+            return;
+        }
 
         loadImageElement(
             imageSource,
             (img) => {
-                if (generation !== imageLoadGeneration) return;
+                if (generation !== imageLoadGeneration) {
+                    releaseImageUrl(imageSource);
+                    return;
+                }
                 applyImageToCanvases(img, imageSource, path, savePath);
                 if (savePath && opened !== undefined) {
                     designerStore.setFileRevision(savePath, opened);
                 }
             },
             () => {
+                releaseImageUrl(imageSource);
                 if (generation === imageLoadGeneration) toast.error($t('designer.loadFailed'));
             }
         );

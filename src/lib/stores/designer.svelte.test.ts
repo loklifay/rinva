@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { installFakeCanvas } from '#lib/components/designer/history/fakeCanvas.js';
 import { designerStore } from './designer.svelte';
 
@@ -315,6 +315,19 @@ describe('leaving the mode', () => {
         expect(designerStore.state.savedSelections).toHaveLength(0);
         expect(designerStore.state.history).toHaveLength(0);
         expect(designerStore.state.historyMemoryBytes).toBe(0);
+    });
+
+    it('frees the comparison original with the document', () => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+        designerStore.setOriginalImage('blob:first');
+        designerStore.setOriginalImage('blob:second');
+        expect(revoke).toHaveBeenCalledWith('blob:first');
+
+        designerStore.deactivate();
+
+        expect(revoke).toHaveBeenCalledWith('blob:second');
+        expect(designerStore.state.originalImageData).toBeNull();
+        revoke.mockRestore();
     });
 });
 
