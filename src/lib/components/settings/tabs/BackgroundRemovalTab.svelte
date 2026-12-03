@@ -25,7 +25,7 @@
     import type { BackgroundRemovalProvider } from '#lib/types/index.js';
     import { errorText } from '#lib/errors.js';
     import { toast } from '#lib/stores/toast.svelte.js';
-    import { localModelOptions } from '#lib/services/background-models.js';
+    import { findLocalModel, localModelOptions } from '#lib/services/background-models.js';
     import SettingsSection from '../SettingsSection.svelte';
     import SettingRow from '../SettingRow.svelte';
 
@@ -94,6 +94,12 @@
             settingsStore.state.backgroundRemoval.customModelPath,
             $t('settings.bgRemovalCustomModel')
         )
+    );
+    let selectedModel = $derived(
+        findLocalModel(modelOptions, {
+            localModel: settingsStore.state.backgroundRemoval.localModel,
+            customModelPath: settingsStore.state.backgroundRemoval.customModelPath
+        })
     );
     let modelsDir = $state<string>('');
     let loading = $state(false);
@@ -209,10 +215,13 @@
     <SettingsSection title={$t('settings.bgRemovalModel')} icon="package">
         <SettingRow label={$t('settings.bgRemovalSelectModel')}>
             <Select
-                value={settingsStore.state.backgroundRemoval.localModel}
+                value={selectedModel?.value ?? settingsStore.state.backgroundRemoval.localModel}
                 options={modelOptions}
                 label={$t('settings.bgRemovalSelectModel')}
-                onchange={(localModel) => settingsStore.updateBackgroundRemoval({ localModel })}
+                onchange={(value) => {
+                    const option = modelOptions.find((candidate) => candidate.value === value);
+                    if (option) settingsStore.updateBackgroundRemoval(option.choice);
+                }}
             />
         </SettingRow>
 

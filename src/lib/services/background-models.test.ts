@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+    findLocalModel,
     localModelOptions,
     pickLocalModel,
     sameRemovalParams,
@@ -7,36 +8,73 @@ import {
 } from './background-models';
 
 const U2NET = { id: 'u2net', name: 'U²-Net' };
+const OWN = 'D:\\models\\own.onnx';
+const MY_NET = { id: 'my-net', name: 'my-net', localPath: 'C:\\models\\my-net.onnx' };
 
 describe('models for local background removal', () => {
     it('a custom model file is available even without downloaded models', () => {
-        expect(localModelOptions([], 'D:\\models\\own.onnx', 'Custom model')).toEqual([
-            { value: 'custom', label: 'Custom model' }
+        expect(localModelOptions([], OWN, 'Custom model')).toEqual([
+            {
+                value: OWN,
+                label: 'Custom model',
+                choice: { localModel: 'custom', customModelPath: OWN }
+            }
         ]);
     });
 
     it('a custom file goes after downloaded ones and is absent without a path', () => {
-        expect(localModelOptions([U2NET], 'D:\\models\\own.onnx', 'Custom')).toEqual([
-            { value: 'u2net', label: 'U²-Net' },
-            { value: 'custom', label: 'Custom' }
+        expect(localModelOptions([U2NET], OWN, 'Custom').map(({ value }) => value)).toEqual([
+            'u2net',
+            OWN
         ]);
-        expect(localModelOptions([U2NET], null, 'Custom')).toEqual([
-            { value: 'u2net', label: 'U²-Net' }
+        expect(localModelOptions([U2NET], null, 'Custom').map(({ value }) => value)).toEqual([
+            'u2net'
         ]);
     });
 
-    it('a file outside the catalog is not offered as a model', () => {
+    it('choosing a catalog model keeps the custom file', () => {
+        expect(localModelOptions([U2NET], OWN, 'Custom')[0].choice).toEqual({
+            localModel: 'u2net',
+            customModelPath: OWN
+        });
+    });
+
+    it('another model file of the folder is chosen as a custom model', () => {
+        const options = localModelOptions([U2NET, MY_NET], null, 'Custom');
+
+        expect(options[1]).toEqual({
+            value: MY_NET.localPath,
+            label: 'my-net',
+            choice: { localModel: 'custom', customModelPath: MY_NET.localPath }
+        });
+    });
+
+    it('the chosen custom file in the folder is listed once under its file name', () => {
+        const options = localModelOptions([MY_NET], 'c:\\MODELS\\my-net.onnx', 'Custom');
+
+        expect(options.map(({ label }) => label)).toEqual(['my-net']);
         expect(
-            localModelOptions([{ id: 'my-net', name: 'my-net' }, U2NET], null, 'Custom')
-        ).toEqual([{ value: 'u2net', label: 'U²-Net' }]);
+            findLocalModel(options, {
+                localModel: 'custom',
+                customModelPath: 'c:\\MODELS\\my-net.onnx'
+            })
+        ).toBe(options[0]);
+    });
+
+    it('a downloaded id outside the catalog without a file is not offered', () => {
+        expect(localModelOptions([{ id: 'my-net', name: 'my-net' }], null, 'Custom')).toEqual([]);
     });
 
     it('an unavailable saved model is replaced by the first available one', () => {
-        const options = localModelOptions([U2NET], 'D:\\models\\own.onnx', 'Custom');
+        const options = localModelOptions([U2NET], OWN, 'Custom');
 
-        expect(pickLocalModel(options, 'custom')).toBe('custom');
-        expect(pickLocalModel(options, 'rmbg-1.4')).toBe('u2net');
-        expect(pickLocalModel([], 'rmbg-1.4')).toBeNull();
+        expect(pickLocalModel(options, { localModel: 'custom', customModelPath: OWN })?.value).toBe(
+            OWN
+        );
+        expect(
+            pickLocalModel(options, { localModel: 'rmbg-1.4', customModelPath: null })?.value
+        ).toBe('u2net');
+        expect(pickLocalModel([], { localModel: 'rmbg-1.4', customModelPath: null })).toBeNull();
     });
 });
 

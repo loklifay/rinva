@@ -1232,11 +1232,14 @@ pub async fn list_available_models() -> CommandResult<Vec<ModelInfo>> {
 }
 
 fn list_available_models_sync() -> CommandResult<Vec<ModelInfo>> {
-    let mut models = get_available_models();
-    let Ok(models_dir) = models_directory() else {
-        return Ok(models);
-    };
+    match models_directory() {
+        Ok(models_dir) => Ok(catalog_models_in(&models_dir)),
+        Err(_) => Ok(get_available_models()),
+    }
+}
 
+fn catalog_models_in(models_dir: &Path) -> Vec<ModelInfo> {
+    let mut models = get_available_models();
     for model in &mut models {
         let path = models_dir.join(model_file_name(&model.id));
         model.downloaded = path.exists();
@@ -1244,22 +1247,55 @@ fn list_available_models_sync() -> CommandResult<Vec<ModelInfo>> {
             model.local_path = Some(path.to_string_lossy().to_string());
         }
     }
-
-    Ok(models)
+    models
 }
 
 #[tauri::command]
 pub async fn list_downloaded_models() -> CommandResult<Vec<ModelInfo>> {
-    tokio::task::spawn_blocking(list_downloaded_models_sync)
+    tokio::task::spawn_blocking(|| downloaded_models_in(&models_directory()?))
         .await
         .context("Task failed")?
 }
 
-/// Only catalog models: any other `.onnx` has no [`LocalModelType`] and is run through the custom
-/// model path.
-fn list_downloaded_models_sync() -> CommandResult<Vec<ModelInfo>> {
-    let mut models = list_available_models_sync()?;
+/// Downloaded catalog models, then other `.onnx` files of the folder. Those have no
+/// [`LocalModelType`]: their `id` is the file stem and they run as a custom model by `local_path`.
+fn downloaded_models_in(models_dir: &Path) -> CommandResult<Vec<ModelInfo>> {
+    let mut models = catalog_models_in(models_dir);
     models.retain(|model| model.downloaded);
+
+    let entries = match std::fs::read_dir(models_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(models),
+        Err(e) => return Err(CommandError::from(e).context("Failed to list models")),
+    };
+    let mut others = Vec::new();
+    for entry in entries {
+        let path = entry.context("Failed to list models")?.path();
+        let is_onnx = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"));
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        // File names are case-insensitive on Windows, so `U2Net.onnx` is the catalog file.
+        let in_catalog = BUILTIN_MODELS
+            .iter()
+            .any(|model| model.id.eq_ignore_ascii_case(stem));
+        if !is_onnx || in_catalog || !path.is_file() {
+            continue;
+        }
+        others.push(ModelInfo {
+            id: stem.to_string(),
+            name: stem.to_string(),
+            size_bytes: std::fs::metadata(&path).map_or(0, |metadata| metadata.len()),
+            download_url: String::new(),
+            description: String::new(),
+            downloaded: true,
+            local_path: Some(path.to_string_lossy().to_string()),
+        });
+    }
+    others.sort_by_key(|model| model.name.to_lowercase());
+    models.extend(others);
     Ok(models)
 }
 
@@ -1319,9 +1355,9 @@ pub async fn get_models_dir() -> CommandResult<String> {
 mod tests {
     use super::{
         BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, MAX_RESULT_BYTES, carve_result_url,
-        get_available_models, get_model_path, model_file_name, models_directory_from,
-        next_poll_delay, preview_size, read_body_limited, refusal_text, resume_total_size,
-        run_local_model_png, space_to_grow,
+        downloaded_models_in, get_available_models, get_model_path, model_file_name,
+        models_directory_from, next_poll_delay, preview_size, read_body_limited, refusal_text,
+        resume_total_size, run_local_model_png, space_to_grow,
     };
     use crate::error::ErrorCode;
     use crate::models::settings::{InferenceDevice, LocalModelType};
@@ -1447,6 +1483,29 @@ mod tests {
                 model.id
             );
         }
+    }
+
+    #[test]
+    fn other_onnx_files_of_the_folder_follow_the_catalog_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["u2net.onnx", "my-net.ONNX", "isnet.onnx.part", "notes.txt"] {
+            std::fs::write(dir.path().join(name), b"model").expect("write file");
+        }
+
+        let models = downloaded_models_in(dir.path()).expect("list models");
+
+        let listed: Vec<(&str, Option<&str>)> = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.local_path.as_deref()))
+            .collect();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+        assert_eq!(
+            listed,
+            [
+                ("u2net", Some(path("u2net.onnx").as_str())),
+                ("my-net", Some(path("my-net.ONNX").as_str())),
+            ]
+        );
     }
 
     #[test]

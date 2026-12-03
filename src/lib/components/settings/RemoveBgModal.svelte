@@ -20,9 +20,11 @@
     } from '#lib/services/tauri/backgroundService.js';
     import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
     import {
+        findLocalModel,
         localModelOptions,
         pickLocalModel,
         sameRemovalParams,
+        type LocalModelChoice,
         type RemovalParams
     } from '#lib/services/background-models.js';
     import {
@@ -32,11 +34,7 @@
     import { listen, type UnlistenFn } from '@tauri-apps/api/event';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText, isCancelled } from '#lib/errors.js';
-    import type {
-        BackgroundRemovalProvider,
-        LocalModelType,
-        InferenceDevice
-    } from '#lib/types/settings.js';
+    import type { BackgroundRemovalProvider, InferenceDevice } from '#lib/types/settings.js';
 
     interface Props {
         open?: boolean;
@@ -48,12 +46,12 @@
     let error = $state('');
     let preview = $state<{ data: string; params: RemovalParams } | null>(null);
     let showProcessed = $state(false);
-    let downloadedModels = $state<{ id: string; name: string }[]>([]);
+    let downloadedModels = $state<{ id: string; name: string; localPath?: string | null }[]>([]);
     let localAvailable = $state<boolean | null>(null);
     let closed = $state(false);
 
     let provider = $state<BackgroundRemovalProvider>('local');
-    let localModel = $state<LocalModelType>('rmbg-1.4');
+    let localModel = $state<LocalModelChoice>({ localModel: 'rmbg-1.4', customModelPath: null });
     let device = $state<InferenceDevice>('auto');
 
     let pollingAttempt = $state(0);
@@ -75,14 +73,15 @@
             $t('settings.bgRemovalCustomModel')
         )
     );
-    let hasLocalModel = $derived(availableModels.some((option) => option.value === localModel));
+    let selectedModel = $derived(findLocalModel(availableModels, localModel));
+    let hasLocalModel = $derived(selectedModel !== undefined);
 
     const modelOptions = $derived(
         availableModels.length > 0
             ? availableModels
             : [
                   {
-                      value: localModel,
+                      value: localModel.localModel,
                       label: $t('settings.bgRemovalNoModels'),
                       disabled: true
                   }
@@ -101,10 +100,10 @@
         return {
             path,
             provider,
-            modelType: provider === 'local' ? localModel : undefined,
+            modelType: provider === 'local' ? localModel.localModel : undefined,
             customModelPath:
-                localModel === 'custom'
-                    ? (settingsStore.state.backgroundRemoval.customModelPath ?? undefined)
+                localModel.localModel === 'custom'
+                    ? (localModel.customModelPath ?? undefined)
                     : undefined,
             device
         };
@@ -158,7 +157,10 @@
         if (open) {
             closed = false;
             provider = settingsStore.state.backgroundRemoval.provider;
-            localModel = settingsStore.state.backgroundRemoval.localModel;
+            localModel = {
+                localModel: settingsStore.state.backgroundRemoval.localModel,
+                customModelPath: settingsStore.state.backgroundRemoval.customModelPath
+            };
             device = settingsStore.state.backgroundRemoval.device;
 
             checkLocalAvailability();
@@ -215,7 +217,7 @@
                 name: id
             }));
         }
-        localModel = pickLocalModel(availableModels, localModel) ?? localModel;
+        localModel = pickLocalModel(availableModels, localModel)?.choice ?? localModel;
     }
 
     async function handleProcess() {
@@ -372,11 +374,16 @@
                     <div class="setting-row">
                         <span class="setting-row-label">{$t('settings.bgRemovalLocalModel')}</span>
                         <Select
-                            value={localModel}
+                            value={selectedModel?.value ?? localModel.localModel}
                             options={modelOptions}
                             label={$t('settings.bgRemovalLocalModel')}
                             disabled={availableModels.length === 0}
-                            onchange={(value) => (localModel = value)}
+                            onchange={(value) => {
+                                const option = availableModels.find(
+                                    (candidate) => candidate.value === value
+                                );
+                                if (option) localModel = option.choice;
+                            }}
                         />
                     </div>
 
