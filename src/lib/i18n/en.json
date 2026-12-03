@@ -2811,8 +2811,7 @@
         "saved": "Date and location saved",
         "saveFailed": "Failed to save date and location",
         "gpsIncomplete": "Both latitude and longitude are required for GPS",
-        "gpsInvalid": "Invalid GPS coordinates",
-        "dateClearUnsupported": "The date taken can be changed but not removed"
+        "gpsInvalid": "Invalid GPS coordinates"
     },
     "thumbnail": {
         "loadFailed": "Failed to load thumbnail"

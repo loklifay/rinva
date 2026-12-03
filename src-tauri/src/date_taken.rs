@@ -8,7 +8,8 @@
 //! XMP, Explorer and the app panel from EXIF.
 //!
 //! The time zone is left alone: `OffsetTime*` is not written, and the zone suffix of an XMP value
-//! is carried over to the new value unchanged.
+//! is carried over to the new value unchanged. Removing the date takes off `DateTime` too, which
+//! reading falls back to, the qualifying `SubSecTime*` and `OffsetTime*`, and the XMP dates.
 
 use crate::commands::exif::{open_for_write, write_metadata_with_xmp};
 use crate::error::{CommandError, CommandResult, ErrorCode};
@@ -171,6 +172,24 @@ pub(crate) fn set_exif_tags(
     metadata.set_tag(ExifTag::CreateDate(text));
 }
 
+/// Removes the tags [`read`] takes the date from and [`set_exif_tags`] writes, with the
+/// sub-second and zone tags that qualify them: left alone, they would attach to a date set later.
+pub(crate) fn remove_exif_tags(metadata: &mut little_exif::metadata::Metadata) {
+    for tag in [
+        ExifTag::DateTimeOriginal(String::new()),
+        ExifTag::CreateDate(String::new()),
+        ExifTag::ModifyDate(String::new()),
+        ExifTag::SubSecTimeOriginal(String::new()),
+        ExifTag::SubSecTimeDigitized(String::new()),
+        ExifTag::SubSecTime(String::new()),
+        ExifTag::OffsetTimeOriginal(String::new()),
+        ExifTag::OffsetTimeDigitized(String::new()),
+        ExifTag::OffsetTime(String::new()),
+    ] {
+        metadata.remove_tag(tag);
+    }
+}
+
 /// Writes the date taken to all its locations.
 pub fn write(path: &str, value: PrimitiveDateTime) -> CommandResult<()> {
     write_locked(&FileEdit::begin(path), value)
@@ -203,6 +222,15 @@ pub(crate) fn xmp_edits(
             let text = format!("{}{}", format_xmp(value), zone_suffix(existing));
             Some((*property, Some(Value::Simple(text))))
         })
+        .collect()
+}
+
+/// Removals of the XMP date properties present in the packet.
+pub(crate) fn xmp_removals(properties: &xmp::Properties) -> Vec<(Property, Option<Value>)> {
+    XMP_DATES
+        .iter()
+        .filter(|property| properties.text(**property).is_some())
+        .map(|property| (*property, None))
         .collect()
 }
 

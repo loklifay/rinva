@@ -3,7 +3,7 @@
 use rinva_lib::commands::exif::{read_sync, set_exif};
 use rinva_lib::file_edit::FileEdit;
 use rinva_lib::models::{ExifWriteData, FieldEdit, GpsCoords};
-use rinva_lib::xmp;
+use rinva_lib::xmp::{self, Property};
 
 /// Camera packet: a caption and ISO duplicated from EXIF as an array.
 const CAMERA_PACKET: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -34,7 +34,7 @@ async fn exif_written_into_a_png_drops_an_array_field_from_its_xmp_whole() {
     set_exif(
         path_text.clone(),
         ExifWriteData {
-            date_taken: Some("2024:01:15 10:30:00".to_string()),
+            date_taken: FieldEdit::Set("2024:01:15 10:30:00".to_string()),
             gps: FieldEdit::Keep,
         },
     )
@@ -56,7 +56,7 @@ async fn set_gps(path: &str, gps: FieldEdit<GpsCoords>) {
     set_exif(
         path.to_string(),
         ExifWriteData {
-            date_taken: None,
+            date_taken: FieldEdit::Keep,
             gps,
         },
     )
@@ -79,7 +79,7 @@ async fn removing_the_coordinates_clears_them_and_keeps_the_date() {
     set_exif(
         path.clone(),
         ExifWriteData {
-            date_taken: Some("2024:01:15 10:30:00".to_string()),
+            date_taken: FieldEdit::Set("2024:01:15 10:30:00".to_string()),
             gps: coordinates(10.0, Some(120.0)),
         },
     )
@@ -110,4 +110,81 @@ async fn coordinates_without_an_altitude_drop_the_stored_one() {
         .expect("coordinates");
     assert!((gps.latitude - 11.0).abs() < 1e-6);
     assert_eq!(gps.altitude, None);
+}
+
+/// Every property a catalog reads the date taken from, and a caption that must stay.
+const DATED_PACKET: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmp:CreateDate="2024-01-15T10:30:00+03:00" photoshop:DateCreated="2024-01-15T10:30:00" exif:DateTimeOriginal="2024-01-15T10:30:00" exif:DateTimeDigitized="2024-01-15T10:30:00">
+<dc:title><rdf:Alt><rdf:li xml:lang="x-default">Пристань</rdf:li></rdf:Alt></dc:title>
+</rdf:Description>
+</rdf:RDF>
+</x:xmpmeta>"#;
+
+const XMP_DATES: [Property; 4] = [
+    Property {
+        qname: "xmp:CreateDate",
+        namespace: "http://ns.adobe.com/xap/1.0/",
+    },
+    Property {
+        qname: "photoshop:DateCreated",
+        namespace: "http://ns.adobe.com/photoshop/1.0/",
+    },
+    Property {
+        qname: "exif:DateTimeOriginal",
+        namespace: "http://ns.adobe.com/exif/1.0/",
+    },
+    Property {
+        qname: "exif:DateTimeDigitized",
+        namespace: "http://ns.adobe.com/exif/1.0/",
+    },
+];
+
+const TITLE: Property = Property {
+    qname: "dc:title",
+    namespace: "http://purl.org/dc/elements/1.1/",
+};
+
+/// Reading falls back to `DateTime`, so removing only `DateTimeOriginal` would show another date.
+#[tokio::test]
+async fn removing_the_date_clears_every_place_it_is_read_from() {
+    use little_exif::exif_tag::ExifTag;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["photo.jpg", "photo.png"] {
+        let path = dir.path().join(name);
+        image::RgbImage::from_pixel(8, 8, image::Rgb([3, 4, 5]))
+            .save(&path)
+            .expect("write sample");
+        let mut exif = little_exif::metadata::Metadata::new();
+        exif.set_tag(ExifTag::DateTimeOriginal("2024:01:15 10:30:00".to_string()));
+        exif.set_tag(ExifTag::ModifyDate("2024:02:01 08:00:00".to_string()));
+        exif.set_tag(ExifTag::OffsetTimeOriginal("+03:00".to_string()));
+        exif.write_to_file(&path).expect("write exif");
+        let path_text = path.to_string_lossy().to_string();
+        xmp::write_packet(&FileEdit::begin(&path_text), Some(DATED_PACKET)).expect("write packet");
+        assert!(rinva_lib::date_taken::read(&path_text).is_some(), "{name}");
+
+        set_exif(
+            path_text.clone(),
+            ExifWriteData {
+                date_taken: FieldEdit::Remove,
+                gps: FieldEdit::Keep,
+            },
+        )
+        .await
+        .expect("remove date");
+
+        assert_eq!(rinva_lib::date_taken::read(&path_text), None, "{name}");
+        let exif = little_exif::metadata::Metadata::new_from_path(&path).expect("read exif");
+        assert!(
+            exif.get_tag_by_hex(0x9011, None).next().is_none(),
+            "{name}: OffsetTimeOriginal must go with the date"
+        );
+        let packet = xmp::parse(&xmp::read_packet(&path_text).expect("read packet"));
+        for property in XMP_DATES {
+            assert_eq!(packet.text(property), None, "{name}: {}", property.qname);
+        }
+        assert_eq!(packet.text(TITLE), Some("Пристань"), "{name}");
+    }
 }

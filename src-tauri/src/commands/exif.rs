@@ -317,13 +317,18 @@ pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
         let mut metadata = open_for_write(file_path)?;
 
         let date_taken = match &data.date_taken {
-            Some(text) => Some(crate::date_taken::parse_exif(text).ok_or_else(|| {
-                CommandError::new(ErrorCode::ExifWriteFailed, format!("Invalid date: {text}"))
-            })?),
-            None => None,
+            FieldEdit::Keep => FieldEdit::Keep,
+            FieldEdit::Set(text) => {
+                FieldEdit::Set(crate::date_taken::parse_exif(text).ok_or_else(|| {
+                    CommandError::new(ErrorCode::ExifWriteFailed, format!("Invalid date: {text}"))
+                })?)
+            }
+            FieldEdit::Remove => FieldEdit::Remove,
         };
-        if let Some(value) = date_taken {
-            crate::date_taken::set_exif_tags(&mut metadata, value);
+        match &date_taken {
+            FieldEdit::Keep => {}
+            FieldEdit::Set(value) => crate::date_taken::set_exif_tags(&mut metadata, *value),
+            FieldEdit::Remove => crate::date_taken::remove_exif_tags(&mut metadata),
         }
         if let FieldEdit::Remove = data.gps {
             remove_gps_tags(
@@ -373,8 +378,9 @@ pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
         }
 
         write_metadata_with_xmp(&mut metadata, &edit, |properties| match date_taken {
-            Some(value) => crate::date_taken::xmp_edits(properties, value),
-            None => Vec::new(),
+            FieldEdit::Keep => Vec::new(),
+            FieldEdit::Set(value) => crate::date_taken::xmp_edits(properties, value),
+            FieldEdit::Remove => crate::date_taken::xmp_removals(properties),
         })
     })
     .await?

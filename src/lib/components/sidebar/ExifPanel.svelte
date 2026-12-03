@@ -247,11 +247,10 @@
         try {
             const editedDate = inputToExif(fieldText(exifEditing.dateTaken));
             const loadedDate = inputToExif(exifLoaded.dateTaken);
-            if (loadedDate && !editedDate) {
-                toast.warning($t('exifEditor.dateClearUnsupported'));
-                return;
+            let dateTaken: ExifWriteData['dateTaken'];
+            if (editedDate !== loadedDate) {
+                dateTaken = editedDate ? { op: 'set', value: editedDate } : { op: 'remove' };
             }
-            const dateTaken = editedDate !== loadedDate ? editedDate : null;
 
             const latStr = fieldText(exifEditing.latitude);
             const lngStr = fieldText(exifEditing.longitude);
@@ -287,7 +286,7 @@
                 gps = { op: 'set', value: { latitude: lat, longitude: lng, altitude: alt } };
             }
 
-            if (dateTaken || gps) await setExif(path, { dateTaken: dateTaken ?? undefined, gps });
+            if (dateTaken || gps) await setExif(path, { dateTaken, gps });
             const exif = await getExif(path);
             toast.success($t('exifEditor.saved'));
             if (editorPath !== path) return;

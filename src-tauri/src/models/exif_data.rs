@@ -33,8 +33,10 @@ pub struct GpsCoords {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExifWriteData {
-    /// `None` keeps the date. The panel does not remove it: `DateTime` would show through.
-    pub date_taken: Option<String>,
+    /// Date in EXIF notation. Removal takes every tag and XMP property the date is read from, so
+    /// `DateTime` does not show through ([`crate::date_taken::remove_exif_tags`]).
+    #[serde(default)]
+    pub date_taken: FieldEdit<String>,
     /// Setting coordinates without an altitude removes the stored altitude.
     #[serde(default)]
     pub gps: FieldEdit<GpsCoords>,

@@ -25,8 +25,8 @@ export interface ExifData {
 
 /** Description, author and copyright are edited as XMP labels and mirrored into EXIF. */
 export interface ExifWriteData {
-    /** Absent keeps the date; the backend does not remove it. */
-    dateTaken?: string;
+    /** Absent keeps the date. Removal also takes `DateTime` and the XMP dates off. */
+    dateTaken?: { op: 'set'; value: string } | { op: 'remove' };
     /** Absent keeps the coordinates. Setting them without an altitude removes the stored one. */
     gps?: { op: 'set'; value: GpsCoords } | { op: 'remove' };
 }
