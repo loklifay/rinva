@@ -466,14 +466,14 @@ export function parseManifest(value: unknown): ProjectManifest {
 }
 
 /**
- * Checks PNG headers before decoding: every manifest file exists, sizes match the canvas rules
- * (tiles at most [`MAX_PATTERN_SIDE`]) and total decoded size stays within `budget`.
+ * Checks PNG headers against the manifest, the canvas rules and `budget` before decoding.
+ * @returns the decoded size in bytes.
  */
 export function checkSurfaces(
     manifest: ProjectManifest,
     files: ReadonlyMap<string, Uint8Array>,
     budget: number
-): void {
+): number {
     let decodedBytes = 0;
     const measure = (name: string, canvasSized: boolean): { width: number; height: number } => {
         const bytes = files.get(name);
@@ -518,4 +518,5 @@ export function checkSurfaces(
     }
 
     if (decodedBytes > budget) throw new ProjectFormatError('tooLarge');
+    return decodedBytes;
 }

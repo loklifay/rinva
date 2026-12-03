@@ -47,6 +47,8 @@ import {
 import { referencedUserPatterns, type PatternRef, type UserPattern } from './patterns';
 import { encodePng, pngToCanvas } from './png';
 import {
+    MAX_CANVAS_AREA,
+    MAX_CANVAS_SIDE,
     PROJECT_VERSION,
     ProjectFormatError,
     checkSurfaces,
@@ -402,7 +404,16 @@ async function documentFrom(
 ): Promise<ProjectDocument> {
     const manifest = parseManifest(raw);
     const files = new Map(blobs.map((blob) => [blob.name, blob.bytes]));
-    checkSurfaces(manifest, files, decodedBudget(await physicalMemoryBytes()));
+    const budget = decodedBudget(await physicalMemoryBytes());
+    let remaining = budget - checkSurfaces(manifest, files, budget);
+    // A linked file over the canvas limits or the rest of the budget keeps the stored content.
+    const admitLinked = (width: number, height: number): boolean => {
+        const bytes = width * height * 4;
+        const fits = width <= MAX_CANVAS_SIDE && height <= MAX_CANVAS_SIDE;
+        if (!fits || width * height > MAX_CANVAS_AREA || bytes > remaining) return false;
+        remaining -= bytes;
+        return true;
+    };
 
     const surface = async (name: string | undefined): Promise<OffscreenCanvas | null> => {
         const bytes = name === undefined ? undefined : files.get(name);
@@ -451,7 +462,7 @@ async function documentFrom(
             candidates.unshift(resolveLinkPath(projectPath, stored.link.relativePath));
         }
         for (const path of candidates) {
-            const read = linkedReads.get(pathKey(path)) ?? readLinkedFile(path);
+            const read = linkedReads.get(pathKey(path)) ?? readLinkedFile(path, admitLinked);
             linkedReads.set(pathKey(path), read);
             const fresh = await read;
             if (fresh) return linkedSmart(smart, fresh, path);

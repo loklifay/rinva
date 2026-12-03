@@ -30,10 +30,16 @@ export function linkedPaths(layers: readonly Layer[]): string[] {
     return [...paths.values()];
 }
 
-/** Image at its own resolution, or `null`; also records file availability for the layers panel. */
-export async function readLinkedFile(path: string): Promise<OffscreenCanvas | null> {
+/**
+ * Image at its own resolution, or `null`. Also records file availability for the layers panel.
+ * A size `admit` refuses counts as unavailable.
+ */
+export async function readLinkedFile(
+    path: string,
+    admit?: (width: number, height: number) => boolean
+): Promise<OffscreenCanvas | null> {
     try {
-        const image = await decodeFileImage(path);
+        const image = await decodeFileImage(path, admit);
         markLink(path, true);
         return sourceCanvas(image, image.naturalWidth, image.naturalHeight);
     } catch {

@@ -896,6 +896,24 @@ describe('file layers in a project', () => {
         expect(smart?.source.canvas).toMatchObject({ width: 4, height: 2 });
     });
 
+    it('a file over the rest of the memory budget opens with the content stored in the project', async () => {
+        const saved = await savedLinkedProject();
+        vi.mocked(loadDesignerProject).mockResolvedValue(saved);
+        vi.mocked(decodeFileImage).mockImplementation(async (_path, admit) => {
+            if (admit && !admit(64, 64)) throw new Error('too large');
+            return fileImage(64, 64);
+        });
+        // Half of physical memory is the budget: the two stored surfaces and a little more.
+        vi.mocked(physicalMemoryBytes).mockResolvedValueOnce((2 * WIDTH * HEIGHT * 4 + 100) * 2);
+
+        const document = await readProject('C:\\work\\poster.rinva');
+
+        expect(document.layers[1].smart?.source.canvas).toMatchObject({
+            width: WIDTH,
+            height: HEIGHT
+        });
+    });
+
     it('layers linked to one file store its content once', async () => {
         for (const name of ['Logo', 'Logo again']) {
             designerStore.addVectorLayer(name, {
