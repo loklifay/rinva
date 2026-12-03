@@ -7,7 +7,18 @@ interface DesignerDocument {
     deactivate(): void;
 }
 
+/** The frame the designer opens and the file it came from, captured together. */
+export interface DesignerSource {
+    data: string;
+    path: string;
+    name: string;
+    width: number;
+    height: number;
+    readOnly: boolean;
+}
+
 const session = $state({ active: false });
+let source = $state.raw<DesignerSource | null>(null);
 
 /** The document is linked when the designer store loads; until then the mode is inactive. */
 let document: DesignerDocument | null = null;
@@ -15,6 +26,11 @@ let document: DesignerDocument | null = null;
 export const designerSession = {
     get active(): boolean {
         return session.active;
+    },
+
+    /** Fixed while the mode is open: the viewer may move on, the document stays with its file. */
+    get source(): DesignerSource | null {
+        return source;
     },
 
     get hasUnsavedChanges(): boolean {
@@ -25,6 +41,10 @@ export const designerSession = {
         document?.deactivate();
     }
 };
+
+export function setDesignerSource(next: DesignerSource | null): void {
+    source = next;
+}
 
 export function setDesignerActive(active: boolean): void {
     session.active = active;

@@ -4,6 +4,7 @@
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { imageStore } from '#lib/stores/image.svelte.js';
     import { overlayLayer } from '#lib/stores/overlay.svelte.js';
+    import { designerSession } from '#lib/stores/designerSession.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { actionBatchRequest } from '#lib/services/action-batch.svelte.js';
     import { lazyComponent, type LazyComponent } from './lazyComponent.svelte';
@@ -213,15 +214,16 @@
     />
 {/if}
 
-{#if designer.open && designerMode.component && galleryStore.currentImage && imageStore.state.data}
+{#if designer.open && designerMode.component && designerSession.source}
     {@const DesignerMode = designerMode.component}
+    {@const source = designerSession.source}
     <DesignerMode
-        imageData={imageStore.state.data}
-        imagePath={galleryStore.currentImage.path}
-        imageName={galleryStore.currentImage.name}
-        readOnly={galleryStore.readOnly}
-        width={imageStore.state.width}
-        height={imageStore.state.height}
+        imageData={source.data}
+        imagePath={source.path}
+        imageName={source.name}
+        readOnly={source.readOnly}
+        width={source.width}
+        height={source.height}
         onExit={onCloseDesigner}
     />
 {/if}

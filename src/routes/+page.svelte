@@ -11,7 +11,7 @@
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { marksStore } from '#lib/stores/marks.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
-    import { designerSession } from '#lib/stores/designerSession.svelte.js';
+    import { designerSession, setDesignerSource } from '#lib/stores/designerSession.svelte.js';
     import { trashStore, type DeletionRef } from '#lib/stores/trash.svelte.js';
     import { uiScale } from '#lib/stores/uiScale.svelte.js';
     import { interfaceZoom } from '#lib/interfaceScale.js';
@@ -173,13 +173,30 @@
         searchQuery = value;
     }
 
+    /** Opens only on the frame of the selected file; a frame still loading may belong to another. */
     function openDesignerMode() {
         const currentImage = galleryStore.currentImage;
-        if (!currentImage || !imageStore.state.data) return;
+        const shown = imageStore.state;
+        if (
+            !currentImage ||
+            !shown.data ||
+            shown.path !== currentImage.path ||
+            imageStore.requestedPath !== currentImage.path
+        ) {
+            return;
+        }
         if (actionBatchRunning()) {
             toast.info($t('batchAction.designerTaken'));
             return;
         }
+        setDesignerSource({
+            data: shown.data,
+            path: currentImage.path,
+            name: currentImage.name,
+            width: shown.width,
+            height: shown.height,
+            readOnly: galleryStore.readOnly
+        });
         showLayer('designer');
     }
 
@@ -1076,6 +1093,7 @@
     {printPaths}
     onCloseDesigner={() => {
         overlayStore.set('designer', false);
+        setDesignerSource(null);
     }}
 />
 
