@@ -311,10 +311,20 @@ function collectProject(projectPath: string | null): CollectedProject {
     return { revision: state.revision, manifest, blobs: Promise.all(pending) };
 }
 
-/** @returns the revision written; the snapshot is taken at call time. */
+/**
+ * @returns the revision written; the snapshot is taken at call time. Refuses with
+ * [`ProjectFormatError`] what opening would refuse, before anything is written.
+ */
 export async function saveProject(path: string): Promise<number> {
     const { revision, manifest, blobs } = collectProject(path);
-    await saveDesignerProject(path, manifest, await blobs);
+    const surfaces = await blobs;
+    checkSurfaces(
+        // The manifest reaches the reader as JSON, so it is checked in that form.
+        parseManifest(JSON.parse(JSON.stringify(manifest))),
+        new Map(surfaces.map((surface) => [surface.name, surface.bytes])),
+        decodedBudget(await physicalMemoryBytes())
+    );
+    await saveDesignerProject(path, manifest, surfaces);
     return revision;
 }
 

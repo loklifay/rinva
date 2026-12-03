@@ -669,7 +669,7 @@
                 return true;
             } catch (error) {
                 logError('Save project failed', error);
-                toast.error(`${$t('designer.project.saveFailed')}: ${errorText(error)}`);
+                toast.error(`${$t('designer.project.saveFailed')}: ${projectErrorText(error)}`);
                 return false;
             }
         });

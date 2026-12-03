@@ -16,6 +16,7 @@ import {
     clearDesignerRecovery,
     loadDesignerProject,
     loadDesignerRecovery,
+    physicalMemoryBytes,
     saveDesignerProject,
     saveDesignerRecovery,
     type ProjectBlob,
@@ -691,6 +692,20 @@ describe('mask properties in a project', () => {
             maskDensity: 0,
             maskFeather: 1000
         });
+    });
+});
+
+describe('saving a project', () => {
+    it('a project that opening would refuse as too large is not written', async () => {
+        // Half of physical memory is the budget: here one and a half layers.
+        vi.mocked(physicalMemoryBytes).mockResolvedValueOnce(WIDTH * HEIGHT * 4 * 3);
+        designerStore.addLayer('Layer 2');
+        vi.mocked(saveDesignerProject).mockClear();
+
+        await expect(saveProject('C:\\work\\poster.rinva')).rejects.toMatchObject({
+            reason: 'tooLarge'
+        });
+        expect(saveDesignerProject).not.toHaveBeenCalled();
     });
 });
 
