@@ -29,6 +29,11 @@ export function isUnsupportedFormat(error: unknown): error is BackendError {
     return isBackendError(error) && error.code === 'image.unsupportedFormat';
 }
 
+/** A one-frame result would replace a file with several frames or pages. */
+export function isFramesWouldBeLost(error: unknown): error is BackendError {
+    return isBackendError(error) && error.code === 'image.framesWouldBeLost';
+}
+
 export function isBackendError(value: unknown): value is BackendError {
     if (typeof value !== 'object' || value === null) return false;
     const candidate = value as Record<string, unknown>;

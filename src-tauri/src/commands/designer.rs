@@ -674,6 +674,10 @@ fn save_designer_sync(
 
     let safe_path = resolve_output_path(&args.path)?;
     let destination = ChosenDestination::claim(&safe_path.to_string_lossy(), args.existing)?;
+    // The document is one frame: it does not replace an animation or the pages it came from.
+    if let Some(source) = &args.metadata_from {
+        crate::commands::file_ops::refuse_frame_loss(source, destination.edit())?;
+    }
     let metadata = args.metadata().read();
     metadata.refuse_xmp_loss(destination.edit())?;
 
@@ -1073,6 +1077,28 @@ mod tests {
             std::fs::read(&dest).expect("re-read occupant"),
             b"someone else"
         );
+    }
+
+    #[test]
+    fn save_over_an_animated_source_is_refused() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("animated.gif");
+        let frames = [[200, 0, 0, 255], [0, 0, 200, 255]]
+            .map(|color| image::Frame::new(image::RgbaImage::from_pixel(20, 40, Rgba(color))));
+        image::codecs::gif::GifEncoder::new(std::fs::File::create(&source).expect("create gif"))
+            .encode_frames(frames)
+            .expect("write gif");
+        let before = std::fs::read(&source).expect("read source");
+
+        let error = save_designer_sync(
+            &visible_frame_png(),
+            &document_args(&source, &source, false),
+            None,
+        )
+        .expect_err("a one-frame document must not replace an animation");
+
+        assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
+        assert_eq!(std::fs::read(&source).expect("re-read source"), before);
     }
 
     #[test]

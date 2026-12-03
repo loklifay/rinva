@@ -11,7 +11,12 @@
     import { overlayStore } from '#lib/stores/overlay.svelte.js';
     import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
-    import { errorText, isBackendError, isUnsupportedFormat } from '#lib/errors.js';
+    import {
+        errorText,
+        isBackendError,
+        isFramesWouldBeLost,
+        isUnsupportedFormat
+    } from '#lib/errors.js';
     import { open, save } from '@tauri-apps/plugin-dialog';
     import { saveImageFilters } from '#lib/services/extensions.js';
     import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -1456,8 +1461,8 @@
     }
 
     /**
-     * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC and SVG
-     * cannot be written in place and fall back to Save As.
+     * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC, SVG and
+     * files with several frames or pages cannot be written in place and fall back to Save As.
      */
     async function writeImage(
         destination: SaveTarget,
@@ -1465,7 +1470,7 @@
     ): Promise<boolean> {
         const api = canvasApi;
         if (!api) return false;
-        /** Whether it was written; a string is a format the backend cannot write in place. */
+        /** Whether it was written. A string says why the backend cannot write in place. */
         const outcome = await runExclusive(async (): Promise<boolean | string> => {
             try {
                 const revision = designerStore.state.revision;
@@ -1493,17 +1498,19 @@
                 toast.success($t('toast.imageSaved'));
                 return true;
             } catch (error) {
-                if (!isUnsupportedFormat(error)) {
-                    logError('Save failed', error);
-                    toast.error(`${$t('toast.saveFailed')}: ${errorText(error)}`);
-                    return false;
+                if (isUnsupportedFormat(error)) {
+                    const format = error.params.format ?? '';
+                    return $t('designer.saveFormatUnsupported', { values: { format } });
                 }
-                return error.params.format ?? '';
+                if (isFramesWouldBeLost(error)) return errorText(error);
+                logError('Save failed', error);
+                toast.error(`${$t('toast.saveFailed')}: ${errorText(error)}`);
+                return false;
             }
         });
         if (typeof outcome !== 'string') return outcome ?? false;
 
-        toast.warning($t('designer.saveFormatUnsupported', { values: { format: outcome } }));
+        toast.warning(outcome);
         return handleSaveAs();
     }
 
