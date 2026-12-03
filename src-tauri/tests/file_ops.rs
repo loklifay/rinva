@@ -1904,6 +1904,117 @@ async fn conversion_to_jpeg_keeps_the_profile_and_the_rating() {
     assert_eq!(marks::read(&dest.to_string_lossy()), rated);
 }
 
+/// A 6×4 lossless JPEG XL codestream of one color, encoded by libjxl.
+const JXL_CODESTREAM: &[u8] = &[
+    0xFF, 0x0A, 0x18, 0x40, 0x10, 0x09, 0x08, 0x04, 0x01, 0x00, 0x54, 0x00, 0x4B, 0x18, 0x8B, 0x15,
+    0xC2, 0x41, 0xC2, 0xE1, 0x01, 0x9C, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x4C, 0x00, 0x00,
+    0x00,
+];
+
+fn jxl_box(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
+    let mut bytes = u32::try_from(content.len() + 8)
+        .expect("box length")
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(kind);
+    bytes.extend_from_slice(content);
+    bytes
+}
+
+/// A JPEG XL container with `exif` (a TIFF block) and `packet` in their boxes before the
+/// codestream.
+fn jxl_with_metadata(path: &Path, exif: &[u8], packet: &str) {
+    let mut file = jxl_box(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]);
+    file.extend(jxl_box(b"ftyp", b"jxl \0\0\0\0jxl "));
+    let mut exif_box = 0u32.to_be_bytes().to_vec();
+    exif_box.extend_from_slice(exif);
+    file.extend(jxl_box(b"Exif", &exif_box));
+    file.extend(jxl_box(b"xml ", packet.as_bytes()));
+    file.extend(jxl_box(b"jxlc", JXL_CODESTREAM));
+    std::fs::write(path, file).expect("write jxl");
+}
+
+/// The codestream carries its own orientation and the decoder applies it, so the EXIF orientation
+/// must neither turn the frame nor reach the result.
+#[tokio::test]
+async fn resizing_and_saving_a_jxl_keep_its_date_captions_and_profile() {
+    use image::ImageDecoder;
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::date_taken;
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    const TIFF_ORIENTATION: Property = Property {
+        qname: "tiff:Orientation",
+        namespace: "http://ns.adobe.com/tiff/1.0/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dated = dir.path().join("dated.jpg");
+    oriented_jpeg(&dated);
+    let taken = date_taken::parse_exif("2021:02:03 04:05:06").expect("date");
+    date_taken::write(&dated.to_string_lossy(), taken).expect("write date");
+    let exif = image::ImageReader::open(&dated)
+        .expect("open dated")
+        .into_decoder()
+        .expect("decoder")
+        .exif_metadata()
+        .expect("read exif")
+        .expect("exif present");
+    let keywords = vec!["sea".to_string(), "pier".to_string()];
+    let packet = xmp::new_packet(&[
+        (SUBJECT, Some(Value::Bag(keywords.clone()))),
+        (TIFF_ORIENTATION, Some(Value::Simple("6".to_string()))),
+    ]);
+    let source = dir.path().join("photo.jxl");
+    jxl_with_metadata(&source, &exif, &packet);
+    let source_text = source.to_string_lossy().to_string();
+
+    let resized = dir.path().join("resized.jpg");
+    resize_image(
+        source_text.clone(),
+        resized.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        3,
+        3,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
+    let saved = dir.path().join("saved.png");
+    save_image_as(
+        source_text,
+        saved.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        0,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("save as");
+
+    for (result, dimensions) in [(&resized, (3, 2)), (&saved, (6, 4))] {
+        let result_text = result.to_string_lossy().to_string();
+        let (decoded, icc, orientation) = decoded_facts(result);
+        assert_eq!(decoded, dimensions, "{result_text}");
+        assert_eq!(
+            orientation,
+            image::metadata::Orientation::NoTransforms,
+            "{result_text}"
+        );
+        assert!(icc.is_some(), "{result_text}: the profile must be carried");
+        assert_eq!(date_taken::read(&result_text), Some(taken), "{result_text}");
+        let carried = xmp::parse(&xmp::read_packet(&result_text).expect("read packet"));
+        assert_eq!(carried.list(SUBJECT), keywords.as_slice(), "{result_text}");
+        assert_eq!(carried.text(TIFF_ORIENTATION), None, "{result_text}");
+    }
+}
+
 #[tokio::test]
 async fn background_removal_writes_the_visible_frame_with_its_profile() {
     use rinva_lib::commands::background::remove_background_with;

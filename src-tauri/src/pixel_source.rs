@@ -11,9 +11,10 @@
 //! | EXIF | yes | yes | no | no |
 //! | XMP | yes | yes | no | no |
 //!
-//! These are the containers whose `image` crate encoders accept metadata, and the two that
+//! These are the output containers whose `image` crate encoders accept metadata, and the two that
 //! [`crate::xmp`] can write an XMP packet into. IPTC IIM (`APP13`) is not carried: the encoder
-//! does not write it and captions are stored in XMP.
+//! does not write it and captions are stored in XMP. Sources decoded by the viewer's own codecs
+//! (JXL, HEIF, AVIF) give their embedded metadata through [`crate::bmff_metadata`].
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
@@ -47,8 +48,7 @@ pub(crate) struct CarriedMetadata {
 }
 
 /// Reads the source. Files the `image` crate cannot parse itself (see
-/// [`try_decode_with_formats`]), RAW frames ([`raw_frame`]) and the formats the viewer decodes
-/// with its own codecs (SVG, JXL, HEIF, AVIF) come without metadata.
+/// [`try_decode_with_formats`]), RAW frames ([`raw_frame`]) and SVG come without metadata.
 pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
     let ext = ext_of(path);
     if is_raw_format(&ext) {
@@ -58,9 +58,10 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
         });
     }
     if let Some(image) = crate::commands::image::foreign_codec_frame(path, &ext) {
+        let image = image?;
         return Ok(PixelSource {
-            image: image?,
-            metadata: CarriedMetadata::default(),
+            image,
+            metadata: foreign_codec_metadata(path, &ext).unwrap_or_default(),
         });
     }
     if let Ok(reader) = limited_reader(path)
@@ -81,8 +82,12 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
 /// Source metadata only, without decoding pixels, for designer output already rotated per EXIF.
 /// Same limits as [`read`].
 pub(crate) fn read_metadata(path: &str) -> CarriedMetadata {
-    if is_raw_format(&ext_of(path)) {
+    let ext = ext_of(path);
+    if is_raw_format(&ext) {
         return CarriedMetadata::default();
+    }
+    if let Some(metadata) = foreign_codec_metadata(path, &ext) {
+        return metadata;
     }
     let Ok(reader) = limited_reader(path) else {
         return CarriedMetadata::default();
@@ -166,6 +171,31 @@ fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, Carr
     )
 }
 
+/// Metadata of a format [`crate::commands::image::foreign_codec_frame`] decodes, or `None` for
+/// other formats. Its frame is already upright, so every orientation tag is reset.
+fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
+    let (icc, embedded) = match ext {
+        "jxl" => {
+            let image = jxl_oxide::JxlImage::builder().open(path).ok()?;
+            // `jxl_frame` converts CMYK to sRGB, which needs no profile.
+            let icc = (!image.pixel_format().has_black()).then(|| image.rendered_icc());
+            (icc, crate::bmff_metadata::jxl(&image))
+        }
+        #[cfg(target_os = "windows")]
+        "heic" | "heif" | "avif" => (
+            crate::windows_wic::color_profile(path),
+            crate::bmff_metadata::heif(path),
+        ),
+        _ => return None,
+    };
+    Some(CarriedMetadata {
+        icc,
+        exif: embedded.exif.map(upright_exif),
+        xmp: embedded.xmp.map(without_xmp_orientation),
+        xmp_left_in: None,
+    })
+}
+
 /// Frame `frame` of the file. Only frame zero carries metadata, since the EXIF of a multi-frame
 /// file describes the whole file and cannot be attributed to a single page or animation frame.
 pub(crate) fn read_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
@@ -191,11 +221,15 @@ fn exif_without_gps(mut chunk: Vec<u8>) -> Option<Vec<u8>> {
     Some(chunk)
 }
 
-/// A packet that fails to parse is kept as is; erasing it for one tag would lose the rest.
 fn upright_xmp(packet: String, orientation: Orientation) -> String {
     if orientation == Orientation::NoTransforms {
         return packet;
     }
+    without_xmp_orientation(packet)
+}
+
+/// A packet that fails to parse is kept as is: erasing it for one tag would lose the rest.
+fn without_xmp_orientation(packet: String) -> String {
     match crate::xmp::patch(&packet, &[(crate::xmp::TIFF_ORIENTATION, None)]) {
         Some((patched, _)) => patched,
         None => packet,
