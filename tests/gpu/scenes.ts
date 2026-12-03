@@ -1073,6 +1073,21 @@ export const SCENES: Scene[] = [
         }
     },
     {
+        name: 'bench-canvas-run',
+        bench: true,
+        build(width, height) {
+            start(width, height);
+            for (const [index, color] of ['#20c0a0', '#c04020', '#2040c0', '#c0c020'].entries()) {
+                const fill = addCorrection({ kind: 'solidFill', color }, `fill-${index}`);
+                designerStore.setLayerBlendMode(fill.id, 'multiply');
+                designerStore.setLayerOpacity(fill.id, 20);
+            }
+            const top = addPixels('top');
+            paintEllipse(top, width / 3, height / 3, width / 6, height / 6, '#2040f0', 0.6);
+        },
+        damagedLayer: lastLayer
+    },
+    {
         name: 'style-and-filters-fallback',
         build(width, height) {
             start(width, height);

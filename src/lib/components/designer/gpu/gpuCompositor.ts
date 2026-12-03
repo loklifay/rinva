@@ -477,7 +477,13 @@ export class GpuCompositor {
         }
     }
 
+    /** Adjacent canvas units share one readback and upload, and the order of units is kept. */
     private runUnits(units: CompositeUnit[], into: Accumulator): void {
+        let onCpu: CompositeUnit[] = [];
+        const flush = () => {
+            if (onCpu.length > 0) this.onCpu(into, onCpu);
+            onCpu = [];
+        };
         for (const unit of units) {
             const run = unitRun(unit);
             if (!run) continue;
@@ -485,11 +491,15 @@ export class GpuCompositor {
                 unitCpuReason(run) ?? (this.styleCompiling(run) ? ('style' as const) : null);
             if (reason) {
                 this.cpuReasons.add(reason);
-                this.onCpu(into, unit);
-            } else if (run.kind === 'group') this.group(into, run);
+                onCpu.push(unit);
+                continue;
+            }
+            flush();
+            if (run.kind === 'group') this.group(into, run);
             else if (run.kind === 'adjustment') this.adjustmentRun(into, run.base, run.clipped);
             else this.clipRun(into, run.base, run.clipped);
         }
+        flush();
     }
 
     /** Whether the unit needs the style shader that is still compiling in the background. */
@@ -498,13 +508,13 @@ export class GpuCompositor {
         return [run.base, ...run.clipped].some(hasStyle) && !this.device.ready('style');
     }
 
-    /** A unit composited by the canvas over pixels read back from the GPU, in the same area. */
-    private onCpu(into: Accumulator, unit: CompositeUnit): void {
+    /** Units composited by the canvas over pixels read back from the GPU, in the same area. */
+    private onCpu(into: Accumulator, units: CompositeUnit[]): void {
         const { device } = this;
         const ctx = device.cpuCanvas();
         if (!ctx) return;
         device.download(into.surface, ctx, device.area);
-        compositeUnitsOnto(ctx, [unit], this.foreignFrame());
+        compositeUnitsOnto(ctx, units, this.foreignFrame());
         device.upload(into.surface.texture, ctx.canvas, device.area);
     }
 
