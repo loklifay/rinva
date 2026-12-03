@@ -686,7 +686,9 @@ fn save_designer_sync(
     }
 
     crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
-        encode_designer_image(&img, image_format, args.quality, &metadata, writer)
+        encode_designer_image(&img, image_format, args.quality, &metadata, stop, writer)?;
+        // The file is published after this closure returns, so a late cancel still stops it.
+        stop.map_or(Ok(()), crate::commands::cancel::StopToken::interrupted)
     })?;
     let written = FileRevision::of(std::path::Path::new(destination.edit().path()))?;
     destination.commit();
@@ -753,6 +755,7 @@ fn encode_designer_image<W: Write + Seek>(
     format: ImageFormat,
     quality: Option<u8>,
     metadata: &CarriedMetadata,
+    stop: impl webpx::Stop,
     writer: &mut W,
 ) -> CommandResult<()> {
     match (format, quality) {
@@ -764,7 +767,7 @@ fn encode_designer_image<W: Write + Seek>(
             writer,
         ),
         (ImageFormat::WebP, Some(quality)) => {
-            let encoded = crate::pixel_source::encode_lossy_webp(img, quality, webpx::Unstoppable)?;
+            let encoded = crate::pixel_source::encode_lossy_webp(img, quality, stop)?;
             writer
                 .write_all(&encoded)
                 .map_err(|e| CommandError::from(e).context("Failed to save image"))
@@ -814,7 +817,14 @@ fn measure_designer_sync(
     let img = decode_bytes(data).context("Failed to load image")?;
     ensure_max_dimensions(img.width(), img.height())?;
     let mut counter = LengthCounter::default();
-    encode_designer_image(&img, image_format, quality, metadata, &mut counter)?;
+    encode_designer_image(
+        &img,
+        image_format,
+        quality,
+        metadata,
+        webpx::Unstoppable,
+        &mut counter,
+    )?;
     Ok(counter.length)
 }
 
