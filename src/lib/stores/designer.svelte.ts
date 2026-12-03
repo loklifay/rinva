@@ -371,8 +371,8 @@ function createDesignerStore() {
     }
 
     /**
-     * Pixels of entries and snapshots plus shared surfaces the document no longer holds;
-     * evicting entries does not free the surface of a live layer.
+     * Pixels of entries and snapshots plus shared surfaces and selection masks the document
+     * no longer holds. Evicting entries frees neither a live layer surface nor the live mask.
      */
     function refreshHistoryMemory(): void {
         const live = new Set(sharedSurfaces(state.layers));
@@ -385,6 +385,15 @@ function createDesignerStore() {
         let detached = 0;
         for (const canvas of held) {
             if (!live.has(canvas)) detached += canvas.width * canvas.height * 4;
+        }
+        const liveMask = state.selection?.mask?.data;
+        const heldMasks = new Set(
+            [...state.history, ...state.historySnapshots].flatMap((item) =>
+                item.selection?.mask ? [item.selection.mask.data] : []
+            )
+        );
+        for (const data of heldMasks) {
+            if (data !== liveMask) detached += data.byteLength;
         }
         state.historyMemoryBytes = pixelBytes + detached;
     }

@@ -176,6 +176,24 @@ describe('history step weight', () => {
         expect(designerStore.state.historyMemoryBytes).toBe(0);
     });
 
+    it('selection masks the document no longer holds count once each', () => {
+        const select = (coverage: number) =>
+            ops.commitSelection(
+                selectionFromMask(createMask(WIDTH, HEIGHT, coverage), true),
+                'selectionMask'
+            );
+        select(255);
+        expect(designerStore.state.historyMemoryBytes).toBe(0);
+
+        select(128);
+        select(64);
+        expect(designerStore.state.historyMemoryBytes).toBe(WIDTH * HEIGHT * 2);
+
+        designerStore.setSelection(null);
+        ops.saveHistoryState('deselect', { layerIds: [] });
+        expect(designerStore.state.historyMemoryBytes).toBe(WIDTH * HEIGHT * 3);
+    });
+
     it('evicting a step removes its whole weight', () => {
         paint({ x: 4, y: 4, width: 8, height: 8 }, 10);
         ops.saveHistoryState('brush');
