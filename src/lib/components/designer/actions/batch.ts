@@ -40,7 +40,7 @@ export interface ActionBatchDeps extends Pick<
 > {
     /** Opens the file, runs the steps and flattens the document to PNG. */
     render(source: string, steps: readonly ActionStep[]): Promise<PngBytes>;
-    save(png: PngBytes, args: BatchSaveArgs): Promise<void>;
+    save(png: PngBytes, args: BatchSaveArgs): Promise<unknown>;
     /** Cancellation key of a write in the shared registry (`nextBatchId`). */
     nextRequestId(): number;
     /** Runs the write `requestId` so that cancelling the batch can abort it. */

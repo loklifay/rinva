@@ -9,22 +9,23 @@ const BOUNDS = { x: 0, y: 0, width: 4, height: 4 };
 
 /** A system clipboard whose sequence grows with every write, ours or another app's. */
 function fakeSystem() {
-    const system = {
-        sequenceNumber: 1,
-        written: [] as number[],
-        copyOutside() {
-            system.sequenceNumber += 1;
+    let sequenceNumber = 1;
+    const written: number[] = [];
+    const clipboard: SystemClipboard = {
+        write: async (png) => {
+            written.push(png[0]);
+            sequenceNumber += 1;
+            return sequenceNumber;
         },
-        clipboard: {
-            write: async (png: PngBytes) => {
-                system.written.push(png[0]);
-                system.sequenceNumber += 1;
-                return system.sequenceNumber;
-            },
-            sequence: async () => system.sequenceNumber
-        } satisfies SystemClipboard
+        sequence: async () => sequenceNumber
     };
-    return system;
+    return {
+        written,
+        clipboard,
+        copyOutside: () => {
+            sequenceNumber += 1;
+        }
+    };
 }
 
 function png(marker: number): PngBytes {
