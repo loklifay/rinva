@@ -424,7 +424,12 @@ describe('dialog session', () => {
             },
             dispose: () => {}
         };
-        const session = createRefineEdgeSession(mask, () => null, () => {}, pool);
+        const session = createRefineEdgeSession(
+            mask,
+            () => null,
+            () => {},
+            pool
+        );
 
         await expect(session.preview(options({ feather: 4 }))).rejects.toThrow('worker failed');
         await expect(session.preview(options({ feather: 4 }))).resolves.toBe(true);
