@@ -1,5 +1,6 @@
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { CompositeDamage } from '../canvasCompositor';
+import { shownLayers } from '../layerMerge';
 import { GpuCompositor } from './gpuCompositor';
 import { GpuDevice } from './gpuDevice';
 import { GpuMemoryError, memoryBudget } from './gpuMemory';
@@ -36,13 +37,13 @@ const CONTEXT: WebGLContextAttributes = {
 };
 
 /**
- * What decides whether a document fits in video memory: size, limit and visible layers. While
- * it is unchanged, a document that did not fit is not retried on the GPU, or every frame
- * would be composited twice.
+ * Size, limit and drawn layers of a document. While unchanged, one that did not fit in video
+ * memory is not retried on the GPU, or every frame would be composited twice.
  */
 function memoryKey(width: number, height: number, limit: number): string {
-    const visible = designerStore.state.layers.filter((layer) => layer.visible);
-    return `${width}x${height}|${limit}|${visible.map((layer) => layer.id).join(',')}`;
+    const { layers, layerGroups } = designerStore.state;
+    const shown = shownLayers(layers, layerGroups);
+    return `${width}x${height}|${limit}|${shown.map((layer) => layer.id).join(',')}`;
 }
 
 export function createGpuPresenter(
