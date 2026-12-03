@@ -21,6 +21,8 @@ export function createDimensionRegistry() {
     /** Identifies header reads started before a file change, whose result may be outdated. */
     let epoch = 0;
     const invalidatedAt = new Map<string, number>();
+    /** Paths flushed since the last `takeChanged`, `null` after `clear`, when any may differ. */
+    let changed: Set<string> | null = new Set();
 
     return {
         get dimensions(): ReadonlyMap<string, ImageSize> {
@@ -71,9 +73,20 @@ export function createDimensionRegistry() {
 
             for (const [path, size] of pending) {
                 dimensions.set(path, size);
+                changed?.add(path);
             }
             pending.clear();
             return true;
+        },
+
+        /**
+         * Paths whose entry in `dimensions` changed since the previous call, for the layout to
+         * skip comparing the unchanged prefix. `null` means unknown: compare everything.
+         */
+        takeChanged(): ReadonlySet<string> | null {
+            const taken = changed;
+            changed = new Set();
+            return taken;
         },
 
         /**
@@ -95,6 +108,7 @@ export function createDimensionRegistry() {
             precise.clear();
             stale.clear();
             invalidatedAt.clear();
+            changed = null;
         }
     };
 }

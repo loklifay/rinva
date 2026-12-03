@@ -130,6 +130,32 @@ describe('createMasonryLayout', () => {
         expect(asPlain(incremental)).toEqual(reference(images, full));
     });
 
+    // The first update of a list compares the prefix, later ones start at the reported paths.
+    it('reported size changes of the same list rebuild the tail from the first one', () => {
+        const masonry = createMasonryLayout();
+        const images = makeImages(1500);
+        const sizes = makeSizes(images);
+        masonry.compute(images, sizes, PARAMS, null);
+
+        for (const changed of [[1400, 1499], [700, 1300], [3]]) {
+            const paths = changed.map((index) => images[index].path);
+            paths.forEach((path) => sizes.set(path, { width: 300, height: 100 + changed[0] }));
+            const incremental = masonry.compute(images, sizes, PARAMS, new Set(paths));
+
+            expect(asPlain(incremental)).toEqual(reference(images, sizes));
+        }
+    });
+
+    it('an empty report on the same list keeps the result', () => {
+        const masonry = createMasonryLayout();
+        const images = makeImages(30);
+        const sizes = makeSizes(images);
+        const first = masonry.compute(images, sizes, PARAMS, null);
+        masonry.compute(images, sizes, PARAMS, new Set());
+
+        expect(masonry.compute(images, sizes, PARAMS, new Set())).toBe(first);
+    });
+
     it('changing the column count or width resets the cache', () => {
         const masonry = createMasonryLayout();
         const images = makeImages(60);

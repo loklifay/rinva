@@ -52,6 +52,12 @@ const NO_COLLAPSED: ReadonlySet<string> = new Set();
 
 interface LayoutCache extends LayoutParams {
     collapsed: ReadonlySet<string>;
+    images: ImageEntry[];
+    sizes: ReadonlyMap<string, ImageSize>;
+    /** Size-only updates seen for `images`. The second one pays for `positions`. */
+    sizeUpdates: number;
+    /** First index of each path in `images`, built lazily. */
+    positions: Map<string, number> | null;
     items: LayoutItem[];
     columnItems: LayoutItem[][];
     headers: LayoutHeader[];
@@ -92,6 +98,48 @@ function firstToggled(
     return header?.index ?? Infinity;
 }
 
+/** First item that differs from the cached input, found by comparing every item. */
+function firstDifference(
+    cache: LayoutCache,
+    images: ImageEntry[],
+    sizes: ReadonlyMap<string, ImageSize>,
+    groupKeys: readonly string[] | undefined
+): number {
+    const common = Math.min(cache.items.length, images.length);
+    let index = 0;
+    while (
+        index < common &&
+        cache.items[index].image === images[index] &&
+        cache.usedSizes[index] === sizes.get(images[index].path) &&
+        cache.usedGroupKeys[index] === groupKeys?.[index]
+    ) {
+        index++;
+    }
+    return index;
+}
+
+/** First item among `changed`. `images` must be the cached list. */
+function firstChanged(
+    cache: LayoutCache,
+    images: ImageEntry[],
+    changed: ReadonlySet<string>
+): number {
+    let positions = cache.positions;
+    if (positions === null) {
+        positions = new Map();
+        for (let index = 0; index < images.length; index++) {
+            if (!positions.has(images[index].path)) positions.set(images[index].path, index);
+        }
+        cache.positions = positions;
+    }
+    let first = images.length;
+    for (const path of changed) {
+        const index = positions.get(path);
+        if (index !== undefined && index < first) first = index;
+    }
+    return first;
+}
+
 /**
  * Incremental masonry layout. An item's position depends only on earlier items, so changing item
  * k recomputes only the tail `[k, N)`. Each instance caches for a single grid.
@@ -100,10 +148,15 @@ export function createMasonryLayout() {
     let cache: LayoutCache | null = null;
 
     return {
+        /**
+         * `changed` lists the paths whose `sizes` entry may differ from the previous
+         * call. `null` or omitted compares the whole cached prefix.
+         */
         compute(
             images: ImageEntry[],
             sizes: ReadonlyMap<string, ImageSize>,
-            params: LayoutParams
+            params: LayoutParams,
+            changed: ReadonlySet<string> | null = null
         ): Layout {
             const { columns, columnWidth, gap, groupKeys, headerHeight = 0 } = params;
             const grouped = headerHeight > 0 && !!groupKeys;
@@ -125,15 +178,19 @@ export function createMasonryLayout() {
 
             let dirtyFrom = 0;
             if (reusable) {
-                const common = Math.min(reusable.items.length, images.length);
-                while (
-                    dirtyFrom < common &&
-                    reusable.items[dirtyFrom].image === images[dirtyFrom] &&
-                    reusable.usedSizes[dirtyFrom] === sizes.get(images[dirtyFrom].path) &&
-                    reusable.usedGroupKeys[dirtyFrom] === groupKeys?.[dirtyFrom]
-                ) {
-                    dirtyFrom++;
-                }
+                // Lists are replaced, never mutated, so the same array means the same files.
+                const sizesOnly =
+                    changed !== null &&
+                    images === reusable.images &&
+                    sizes === reusable.sizes &&
+                    groupKeys === reusable.groupKeys;
+                if (sizesOnly) reusable.sizeUpdates++;
+                // While a list is replaced every frame, an index built on the first update
+                // would serve only that update and cost more than the comparison.
+                dirtyFrom =
+                    sizesOnly && reusable.sizeUpdates > 1
+                        ? firstChanged(reusable, images, changed)
+                        : firstDifference(reusable, images, sizes, groupKeys);
                 dirtyFrom = Math.min(
                     dirtyFrom,
                     firstToggled(reusable.headers, reusable.collapsed, collapsed)
@@ -245,8 +302,13 @@ export function createMasonryLayout() {
                 headers,
                 totalHeight: Math.max(...columnHeights)
             };
+            const sameList = reusable?.images === images;
             cache = {
                 ...result,
+                images,
+                sizes,
+                sizeUpdates: sameList && reusable ? reusable.sizeUpdates : 0,
+                positions: sameList && reusable ? reusable.positions : null,
                 columns,
                 columnWidth,
                 gap,

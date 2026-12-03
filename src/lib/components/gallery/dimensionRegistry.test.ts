@@ -75,6 +75,23 @@ describe('createDimensionRegistry', () => {
         expect(registry.flush()).toBe(false);
     });
 
+    it('reports the paths flushed since the previous take, and none known after clear', () => {
+        const registry = createDimensionRegistry();
+        const other = 'C:\\test\\b.jpg';
+
+        registry.setPrecise(PATH, SOURCE.width, SOURCE.height);
+        registry.flush();
+        registry.setProvisional(other, THUMB.width, THUMB.height);
+        registry.flush();
+
+        expect(registry.takeChanged()).toEqual(new Set([PATH, other]));
+        expect(registry.takeChanged()).toEqual(new Set());
+
+        registry.clear();
+        expect(registry.takeChanged()).toBeNull();
+        expect(registry.takeChanged()).toEqual(new Set());
+    });
+
     // A small image's thumbnail is the image itself, so the estimate equals the header size.
     it('exact dimensions equal to the estimate only mark it as exact', () => {
         const registry = createDimensionRegistry();

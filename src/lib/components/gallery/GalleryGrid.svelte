@@ -194,14 +194,19 @@
     let layout = $derived.by(() => {
         // The version is read as the dependency; the dimensions map itself is not reactive.
         void galleryCache.dimensionsVersion;
-        return masonry.compute(filteredImages, dimensionRegistry.dimensions, {
-            columns,
-            columnWidth: actualColumnWidth,
-            gap,
-            groupKeys,
-            headerHeight: headersEnabled ? GROUP_HEADER_HEIGHT : 0,
-            collapsed: collapsedGroups
-        });
+        return masonry.compute(
+            filteredImages,
+            dimensionRegistry.dimensions,
+            {
+                columns,
+                columnWidth: actualColumnWidth,
+                gap,
+                groupKeys,
+                headerHeight: headersEnabled ? GROUP_HEADER_HEIGHT : 0,
+                collapsed: collapsedGroups
+            },
+            dimensionRegistry.takeChanged()
+        );
     });
 
     let totalHeight = $derived(layout.totalHeight);
