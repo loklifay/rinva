@@ -304,6 +304,7 @@ describe('leaving the mode', () => {
             feather: 0,
             antiAlias: true
         });
+        designerStore.saveSelection('Alpha 1', { width: 4, height: 4, data: new Uint8Array(16) });
         designerStore.markUnsaved();
 
         designerStore.deactivate();
@@ -311,6 +312,7 @@ describe('leaving the mode', () => {
         expect(designerStore.state.active).toBe(false);
         expect(designerStore.state.layers).toHaveLength(0);
         expect(designerStore.state.selection).toBeNull();
+        expect(designerStore.state.savedSelections).toHaveLength(0);
         expect(designerStore.state.history).toHaveLength(0);
         expect(designerStore.state.historyMemoryBytes).toBe(0);
     });

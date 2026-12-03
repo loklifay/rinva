@@ -42,6 +42,7 @@
         compositeLayersToMain,
         getCompositeDataUrl,
         getCompositePng,
+        releaseDocumentPool,
         type CompositeDamage
     } from './canvasCompositor';
     import { unionRect } from './pixelRect';
@@ -1855,6 +1856,7 @@
         stopAutoScroll();
         gpu?.destroy();
         gpu = null;
+        releaseDocumentPool();
     });
 
     $effect(() => {

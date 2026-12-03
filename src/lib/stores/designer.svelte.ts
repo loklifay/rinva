@@ -50,9 +50,11 @@ import {
     affineDraw,
     documentTransformedVector,
     isVectorLayer,
+    pruneVectorRasters,
     rasterizeVector,
     type VectorParams
 } from '#lib/components/designer/vectorLayers.js';
+import { pruneSmartContents } from '#lib/components/designer/smartObjects.js';
 import { edgeOrder, groupedOrder, steppedOrder } from '#lib/components/designer/layerDrag.js';
 import { fitSelection } from '#lib/components/designer/selection/mask.js';
 import { mergeLayerPixels } from '#lib/components/designer/history/tiles.js';
@@ -524,6 +526,7 @@ function createDesignerStore() {
             state.originalImageData = dataUrl;
         },
 
+        /** Also drops the per-layer rasters the composite derived from the closed document. */
         deactivate() {
             state.active = false;
             state.originalImageData = null;
@@ -541,6 +544,11 @@ function createDesignerStore() {
             state.guides = [];
             state.assistants = [];
             state.samplingArea = null;
+            state.savedSelections = [];
+            state.paths = [];
+            state.activePathId = null;
+            pruneVectorRasters([]);
+            pruneSmartContents([]);
         },
 
         setTool(tool: ToolType) {

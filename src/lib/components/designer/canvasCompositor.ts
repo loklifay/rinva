@@ -124,6 +124,11 @@ export function compositeBounds(
  */
 const documentPool = createCompositePool();
 
+/** Drops the document pool when the designer canvas goes away; the next composite refills it. */
+export function releaseDocumentPool(): void {
+    Object.assign(documentPool, createCompositePool());
+}
+
 /**
  * Where the flatten gets layer pixels and at what scale it draws them.
  *
