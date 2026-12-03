@@ -40,7 +40,7 @@ function createDesignerLibrary() {
     /** Cached PNG of each entry, so an edit does not re-encode the whole library. */
     const encoded: Record<string, PngBytes> = {};
     let tipIds: BrushTipId[] = [];
-    /** Entries whose image did not decode; written back as they were, never dropped. */
+    /** Entries whose image did not decode. They are written back as they were, never dropped. */
     let undecoded: {
         patterns: { id: UserPatternId; name: string; bytes: PngBytes }[];
         brushTips: { id: BrushTipId; bytes: PngBytes }[];
@@ -167,7 +167,7 @@ function createDesignerLibrary() {
             return registeredUserPatterns();
         },
 
-        /** @returns whether the library file was read; a failed read is retried next time. */
+        /** @returns whether the library file was read. A failed read is retried next time. */
         load,
 
         /** Rejects when the library file cannot be read: a write would replace it. */

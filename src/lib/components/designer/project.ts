@@ -315,7 +315,7 @@ function collectProject(projectPath: string | null): CollectedProject {
 }
 
 /**
- * @returns the revision written; the snapshot is taken at call time. Refuses with
+ * @returns the revision written. The snapshot is taken at call time. Refuses with
  * [`ProjectFormatError`] what opening would refuse, before anything is written.
  */
 export async function saveProject(path: string): Promise<number> {

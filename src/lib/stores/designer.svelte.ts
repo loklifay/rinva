@@ -159,7 +159,7 @@ function createDesignerStore() {
     let savedRevision = $state<number | null>(0);
     /** Revision after each entry, kept outside the entry: it tracks saved state, not content. */
     let entryRevisions = new WeakMap<HistoryEntry, number>();
-    /** Version of the document's file when it was opened or last saved; `null` means absent. */
+    /** Version of the document's file when it was opened or last saved, `null` if it was absent. */
     let documentFile: { path: string; revision: FileRevision | null } | null = null;
 
     /**

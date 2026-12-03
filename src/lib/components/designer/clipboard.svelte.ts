@@ -1,7 +1,7 @@
 import type { PngBytes, SelectionBounds } from '#lib/types/designer.js';
 import { clipboardSequence, copyPngToClipboard } from '#lib/services/tauri/index.js';
 
-/** The system clipboard as the designer uses it; sequence numbers are `null` where unknown. */
+/** The system clipboard as the designer uses it. A sequence number is `null` where unknown. */
 export interface SystemClipboard {
     write(png: PngBytes): Promise<number | null>;
     sequence(): Promise<number | null>;
@@ -19,7 +19,7 @@ const tauriClipboard: SystemClipboard = {
 export function createDesignerClipboard(system: SystemClipboard = tauriClipboard) {
     let content: OffscreenCanvas | null = null;
     let origin: SelectionBounds | null = null;
-    /** Sequence number after the last copy reached the system clipboard; `null` if unknown. */
+    /** Sequence number after the last copy reached the system clipboard, `null` if unknown. */
     let written: number | null = null;
     let generation = 0;
     let writes: Promise<void> = Promise.resolve();
@@ -42,7 +42,7 @@ export function createDesignerClipboard(system: SystemClipboard = tauriClipboard
                 try {
                     sequence = await system.write(await png);
                 } catch (error) {
-                    // The system clipboard may be held by another app; the internal copy stays.
+                    // Another app may hold the system clipboard. The internal copy stays.
                     console.warn('Clipboard copy failed:', error);
                     sequence = await system.sequence().catch(() => null);
                 }
@@ -57,7 +57,7 @@ export function createDesignerClipboard(system: SystemClipboard = tauriClipboard
         return content && origin ? { canvas: content, bounds: { ...origin } } : null;
     }
 
-    /** The internal copy, unless the system clipboard changed after it; then paste reads that. */
+    /** The internal copy, or `null` when the system clipboard changed after it and holds the paste. */
     async function current(): Promise<{ canvas: OffscreenCanvas; bounds: SelectionBounds } | null> {
         await writes;
         const own = stored();

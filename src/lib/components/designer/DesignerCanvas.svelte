@@ -726,7 +726,7 @@
         centerOn(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
     }
 
-    /** Bumped by each [`loadImage`]; a decode that finishes after a newer load is dropped. */
+    /** Bumped by each [`loadImage`]: a decode that finishes after a newer load is dropped. */
     let imageLoadGeneration = 0;
 
     /**

@@ -173,7 +173,7 @@
         searchQuery = value;
     }
 
-    /** Opens only on the frame of the selected file; a frame still loading may belong to another. */
+    /** Opens only on the frame of the selected file. A frame still loading may belong to another. */
     function openDesignerMode() {
         const currentImage = galleryStore.currentImage;
         const shown = imageStore.state;

@@ -626,7 +626,7 @@
         }
     }
 
-    /** `covered` is the revision the draft is no longer needed for; autosave resumes after it. */
+    /** `covered` is the revision the draft is no longer needed for. Autosave resumes after it. */
     function dropRecovery(covered: number): Promise<void> {
         autosavedRevision = covered;
         return discardRecovery().catch((error) => logError('Draft cleanup failed', error));

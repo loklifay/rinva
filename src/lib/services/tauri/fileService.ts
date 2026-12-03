@@ -231,7 +231,7 @@ export async function copyPngToClipboard(png: Uint8Array<ArrayBuffer>): Promise<
     return await invoke<number | null>('copy_png_to_clipboard', png);
 }
 
-/** Windows' clipboard sequence number, which changes with every clipboard write; `null` if unknown. */
+/** Windows' clipboard sequence number, which changes with every clipboard write, or `null`. */
 export async function clipboardSequence(): Promise<number | null> {
     return await invoke<number | null>('clipboard_sequence');
 }

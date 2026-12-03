@@ -167,7 +167,7 @@ pub fn has_image() -> bool {
     false
 }
 
-/// Number that Windows increments on every clipboard change in the session; `None` without
+/// Number that Windows increments on every clipboard change in the session, `None` without
 /// access to the clipboard. Tells whether contents written earlier are still there.
 #[cfg(windows)]
 #[must_use]
