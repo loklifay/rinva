@@ -1824,6 +1824,7 @@
                 invertSelection: documentOps.invertSelection,
                 getToolContext: () => getToolContext(),
                 compositeContext: () => {
+                    composePending();
                     syncMain();
                     return mainCtx;
                 }

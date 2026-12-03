@@ -1020,7 +1020,10 @@ export interface CanvasApi {
     deselect: () => void;
     invertSelection: () => void;
     getToolContext?: () => unknown;
-    /** Brings the main canvas up to date first; while the GPU flattens for display it lags. */
+    /**
+     * Brings the main canvas up to date first, including a composite still waiting for its frame.
+     * While the GPU flattens for display the main canvas lags. Damage keeps the update partial.
+     */
     compositeContext?: () => CanvasRenderingContext2D | null;
 }
 

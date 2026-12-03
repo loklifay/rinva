@@ -1035,23 +1035,16 @@ export async function getCompositePng(
 
 /**
  * The flattened document fitted into `target` with its aspect ratio kept: a timelapse frame.
- * Flattened at full size onto `scratch` first, then downscaled.
+ * `composite` is the up-to-date document composite, which is downscaled without a second flatten.
  */
-export function compositeFitted(
+export function drawFitted(
     target: OffscreenCanvasRenderingContext2D,
-    scratch: OffscreenCanvas
+    composite: HTMLCanvasElement | OffscreenCanvas
 ): void {
-    const { canvasWidth: width, canvasHeight: height } = designerStore.state;
+    const { width, height } = composite;
     const { width: frameWidth, height: frameHeight } = target.canvas;
     target.clearRect(0, 0, frameWidth, frameHeight);
     if (width === 0 || height === 0) return;
-    if (scratch.width !== width || scratch.height !== height) {
-        scratch.width = width;
-        scratch.height = height;
-    }
-    const ctx = scratch.getContext('2d');
-    if (!ctx) return;
-    compositeLayers(ctx, width, height);
 
     const scale = Math.min(frameWidth / width, frameHeight / height);
     const drawWidth = width * scale;
@@ -1060,7 +1053,7 @@ export function compositeFitted(
     target.imageSmoothingEnabled = true;
     target.imageSmoothingQuality = 'high';
     target.drawImage(
-        scratch,
+        composite,
         (frameWidth - drawWidth) / 2,
         (frameHeight - drawHeight) / 2,
         drawWidth,

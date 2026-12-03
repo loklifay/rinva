@@ -139,7 +139,7 @@
         timelapseSteps,
         type TimelapseOptions
     } from './timelapse';
-    import { compositeFitted } from './canvasCompositor';
+    import { drawFitted } from './canvasCompositor';
     import { carriedMetadata, documentSavePayload, type DocumentWrite } from './documentSave';
     import type { CanvasResizeOptions } from './documentOps';
     import { isVectorLayer } from './vectorLayers';
@@ -1610,7 +1610,6 @@
         const frame = new OffscreenCanvas(size.width, size.height);
         const frameCtx = frame.getContext('2d', { willReadFrequently: true });
         if (!frameCtx) return;
-        const scratch = new OffscreenCanvas(canvasWidth, canvasHeight);
         const id = nextBatchId();
 
         await runExclusive(async () => {
@@ -1629,7 +1628,9 @@
                 const done = await playTimelapse(steps, timelapseDelays(steps.length, options), {
                     travel: (from, to) => api.applyHistoryTransition(from, to),
                     capture: () => {
-                        compositeFitted(frameCtx, scratch);
+                        const composite = api.compositeContext?.()?.canvas;
+                        if (!composite) throw new Error('Designer canvas is not ready');
+                        drawFitted(frameCtx, composite);
                         return frameCtx.getImageData(0, 0, size.width, size.height).data;
                     },
                     send: (pixels, delayMs) => addTimelapseFrame(id, delayMs, pixels),
