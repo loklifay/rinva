@@ -1359,14 +1359,17 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             if (!sel || width === 0 || height === 0) return null;
             refine?.dispose();
 
-            const source = sampledSource();
-            const context = new OffscreenCanvas(width, height).getContext('2d', {
-                willReadFrequently: true
-            });
-            if (source) context?.drawImage(source, 0, 0);
-            const guide = source && context ? context.getImageData(0, 0, width, height) : null;
+            const readGuide = () => {
+                const source = sampledSource();
+                const context = new OffscreenCanvas(width, height).getContext('2d', {
+                    willReadFrequently: true
+                });
+                if (!source || !context) return null;
+                context.drawImage(source, 0, 0);
+                return context.getImageData(0, 0, width, height);
+            };
             const mask = rasterizeSelection(sel, width, height);
-            refine = createRefineEdgeSession(mask, guide, (refined, rect) =>
+            refine = createRefineEdgeSession(mask, readGuide, (refined, rect) =>
                 deps.showSelectionPreview(refined, rect)
             );
             deps.showSelectionPreview(mask);

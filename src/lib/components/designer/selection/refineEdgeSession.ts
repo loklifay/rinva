@@ -33,9 +33,10 @@ export interface RefineEdgeSession {
     dispose(): void;
 }
 
+/** `readGuide` is called once, on the first preview whose options read image colors. */
 export function createRefineEdgeSession(
     mask: SelectionMask,
-    guide: RgbaImage | null,
+    readGuide: () => RgbaImage | null,
     onChange: (mask: SelectionMask, rect: PixelRect) => void,
     pool: TilePool = createTilePool()
 ): RefineEdgeSession {
@@ -45,6 +46,7 @@ export function createRefineEdgeSession(
     let changed = new Map<number, RefineTile>();
     let running: { key: string; promise: Promise<boolean> } | null = null;
     let completed: string | null = null;
+    let guide: RgbaImage | null | undefined;
 
     function restore(tile: RefineTile): void {
         placeCoverage(out, tile.core, cropCoverage(mask, tile.core));
@@ -66,7 +68,9 @@ export function createRefineEdgeSession(
         completed = null;
 
         const layout = refineLayout(width, height, blocks, plain);
-        const reads = guide !== null && refineReadsImage(plain);
+        const reads = refineReadsImage(plain);
+        if (reads && guide === undefined) guide = readGuide();
+        const colors = reads ? (guide ?? null) : null;
         const promise = pool
             .run(
                 layout,
@@ -75,7 +79,7 @@ export function createRefineEdgeSession(
                     tile,
                     options: plain,
                     coverage: cropCoverage(mask, tile.region),
-                    guide: reads && guide ? cropRgba(guide, tile.region) : null
+                    guide: colors ? cropRgba(colors, tile.region) : null
                 }),
                 (tile, data) => {
                     placeCoverage(out, tile.core, data);

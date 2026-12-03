@@ -351,7 +351,11 @@ describe('dialog session', () => {
         const width = REFINE_TILE * 3;
         const height = REFINE_TILE * 3;
         const mask = circleMask(width, height, REFINE_TILE);
-        const session = createRefineEdgeSession(mask, null, () => {});
+        const session = createRefineEdgeSession(
+            mask,
+            () => null,
+            () => {}
+        );
 
         await session.preview(options({ feather: 60 }));
         const refined = await session.refined(options({ feather: 0 }));
@@ -363,12 +367,42 @@ describe('dialog session', () => {
         const width = REFINE_TILE * 2;
         const mask = circleMask(width, width, REFINE_TILE / 2);
         const rects: number[] = [];
-        const session = createRefineEdgeSession(mask, null, (_, rect) => rects.push(rect.width));
+        const session = createRefineEdgeSession(
+            mask,
+            () => null,
+            (_, rect) => rects.push(rect.width)
+        );
 
         await session.preview(options({ feather: 4 }));
 
         expect(rects.length).toBe(
             refineLayout(width, width, coverageBlocks(mask), options({ feather: 4 })).length
         );
+    });
+
+    it('reads the image colors once, on the first preview with a radius', async () => {
+        const width = REFINE_TILE * 2;
+        const mask = circleMask(width, width, REFINE_TILE / 2);
+        const image: RgbaImage = {
+            width,
+            height: width,
+            data: new Uint8ClampedArray(width * width * 4)
+        };
+        let reads = 0;
+        const session = createRefineEdgeSession(
+            mask,
+            () => {
+                reads++;
+                return image;
+            },
+            () => {}
+        );
+
+        await session.preview(options({ feather: 4 }));
+        expect(reads).toBe(0);
+
+        await session.preview(options({ radius: 4 }));
+        await session.preview(options({ radius: 8 }));
+        expect(reads).toBe(1);
     });
 });
