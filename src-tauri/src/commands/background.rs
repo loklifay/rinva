@@ -424,15 +424,11 @@ fn cloud_client() -> CommandResult<&'static reqwest::Client> {
 /// Ceiling for a provider's JSON reply and for the error text kept from a refusal.
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-/// Ceiling for the encoded result of a `width`×`height` frame: raw RGBA, a PNG filter byte per
-/// row and 1 MiB of container overhead. Providers return at most the resolution they were sent.
-fn result_byte_limit(width: u32, height: u32) -> usize {
-    let raw = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(4)
-        .saturating_add(u64::from(height) + 1024 * 1024);
-    usize::try_from(raw.min(crate::utils::MAX_DECODE_ALLOC)).unwrap_or(usize::MAX)
-}
+/// Ceiling for a provider's encoded result: the largest frame the decoder accepts as raw RGBA, a
+/// PNG filter byte per row and 1 MiB of container overhead. A provider may upscale the frame.
+const MAX_RESULT_BYTES: usize = (crate::utils::MAX_DECODE_ALLOC
+    + crate::utils::MAX_IMAGE_DIMENSIONS as u64
+    + 1024 * 1024) as usize;
 
 /// Reads the body chunk by chunk and refuses it once it exceeds `limit`, so an oversized reply
 /// is never buffered whole.
@@ -494,11 +490,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).context("Failed to parse response")
 }
 
-async fn remove_background_removebg(
-    image_data: Vec<u8>,
-    api_key: &str,
-    result_limit: usize,
-) -> CommandResult<Vec<u8>> {
+async fn remove_background_removebg(image_data: Vec<u8>, api_key: &str) -> CommandResult<Vec<u8>> {
     let client = cloud_client()?;
 
     let form = reqwest::multipart::Form::new()
@@ -528,13 +520,12 @@ async fn remove_background_removebg(
         ));
     }
 
-    read_body_limited(response, result_limit).await
+    read_body_limited(response, MAX_RESULT_BYTES).await
 }
 
 async fn remove_background_carve(
     image_data: Vec<u8>,
     api_key: &str,
-    result_limit: usize,
     window: Option<&tauri::Window>,
 ) -> CommandResult<Vec<u8>> {
     let client = cloud_client()?;
@@ -631,7 +622,7 @@ async fn remove_background_carve(
                     ));
                 }
 
-                return read_body_limited(image_response, result_limit).await;
+                return read_body_limited(image_response, MAX_RESULT_BYTES).await;
             }
             201 | 202 => {
                 continue;
@@ -685,7 +676,6 @@ impl ProviderChoice {
         window: &tauri::Window,
         cancel: &CancelSignal,
     ) -> CommandResult<image::RgbaImage> {
-        let result_limit = result_byte_limit(img.width(), img.height());
         match self.provider {
             BackgroundRemovalProvider::Local => {
                 let model = self.model_type.unwrap_or(LocalModelType::Rmbg14);
@@ -697,7 +687,7 @@ impl ProviderChoice {
                 let key = provider_api_key(self.provider).await?;
                 let png = encode_png(img).await?;
                 let result_bytes = cancel
-                    .unless_cancelled(remove_background_removebg(png, &key, result_limit))
+                    .unless_cancelled(remove_background_removebg(png, &key))
                     .await?;
                 decode_rgba(result_bytes).await
             }
@@ -705,12 +695,7 @@ impl ProviderChoice {
                 let key = provider_api_key(self.provider).await?;
                 let png = encode_png(img).await?;
                 let result_bytes = cancel
-                    .unless_cancelled(remove_background_carve(
-                        png,
-                        &key,
-                        result_limit,
-                        Some(window),
-                    ))
+                    .unless_cancelled(remove_background_carve(png, &key, Some(window)))
                     .await?;
                 decode_rgba(result_bytes).await
             }
@@ -1333,10 +1318,10 @@ pub async fn get_models_dir() -> CommandResult<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, carve_result_url,
+        BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, MAX_RESULT_BYTES, carve_result_url,
         get_available_models, get_model_path, model_file_name, models_directory_from,
-        next_poll_delay, preview_size, read_body_limited, refusal_text, result_byte_limit,
-        resume_total_size, run_local_model_png, space_to_grow,
+        next_poll_delay, preview_size, read_body_limited, refusal_text, resume_total_size,
+        run_local_model_png, space_to_grow,
     };
     use crate::error::ErrorCode;
     use crate::models::settings::{InferenceDevice, LocalModelType};
@@ -1365,14 +1350,12 @@ mod tests {
         assert_eq!(text.len(), MAX_REPLY_BYTES);
     }
 
+    /// A provider may return a larger frame than it was sent, up to what the decoder accepts.
     #[test]
-    fn result_limit_follows_the_frame_up_to_the_decoder_budget() {
-        assert!(result_byte_limit(1000, 1000) > 4_000_000);
-        assert!(result_byte_limit(1000, 1000) < result_byte_limit(2000, 1000));
-        assert_eq!(
-            result_byte_limit(u32::MAX, u32::MAX) as u64,
-            crate::utils::MAX_DECODE_ALLOC
-        );
+    fn result_limit_admits_the_largest_decodable_frame() {
+        let side = u64::from(crate::utils::MAX_IMAGE_DIMENSIONS);
+        let raw_png = side * side * 4 + side;
+        assert!(MAX_RESULT_BYTES as u64 > raw_png);
     }
 
     #[test]
