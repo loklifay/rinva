@@ -70,11 +70,9 @@
     import ImageSizeDialog from './ImageSizeDialog.svelte';
     import CanvasSizeDialog from './CanvasSizeDialog.svelte';
     import RotateDialog from './RotateDialog.svelte';
-    import LayerStyleDialog from './LayerStyleDialog.svelte';
     import SelectionModifyDialog from './SelectionModifyDialog.svelte';
     import ColorRangeDialog from './ColorRangeDialog.svelte';
     import type { ColorRangeTarget } from './colorRange';
-    import RefineEdgeDialog from './RefineEdgeDialog.svelte';
     import type { RefineEdgeTargets } from './selection/refineEdge';
     import NameDialog from './NameDialog.svelte';
     import { designerLibrary } from './designerLibrary.svelte';
@@ -127,7 +125,10 @@
         type CompositeSnapshot,
         type ExportOptions
     } from './exportImage';
-    import TimelapseDialog from './TimelapseDialog.svelte';
+    import {
+        lazyComponent,
+        type LazyComponent
+    } from '#lib/components/viewer/lazyComponent.svelte.js';
     import {
         defaultTimelapseOptions,
         playTimelapse,
@@ -248,6 +249,31 @@
     let styleBackup: LayerStyle | null = null;
     let revertStylePreview: (() => void) | null = null;
     let lightBackup: GlobalLight = designerStore.state.globalLight;
+
+    /** Rarely used dialogs stay out of the designer chunk and load on first open. */
+    const layerStyleDialog = lazyComponent(() => import('./LayerStyleDialog.svelte'));
+    const refineEdgeDialog = lazyComponent(() => import('./RefineEdgeDialog.svelte'));
+    const timelapseDialog = lazyComponent(() => import('./TimelapseDialog.svelte'));
+
+    /** A dialog whose chunk failed to load is closed with `close`. The next open retries. */
+    function loadDialog(dialog: LazyComponent<unknown>, close: () => void): void {
+        void untrack(() => dialog.ensure()).then((loaded) => {
+            if (loaded) return;
+            close();
+            toast.error($t('toast.windowLoadFailed'));
+        });
+    }
+
+    $effect(() => {
+        if (styleLayerId) loadDialog(layerStyleDialog, () => closeStyleDialog(false));
+    });
+    $effect(() => {
+        if (refineEdgeTargets) loadDialog(refineEdgeDialog, closeRefineEdge);
+    });
+    $effect(() => {
+        if (showTimelapse) loadDialog(timelapseDialog, () => (showTimelapse = false));
+    });
+
     /** Adjustment layer whose adjustment itself is edited. */
     let adjustmentLayerId = $state<string | null>(null);
     /** Layer adjustment at dialog open time; cancelling restores it. */
@@ -1333,6 +1359,11 @@
         lightBackup = designerStore.state.globalLight;
         styleLayerId = layerId;
         revertStylePreview = designerStore.beginPreview();
+    }
+
+    function closeRefineEdge() {
+        canvasApi?.cancelRefineEdge();
+        refineEdgeTargets = null;
     }
 
     function closeStyleDialog(accept: boolean) {
@@ -2501,14 +2532,17 @@
     }}
 />
 
-<TimelapseDialog
-    bind:open={showTimelapse}
-    options={timelapseOptions}
-    busy={timelapseProgress !== undefined}
-    progress={timelapseProgress}
-    onrecord={(options) => void recordTimelapse(options)}
-    oncancel={() => (timelapseCancelled = true)}
-/>
+{#if timelapseDialog.component}
+    {@const TimelapseDialog = timelapseDialog.component}
+    <TimelapseDialog
+        bind:open={showTimelapse}
+        options={timelapseOptions}
+        busy={timelapseProgress !== undefined}
+        progress={timelapseProgress}
+        onrecord={(options) => void recordTimelapse(options)}
+        oncancel={() => (timelapseCancelled = true)}
+    />
+{/if}
 
 <ImageSizeDialog
     bind:open={showImageSize}
@@ -2576,17 +2610,17 @@
     onclose={() => (colorRangeTarget = null)}
 />
 
-<RefineEdgeDialog
-    targets={refineEdgeTargets}
-    onpreview={(options) => canvasApi?.previewRefineEdge(options)}
-    onapply={async (apply) => {
-        await canvasApi?.applyRefineEdge(apply);
-    }}
-    onclose={() => {
-        canvasApi?.cancelRefineEdge();
-        refineEdgeTargets = null;
-    }}
-/>
+{#if refineEdgeDialog.component}
+    {@const RefineEdgeDialog = refineEdgeDialog.component}
+    <RefineEdgeDialog
+        targets={refineEdgeTargets}
+        onpreview={(options) => canvasApi?.previewRefineEdge(options)}
+        onapply={async (apply) => {
+            await canvasApi?.applyRefineEdge(apply);
+        }}
+        onclose={closeRefineEdge}
+    />
+{/if}
 
 <NameDialog
     open={showSaveSelection}
@@ -2610,22 +2644,25 @@
     onclose={() => (defining = null)}
 />
 
-<LayerStyleDialog
-    layerId={styleLayerId}
-    style={designerStore.state.layers.find((layer) => layer.id === styleLayerId)?.style ?? null}
-    light={designerStore.state.globalLight}
-    onchange={(style) => {
-        if (styleLayerId) designerStore.setLayerStyle(styleLayerId, style);
-    }}
-    onlight={(light) => designerStore.setGlobalLight(light)}
-    onreset={() => {
-        if (!styleLayerId) return;
-        designerStore.setLayerStyle(styleLayerId, styleBackup);
-        designerStore.setGlobalLight(lightBackup);
-    }}
-    onaccept={() => closeStyleDialog(true)}
-    oncancel={() => closeStyleDialog(false)}
-/>
+{#if layerStyleDialog.component}
+    {@const LayerStyleDialog = layerStyleDialog.component}
+    <LayerStyleDialog
+        layerId={styleLayerId}
+        style={designerStore.state.layers.find((layer) => layer.id === styleLayerId)?.style ?? null}
+        light={designerStore.state.globalLight}
+        onchange={(style) => {
+            if (styleLayerId) designerStore.setLayerStyle(styleLayerId, style);
+        }}
+        onlight={(light) => designerStore.setGlobalLight(light)}
+        onreset={() => {
+            if (!styleLayerId) return;
+            designerStore.setLayerStyle(styleLayerId, styleBackup);
+            designerStore.setGlobalLight(lightBackup);
+        }}
+        onaccept={() => closeStyleDialog(true)}
+        oncancel={() => closeStyleDialog(false)}
+    />
+{/if}
 
 <AdjustmentDialog
     kind={adjustmentKind}
