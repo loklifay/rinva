@@ -79,9 +79,7 @@ export async function updateColorizeMask(layerId: string, history: HistoryPush):
     const result = new OffscreenCanvas(width, height);
     const resultCtx = result.getContext('2d');
     if (!resultCtx) return false;
-    const image = resultCtx.createImageData(width, height);
-    image.data.set(colorized.pixels);
-    resultCtx.putImageData(image, 0, 0);
+    resultCtx.putImageData(new ImageData(colorized.pixels, width, height), 0, 0);
     const { transparent } = current.colorize;
     designerStore.setLayerColorize(layerId, {
         ...current.colorize,

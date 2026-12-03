@@ -757,6 +757,33 @@ class FakePath2D {
     roundRect(): void {}
 }
 
+/** Both constructor forms. Like the browser, it wraps the given array without copying. */
+class FakeImageData {
+    readonly data: Uint8ClampedArray<ArrayBuffer>;
+    readonly width: number;
+    readonly height: number;
+    readonly colorSpace = 'srgb';
+
+    constructor(
+        dataOrWidth: Uint8ClampedArray<ArrayBuffer> | number,
+        widthOrHeight: number,
+        height?: number
+    ) {
+        if (typeof dataOrWidth === 'number') {
+            this.width = dataOrWidth;
+            this.height = widthOrHeight;
+            this.data = new Uint8ClampedArray(dataOrWidth * widthOrHeight * 4);
+            return;
+        }
+        this.width = widthOrHeight;
+        this.height = height ?? dataOrWidth.length / 4 / widthOrHeight;
+        if (dataOrWidth.length !== this.width * this.height * 4) {
+            throw new RangeError('ImageData length does not match its size');
+        }
+        this.data = dataOrWidth;
+    }
+}
+
 /** Bounds of an outline whose vertices are the four corners of an axis-aligned rectangle. */
 function outlineRect(points: [number, number][]): [number, number, number, number] | null {
     const [first] = points;
@@ -782,4 +809,5 @@ function outlineRect(points: [number, number][]): [number, number, number, numbe
 export function installFakeCanvas(): void {
     globalThis.OffscreenCanvas = FakeCanvas as unknown as typeof OffscreenCanvas;
     globalThis.Path2D ??= FakePath2D as unknown as typeof Path2D;
+    globalThis.ImageData ??= FakeImageData as unknown as typeof ImageData;
 }

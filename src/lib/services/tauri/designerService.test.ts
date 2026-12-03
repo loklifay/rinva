@@ -112,7 +112,8 @@ describe('designerService envelope', () => {
 
     it('sends the line art and the hints one after another', async () => {
         const colored = [255, 0, 0, 255, 0, 0, 0, 0];
-        mockedInvoke.mockResolvedValue(packedReply({ colors: ['#ff0000'] }, colored));
+        const reply = packedReply({ colors: ['#ff0000'] }, colored);
+        mockedInvoke.mockResolvedValue(reply);
 
         const result = await colorizeLineart(
             rgba([0, 0, 0, 255, 255, 255, 255, 255]),
@@ -127,6 +128,7 @@ describe('designerService envelope', () => {
             0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 0, 0, 0
         ]);
         expect(Array.from(result.pixels)).toEqual(colored);
+        expect(result.pixels.buffer).toBe(reply);
         expect(result.colors).toEqual(['#ff0000']);
     });
 

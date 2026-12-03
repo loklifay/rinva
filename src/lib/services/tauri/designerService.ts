@@ -40,7 +40,7 @@ export interface ColorizePayload {
 }
 
 export interface Colorized {
-    /** Document-sized RGBA, opaque wherever a hint reached. */
+    /** Document-sized RGBA, opaque wherever a hint reached. A view into the reply, not a copy. */
     pixels: Uint8ClampedArray<ArrayBuffer>;
     /** Hint colors as `#rrggbb`, in order of first appearance. */
     colors: string[];
@@ -141,9 +141,10 @@ export async function colorizeLineart(
     if (tail.length !== lineart.width * lineart.height * 4) {
         throw new Error('Colorized pixels do not match the line art size');
     }
-    const pixels = new Uint8ClampedArray(new ArrayBuffer(tail.length));
-    pixels.set(tail);
-    return { pixels, colors: (header as { colors: string[] }).colors };
+    return {
+        pixels: new Uint8ClampedArray(tail.buffer, tail.byteOffset, tail.byteLength),
+        colors: (header as { colors: string[] }).colors
+    };
 }
 
 export interface SelectObjectPayload {
