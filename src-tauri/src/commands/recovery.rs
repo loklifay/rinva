@@ -103,9 +103,18 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Draft in the data dir `root`: the [`crate::app_dirs::RECOVERY_DIR`] folder, with the
-/// [`crate::app_dirs::RECOVERY_FILE`] container read while the folder has no description.
+fn remove_dir_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Draft in `root`: the [`crate::app_dirs::RECOVERY_DIR`] folder, or the
+/// [`crate::app_dirs::RECOVERY_FILE`] container while the folder has no description. Up to
+/// [`crate::app_dirs::RECOVERY_ASIDE_DIRS`] more drafts wait aside, each moved by one rename.
 pub struct RecoveryDraft {
+    root: PathBuf,
     dir: PathBuf,
     legacy: PathBuf,
 }
@@ -113,9 +122,87 @@ pub struct RecoveryDraft {
 impl RecoveryDraft {
     pub fn in_data_dir(root: &Path) -> Self {
         Self {
+            root: root.to_path_buf(),
             dir: root.join(crate::app_dirs::RECOVERY_DIR),
             legacy: root.join(crate::app_dirs::RECOVERY_FILE),
         }
+    }
+
+    /// The draft as one path to move, `None` without a draft.
+    fn current(&self) -> Option<PathBuf> {
+        if self.draft_path().exists() {
+            Some(self.dir.clone())
+        } else if self.legacy.exists() {
+            Some(self.legacy.clone())
+        } else {
+            None
+        }
+    }
+
+    fn aside_slots(&self) -> impl Iterator<Item = RecoveryDraft> + '_ {
+        crate::app_dirs::RECOVERY_ASIDE_DIRS
+            .iter()
+            .map(|name| RecoveryDraft::in_data_dir(&self.root.join(name)))
+    }
+
+    /// Moves the draft into a free aside slot and returns whether there was one to move. A slot
+    /// holding a draft is never reused: with both taken it fails and nothing moves.
+    pub fn set_aside(&self) -> CommandResult<bool> {
+        let Some(source) = self.current() else {
+            return Ok(false);
+        };
+        let slot = self
+            .aside_slots()
+            .find(|slot| slot.current().is_none())
+            .ok_or("Both aside slots hold drafts the user has not decided about")?;
+        // A slot without a draft holds at most leftovers of an interrupted move.
+        remove_dir_if_present(&slot.root).context("Failed to free an aside draft slot")?;
+        std::fs::create_dir_all(&slot.root).context("Failed to create an aside draft slot")?;
+        let target = if source == self.dir {
+            &slot.dir
+        } else {
+            &slot.legacy
+        };
+        std::fs::rename(&source, target).context("Failed to set the recovery draft aside")?;
+        Ok(true)
+    }
+
+    /// Brings the oldest aside draft back when there is no draft, so it is offered like one left
+    /// by a crash. Returns whether one was brought back.
+    fn take_back_aside(&self) -> CommandResult<bool> {
+        if self.current().is_some() {
+            return Ok(false);
+        }
+        let Some(oldest) = self
+            .aside_slots()
+            .filter_map(|slot| Some((slot.saved_at()?, slot)))
+            .min_by_key(|(saved_at, _)| *saved_at)
+            .map(|(_, slot)| slot)
+        else {
+            return Ok(false);
+        };
+        let Some(source) = oldest.current() else {
+            return Ok(false);
+        };
+        // Without a description the folder holds only leftovers, which would block the rename.
+        self.clear()?;
+        let target = if source == oldest.dir {
+            &self.dir
+        } else {
+            &self.legacy
+        };
+        std::fs::rename(&source, target).context("Failed to bring an aside draft back")?;
+        if let Err(error) = remove_dir_if_present(&oldest.root) {
+            tracing::warn!("emptied aside draft slot not removed: {error}");
+        }
+        Ok(true)
+    }
+
+    /// Save time of the draft to offer, in epoch milliseconds. Without a draft the oldest aside
+    /// one becomes the draft first.
+    pub fn offered_at(&self) -> CommandResult<Option<u64>> {
+        self.take_back_aside()?;
+        Ok(self.saved_at())
     }
 
     fn draft_path(&self) -> PathBuf {
@@ -304,12 +391,7 @@ impl RecoveryDraft {
     pub fn clear(&self) -> CommandResult<()> {
         remove_if_present(&self.legacy).context("Failed to clear the recovery draft")?;
         remove_if_present(&self.draft_path()).context("Failed to clear the recovery draft")?;
-        match std::fs::remove_dir_all(&self.dir) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(CommandError::from(error).context("Failed to clear the recovery draft"))
-            }
-            _ => Ok(()),
-        }
+        remove_dir_if_present(&self.dir).context("Failed to clear the recovery draft")
     }
 }
 
@@ -321,9 +403,16 @@ fn recovery_draft() -> CommandResult<RecoveryDraft> {
     Ok(RecoveryDraft::in_data_dir(&dir))
 }
 
+/// [`RecoveryDraft::offered_at`].
 #[tauri::command]
 pub async fn designer_recovery_saved_at() -> CommandResult<Option<u64>> {
-    tokio::task::spawn_blocking(|| Ok(recovery_draft()?.saved_at())).await?
+    tokio::task::spawn_blocking(|| recovery_draft()?.offered_at()).await?
+}
+
+/// [`RecoveryDraft::set_aside`].
+#[tauri::command]
+pub async fn set_aside_designer_recovery() -> CommandResult<bool> {
+    tokio::task::spawn_blocking(|| recovery_draft()?.set_aside()).await?
 }
 
 /// Returns the surfaces whose bytes must be sent ([`RecoveryDraft::save`]).

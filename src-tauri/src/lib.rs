@@ -206,6 +206,7 @@ pub fn run() {
             load_designer_recovery,
             designer_recovery_saved_at,
             clear_designer_recovery,
+            set_aside_designer_recovery,
             physical_memory_bytes,
             save_designer_library,
             load_designer_library,

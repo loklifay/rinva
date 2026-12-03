@@ -102,6 +102,11 @@ pub const RECOVERY_DIR: &str = "designer-recovery";
 /// Legacy draft stored as a single project container. Read while [`RECOVERY_DIR`] has no manifest.
 pub const RECOVERY_FILE: &str = "designer-recovery.rinva";
 
+/// Folders for drafts the user has not yet restored or discarded, set aside so autosave can go
+/// on. Each holds a [`RECOVERY_DIR`] or a [`RECOVERY_FILE`].
+pub const RECOVERY_ASIDE_DIRS: [&str; 2] =
+    ["designer-recovery.aside-1", "designer-recovery.aside-2"];
+
 /// Designer library of user patterns and brush tips. Stored in [`data_dir`] so it roams with the
 /// profile.
 pub const LIBRARY_FILE: &str = "designer-library.rinva";

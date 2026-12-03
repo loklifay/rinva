@@ -7,7 +7,8 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     loadDesignerRecovery: vi.fn(),
     physicalMemoryBytes: vi.fn().mockResolvedValue(null),
     saveDesignerProject: vi.fn().mockResolvedValue(undefined),
-    saveDesignerRecovery: vi.fn().mockResolvedValue([])
+    saveDesignerRecovery: vi.fn().mockResolvedValue([]),
+    setAsideDesignerRecovery: vi.fn().mockResolvedValue(true)
 }));
 vi.mock('./placeFile', () => ({ decodeFileImage: vi.fn() }));
 
@@ -19,6 +20,7 @@ import {
     physicalMemoryBytes,
     saveDesignerProject,
     saveDesignerRecovery,
+    setAsideDesignerRecovery,
     type ProjectBlob,
     type RecoveryBlob
 } from '#lib/services/tauri/index.js';
@@ -40,7 +42,8 @@ import {
     readRecovery,
     recoveryOrigin,
     saveProject,
-    saveRecovery
+    saveRecovery,
+    setAsideRecovery
 } from './project';
 import type { ProjectManifest } from './projectFormat';
 import { DEFAULT_PATTERN, isKnownPattern, newUserPatternId, registerUserPattern } from './patterns';
@@ -223,6 +226,17 @@ describe('autosave draft', () => {
         expect(imageId(second)).not.toBe(imageId(first));
         expect([...third[2]]).toEqual([]);
         expect(imageId(third)).toBe(imageId(second));
+    });
+
+    it('a write after the draft was set aside treats no file as written', async () => {
+        await saveRecovery();
+
+        const aside = setAsideRecovery();
+        await saveRecovery();
+        await aside;
+
+        expect(setAsideDesignerRecovery).toHaveBeenCalledTimes(1);
+        expect([...vi.mocked(saveDesignerRecovery).mock.lastCall![2]]).toEqual([]);
     });
 
     it('a repeated write sends bytes only for files that were missing from the draft', async () => {

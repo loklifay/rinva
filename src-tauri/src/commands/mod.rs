@@ -68,7 +68,7 @@ pub use project::{
 };
 pub use recovery::{
     clear_designer_recovery, designer_recovery_saved_at, load_designer_recovery,
-    save_designer_recovery,
+    save_designer_recovery, set_aside_designer_recovery,
 };
 pub use settings::{
     export_settings, get_copy_webp_groups, import_settings, load_settings, reset_settings,

@@ -314,3 +314,88 @@ fn clearing_removes_the_draft_and_the_legacy_container() {
         .clear()
         .expect("clearing an absent draft is not an error");
 }
+
+/// Saves a one-surface draft marked by `revision`, written `age` seconds ago.
+fn save_marked(draft: &RecoveryDraft, root: &Path, revision: u32, age: u64) {
+    save(
+        draft,
+        serde_json::json!({ "revision": revision }),
+        vec![surface("layers/0.png", &format!("surface-{revision}"), 4)],
+        &[(&format!("surface-{revision}"), b"base")],
+    );
+    let written = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("designer-recovery/draft.json"))
+        .and_then(|file| file.set_modified(written))
+        .expect("date the draft");
+}
+
+#[test]
+fn a_draft_set_aside_waits_while_autosave_goes_on_and_is_offered_once_no_draft_is_left() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    save_marked(&draft, root.path(), 1, 60);
+
+    assert!(draft.set_aside().expect("set aside"));
+    assert_eq!(draft.saved_at(), None);
+    save_marked(&draft, root.path(), 2, 0);
+
+    assert!(draft.offered_at().expect("offer").is_some());
+    assert_eq!(load(&draft).0, serde_json::json!({ "revision": 2 }));
+
+    draft.clear().expect("clear the current draft");
+    assert!(draft.offered_at().expect("offer").is_some());
+    assert_eq!(load(&draft).0, serde_json::json!({ "revision": 1 }));
+    assert_eq!(
+        load(&draft).1,
+        vec![blob("layers/0.png", b"base")],
+        "the aside draft keeps its surfaces"
+    );
+}
+
+#[test]
+fn with_both_aside_slots_taken_setting_aside_fails_and_keeps_every_draft() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    save_marked(&draft, root.path(), 1, 120);
+    draft.set_aside().expect("set aside the first");
+    save_marked(&draft, root.path(), 2, 60);
+    draft.set_aside().expect("set aside the second");
+    save_marked(&draft, root.path(), 3, 0);
+
+    assert!(draft.set_aside().is_err(), "a third draft has no free slot");
+
+    assert_eq!(load(&draft).0, serde_json::json!({ "revision": 3 }));
+    for revision in [1, 2] {
+        draft.clear().expect("decide about the offered draft");
+        draft.offered_at().expect("offer the oldest aside draft");
+        assert_eq!(
+            load(&draft).0,
+            serde_json::json!({ "revision": revision }),
+            "the older aside draft is offered first"
+        );
+    }
+}
+
+#[test]
+fn setting_aside_without_a_draft_moves_nothing() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+
+    assert!(!draft.set_aside().expect("set aside"));
+    assert_eq!(draft.offered_at().expect("offer"), None);
+}
+
+#[test]
+fn a_legacy_container_is_set_aside_and_offered_back() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    write_legacy_container(root.path());
+
+    assert!(draft.set_aside().expect("set aside"));
+    assert!(!root.path().join("designer-recovery.rinva").exists());
+
+    assert!(draft.offered_at().expect("offer").is_some());
+    assert_eq!(load(&draft).0, serde_json::json!({ "legacy": true }));
+}

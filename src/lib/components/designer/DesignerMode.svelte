@@ -142,6 +142,7 @@
     import {
         PROJECT_EXTENSION,
         discardRecovery,
+        setAsideRecovery,
         onlyProjectKeeps,
         readProject,
         readRecovery,
@@ -629,8 +630,13 @@
         }
     }
 
-    const draftKeeper = createDraftKeeper(() =>
-        discardRecovery().catch((error) => logError('Draft cleanup failed', error))
+    const draftKeeper = createDraftKeeper(
+        {
+            discard: () =>
+                discardRecovery().catch((error) => logError('Draft cleanup failed', error)),
+            setAside: setAsideRecovery
+        },
+        (error) => logError('Draft not set aside, autosave stays off for this session', error)
     );
 
     /**
@@ -663,8 +669,17 @@
             } catch (error) {
                 logError('Recovery failed', error);
                 toast.error(`${$t('designer.project.openFailed')}: ${projectErrorText(error)}`);
+                // The draft that did not open is offered again on the next entry.
+                void draftKeeper.undecided();
             }
         });
+    }
+
+    /** Restore and Discard clear the offer first, so only an undecided close gets here with it. */
+    function closeRecoveryOffer() {
+        if (recoverySavedAt === null) return;
+        recoverySavedAt = null;
+        void draftKeeper.undecided();
     }
 
     function dismissRecovery() {
@@ -2269,7 +2284,10 @@
                 recoverySavedAt = stamp;
                 draftKeeper.checked(stamp !== null);
             })
-            .catch((error) => logError('Recovery check failed', error));
+            .catch((error) => {
+                logError('Recovery check failed', error);
+                return draftKeeper.checkFailed();
+            });
     });
 
     /**
@@ -2671,13 +2689,13 @@
     {/snippet}
 </Modal>
 
-<!-- Closing with the cross keeps the draft; only an explicit discard deletes it. -->
+<!-- Closing with the cross sets the draft aside for the next entry. Only Discard deletes it. -->
 <Modal
     open={recoverySavedAt !== null}
     title={$t('designer.recovery.title')}
     icon="restoreLast"
     compact
-    onclose={() => (recoverySavedAt = null)}
+    onclose={closeRecoveryOffer}
 >
     <p class="confirm-message">
         {$t('designer.recovery.message', {

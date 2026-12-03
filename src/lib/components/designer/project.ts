@@ -8,6 +8,7 @@ import {
     physicalMemoryBytes,
     saveDesignerProject,
     saveDesignerRecovery,
+    setAsideDesignerRecovery,
     type ProjectBlob,
     type RecoveryBlob
 } from '#lib/services/tauri/index.js';
@@ -368,6 +369,14 @@ export function discardRecovery(): Promise<void> {
     return enqueueRecovery(() => {
         storedSurfaces = new Set();
         return clearDesignerRecovery();
+    });
+}
+
+/** Moves the draft aside, after earlier writes and clears. */
+export function setAsideRecovery(): Promise<void> {
+    return enqueueRecovery(async () => {
+        storedSurfaces = new Set();
+        await setAsideDesignerRecovery();
     });
 }
 
