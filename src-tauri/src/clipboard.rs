@@ -167,6 +167,20 @@ pub fn has_image() -> bool {
     false
 }
 
+/// Number that Windows increments on every clipboard change in the session; `None` without
+/// access to the clipboard. Tells whether contents written earlier are still there.
+#[cfg(windows)]
+#[must_use]
+pub fn sequence() -> Option<u32> {
+    clipboard_win::raw::seq_num().map(std::num::NonZeroU32::get)
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn sequence() -> Option<u32> {
+    None
+}
+
 /// Emits [`CHANGED_EVENT`] on every clipboard change via `AddClipboardFormatListener`. The
 /// thread lives until the process ends.
 #[cfg(windows)]

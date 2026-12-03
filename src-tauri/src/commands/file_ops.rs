@@ -1125,9 +1125,12 @@ fn cf_hdrop<P: AsRef<std::ffi::OsStr>>(paths: &[P]) -> Vec<u8> {
 }
 
 /// Puts the raster on the clipboard in three representations at once and, for a known file, a
-/// reference to it.
+/// reference to it. Returns the clipboard sequence number of the written contents.
 #[cfg(target_os = "windows")]
-fn write_image_to_clipboard(rgba: &image::RgbaImage, file: Option<&str>) -> CommandResult<()> {
+fn write_image_to_clipboard(
+    rgba: &image::RgbaImage,
+    file: Option<&str>,
+) -> CommandResult<Option<u32>> {
     use clipboard_win::{Clipboard, formats, raw};
 
     if rgba.width() > MAX_CLIPBOARD_DIMENSION || rgba.height() > MAX_CLIPBOARD_DIMENSION {
@@ -1170,7 +1173,8 @@ fn write_image_to_clipboard(rgba: &image::RgbaImage, file: Option<&str>) -> Comm
         raw::set_without_clear(formats::CF_HDROP, &cf_hdrop(&[file]))
             .context("Failed to write CF_HDROP to clipboard")?;
     }
-    Ok(())
+    // Read while the clipboard is still open, so no other writer can slip in between.
+    Ok(crate::clipboard::sequence())
 }
 
 /// Raster as `PNG`, `CF_DIBV5` (alpha) and `CF_DIB` (Paint, Word), then `CF_HDROP` last so
@@ -1183,21 +1187,22 @@ pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
     tokio::task::spawn_blocking(move || -> CommandResult<()> {
         let img = crate::commands::image::decode_oriented(&path)?;
         let file = resolve_clipboard_path(path, Some(&img))?;
-        write_image_to_clipboard(&img.into_rgba8(), Some(&file))
+        write_image_to_clipboard(&img.into_rgba8(), Some(&file)).map(drop)
     })
     .await?
 }
 
-/// Puts a ready raster on the clipboard: the designer's cut-out of the selection.
+/// Puts a ready raster on the clipboard: the designer's cut-out of the selection. Returns the
+/// clipboard sequence number of the written contents ([`crate::clipboard::sequence`]).
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandResult<()> {
+pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandResult<Option<u32>> {
     let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
         return Err("copy_png_to_clipboard expects raw PNG bytes".into());
     };
     let png = body.clone();
 
-    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+    tokio::task::spawn_blocking(move || -> CommandResult<Option<u32>> {
         let img = crate::utils::decode_bytes(&png).context("Failed to decode clipboard image")?;
         write_image_to_clipboard(&img.into_rgba8(), None)
     })
@@ -1206,7 +1211,7 @@ pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandR
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandResult<()> {
+pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandResult<Option<u32>> {
     let _ = request;
     Err(CommandError::new(
         ErrorCode::ClipboardUnsupported,
@@ -1234,6 +1239,13 @@ pub async fn open_clipboard_image() -> CommandResult<crate::models::ImageEntry> 
 #[must_use]
 pub fn clipboard_has_image() -> bool {
     crate::clipboard::has_image()
+}
+
+/// The current clipboard sequence number ([`crate::clipboard::sequence`]).
+#[tauri::command]
+#[must_use]
+pub fn clipboard_sequence() -> Option<u32> {
+    crate::clipboard::sequence()
 }
 
 /// The raster clipboard is implemented on Windows only, the one platform the app is built and

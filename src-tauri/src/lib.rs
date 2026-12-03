@@ -147,6 +147,7 @@ pub fn run() {
             read_clipboard_image,
             open_clipboard_image,
             clipboard_has_image,
+            clipboard_sequence,
             save_image_as,
             resize_image,
             open_in_explorer,

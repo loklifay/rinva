@@ -8,11 +8,7 @@ import { logWarning } from '#lib/services/diagnostics.js';
 import { canFilterOffThread, filterOffThread } from './filters/offThread';
 import { layerPixelRevision } from './pixelRevisions';
 import { nextBatchId } from '#lib/services/batch-cancel.js';
-import {
-    copyPngToClipboard,
-    readClipboardImage,
-    selectObjectMask
-} from '#lib/services/tauri/index.js';
+import { readClipboardImage, selectObjectMask } from '#lib/services/tauri/index.js';
 import type {
     Affine,
     Guide,
@@ -305,19 +301,11 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
      * Puts the cutout in the internal and the system clipboard. The internal one remembers the
      * source position; the system one allows pasting into other apps.
      */
-    async function shareToClipboard(source: PlacedPixels): Promise<boolean> {
+    function shareToClipboard(source: PlacedPixels): boolean {
         const { width, height } = deps.docSize();
         const extracted = extractSelection(source, selection(), width, height);
         if (!extracted) return false;
-        deps.clipboard.copy(extracted.canvas, extracted.bounds);
-
-        try {
-            await copyPngToClipboard(await encodePng(extracted.canvas));
-        } catch (error) {
-            // The system clipboard may be held by another app; the internal copy already exists.
-            console.warn('Clipboard copy failed:', error);
-        }
-        return true;
+        return deps.clipboard.copy(extracted.canvas, extracted.bounds, encodePng(extracted.canvas));
     }
 
     /**
@@ -664,14 +652,14 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             const main = layer ? null : deps.mainCanvas();
             const source = layer ? activeLayerPixels() : main && atOrigin(main);
             if (!source) return false;
-            void shareToClipboard(source);
+            shareToClipboard(source);
             return true;
         },
 
         copyMerged(): boolean {
             const main = deps.mainCanvas();
             if (!main) return false;
-            void shareToClipboard(atOrigin(main));
+            shareToClipboard(atOrigin(main));
             return true;
         },
 
@@ -688,7 +676,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         /** Pastes onto a new layer per [`PastePlacement`]; "Paste Into" needs a selection. */
         async pasteClipboard(placement): Promise<void> {
             if (placement === 'into' && !selection()) return;
-            const own = deps.clipboard.stored();
+            const own = await deps.clipboard.current();
             if (own) {
                 pasteOnNewLayer(own.canvas, own.bounds, placement);
                 return;

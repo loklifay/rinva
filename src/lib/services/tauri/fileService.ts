@@ -223,9 +223,17 @@ export async function copyImageToClipboard(path: string): Promise<void> {
     return await invoke('copy_image_to_clipboard', { path });
 }
 
-/** PNG bytes are sent raw, without a JSON wrapper. */
-export async function copyPngToClipboard(png: Uint8Array<ArrayBuffer>): Promise<void> {
-    return await invoke('copy_png_to_clipboard', png);
+/**
+ * PNG bytes are sent raw, without a JSON wrapper. Returns the clipboard sequence number of the
+ * written contents, `null` where it is unknown.
+ */
+export async function copyPngToClipboard(png: Uint8Array<ArrayBuffer>): Promise<number | null> {
+    return await invoke<number | null>('copy_png_to_clipboard', png);
+}
+
+/** Windows' clipboard sequence number, which changes with every clipboard write; `null` if unknown. */
+export async function clipboardSequence(): Promise<number | null> {
+    return await invoke<number | null>('clipboard_sequence');
 }
 
 /** The clipboard image as PNG. */
