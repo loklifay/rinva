@@ -1936,12 +1936,15 @@ pub async fn convert_image_cancellable(
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, options.existing)?;
         let several_frames = crate::frames::frame_info(&source_path)?.frame_count > 1;
-        // Over its own source the whole file is converted, whatever frame the dialog showed.
-        let replaces = several_frames && destination.edit().targets(&source_path);
         let keeps_container = crate::frame_rewrite::keeps_container(&source_path, target_format);
-        if replaces && !keeps_container {
+        // Only frames that the rewriter can page through survive a write over their own source.
+        if replaces_frames(&source_path, destination.edit())?
+            && !(several_frames && keeps_container)
+        {
             return Err(frames_would_be_lost(&source_path));
         }
+        // Over its own source the whole file is converted, whatever frame the dialog showed.
+        let replaces = several_frames && destination.edit().targets(&source_path);
         let all_frames = several_frames && options.frame.is_none();
         let encoding = Encoding {
             webp_quality: Some(options.quality.unwrap_or(80)),
