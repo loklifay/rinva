@@ -8,6 +8,7 @@ use crate::error::{CommandError, CommandResult, ErrorCode};
 use crate::utils::Orientation;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Formats every supported Windows version sets as wallpaper directly. WebP, HEIC, AVIF and JXL
@@ -42,8 +43,10 @@ struct PreviousWallpaper {
     position: i32,
 }
 
+/// Undo target. The lock is held through the whole install or restore, so the two never
+/// interleave, and the target is cleared only after a restore fully succeeds.
 #[derive(Default)]
-pub struct WallpaperState(Mutex<Option<PreviousWallpaper>>);
+pub struct WallpaperState(Arc<Mutex<Option<PreviousWallpaper>>>);
 
 /// Whether the system needs its own copy. Windows ignores the rotation tag for wallpapers, and
 /// archive pages and clipboard snapshots live in a cache that cleanup may delete.
@@ -277,9 +280,11 @@ pub async fn set_wallpaper(
 ) -> CommandResult<()> {
     crate::archive::ensure_ready(&path).await?;
 
-    let previous = tokio::task::spawn_blocking(move || {
+    let undo = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
         let copies = copies_dir()?;
         let source = prepare_source(&path, &copies)?;
+        let mut undo = undo.lock();
         let previous = with_com(|| -> CommandResult<PreviousWallpaper> {
             let previous = imp::snapshot()?;
             imp::apply(&source, fit)?;
@@ -292,23 +297,36 @@ pub async fn set_wallpaper(
             .collect();
         keep.push(&source);
         remove_stale_copies(&copies, &keep);
-        Ok::<_, CommandError>(previous)
+        *undo = Some(previous);
+        Ok(())
     })
-    .await??;
-
-    *state.0.lock() = Some(previous);
-    Ok(())
+    .await?
 }
 
 #[tauri::command]
 pub async fn restore_wallpaper(state: tauri::State<'_, WallpaperState>) -> CommandResult<()> {
-    let Some(previous) = state.0.lock().take() else {
+    let undo = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        restore_with(&undo, |previous| with_com(|| imp::restore(previous)))
+    })
+    .await?
+}
+
+/// The undo target survives a failed restore, so the user can try again.
+fn restore_with(
+    undo: &Mutex<Option<PreviousWallpaper>>,
+    restore: impl FnOnce(&PreviousWallpaper) -> CommandResult<()>,
+) -> CommandResult<()> {
+    let mut undo = undo.lock();
+    let Some(previous) = undo.as_ref() else {
         return Err(CommandError::new(
             ErrorCode::NothingToRestore,
             "No wallpaper to restore",
         ));
     };
-    tokio::task::spawn_blocking(move || with_com(|| imp::restore(&previous))).await?
+    restore(previous)?;
+    *undo = None;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,6 +381,29 @@ mod tests {
         );
 
         assert_eq!(stale, vec![old]);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_undo_target() {
+        let previous = PreviousWallpaper {
+            monitors: vec![MonitorWallpaper {
+                monitor: "monitor".into(),
+                path: "C:\\old.jpg".into(),
+            }],
+            position: 0,
+        };
+        let undo = Mutex::new(Some(previous.clone()));
+
+        let failed = restore_with(&undo, |_| {
+            Err(CommandError::new(ErrorCode::Internal, "busy"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(undo.lock().as_ref(), Some(&previous));
+
+        restore_with(&undo, |_| Ok(())).expect("restore");
+        assert_eq!(*undo.lock(), None);
+        let again = restore_with(&undo, |_| Ok(())).expect_err("nothing left to restore");
+        assert_eq!(again.code(), ErrorCode::NothingToRestore);
     }
 
     /// Manual check of the COM bindings: reads this machine's real wallpapers without changing
