@@ -24,6 +24,7 @@ vi.mock('#lib/i18n/index.js', () => ({
     }
 }));
 
+import { settingsStore } from '#lib/stores/settings.svelte.js';
 import Fixture from './magnifier.fixture.svelte';
 
 describe('magnifier', () => {
@@ -95,5 +96,47 @@ describe('magnifier', () => {
         render({ active: false, pointer: { x: 320, y: 240 } });
 
         expect(lens()).toBeNull();
+    });
+
+    describe('hold key', () => {
+        afterEach(() => {
+            settingsStore.setShortcut('magnifier', 'Z');
+        });
+
+        function key(type: 'keydown' | 'keyup', code: string, init: KeyboardEventInit = {}) {
+            window.dispatchEvent(new KeyboardEvent(type, { code, ...init }));
+        }
+
+        it('turns off when Shift is released before the bound key', () => {
+            settingsStore.setShortcut('magnifier', 'Shift+Z');
+            const onActiveChange = vi.fn();
+            render({ active: false, onActiveChange });
+
+            key('keydown', 'KeyZ', { shiftKey: true });
+            key('keyup', 'ShiftLeft');
+            key('keyup', 'KeyZ');
+
+            expect(onActiveChange.mock.calls).toEqual([[true], [false]]);
+        });
+
+        it('turns off when the window loses focus while the key is held', () => {
+            const onActiveChange = vi.fn();
+            render({ active: false, onActiveChange });
+
+            key('keydown', 'KeyZ');
+            window.dispatchEvent(new Event('blur'));
+
+            expect(onActiveChange.mock.calls).toEqual([[true], [false]]);
+        });
+
+        it('a cleared binding does not fall back to Z', () => {
+            settingsStore.setShortcut('magnifier', '');
+            const onActiveChange = vi.fn();
+            render({ active: false, onActiveChange });
+
+            key('keydown', 'KeyZ');
+
+            expect(onActiveChange).not.toHaveBeenCalled();
+        });
     });
 });

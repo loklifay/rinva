@@ -4,9 +4,10 @@
     interface Props {
         active?: boolean;
         pointer?: { x: number; y: number } | null;
+        onActiveChange?: (active: boolean) => void;
     }
 
-    let { active = true, pointer = null }: Props = $props();
+    let { active = true, pointer = null, onActiveChange = () => {} }: Props = $props();
 </script>
 
 <!-- The container starts at the window edge, so (0, 0) lies inside it. -->
@@ -25,6 +26,6 @@
         panY: 0
     }}
     {active}
-    onActiveChange={() => {}}
+    {onActiveChange}
     getPointer={() => pointer}
 />

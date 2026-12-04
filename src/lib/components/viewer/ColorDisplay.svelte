@@ -81,13 +81,15 @@
         {/each}
     </div>
 
-    <div class="panel-hint">
-        <span>
-            {activationMode === 'toggle'
-                ? $t('colorPicker.pressToLock', { values: { key: shortcutKey } })
-                : $t('colorPicker.holdToLock', { values: { key: shortcutKey } })}
-        </span>
-    </div>
+    {#if shortcutKey}
+        <div class="panel-hint">
+            <span>
+                {activationMode === 'toggle'
+                    ? $t('colorPicker.pressToLock', { values: { key: shortcutKey } })
+                    : $t('colorPicker.holdToLock', { values: { key: shortcutKey } })}
+            </span>
+        </div>
+    {/if}
 {:else}
     <div class="no-color">
         <span>{$t('colorPicker.moveOverImage')}</span>

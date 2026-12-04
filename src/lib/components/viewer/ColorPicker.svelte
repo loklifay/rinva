@@ -1,10 +1,6 @@
 <script lang="ts">
     import { settingsStore } from '#lib/stores/settings.svelte.js';
-    import {
-        formatShortcut,
-        isKeyboardBusy,
-        matchesShortcut
-    } from '#lib/services/keyboard/index.js';
+    import { createHeldKey, formatShortcut, isKeyboardBusy } from '#lib/services/keyboard/index.js';
     import { t } from '#lib/i18n/index.js';
     import DraggablePanel from '#lib/components/ui/DraggablePanel.svelte';
     import ColorDisplay from './ColorDisplay.svelte';
@@ -58,7 +54,8 @@
     }
 
     const position = $derived(settingsStore.state.colorPicker.position);
-    const colorPickerShortcut = $derived(settingsStore.state.shortcuts.colorPicker || 'C');
+    const colorPickerShortcut = $derived(settingsStore.state.shortcuts.colorPicker);
+    const heldKey = createHeldKey();
     const shortcutLabel = $derived(formatShortcut(colorPickerShortcut));
     const enabled = $derived(settingsStore.state.colorPicker?.enabled ?? true);
     const activationMode = $derived(settingsStore.state.colorPicker?.activation ?? 'hold');
@@ -101,8 +98,8 @@
     }
 
     function handleKeyDown(e: KeyboardEvent) {
-        if (!enabled || e.repeat || isKeyboardBusy(e)) return;
-        if (!matchesShortcut(e, colorPickerShortcut)) return;
+        if (!enabled || isKeyboardBusy(e)) return;
+        if (!heldKey.press(e, colorPickerShortcut)) return;
 
         e.preventDefault();
 
@@ -116,10 +113,11 @@
     }
 
     function handleKeyUp(e: KeyboardEvent) {
-        if (!enabled || activationMode !== 'hold') return;
-        if (!matchesShortcut(e, colorPickerShortcut)) return;
+        if (heldKey.release(e) && activationMode === 'hold') unlockColor();
+    }
 
-        unlockColor();
+    function handleBlur() {
+        if (heldKey.reset() && activationMode === 'hold') unlockColor();
     }
 
     /** In toggle mode the key opens and closes the panel; a click on the image captures. */
@@ -147,10 +145,12 @@
     $effect(() => {
         window.addEventListener('keydown', handleKeyDown);
         window.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('blur', handleBlur);
 
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
             window.removeEventListener('keyup', handleKeyUp);
+            window.removeEventListener('blur', handleBlur);
         };
     });
 

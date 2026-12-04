@@ -1,6 +1,6 @@
 <script lang="ts">
     import { settingsStore } from '#lib/stores/settings.svelte.js';
-    import { isKeyboardBusy, matchesShortcut } from '#lib/services/keyboard/index.js';
+    import { createHeldKey, isKeyboardBusy } from '#lib/services/keyboard/index.js';
     import { modifiers } from '#lib/services/modifier-keys.svelte.js';
     import { t } from '#lib/i18n/index.js';
     import { coalesceFrame } from '#lib/frameThrottle.js';
@@ -38,14 +38,15 @@
     let magnifierZoom = $state(settingsStore.state.magnifier.zoom);
     let magnifierSize = $state(settingsStore.state.magnifier.size);
 
-    const magnifierShortcut = $derived(settingsStore.state.shortcuts.magnifier || 'Z');
+    const magnifierShortcut = $derived(settingsStore.state.shortcuts.magnifier);
     const activationMode = $derived(settingsStore.state.magnifier.activation);
     const enabled = $derived(settingsStore.state.magnifier.enabled);
+    const heldKey = createHeldKey();
 
     function handleKeyDown(e: KeyboardEvent) {
         if (!enabled || isKeyboardBusy(e)) return;
 
-        if (matchesShortcut(e, magnifierShortcut)) {
+        if (heldKey.press(e, magnifierShortcut)) {
             if (activationMode === 'hold') {
                 setActive(true);
             } else if (activationMode === 'toggle') {
@@ -74,11 +75,11 @@
     }
 
     function handleKeyUp(e: KeyboardEvent) {
-        if (!enabled) return;
+        if (heldKey.release(e) && activationMode === 'hold') setActive(false);
+    }
 
-        if (matchesShortcut(e, magnifierShortcut) && activationMode === 'hold') {
-            setActive(false);
-        }
+    function handleBlur() {
+        if (heldKey.reset() && activationMode === 'hold') setActive(false);
     }
 
     const moveThrottle = coalesceFrame(
@@ -136,10 +137,12 @@
     $effect(() => {
         window.addEventListener('keydown', handleKeyDown);
         window.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('blur', handleBlur);
 
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
             window.removeEventListener('keyup', handleKeyUp);
+            window.removeEventListener('blur', handleBlur);
         };
     });
 
