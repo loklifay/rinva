@@ -60,8 +60,9 @@ mod windows_wic;
 use commands::*;
 use tauri::{Emitter, Manager};
 
-/// `file_path` is already validated by [`open_requests::image_arguments`].
-fn handle_file_open(app: &tauri::AppHandle, file_path: &str) {
+/// Brings the window forward for a forwarded file and signals the frontend to take it
+/// ([`open_requests::take_open_files`]).
+fn handle_file_open(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         startup::move_hidden_window_to_cursor_monitor(&window);
         // `notify_first_frame` shows the window; showing it earlier flashes white.
@@ -70,7 +71,7 @@ fn handle_file_open(app: &tauri::AppHandle, file_path: &str) {
             let _ = window.unminimize();
             let _ = window.set_focus();
         }
-        let _ = window.emit("open-file", file_path);
+        let _ = window.emit(open_requests::OPEN_FILES_EVENT, ());
     }
 }
 

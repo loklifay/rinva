@@ -40,12 +40,19 @@
     let initError = $state('');
 
     /**
-     * Opens a batch of files from Explorer as one list, like a multi-file drop.
-     * `false` means there is no batch; a single file takes the regular path.
+     * Opens what Explorer or a second instance requested: one file in its folder, or a batch as
+     * one list, like a multi-file drop. `false` means nothing was waiting.
      */
     async function openRequestedFiles(): Promise<boolean> {
         const files = await takeOpenFiles().catch(() => null);
-        if (!files || files.length < 2) return false;
+        if (!files || files.length === 0) return false;
+        if (files.length === 1) {
+            const [filePath] = files;
+            settingsStore.showViewerForOpenedFile();
+            void imageStore.load(filePath);
+            await galleryStore.navigateToFile(filePath, { followExplorerSort: true });
+            return true;
+        }
         await galleryStore.openPaths(files);
         const current = galleryStore.currentImage;
         if (current) await imageStore.load(current.path);
@@ -159,17 +166,6 @@
 
         // Explorer requests are drained after subscribing; one arriving in between would be lost.
         const setupListeners = async () => {
-            await listeners.add(
-                () =>
-                    listen<string>('open-file', async (event) => {
-                        const filePath = event.payload;
-                        if (!(await mayLeaveDesignerDocument())) return;
-                        settingsStore.showViewerForOpenedFile();
-                        imageStore.load(filePath);
-                        await galleryStore.navigateToFile(filePath, { followExplorerSort: true });
-                    }),
-                failedToListen('open-file')
-            );
             await listeners.add(
                 () => listen('open-files', openFromExplorer),
                 failedToListen('open-files')

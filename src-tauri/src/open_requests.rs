@@ -15,13 +15,58 @@ use tauri::{AppHandle, Emitter, Manager};
 /// start of a second instance.
 const BURST_WINDOW: Duration = Duration::from_millis(400);
 
+/// Event that tells the frontend a request is waiting in [`take_open_files`].
+pub const OPEN_FILES_EVENT: &str = "open-files";
+
+/// Requests stay here until the frontend takes them, since an event emitted before the WebView
+/// listens is lost.
 #[derive(Default)]
 struct Burst {
     files: Vec<String>,
     /// Incremented on every addition; only the most recently scheduled timer fires.
     generation: u64,
-    /// Finished burst the frontend has not taken yet.
+    /// First file of a forwarded burst, offered at once without waiting for the window.
+    first: Option<String>,
+    /// Finished burst of several files. It replaces [`Burst::first`].
     ready: Option<Vec<String>>,
+}
+
+impl Burst {
+    /// Returns whether the files start a burst, so the first one is offered at once.
+    fn forward(&mut self, files: Vec<String>) -> bool {
+        let starts_burst = self.files.is_empty();
+        if starts_burst {
+            self.first = files.first().cloned();
+        }
+        for file in files {
+            if !contains(&self.files, &file) {
+                self.files.push(file);
+            }
+        }
+        self.generation += 1;
+        starts_burst
+    }
+
+    /// Closes the burst if no file joined since `generation` and returns whether several files are
+    /// ready as a list.
+    fn finish(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let files = std::mem::take(&mut self.files);
+        let several = files.len() > 1;
+        if several {
+            self.first = None;
+            self.ready = Some(files);
+        }
+        several
+    }
+
+    fn take(&mut self) -> Option<Vec<String>> {
+        self.ready
+            .take()
+            .or_else(|| self.first.take().map(|file| vec![file]))
+    }
 }
 
 #[derive(Default)]
@@ -69,23 +114,16 @@ pub fn seed(app: &AppHandle, files: Vec<String>) {
 /// Files forwarded by a second instance. The first file of a burst opens at once without waiting
 /// for the window; if more files follow, the burst then opens as a list.
 pub fn forward(app: &AppHandle, files: Vec<String>) {
-    let Some(first) = files.first().cloned() else {
+    if files.is_empty() {
         return;
-    };
+    }
     let (starts_burst, generation) = {
         let state = app.state::<OpenRequests>();
         let mut burst = state.0.lock();
-        let starts_burst = burst.files.is_empty();
-        for file in files {
-            if !contains(&burst.files, &file) {
-                burst.files.push(file);
-            }
-        }
-        burst.generation += 1;
-        (starts_burst, burst.generation)
+        (burst.forward(files), burst.generation)
     };
     if starts_burst {
-        crate::handle_file_open(app, &first);
+        crate::handle_file_open(app);
     }
     schedule_flush(app, generation);
 }
@@ -114,30 +152,18 @@ fn schedule_flush(app: &AppHandle, generation: u64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(BURST_WINDOW).await;
-        let finished = {
-            let state = app.state::<OpenRequests>();
-            let mut burst = state.0.lock();
-            if burst.generation != generation {
-                return;
-            }
-            let files = std::mem::take(&mut burst.files);
-            let several = files.len() > 1;
-            if several {
-                burst.ready = Some(files);
-            }
-            several
-        };
-        if finished && let Err(error) = app.emit("open-files", ()) {
+        let several = app.state::<OpenRequests>().0.lock().finish(generation);
+        if several && let Err(error) = app.emit(OPEN_FILES_EVENT, ()) {
             tracing::warn!("failed to report a batch of files: {error}");
         }
     });
 }
 
-/// The `open-files` event is only a signal: on a cold start the burst is ready before the frontend
-/// listens, so it takes the burst itself.
+/// The waiting request: several files, or the first file of a burst. The frontend takes it
+/// itself, since on a cold start it is ready before [`OPEN_FILES_EVENT`] has a listener.
 #[tauri::command]
 pub fn take_open_files(state: tauri::State<'_, OpenRequests>) -> Option<Vec<String>> {
-    state.0.lock().ready.take()
+    state.0.lock().take()
 }
 
 #[cfg(test)]
@@ -198,6 +224,32 @@ mod tests {
             &known[0].to_uppercase().replace('\\', "/")
         ));
         assert!(!contains(&known, &other.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_single_forwarded_file_waits_until_the_frontend_takes_it() {
+        let mut burst = Burst::default();
+
+        assert!(burst.forward(vec!["C:/p/a.png".to_string()]));
+        assert!(!burst.finish(burst.generation));
+
+        assert_eq!(burst.take(), Some(vec!["C:/p/a.png".to_string()]));
+        assert_eq!(burst.take(), None);
+    }
+
+    #[test]
+    fn a_list_replaces_the_first_file_it_contains() {
+        let mut burst = Burst::default();
+
+        assert!(burst.forward(vec!["C:/p/a.png".to_string()]));
+        assert!(!burst.forward(vec!["C:/p/b.png".to_string()]));
+        assert!(burst.finish(burst.generation));
+
+        assert_eq!(
+            burst.take(),
+            Some(vec!["C:/p/a.png".to_string(), "C:/p/b.png".to_string()])
+        );
+        assert_eq!(burst.take(), None);
     }
 
     #[test]
