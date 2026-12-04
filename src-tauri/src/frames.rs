@@ -66,6 +66,28 @@ pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
     })
 }
 
+/// Images the file stores, counting also those [`frame_info`] does not offer for paging: HEIF and
+/// AVIF sequences and collections, JPEG XL animation. Read without decoding pixels.
+pub fn stored_image_count(path: &str) -> CommandResult<u32> {
+    let count = match ext_of(path).as_str() {
+        "heic" | "heif" | "avif" => crate::heif_images::image_count(path)?,
+        "jxl" => count_jxl_frames(path)?,
+        _ => return Ok(frame_info(path)?.frame_count),
+    };
+    Ok(count.clamp(1, MAX_FRAMES))
+}
+
+/// jxl-oxide reads frame headers and keeps the coded data, decoding only on render.
+fn count_jxl_frames(path: &str) -> CommandResult<u32> {
+    let image = jxl_oxide::JxlImage::builder().open(path).map_err(|error| {
+        CommandError::new(
+            ErrorCode::DecodeFailed,
+            format!("Failed to read JXL: {error}"),
+        )
+    })?;
+    Ok(u32::try_from(image.num_loaded_keyframes()).unwrap_or(MAX_FRAMES))
+}
+
 /// Frame or page by index. Animations store frames as differences, so frame N decodes through
 /// all earlier ones; TIFF pages are read directly.
 pub fn extract_frame(path: &str, index: u32) -> CommandResult<DynamicImage> {

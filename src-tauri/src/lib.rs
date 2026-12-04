@@ -33,6 +33,7 @@ mod explorer_sort;
 mod frame_geometry;
 mod frame_rewrite;
 mod grid_cut;
+mod heif_images;
 mod interface_zoom;
 mod jpeg_segments;
 mod keep_awake;

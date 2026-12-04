@@ -851,7 +851,7 @@ fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
     // Only the first frame or page is decoded, so the others could differ unseen.
     if !paths
         .iter()
-        .all(|path| crate::frames::frame_info(path).is_ok_and(|info| info.frame_count == 1))
+        .all(|path| crate::frames::stored_image_count(path).is_ok_and(|count| count == 1))
     {
         return Ok(false);
     }
