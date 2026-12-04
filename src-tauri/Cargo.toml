@@ -12,7 +12,8 @@ publish = false
 
 [lib]
 name = "rinva_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: `staticlib` and `cdylib` are needed for iOS and Android builds alone.
+crate-type = ["rlib"]
 
 
 [build-dependencies]
