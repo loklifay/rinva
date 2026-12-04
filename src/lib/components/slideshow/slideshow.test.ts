@@ -105,4 +105,44 @@ describe('slideshow', () => {
 
         expect(revoke).not.toHaveBeenCalledWith('blob:C:/photos/b.jpg#2');
     });
+
+    describe('auto-advance', () => {
+        let hidden = false;
+
+        beforeEach(() => {
+            hidden = false;
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+            vi.useFakeTimers();
+        });
+
+        afterEach(() => {
+            vi.useRealTimers();
+            Reflect.deleteProperty(document, 'hidden');
+        });
+
+        it('does not move the gallery after the show closes during the first decode', async () => {
+            render();
+            if (instance) unmount(instance);
+            instance = undefined;
+            await vi.waitFor(() => expect(loads).toBe(1));
+
+            await vi.advanceTimersByTimeAsync(120000);
+
+            expect(position).toBe(0);
+        });
+
+        it('does not restart the timer when a step finishes while the window is minimized', async () => {
+            render();
+            await vi.waitFor(() => expect(shownSlide()).toBe('blob:C:/photos/a.jpg#1'));
+
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
+            hidden = true;
+            document.dispatchEvent(new Event('visibilitychange'));
+            await vi.waitFor(() => expect(shownSlide()).toMatch(/^blob:C:\/photos\/b\.jpg/));
+
+            await vi.advanceTimersByTimeAsync(120000);
+
+            expect(position).toBe(1);
+        });
+    });
 });

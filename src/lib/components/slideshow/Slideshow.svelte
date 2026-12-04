@@ -197,13 +197,18 @@
         }
     }
 
+    /** False while minimized or after exit: a late decode or transition must not move the gallery. */
+    function canAutoAdvance(): boolean {
+        return playing && !destroyed && !document.hidden;
+    }
+
     function scheduleNext() {
         stopTimer();
-        if (!playing) return;
+        if (!canAutoAdvance()) return;
         startProgressTimer();
         timer = setTimeout(() => {
             timer = null;
-            requestStep('next');
+            if (canAutoAdvance()) requestStep('next');
         }, interval);
     }
 
