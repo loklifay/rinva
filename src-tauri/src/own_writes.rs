@@ -28,8 +28,28 @@ impl Mark {
     }
 }
 
-static REGISTRY: LazyLock<Mutex<HashMap<String, Mark>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct Registry {
+    marks: HashMap<String, Mark>,
+    /// Expired marks are swept at most once per [`GRACE`], so a write does not scan every mark.
+    /// An expired mark left until then is ignored by [`Mark::is_live`].
+    swept: Option<Instant>,
+}
+
+impl Registry {
+    fn sweep_expired(&mut self, now: Instant) {
+        if self
+            .swept
+            .is_some_and(|swept| now.saturating_duration_since(swept) < GRACE)
+        {
+            return;
+        }
+        self.marks.retain(|_, mark| mark.is_live(now));
+        self.swept = Some(now);
+    }
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
 
 /// Mark of an own write. The path stays own while the mark lives and for [`GRACE`] after it is
 /// dropped.
@@ -46,7 +66,7 @@ impl Drop for OwnWrite {
         let now = Instant::now();
         let mut registry = REGISTRY.lock();
         for key in &self.keys {
-            if let Some(mark) = registry.get_mut(key) {
+            if let Some(mark) = registry.marks.get_mut(key) {
                 mark.active = mark.active.saturating_sub(1);
                 mark.released = now;
             }
@@ -63,9 +83,10 @@ pub fn begin<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> OwnWrite {
         .map(|path| path_compare_key(path.as_ref()))
         .collect();
     let mut registry = REGISTRY.lock();
-    registry.retain(|_, mark| mark.is_live(now));
+    registry.sweep_expired(now);
     for key in &keys {
         registry
+            .marks
             .entry(key.clone())
             .and_modify(|mark| mark.active += 1)
             .or_insert(Mark {
@@ -85,6 +106,7 @@ pub fn is_own(path: &Path) -> bool {
     let now = Instant::now();
     REGISTRY
         .lock()
+        .marks
         .get(&path_compare_key(path))
         .is_some_and(|mark| mark.is_live(now))
 }
@@ -122,5 +144,27 @@ mod tests {
         let later = mark.released + GRACE + Duration::from_millis(1);
         assert!(!mark.is_live(later));
         assert!(Mark { active: 1, ..mark }.is_live(later));
+    }
+
+    #[test]
+    fn expired_marks_are_swept_at_most_once_per_grace() {
+        let start = Instant::now();
+        let expired = || Mark {
+            active: 0,
+            released: start,
+        };
+        let mut registry = Registry::default();
+        let first_sweep = start + GRACE * 2;
+
+        registry.marks.insert("a".into(), expired());
+        registry.sweep_expired(first_sweep);
+        assert!(registry.marks.is_empty());
+
+        registry.marks.insert("b".into(), expired());
+        registry.sweep_expired(first_sweep + GRACE / 2);
+        assert!(registry.marks.contains_key("b"), "swept again too soon");
+
+        registry.sweep_expired(first_sweep + GRACE);
+        assert!(registry.marks.is_empty());
     }
 }
