@@ -1,10 +1,10 @@
 //! Writes made by the application itself.
 //!
-//! The registry suppresses the folder watcher's echo of own writes: a path is marked before the
-//! write and stays "own" for a short time after it. The frontend learns of own edits from the
-//! writer. The marks are set by the shared write points ([`crate::atomic_write::TempFile`], name
-//! reservation, rename, sidecar move, trash and date edits), not by each command.
+//! A path is marked before the write and stays own for a short time after it, while the file is
+//! still that version, so the watcher ignores the echo. Shared write points such as
+//! [`crate::atomic_write::TempFile`], rename and trash set the marks, not each command.
 
+use crate::file_edit::FileRevision;
 use crate::utils::path_compare_key;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -12,19 +12,48 @@ use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-/// How long a path stays own after a write ends, leaving slack for a busy watcher thread. A
-/// foreign edit of the same file inside this window goes unnoticed.
+/// How long a path stays own after a write ends, leaving slack for a busy watcher thread. Inside
+/// this window an event counts as foreign only if the file differs from what the write left.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// What the last finished write left at a path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// The file could not be read, so only the time window tells echoes apart.
+    Unread,
+    Missing,
+    Revision(FileRevision),
+}
+
+impl Left {
+    fn of(path: &Path) -> Self {
+        match FileRevision::of_existing(path) {
+            Ok(Some(revision)) => Self::Revision(revision),
+            Ok(None) => Self::Missing,
+            Err(_) => Self::Unread,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Mark {
     /// Number of writes to this path in progress.
     active: usize,
     released: Instant,
+    left: Left,
 }
 
 impl Mark {
     fn is_live(&self, now: Instant) -> bool {
         self.active > 0 || now.saturating_duration_since(self.released) <= GRACE
+    }
+
+    /// `current` reads the file only for a finished write inside [`GRACE`].
+    fn is_echo(&self, now: Instant, current: impl FnOnce() -> Left) -> bool {
+        if self.active > 0 {
+            return true;
+        }
+        self.is_live(now) && (self.left == Left::Unread || current() == self.left)
     }
 }
 
@@ -63,12 +92,18 @@ pub struct OwnWrite {
 impl Drop for OwnWrite {
     fn drop(&mut self) {
         crate::content_epochs::mark_changed(self.keys.iter().map(Path::new));
+        let left: Vec<Left> = self
+            .keys
+            .iter()
+            .map(|key| Left::of(Path::new(key)))
+            .collect();
         let now = Instant::now();
         let mut registry = REGISTRY.lock();
-        for key in &self.keys {
+        for (key, left) in self.keys.iter().zip(left) {
             if let Some(mark) = registry.marks.get_mut(key) {
                 mark.active = mark.active.saturating_sub(1);
                 mark.released = now;
+                mark.left = left;
             }
         }
     }
@@ -92,6 +127,7 @@ pub fn begin<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> OwnWrite {
             .or_insert(Mark {
                 active: 1,
                 released: now,
+                left: Left::Unread,
             });
     }
     OwnWrite { keys }
@@ -104,11 +140,8 @@ pub fn is_own(path: &Path) -> bool {
         return true;
     }
     let now = Instant::now();
-    REGISTRY
-        .lock()
-        .marks
-        .get(&path_compare_key(path))
-        .is_some_and(|mark| mark.is_live(now))
+    let mark = REGISTRY.lock().marks.get(&path_compare_key(path)).copied();
+    mark.is_some_and(|mark| mark.is_echo(now, || Left::of(path)))
 }
 
 #[cfg(test)]
@@ -140,10 +173,29 @@ mod tests {
         let mark = Mark {
             active: 0,
             released: Instant::now(),
+            left: Left::Unread,
         };
         let later = mark.released + GRACE + Duration::from_millis(1);
         assert!(!mark.is_live(later));
         assert!(Mark { active: 1, ..mark }.is_live(later));
+    }
+
+    #[test]
+    fn a_foreign_edit_right_after_an_own_write_is_not_an_echo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("own_writes_foreign.jpg");
+        std::fs::write(&path, b"own").expect("write own version");
+
+        let own = begin([&path]);
+        drop(own);
+        assert!(is_own(&path), "the version the write left is an echo");
+
+        std::fs::write(&path, b"foreign version").expect("write foreign version");
+        assert!(!is_own(&path), "another version inside the grace window");
+
+        let running = begin([&path]);
+        assert!(is_own(&path), "any version while the write runs");
+        drop(running);
     }
 
     #[test]
@@ -152,6 +204,7 @@ mod tests {
         let expired = || Mark {
             active: 0,
             released: start,
+            left: Left::Unread,
         };
         let mut registry = Registry::default();
         let first_sweep = start + GRACE * 2;
