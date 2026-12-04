@@ -594,13 +594,39 @@ pub fn flush_thumb_cache() {
     let Some(tx) = THUMB_WRITER.as_ref() else {
         return;
     };
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    if tx.send(ThumbWrite::Flush(ack_tx)).is_err() {
-        return;
-    }
-    if ack_rx.recv_timeout(THUMB_FLUSH_TIMEOUT).is_err() {
+    if !flush_within(tx, THUMB_FLUSH_TIMEOUT) {
         tracing::warn!("thumb cache: the write was not acknowledged in time");
     }
+}
+
+/// How often a flush retries a full queue.
+const THUMB_FLUSH_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Queues a flush and waits for its acknowledgement, both within `timeout`. A blocking send on a
+/// full queue would wait for the disk without a bound. Returns whether the flush was acknowledged.
+fn flush_within(
+    tx: &std::sync::mpsc::SyncSender<ThumbWrite>,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    let mut flush = ThumbWrite::Flush(ack_tx);
+    loop {
+        match tx.try_send(flush) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(std::sync::mpsc::TrySendError::Full(rejected)) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                flush = rejected;
+                std::thread::sleep(THUMB_FLUSH_RETRY);
+            }
+        }
+    }
+    ack_rx
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .is_ok()
 }
 
 enum ThumbOutcome {
@@ -2603,6 +2629,24 @@ mod tests {
         assert_eq!(read_stored(&db, &[42]), vec![Some((4, 4, vec![1, 2, 3]))]);
         assert_eq!(live_bytes(&db).unwrap(), entry.len() as u64);
         assert!(pending.get(42).is_none());
+    }
+
+    #[test]
+    fn flush_into_a_stalled_full_queue_gives_up_at_the_deadline() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(1);
+        tx.send(ThumbWrite::Entry((
+            1,
+            pack_entry_at(100, 4, 4, &[1]).into(),
+        )))
+        .unwrap();
+        let timeout = std::time::Duration::from_millis(50);
+
+        let started = std::time::Instant::now();
+        assert!(!flush_within(&tx, timeout));
+        assert!(
+            started.elapsed() < timeout * 20,
+            "the flush outlived its deadline"
+        );
     }
 
     #[test]
