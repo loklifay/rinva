@@ -567,6 +567,19 @@ fn convert_over(path: &Path, frame: Option<u32>) -> ConvertOptions {
     }
 }
 
+/// Lossy WebP at the requested quality is compared only by timing and canvas.
+fn assert_converted(path: &Path, after: &[(RgbaImage, u32)], before: &[(RgbaImage, u32)]) {
+    if ext(path) == "webp" {
+        assert_eq!(after.len(), before.len(), "{path:?}: frame count");
+        for ((frame, delay), (source, source_delay)) in after.iter().zip(before) {
+            assert_eq!(frame.dimensions(), source.dimensions());
+            assert_eq!(delay, source_delay);
+        }
+    } else {
+        assert_frames(path, after, before);
+    }
+}
+
 /// The dialog shows one frame, yet a conversion over the file into its own format keeps all.
 #[tokio::test]
 async fn converting_an_animation_into_its_own_format_keeps_every_frame() {
@@ -578,19 +591,50 @@ async fn converting_an_animation_into_its_own_format_keeps_every_frame() {
             .await
             .unwrap();
 
-        let after = composed(&path);
-        if ext(&path) == "webp" {
-            // Lossy at the requested quality: only the timing and the canvas are exact.
-            assert_eq!(after.len(), before.len());
-            for ((frame, delay), (source, source_delay)) in after.iter().zip(&before) {
-                assert_eq!(frame.dimensions(), source.dimensions());
-                assert_eq!(delay, source_delay);
-            }
-        } else {
-            assert_frames(&path, &after, &before);
-        }
+        assert_converted(&path, &composed(&path), &before);
         assert_eq!(plays(&path), PLAYS, "{path:?}");
     }
+}
+
+/// Without a chosen frame, a conversion into a new file of the source format keeps every frame.
+#[tokio::test]
+async fn converting_into_a_new_file_of_the_same_format_keeps_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in animations(dir.path()) {
+        let copy = dir.path().join(format!("copy.{}", ext(&path)));
+
+        convert_image_cancellable(
+            ConvertOptions {
+                dest_path: text(&copy),
+                existing: ExistingDestination::Refuse,
+                ..convert_over(&path, None)
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_converted(&copy, &composed(&copy), &composed(&path));
+        assert_eq!(plays(&copy), PLAYS, "{copy:?}");
+    }
+
+    let path = dir.path().join("pages.tiff");
+    write_tiff(&path, (4, 8));
+    let copy = dir.path().join("copy.tiff");
+    convert_image_cancellable(
+        ConvertOptions {
+            dest_path: text(&copy),
+            existing: ExistingDestination::Refuse,
+            ..convert_over(&path, None)
+        },
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let pages =
+        |path: &Path| -> Vec<DynamicImage> { tiff_pages(path).iter().map(page_image).collect() };
+    assert_eq!(pages(&copy), pages(&path));
 }
 
 /// The decoder fails on the last frame, after the earlier ones were already written.

@@ -1927,11 +1927,14 @@ pub async fn convert_image_cancellable(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, options.existing)?;
+        let several_frames = crate::frames::frame_info(&source_path)?.frame_count > 1;
         // Over its own source the whole file is converted, whatever frame the dialog showed.
-        if replaces_frames(&source_path, destination.edit())? {
-            if !crate::frame_rewrite::keeps_container(&source_path, target_format) {
-                return Err(frames_would_be_lost(&source_path));
-            }
+        let replaces = several_frames && destination.edit().targets(&source_path);
+        let keeps_container = crate::frame_rewrite::keeps_container(&source_path, target_format);
+        if replaces && !keeps_container {
+            return Err(frames_would_be_lost(&source_path));
+        }
+        if keeps_container && (replaces || (several_frames && options.frame.is_none())) {
             let encoding = Encoding {
                 webp_quality: Some(options.quality.unwrap_or(80)),
                 png_compression: match options.png_compression.unwrap_or(6) {

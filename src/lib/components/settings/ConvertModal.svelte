@@ -12,6 +12,7 @@
         codecOptions,
         initialFormat,
         isFormatAvailable,
+        keepsEveryFrame,
         type OutputFormat
     } from './convertFormats.js';
     import {
@@ -65,10 +66,9 @@
     let sourceFormat = $state('');
     let hasTransparency = $state(false);
 
-    let isSourceGif = $state(false);
     let frameInfo = $state<FrameInfo | null>(null);
     let selectedFrame = $state(0);
-    let gifAnimated = $state(true);
+    let keepAllFrames = $state(true);
     let framePreview = $state('');
     let loadingFramePreview = $state(false);
     let framePreviewToken = 0;
@@ -96,15 +96,15 @@
 
     let showSvgTraceOptions = $derived(!isSourceSvg && selectedFormat === 'svg');
 
-    let showGifAnimatedToggle = $derived(
-        isSourceGif && frameInfo && frameInfo.frameCount > 1 && selectedFormat === 'webp'
+    let hasSeveralFrames = $derived(!!frameInfo && frameInfo.frameCount > 1);
+
+    let showKeepAllFramesToggle = $derived(
+        hasSeveralFrames && keepsEveryFrame(sourceFormat, selectedFormat)
     );
 
-    let keepsAnimation = $derived(
-        isSourceGif && (selectedFormat === 'gif' || (selectedFormat === 'webp' && gifAnimated))
+    let showFrameSelector = $derived(
+        hasSeveralFrames && !(showKeepAllFramesToggle && keepAllFrames)
     );
-
-    let showFrameSelector = $derived(!!frameInfo && frameInfo.frameCount > 1 && !keepsAnimation);
 
     let frameLabel = $derived(
         frameInfo?.kind === 'pages' ? $t('frames.pages') : $t('frames.frames')
@@ -116,7 +116,6 @@
             if (currentImage) {
                 const ext = currentImage.name.split('.').pop()?.toLowerCase() || '';
                 sourceFormat = ext;
-                isSourceGif = ext === 'gif';
                 isSourceSvg = ext === 'svg';
                 hasTransparency = ['png', 'webp', 'gif', 'svg'].includes(ext);
 
@@ -351,11 +350,15 @@
             </ToggleGroup>
         </div>
 
-        {#if showGifAnimatedToggle}
+        {#if showKeepAllFramesToggle}
             <div class="section">
                 <label class="animated-toggle">
-                    <input type="checkbox" bind:checked={gifAnimated} />
-                    <span>{$t('convert.animatedWebp')}</span>
+                    <input type="checkbox" bind:checked={keepAllFrames} />
+                    <span>
+                        {frameInfo?.kind === 'pages'
+                            ? $t('convert.keepAllPages')
+                            : $t('convert.keepAllFrames')}
+                    </span>
                 </label>
             </div>
         {/if}

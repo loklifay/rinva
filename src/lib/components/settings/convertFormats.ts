@@ -52,6 +52,15 @@ export function isFormatAvailable(format: OutputFormat, sourceIsSvg: boolean): b
     return !(sourceIsSvg && format === 'svg');
 }
 
+/**
+ * Whether the backend writes every frame or page of a multi-frame source into `format`: its own
+ * container, or an animated WebP from a GIF.
+ */
+export function keepsEveryFrame(sourceExtension: string, format: OutputFormat): boolean {
+    const container = sourceExtension === 'tif' ? 'tiff' : sourceExtension;
+    return container === format || (sourceExtension === 'gif' && format === 'webp');
+}
+
 export function initialFormat(
     lastFormat: string | null | undefined,
     sourceIsSvg: boolean

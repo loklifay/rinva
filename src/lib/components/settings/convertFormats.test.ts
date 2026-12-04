@@ -5,7 +5,8 @@ import {
     BATCH_OUTPUT_FORMATS,
     OUTPUT_FORMATS,
     codecOptions,
-    initialFormat
+    initialFormat,
+    keepsEveryFrame
 } from './convertFormats';
 
 // A Rust test writes the snapshot from converted files: which formats kept transparency.
@@ -54,6 +55,19 @@ describe('batch conversion formats', () => {
         for (const format of BATCH_OUTPUT_FORMATS) {
             expect(OUTPUT_FORMATS).toContain(format);
         }
+    });
+});
+
+describe('formats that keep every frame', () => {
+    it('are the source container and WebP from a GIF', () => {
+        expect(keepsEveryFrame('gif', 'gif')).toBe(true);
+        expect(keepsEveryFrame('gif', 'webp')).toBe(true);
+        expect(keepsEveryFrame('png', 'png')).toBe(true);
+        expect(keepsEveryFrame('webp', 'webp')).toBe(true);
+        expect(keepsEveryFrame('tif', 'tiff')).toBe(true);
+        expect(keepsEveryFrame('png', 'webp')).toBe(false);
+        expect(keepsEveryFrame('webp', 'gif')).toBe(false);
+        expect(keepsEveryFrame('gif', 'jpg')).toBe(false);
     });
 });
 
