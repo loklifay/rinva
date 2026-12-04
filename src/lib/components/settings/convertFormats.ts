@@ -52,13 +52,55 @@ export function isFormatAvailable(format: OutputFormat, sourceIsSvg: boolean): b
     return !(sourceIsSvg && format === 'svg');
 }
 
+const ANIMATED_FORMATS: readonly string[] = ['gif', 'png', 'webp'];
+
+function containerOf(sourceExtension: string): string {
+    return sourceExtension === 'tif' ? 'tiff' : sourceExtension;
+}
+
 /**
  * Whether the backend writes every frame or page of a multi-frame source into `format`: its own
- * container, or an animated WebP from a GIF.
+ * container, or another animated one.
  */
 export function keepsEveryFrame(sourceExtension: string, format: OutputFormat): boolean {
-    const container = sourceExtension === 'tif' ? 'tiff' : sourceExtension;
-    return container === format || (sourceExtension === 'gif' && format === 'webp');
+    const container = containerOf(sourceExtension);
+    return (
+        container === format ||
+        (ANIMATED_FORMATS.includes(container) && ANIMATED_FORMATS.includes(format))
+    );
+}
+
+export interface FrameChoice {
+    /** `locked` shows the option checked and disabled. */
+    keepAllToggle: 'hidden' | 'optional' | 'locked';
+    keepsAllFrames: boolean;
+    showsFrameSelector: boolean;
+}
+
+/**
+ * Frame controls for a source of `frameCount` frames. The source's own format always keeps every
+ * frame: the default destination is the source itself, and a write over it drops no frames.
+ */
+export function frameChoice(
+    sourceExtension: string,
+    format: OutputFormat,
+    frameCount: number,
+    keepAllFrames: boolean
+): FrameChoice {
+    if (frameCount <= 1) {
+        return { keepAllToggle: 'hidden', keepsAllFrames: false, showsFrameSelector: false };
+    }
+    if (!keepsEveryFrame(sourceExtension, format)) {
+        return { keepAllToggle: 'hidden', keepsAllFrames: false, showsFrameSelector: true };
+    }
+    if (containerOf(sourceExtension) === format) {
+        return { keepAllToggle: 'locked', keepsAllFrames: true, showsFrameSelector: false };
+    }
+    return {
+        keepAllToggle: 'optional',
+        keepsAllFrames: keepAllFrames,
+        showsFrameSelector: !keepAllFrames
+    };
 }
 
 export function initialFormat(

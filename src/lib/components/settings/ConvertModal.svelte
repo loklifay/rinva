@@ -12,8 +12,8 @@
         OUTPUT_FORMATS,
         codecOptions,
         initialFormat,
+        frameChoice,
         isFormatAvailable,
-        keepsEveryFrame,
         type OutputFormat
     } from './convertFormats.js';
     import {
@@ -94,15 +94,11 @@
 
     let showSvgTraceOptions = $derived(!isSourceSvg && selectedFormat === 'svg');
 
-    let hasSeveralFrames = $derived(!!frameInfo && frameInfo.frameCount > 1);
-
-    let showKeepAllFramesToggle = $derived(
-        hasSeveralFrames && keepsEveryFrame(sourceFormat, selectedFormat)
+    let frames = $derived(
+        frameChoice(sourceFormat, selectedFormat, frameInfo?.frameCount ?? 1, keepAllFrames)
     );
 
-    let showFrameSelector = $derived(
-        hasSeveralFrames && !(showKeepAllFramesToggle && keepAllFrames)
-    );
+    let showFrameSelector = $derived(frames.showsFrameSelector);
 
     let hasTransparency = $derived(
         showFrameSelector && previewedFrame?.frame === selectedFrame
@@ -373,16 +369,28 @@
             </ToggleGroup>
         </div>
 
-        {#if showKeepAllFramesToggle}
+        {#if frames.keepAllToggle !== 'hidden'}
+            {@const locked = frames.keepAllToggle === 'locked'}
+            {@const pages = frameInfo?.kind === 'pages'}
             <div class="section">
-                <label class="animated-toggle">
-                    <input type="checkbox" bind:checked={keepAllFrames} />
+                <label class="animated-toggle" class:locked>
+                    <input
+                        type="checkbox"
+                        checked={frames.keepsAllFrames}
+                        disabled={locked}
+                        onchange={(event) => (keepAllFrames = event.currentTarget.checked)}
+                    />
                     <span>
-                        {frameInfo?.kind === 'pages'
-                            ? $t('convert.keepAllPages')
-                            : $t('convert.keepAllFrames')}
+                        {pages ? $t('convert.keepAllPages') : $t('convert.keepAllFrames')}
                     </span>
                 </label>
+                {#if locked}
+                    <p class="background-hint">
+                        {pages
+                            ? $t('convert.keepAllPagesLocked')
+                            : $t('convert.keepAllFramesLocked')}
+                    </p>
+                {/if}
             </div>
         {/if}
 
@@ -599,6 +607,10 @@
         gap: var(--space-sm);
         cursor: pointer;
         font-size: var(--font-lg);
+    }
+
+    .animated-toggle.locked {
+        cursor: default;
     }
 
     .frame-preview {

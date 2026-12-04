@@ -665,6 +665,8 @@
         "selectFrame": "Select frame or page",
         "keepAllFrames": "Keep all frames",
         "keepAllPages": "Keep all pages",
+        "keepAllFramesLocked": "The original format always keeps every frame, even when writing over the original. To save one frame, choose another format.",
+        "keepAllPagesLocked": "The original format always keeps every page, even when writing over the original. To save one page, choose another format.",
         "convert": "Convert",
         "stopConverting": "Stop converting",
         "stopTracing": "Stop tracing",

@@ -5,6 +5,7 @@ import {
     BATCH_OUTPUT_FORMATS,
     OUTPUT_FORMATS,
     codecOptions,
+    frameChoice,
     initialFormat,
     keepsEveryFrame
 } from './convertFormats';
@@ -59,15 +60,62 @@ describe('batch conversion formats', () => {
 });
 
 describe('formats that keep every frame', () => {
-    it('are the source container and WebP from a GIF', () => {
-        expect(keepsEveryFrame('gif', 'gif')).toBe(true);
-        expect(keepsEveryFrame('gif', 'webp')).toBe(true);
-        expect(keepsEveryFrame('png', 'png')).toBe(true);
-        expect(keepsEveryFrame('webp', 'webp')).toBe(true);
+    it('are the source container and every pair of animated formats', () => {
+        for (const source of ['gif', 'png', 'webp']) {
+            for (const target of ['gif', 'png', 'webp'] as const) {
+                expect(keepsEveryFrame(source, target), `${source} to ${target}`).toBe(true);
+            }
+        }
         expect(keepsEveryFrame('tif', 'tiff')).toBe(true);
-        expect(keepsEveryFrame('png', 'webp')).toBe(false);
-        expect(keepsEveryFrame('webp', 'gif')).toBe(false);
+        expect(keepsEveryFrame('tiff', 'gif')).toBe(false);
+        expect(keepsEveryFrame('gif', 'tiff')).toBe(false);
         expect(keepsEveryFrame('gif', 'jpg')).toBe(false);
+    });
+});
+
+describe('frame controls of the conversion dialog', () => {
+    it('a single frame needs neither the option nor the selector', () => {
+        expect(frameChoice('gif', 'jpg', 1, true)).toEqual({
+            keepAllToggle: 'hidden',
+            keepsAllFrames: false,
+            showsFrameSelector: false
+        });
+    });
+
+    it('a format without frames offers only the selector', () => {
+        expect(frameChoice('gif', 'jpg', 5, true)).toEqual({
+            keepAllToggle: 'hidden',
+            keepsAllFrames: false,
+            showsFrameSelector: true
+        });
+    });
+
+    it('the source format keeps every frame whatever the option says', () => {
+        for (const [source, target] of [
+            ['gif', 'gif'],
+            ['png', 'png'],
+            ['webp', 'webp'],
+            ['tif', 'tiff']
+        ] as const) {
+            expect(frameChoice(source, target, 5, false), source).toEqual({
+                keepAllToggle: 'locked',
+                keepsAllFrames: true,
+                showsFrameSelector: false
+            });
+        }
+    });
+
+    it('another animated format follows the option', () => {
+        expect(frameChoice('png', 'gif', 5, true)).toEqual({
+            keepAllToggle: 'optional',
+            keepsAllFrames: true,
+            showsFrameSelector: false
+        });
+        expect(frameChoice('webp', 'png', 5, false)).toEqual({
+            keepAllToggle: 'optional',
+            keepsAllFrames: false,
+            showsFrameSelector: true
+        });
     });
 });
 
