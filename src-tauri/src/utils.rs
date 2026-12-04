@@ -179,6 +179,32 @@ impl From<image::metadata::Orientation> for Orientation {
     }
 }
 
+/// A frame and its transforms as the viewer shows them, for commands that write the on-screen
+/// result. Absent fields mean the first frame, untransformed.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShownFrame {
+    /// Page or animation frame.
+    pub frame: u32,
+    pub rotation: i32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub invert: bool,
+}
+
+impl ShownFrame {
+    #[must_use]
+    pub fn apply(self, img: DynamicImage) -> DynamicImage {
+        apply_view_transform(
+            img,
+            self.rotation,
+            self.flip_horizontal,
+            self.flip_vertical,
+            self.invert,
+        )
+    }
+}
+
 /// Brings the image to what the viewer shows, for commands working on the on-screen result
 /// (crop, print). The order matters: rotation, flips, then inversion.
 #[must_use]

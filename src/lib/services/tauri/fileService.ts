@@ -278,7 +278,7 @@ export async function saveImageAs(
     reportOwnWrites([destPath]);
 }
 
-/** `frame` is as in {@link saveImageAs}. */
+/** `width` and `height` are sides of the frame as `shown`: a quarter turn swaps the file's sides. */
 export async function resizeImage(
     sourcePath: string,
     destPath: string,
@@ -286,7 +286,7 @@ export async function resizeImage(
     width: number,
     height: number,
     maintainAspect: boolean,
-    frame: number = 0
+    shown: ShownFrame = {}
 ): Promise<void> {
     await invoke('resize_image', {
         sourcePath,
@@ -295,7 +295,7 @@ export async function resizeImage(
         width,
         height,
         maintainAspect,
-        frame
+        shown
     });
     reportOwnWrites([destPath]);
 }
@@ -394,18 +394,19 @@ export interface PrintLayout {
 
 export type PrintCaption = 'none' | 'fileName' | 'dateTaken';
 
-/**
- * Rotation, flips and inversion as the viewer shows the image: the user's view is
- * printed, not the file.
- */
-export interface PrintItem {
-    path: string;
+/** Rotation, flips and inversion as the viewer shows the image. */
+export interface ShownFrame {
     rotation?: number;
     flipHorizontal?: boolean;
     flipVertical?: boolean;
     invert?: boolean;
     /** Page or animation frame the viewer shows, zero when absent. */
     frame?: number;
+}
+
+/** The user's view is printed, not the file. */
+export interface PrintItem extends ShownFrame {
+    path: string;
 }
 
 export interface PrintRect {

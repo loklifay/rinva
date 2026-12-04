@@ -1556,8 +1556,8 @@ fn save_jpeg_losslessly(
     Ok(true)
 }
 
-/// Resizes `frame` (page or animation frame, zero when `None`). Over its own source with several
-/// frames or pages, every one of them is resized instead.
+/// `width` and `height` are sides of the frame as `shown` (`None`: the first frame,
+/// untransformed). Over its own multi-frame source, every frame is transformed and resized.
 #[tauri::command]
 pub async fn resize_image(
     source_path: String,
@@ -1566,8 +1566,9 @@ pub async fn resize_image(
     width: u32,
     height: u32,
     maintain_aspect: bool,
-    frame: Option<u32>,
+    shown: Option<crate::utils::ShownFrame>,
 ) -> CommandResult<()> {
+    let shown = shown.unwrap_or_default();
     crate::archive::ensure_ready(&source_path).await?;
     crate::read_only::deny_write(&dest_path)?;
 
@@ -1581,7 +1582,7 @@ pub async fn resize_image(
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, existing)?;
         if replaces_frames(&source_path, destination.edit())? {
-            let resize = |image| resized(image, (width, height), maintain_aspect);
+            let resize = |image| resized(shown.apply(image), (width, height), maintain_aspect);
             let change = FrameEdit {
                 exact: None,
                 frame: &resize,
@@ -1600,9 +1601,9 @@ pub async fn resize_image(
 
         // The sizes are for the frame already rotated by EXIF.
         let PixelSource { image, metadata } =
-            crate::pixel_source::read_frame(&source_path, frame.unwrap_or(0))?;
+            crate::pixel_source::read_frame(&source_path, shown.frame)?;
         metadata.refuse_xmp_loss(destination.edit())?;
-        let resized = resized(image, (width, height), maintain_aspect)?;
+        let resized = resized(shown.apply(image), (width, height), maintain_aspect)?;
 
         let format = get_format_from_path(&dest_path)?;
         let final_img = without_unsupported_alpha(resized, format, || Ok(WHITE))?;

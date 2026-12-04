@@ -70,15 +70,22 @@
     }
 
     /**
-     * The file, frame and sizes are taken before the save dialog: a file opened from Explorer
-     * under the dialog refills the fields with its own size.
+     * Fields are sides of the shown frame, which the backend transforms. They are read
+     * before the save dialog, since a file opened from Explorer may refill them.
      */
     async function handleResize() {
         const currentImage = galleryStore.currentImage;
         if (!currentImage || invalidSize) return;
+        const view = imageStore.state;
         const order = {
             path: currentImage.path,
-            frame: imageStore.state.frameIndex,
+            shown: {
+                rotation: view.rotation,
+                flipHorizontal: view.flipHorizontal,
+                flipVertical: view.flipVertical,
+                invert: view.inverted,
+                frame: view.frameIndex
+            },
             width,
             height,
             maintainAspect
@@ -109,7 +116,7 @@
                             order.width,
                             order.height,
                             order.maintainAspect,
-                            order.frame
+                            order.shown
                         )
                 );
                 if (!resized) return;

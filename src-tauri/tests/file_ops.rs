@@ -509,6 +509,55 @@ async fn save_as_writes_the_frame_the_viewer_shows() {
     assert_eq!(saved.get_pixel(0, 0).0, [0, 0, 255, 255]);
 }
 
+#[tokio::test]
+async fn resize_takes_the_sides_of_the_frame_the_viewer_shows() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::utils::ShownFrame;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("landscape.png");
+    // Red left half, blue right half: a quarter turn clockwise puts red on top.
+    let frame = image::RgbaImage::from_fn(8, 6, |x, _| {
+        if x < 4 {
+            image::Rgba([255, 0, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        }
+    });
+    image::DynamicImage::ImageRgba8(frame)
+        .save(&source)
+        .expect("write source");
+    let dest = dir.path().join("portrait.png");
+
+    resize_image(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        3,
+        4,
+        true,
+        Some(ShownFrame {
+            rotation: 90,
+            ..ShownFrame::default()
+        }),
+    )
+    .await
+    .expect("resize the rotated frame");
+
+    let resized = image::open(&dest).expect("decode result").to_rgba8();
+    assert_eq!(resized.dimensions(), (3, 4));
+    let [red, _, blue, _] = resized.get_pixel(1, 0).0;
+    assert!(
+        red > blue,
+        "the top row must stay red, got {red} red and {blue} blue"
+    );
+    let [red, _, blue, _] = resized.get_pixel(1, 3).0;
+    assert!(
+        blue > red,
+        "the bottom row must stay blue, got {red} red and {blue} blue"
+    );
+}
+
 /// Each animation frame is a full canvas, and hundreds of them would exhaust memory.
 #[tokio::test]
 async fn a_gif_canvas_beyond_the_limit_is_refused_before_decoding_frames() {
