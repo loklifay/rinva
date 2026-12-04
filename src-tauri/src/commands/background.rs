@@ -718,12 +718,20 @@ impl ProviderChoice {
     }
 }
 
+/// Where a result is written, and the source it was made from.
+struct ResultOutput {
+    source: String,
+    path: String,
+    source_revision: ContentRevision,
+    existing: ExistingDestination,
+}
+
 /// Encodes the result as PNG with the source's metadata and returns an `asset:` marker. With
 /// `output` the marker names the written file, otherwise a copy in the preview cache.
 async fn publish_result_png(
     rgba: image::RgbaImage,
     metadata: CarriedMetadata,
-    output: Option<(String, ContentRevision, ExistingDestination)>,
+    output: Option<ResultOutput>,
     cancel: CancelSignal,
 ) -> CommandResult<String> {
     tokio::task::spawn_blocking(move || -> CommandResult<String> {
@@ -736,11 +744,18 @@ async fn publish_result_png(
             )
             .context("Failed to encode result")?;
 
-        if let Some((out_path, source_revision, existing)) = output {
+        if let Some(ResultOutput {
+            source,
+            path,
+            source_revision,
+            existing,
+        }) = output
+        {
             cancel.interrupted()?;
-            let dest = crate::utils::resolve_output_path(&out_path)?;
+            let dest = crate::utils::resolve_output_path(&path)?;
             let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
             source_revision.ensure_current(destination.edit())?;
+            crate::commands::file_ops::refuse_frame_loss(&source, destination.edit())?;
             metadata.refuse_xmp_loss(destination.edit())?;
             crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
                 writer
@@ -806,6 +821,7 @@ pub async fn remove_background_with(
 ) -> CommandResult<ImageData> {
     let writes_result = output.is_some();
     let early_destination = output.as_ref().map(|(path, _)| path.clone());
+    let source_path = path.clone();
     let (source, revision) = tokio::task::spawn_blocking(move || {
         if let Some(destination) = early_destination {
             let destination = crate::utils::resolve_output_path(&destination)?;
@@ -826,7 +842,12 @@ pub async fn remove_background_with(
 
     let output = output
         .zip(revision)
-        .map(|((out_path, existing), revision)| (out_path, revision, existing));
+        .map(|((path, existing), source_revision)| ResultOutput {
+            source: source_path,
+            path,
+            source_revision,
+            existing,
+        });
     let asset_marker = publish_result_png(result_rgba, metadata, output, cancel).await?;
 
     Ok(ImageData {

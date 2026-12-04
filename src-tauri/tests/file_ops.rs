@@ -2207,6 +2207,43 @@ async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provid
     assert!(!dest.exists());
 }
 
+/// The result is one PNG frame, so written over its own APNG source it would drop the others.
+#[tokio::test]
+async fn background_removal_over_its_own_animation_is_refused() {
+    use rinva_lib::commands::background::remove_background_with;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("animation.png");
+    {
+        let file = std::fs::File::create(&source).expect("create apng");
+        let mut encoder = png::Encoder::new(file, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).expect("animate");
+        let mut writer = encoder.write_header().expect("write header");
+        for color in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+            writer
+                .write_image_data(&color.repeat(16))
+                .expect("write frame");
+        }
+        writer.finish().expect("finish apng");
+    }
+    let before = std::fs::read(&source).expect("read source");
+    let path = source.to_string_lossy().to_string();
+
+    let error = remove_background_with(
+        path.clone(),
+        Some((path, ExistingDestination::Overwrite)),
+        CancelSignal::new(),
+        async |frame| Ok(frame.to_rgba8()),
+    )
+    .await
+    .expect_err("one frame over the animation must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
+    assert_eq!(std::fs::read(&source).expect("re-read source"), before);
+}
+
 /// A provider can deliver its result after the user pressed "Cancel".
 #[tokio::test]
 async fn background_removal_cancelled_during_the_request_writes_nothing() {
