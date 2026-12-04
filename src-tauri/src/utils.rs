@@ -20,8 +20,6 @@ pub fn half_of_cores() -> usize {
 /// Memory budget of one decode: the squared side limit at RGBA8.
 pub const MAX_DECODE_ALLOC: u64 = MAX_IMAGE_DIMENSIONS as u64 * MAX_IMAGE_DIMENSIONS as u64 * 4;
 
-pub const MAX_SVG_SIZE: u64 = 20 * 1024 * 1024;
-
 /// Decoder limits for the `image` crate. Without them a header's dimensions drive allocation, and
 /// an allocation failure aborts the process. Not every codec honors `max_alloc`.
 #[must_use]
@@ -377,24 +375,12 @@ pub fn fits_decode_budget(width: u32, height: u32) -> bool {
     u64::from(width) * u64::from(height) * 4 <= MAX_DECODE_ALLOC
 }
 
-/// Shared system font database; with an empty one usvg silently drops `<text>`.
-static SVG_FONTDB: std::sync::LazyLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
-    std::sync::LazyLock::new(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        std::sync::Arc::new(db)
-    });
-
 #[path = "../svg-thumbnailer/src/embedded_raster.rs"]
 mod embedded_raster;
+#[path = "../svg-thumbnailer/src/svg_settings.rs"]
+mod svg_settings;
 
-pub fn svg_options() -> resvg::usvg::Options<'static> {
-    resvg::usvg::Options {
-        fontdb: SVG_FONTDB.clone(),
-        image_href_resolver: embedded_raster::href_resolver(),
-        ..resvg::usvg::Options::default()
-    }
-}
+pub use svg_settings::{MAX_SVG_SIZE, options as svg_options};
 
 /// Detects reserved Windows device names in the stem. Win32 matches them with any extension
 /// (`NUL.txt`) and counts `¹`, `²`, `³` in `COM#` and `LPT#` as digits.

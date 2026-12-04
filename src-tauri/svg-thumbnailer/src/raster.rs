@@ -1,30 +1,9 @@
 //! SVG rasterization into thumbnail pixels.
-//!
-//! Font settings and the size limit mirror `utils::svg_options` and `utils::MAX_SVG_SIZE` of the
-//! app so the thumbnail matches the viewer.
-
-use std::sync::{Arc, LazyLock};
 
 use resvg::tiny_skia;
 use resvg::usvg;
 
-/// Size limit checked before parsing; an allocation failure aborts the Explorer surrogate.
-pub const MAX_SVG_SIZE: u64 = 20 * 1024 * 1024;
-
-/// System fonts, loaded once per process; usvg silently drops `<text>` with an empty fontdb.
-static FONTDB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-    let mut db = usvg::fontdb::Database::new();
-    db.load_system_fonts();
-    Arc::new(db)
-});
-
-fn options() -> usvg::Options<'static> {
-    usvg::Options {
-        fontdb: FONTDB.clone(),
-        image_href_resolver: crate::embedded_raster::href_resolver(),
-        ..usvg::Options::default()
-    }
-}
+use crate::svg_settings::{MAX_SVG_SIZE, options};
 
 /// Premultiplied BGRA, the GDI ARGB bitmap format (`WTSAT_ARGB`).
 pub struct Thumbnail {

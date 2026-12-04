@@ -9,6 +9,7 @@
 
 mod embedded_raster;
 mod raster;
+mod svg_settings;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -112,7 +113,7 @@ fn read_stream(stream: &IStream) -> Result<Vec<u8>> {
     // STATFLAG_NONAME skips allocating a name that would need freeing.
     unsafe { stream.Stat(&mut stat, STATFLAG_NONAME)? };
 
-    if stat.cbSize > raster::MAX_SVG_SIZE {
+    if stat.cbSize > svg_settings::MAX_SVG_SIZE {
         return Err(E_FAIL.into());
     }
 
