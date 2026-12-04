@@ -175,15 +175,15 @@ fn gc_database(db: &Database, max_bytes: u64) -> Result<u64, redb::Error> {
     }
     let target_freed = live.saturating_sub(max_bytes * 7 / 10);
 
-    // The tree cannot be modified while it is being iterated.
-    let mut victims: Vec<(u64, u128)> = Vec::new();
+    let mut freed = 0u64;
+    // Victims are chosen in the deleting transaction: an index read earlier may name an entry
+    // the writer has since replaced with a newer one under the same key.
+    let txn = db.begin_write()?;
     {
-        let txn = db.begin_read()?;
-        let by_age = match txn.open_table(THUMBS_BY_AGE_TABLE) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
-            Err(e) => return Err(e.into()),
-        };
+        let mut thumbs = txn.open_table(THUMBS_TABLE)?;
+        let mut by_age = txn.open_table(THUMBS_BY_AGE_TABLE)?;
+        let mut meta = txn.open_table(THUMBS_META_TABLE)?;
+        let mut victims: Vec<(u64, u128)> = Vec::new();
         let mut planned = 0u64;
         for item in by_age.iter()? {
             let (key, size) = item?;
@@ -193,14 +193,6 @@ fn gc_database(db: &Database, max_bytes: u64) -> Result<u64, redb::Error> {
                 break;
             }
         }
-    }
-
-    let mut freed = 0u64;
-    let txn = db.begin_write()?;
-    {
-        let mut thumbs = txn.open_table(THUMBS_TABLE)?;
-        let mut by_age = txn.open_table(THUMBS_BY_AGE_TABLE)?;
-        let mut meta = txn.open_table(THUMBS_META_TABLE)?;
         for (ts, key) in victims {
             if let Some(removed) = thumbs.remove(key)? {
                 freed += removed.value().len() as u64;
