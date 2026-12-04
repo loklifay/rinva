@@ -118,8 +118,8 @@ pub async fn is_thumb_cache_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Background cleanup: above the limit, deletes the oldest entries down to ~70 % of it. The
-/// file does not shrink but stops growing, as freed pages are reused.
+/// Background cleanup: above the limit, deletes the oldest entries down to ~70 % of it and
+/// drops unused content epochs. Freed pages are reused, so the file stops growing.
 pub fn gc_thumb_cache() {
     let Some(db) = THUMB_DB.as_ref() else { return };
 
@@ -131,6 +131,15 @@ pub fn gc_thumb_cache() {
         Ok(0) => {}
         Ok(freed) => tracing::info!("thumb cache GC: freed {} MB", freed / (1024 * 1024)),
         Err(e) => tracing::warn!("thumb cache GC failed: {e}"),
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    match drop_stale_epochs(db, now_secs, MAX_STORED_EPOCHS) {
+        Ok(0) => {}
+        Ok(dropped) => tracing::info!("thumb cache GC: dropped {dropped} content epochs"),
+        Err(e) => tracing::warn!("thumb cache GC of content epochs failed: {e}"),
     }
 }
 
@@ -175,34 +184,45 @@ fn gc_database(db: &Database, max_bytes: u64) -> Result<u64, redb::Error> {
     }
     let target_freed = live.saturating_sub(max_bytes * 7 / 10);
 
-    let mut freed = 0u64;
-    // Victims are chosen in the deleting transaction: an index read earlier may name an entry
-    // the writer has since replaced with a newer one under the same key.
     let txn = db.begin_write()?;
-    {
-        let mut thumbs = txn.open_table(THUMBS_TABLE)?;
-        let mut by_age = txn.open_table(THUMBS_BY_AGE_TABLE)?;
-        let mut meta = txn.open_table(THUMBS_META_TABLE)?;
-        let mut victims: Vec<(u64, u128)> = Vec::new();
-        let mut planned = 0u64;
-        for item in by_age.iter()? {
-            let (key, size) = item?;
-            victims.push(key.value());
-            planned += u64::from(size.value());
-            if planned >= target_freed {
-                break;
-            }
-        }
-        for (ts, key) in victims {
-            if let Some(removed) = thumbs.remove(key)? {
-                freed += removed.value().len() as u64;
-            }
-            by_age.remove((ts, key))?;
-        }
-        let live = meta.get(LIVE_BYTES_KEY)?.map_or(0, |v| v.value());
-        meta.insert(LIVE_BYTES_KEY, live.saturating_sub(freed))?;
-    }
+    let mut planned = 0u64;
+    let freed = evict_oldest(&txn, |_, size| {
+        let more = planned < target_freed;
+        planned += u64::from(size);
+        more
+    })?;
     txn.commit()?;
+    Ok(freed)
+}
+
+/// Evicts entries oldest first while `take(creation time, size)` holds and returns the bytes
+/// freed. Victims are chosen in the deleting transaction, as the writer may have replaced them.
+fn evict_oldest(
+    txn: &redb::WriteTransaction,
+    mut take: impl FnMut(u64, u32) -> bool,
+) -> Result<u64, redb::Error> {
+    let mut thumbs = txn.open_table(THUMBS_TABLE)?;
+    let mut by_age = txn.open_table(THUMBS_BY_AGE_TABLE)?;
+    let mut meta = txn.open_table(THUMBS_META_TABLE)?;
+    // The tree cannot be modified while it is being iterated.
+    let mut victims: Vec<(u64, u128)> = Vec::new();
+    for item in by_age.iter()? {
+        let (key, size) = item?;
+        let (ts, thumb) = key.value();
+        if !take(ts, size.value()) {
+            break;
+        }
+        victims.push((ts, thumb));
+    }
+    let mut freed = 0u64;
+    for (ts, key) in victims {
+        if let Some(removed) = thumbs.remove(key)? {
+            freed += removed.value().len() as u64;
+        }
+        by_age.remove((ts, key))?;
+    }
+    let live = meta.get(LIVE_BYTES_KEY)?.map_or(0, |v| v.value());
+    meta.insert(LIVE_BYTES_KEY, live.saturating_sub(freed))?;
     Ok(freed)
 }
 
@@ -247,23 +267,74 @@ fn content_epoch(path: &str) -> u64 {
     crate::content_epochs::current(std::path::Path::new(path))
 }
 
-/// Epochs from earlier sessions. The thumbnail cache stores them because it writes them in the
-/// same transaction as the thumbnail of the new content.
-pub(crate) fn stored_content_epochs() -> std::collections::HashMap<u128, u64> {
-    THUMB_DB
-        .as_ref()
-        .and_then(|db| {
-            let txn = db.begin_read().ok()?;
-            let table = txn.open_table(CONTENT_EPOCHS_TABLE).ok()?;
-            let entries = table
-                .iter()
-                .ok()?
-                .flatten()
-                .map(|(id, epoch)| (id.value(), epoch.value()))
-                .collect();
-            Some(entries)
-        })
-        .unwrap_or_default()
+/// Epochs from earlier sessions in the order of `ids`, `0` for an absent one, `None` if the
+/// table cannot be read. Stored here to be written in one transaction with the new thumbnail.
+pub(crate) fn stored_content_epochs(ids: &[u128]) -> Option<Vec<u64>> {
+    let Some(db) = THUMB_DB.as_ref() else {
+        return Some(vec![0; ids.len()]);
+    };
+    read_content_epochs(db, ids)
+}
+
+fn read_content_epochs(db: &Database, ids: &[u128]) -> Option<Vec<u64>> {
+    let txn = db.begin_read().ok()?;
+    let table = match txn.open_table(CONTENT_EPOCHS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Some(vec![0; ids.len()]),
+        Err(_) => return None,
+    };
+    ids.iter()
+        .map(|id| Some(table.get(id).ok()?.map_or(0, |epoch| epoch.value())))
+        .collect()
+}
+
+/// An epoch is dropped once no thumbnail older than it plus this margin is left, or the path
+/// would return to that thumbnail's key. The margin covers decodes started before the epoch.
+const EPOCH_KEY_MARGIN_SECS: u64 = 60 * 60;
+
+/// Above this many stored content epochs, cleanup evicts thumbnails until the oldest can be
+/// dropped.
+const MAX_STORED_EPOCHS: usize = 250_000;
+
+/// Drops stored content epochs no thumbnail can depend on ([`EPOCH_KEY_MARGIN_SECS`]). Returns
+/// the number dropped.
+fn drop_stale_epochs(
+    db: &Database,
+    now_secs: u64,
+    max_epochs: usize,
+) -> Result<usize, redb::Error> {
+    let txn = db.begin_write()?;
+    let dropped = {
+        let mut epochs = txn.open_table(CONTENT_EPOCHS_TABLE)?;
+        let mut stored = epochs
+            .iter()?
+            .map(|item| item.map(|(_, epoch)| crate::content_epochs::epoch_secs(epoch.value())))
+            .collect::<Result<Vec<u64>, _>>()?;
+        if stored.is_empty() {
+            return Ok(0);
+        }
+        if let Some(excess) = stored.len().checked_sub(max_epochs + 1) {
+            let (_, &mut boundary, _) = stored.select_nth_unstable(excess);
+            let cutoff = boundary.saturating_add(EPOCH_KEY_MARGIN_SECS + 1);
+            evict_oldest(&txn, |ts, _| ts < cutoff)?;
+        }
+        let oldest_thumbnail = txn
+            .open_table(THUMBS_BY_AGE_TABLE)?
+            .first()?
+            .map_or(now_secs, |(key, _)| key.value().0);
+        let keep_from = oldest_thumbnail
+            .min(now_secs)
+            .saturating_sub(EPOCH_KEY_MARGIN_SECS);
+        let mut dropped = 0;
+        epochs.retain(|_, epoch| {
+            let keep = crate::content_epochs::epoch_secs(epoch) >= keep_from;
+            dropped += usize::from(!keep);
+            keep
+        })?;
+        dropped
+    };
+    txn.commit()?;
+    Ok(dropped)
 }
 
 /// Entry layout: `[u64 creation unix time][u32 w][u32 h][u32 length][thumbnail]`. Bytes after
@@ -1257,12 +1328,7 @@ pub async fn probe_image_dimensions(
     tokio::task::spawn_blocking(move || {
         let pool = probe_pool(entries.first().map(|entry| entry.path.as_str()));
         run_in_pool(pool, move || {
-            let keys: Vec<u128> = entries
-                .par_iter()
-                .map(|entry| {
-                    thumb_cache_key(&entry.path, Some((entry.file_size, entry.modified)), 0, 0)
-                })
-                .collect();
+            let keys = cache_keys(&entries, 0, 0);
             let hits = thumb_cache_get_many(&keys);
 
             entries
@@ -1719,6 +1785,7 @@ struct ThumbMiss {
 }
 
 fn cache_keys(entries: &[ThumbSource], width: u32, height: u32) -> Vec<u128> {
+    crate::content_epochs::prefetch(entries.iter().map(|e| std::path::Path::new(&e.path)));
     let pool = probe_pool(entries.first().map(|e| e.path.as_str()));
     run_in_pool(pool, || {
         entries
@@ -2995,9 +3062,76 @@ mod tests {
         let db = Database::create(dir.path().join("thumbs.redb")).unwrap();
         let id = crate::content_epochs::id_of(std::path::Path::new(path));
         commit_batch_with_epochs(&db, &[], &[(id, 7)], true).unwrap();
+        assert_eq!(read_content_epochs(&db, &[id, id + 1]), Some(vec![7, 0]));
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    fn stored_thumbnails(db: &Database) -> Vec<u128> {
         let txn = db.begin_read().unwrap();
-        let table = txn.open_table(CONTENT_EPOCHS_TABLE).unwrap();
-        assert_eq!(table.get(id).unwrap().map(|epoch| epoch.value()), Some(7));
+        let thumbs = txn.open_table(THUMBS_TABLE).unwrap();
+        thumbs
+            .iter()
+            .unwrap()
+            .map(|entry| entry.unwrap().0.value())
+            .collect()
+    }
+
+    /// Without its epoch a path returns to the key a thumbnail of its earlier content may hold.
+    #[test]
+    fn an_epoch_is_dropped_only_after_every_older_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("thumbs.redb")).unwrap();
+        let old_mark = 5_000;
+        let recent_mark = 10_000 - EPOCH_KEY_MARGIN_SECS + 1;
+        commit_batch_with_epochs(
+            &db,
+            &[(1, pack_entry_at(10_000, 4, 4, &[1]).into())],
+            &[(1, old_mark * SECOND), (2, recent_mark * SECOND)],
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            drop_stale_epochs(&db, 20_000, MAX_STORED_EPOCHS).unwrap(),
+            1
+        );
+
+        assert_eq!(
+            read_content_epochs(&db, &[1, 2]),
+            Some(vec![0, recent_mark * SECOND])
+        );
+        assert_eq!(stored_thumbnails(&db), vec![1]);
+    }
+
+    #[test]
+    fn epochs_over_the_limit_evict_the_thumbnails_they_could_expose() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("thumbs.redb")).unwrap();
+        let newer = pack_entry_at(7_000, 4, 4, &[2]);
+        commit_batch_with_epochs(
+            &db,
+            &[
+                (1, pack_entry_at(1_000, 4, 4, &[1]).into()),
+                (2, newer.clone().into()),
+            ],
+            &[
+                (1, 2_000 * SECOND),
+                (2, 3_000 * SECOND),
+                (3, 40_000 * SECOND),
+            ],
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(drop_stale_epochs(&db, 60_000, 1).unwrap(), 2);
+
+        assert_eq!(
+            read_content_epochs(&db, &[1, 2, 3]),
+            Some(vec![0, 0, 40_000 * SECOND])
+        );
+        assert_eq!(stored_thumbnails(&db), vec![2]);
+        assert_eq!(live_bytes(&db).unwrap(), newer.len() as u64);
     }
 
     #[test]
