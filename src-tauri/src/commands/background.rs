@@ -811,8 +811,8 @@ pub async fn remove_background(
     .await
 }
 
-/// [`remove_background`] without Tauri, with the provider injected for tests. An unclaimed
-/// sidecar is rejected early to save a cloud request; the check before the write decides.
+/// [`remove_background`] without Tauri, with the provider injected for tests. An unclaimed sidecar
+/// and a frame over its own animation are rejected before the paid request, the write rechecks.
 pub async fn remove_background_with(
     path: String,
     output: Option<(String, ExistingDestination)>,
@@ -826,6 +826,7 @@ pub async fn remove_background_with(
         if let Some(destination) = early_destination {
             let destination = crate::utils::resolve_output_path(&destination)?;
             crate::commands::file_ops::refuse_unclaimed_sidecar(&destination)?;
+            crate::commands::file_ops::refuse_frame_loss_early(&path, &destination)?;
         }
         let revision = writes_result
             .then(|| ContentRevision::read(&path))

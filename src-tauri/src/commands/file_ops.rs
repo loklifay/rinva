@@ -2114,6 +2114,16 @@ pub(crate) fn refuse_frame_loss(source: &str, edit: &FileEdit) -> CommandResult<
     Ok(())
 }
 
+/// [`refuse_frame_loss`] before the edit is taken, to fail before slow or paid work. Only
+/// preliminary: the file may change until the check under the edit.
+pub(crate) fn refuse_frame_loss_early(source: &str, destination: &Path) -> CommandResult<()> {
+    let targets_source = crate::file_edit::same_file(Path::new(source), destination);
+    if crate::frame_rewrite::replaces_frames_of(source, targets_source)? {
+        return Err(frames_would_be_lost(source));
+    }
+    Ok(())
+}
+
 impl ChosenDestination {
     pub(crate) fn claim(path: &str, existing: ExistingDestination) -> CommandResult<Self> {
         let edit = edit_destination(path)?;

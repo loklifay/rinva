@@ -24,6 +24,11 @@ static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(Ha
 /// Wakes all waiters when an edit finishes; concurrent edits are few.
 static FINISHED: Condvar = Condvar::new();
 
+/// Whether two spellings name one file, by the key [`FileEdit::targets`] compares.
+pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
+    edit_key(left) == edit_key(right)
+}
+
 /// Edit-queue key, equal for all spellings of a file: built from the canonicalized parent (as
 /// [`crate::utils::resolve_output_path`] does), since the file may not exist yet.
 fn edit_key(path: &Path) -> String {

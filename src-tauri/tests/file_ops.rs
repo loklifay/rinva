@@ -2230,17 +2230,25 @@ async fn background_removal_over_its_own_animation_is_refused() {
     }
     let before = std::fs::read(&source).expect("read source");
     let path = source.to_string_lossy().to_string();
+    let asked = std::sync::atomic::AtomicBool::new(false);
 
     let error = remove_background_with(
         path.clone(),
         Some((path, ExistingDestination::Overwrite)),
         CancelSignal::new(),
-        async |frame| Ok(frame.to_rgba8()),
+        async |frame| {
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(frame.to_rgba8())
+        },
     )
     .await
     .expect_err("one frame over the animation must be refused");
 
     assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
+    assert!(
+        !asked.load(std::sync::atomic::Ordering::Relaxed),
+        "the provider must not be asked"
+    );
     assert_eq!(std::fs::read(&source).expect("re-read source"), before);
 }
 

@@ -23,7 +23,12 @@ use std::path::Path;
 /// A source with images [`rewrite`] cannot carry (HEIF and AVIF sequences and collections, JPEG XL
 /// animation) is refused, since one frame written over it drops the rest.
 pub(crate) fn replaces_frames(source: &str, edit: &FileEdit) -> CommandResult<bool> {
-    if !edit.targets(source) {
+    replaces_frames_of(source, edit.targets(source))
+}
+
+/// [`replaces_frames`] for a write whose target is or is not `source`.
+pub(crate) fn replaces_frames_of(source: &str, targets_source: bool) -> CommandResult<bool> {
+    if !targets_source {
         return Ok(false);
     }
     if crate::frames::unpaged_image_count(source)?.is_some_and(|count| count > 1) {
