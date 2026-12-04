@@ -76,21 +76,38 @@ describe('formats that keep every frame', () => {
 describe('frame controls of the conversion dialog', () => {
     it('a single frame needs neither the option nor the selector', () => {
         expect(frameChoice('gif', 'jpg', 1, true)).toEqual({
-            keepAllToggle: 'hidden',
+            showsKeepAllToggle: false,
             keepsAllFrames: false,
-            showsFrameSelector: false
+            showsFrameSelector: false,
+            overwriteKeepsFrames: false
         });
     });
 
     it('a format without frames offers only the selector', () => {
         expect(frameChoice('gif', 'jpg', 5, true)).toEqual({
-            keepAllToggle: 'hidden',
+            showsKeepAllToggle: false,
             keepsAllFrames: false,
-            showsFrameSelector: true
+            showsFrameSelector: true,
+            overwriteKeepsFrames: false
         });
     });
 
-    it('the source format keeps every frame whatever the option says', () => {
+    it('an animated format follows the option', () => {
+        expect(frameChoice('png', 'gif', 5, true)).toEqual({
+            showsKeepAllToggle: true,
+            keepsAllFrames: true,
+            showsFrameSelector: false,
+            overwriteKeepsFrames: false
+        });
+        expect(frameChoice('webp', 'png', 5, false)).toEqual({
+            showsKeepAllToggle: true,
+            keepsAllFrames: false,
+            showsFrameSelector: true,
+            overwriteKeepsFrames: false
+        });
+    });
+
+    it('one frame of the source format warns that a write over the source keeps every frame', () => {
         for (const [source, target] of [
             ['gif', 'gif'],
             ['png', 'png'],
@@ -98,24 +115,13 @@ describe('frame controls of the conversion dialog', () => {
             ['tif', 'tiff']
         ] as const) {
             expect(frameChoice(source, target, 5, false), source).toEqual({
-                keepAllToggle: 'locked',
-                keepsAllFrames: true,
-                showsFrameSelector: false
+                showsKeepAllToggle: true,
+                keepsAllFrames: false,
+                showsFrameSelector: true,
+                overwriteKeepsFrames: true
             });
+            expect(frameChoice(source, target, 5, true).overwriteKeepsFrames, source).toBe(false);
         }
-    });
-
-    it('another animated format follows the option', () => {
-        expect(frameChoice('png', 'gif', 5, true)).toEqual({
-            keepAllToggle: 'optional',
-            keepsAllFrames: true,
-            showsFrameSelector: false
-        });
-        expect(frameChoice('webp', 'png', 5, false)).toEqual({
-            keepAllToggle: 'optional',
-            keepsAllFrames: false,
-            showsFrameSelector: true
-        });
     });
 });
 

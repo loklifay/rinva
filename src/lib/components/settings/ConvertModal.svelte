@@ -274,6 +274,7 @@
                 const requestId = nextBatchId();
                 runningRequestId = requestId;
                 runningIsTrace = trace;
+                let keptEveryFrame = false;
                 const converted = await writeResolvingConflict(
                     currentImage.path,
                     destination,
@@ -295,6 +296,8 @@
                                   frame,
                                   svgWidth: svgSize?.width,
                                   svgHeight: svgSize?.height
+                              }).then((result) => {
+                                  keptEveryFrame = result.keptEveryFrame;
                               })
                 );
                 if (!converted) return;
@@ -313,7 +316,9 @@
                 if (svgSize) settingsStore.setConvertSvgExportSize(svgSize.width, svgSize.height);
 
                 open = false;
-                toast.success($t('toast.imageConverted'));
+                toast.success(
+                    keptEveryFrame ? $t('toast.convertKeptEveryFrame') : $t('toast.imageConverted')
+                );
             }
         } catch (e) {
             if (!isCancelled(e)) error = errorText(e);
@@ -369,26 +374,20 @@
             </ToggleGroup>
         </div>
 
-        {#if frames.keepAllToggle !== 'hidden'}
-            {@const locked = frames.keepAllToggle === 'locked'}
+        {#if frames.showsKeepAllToggle}
             {@const pages = frameInfo?.kind === 'pages'}
             <div class="section">
-                <label class="animated-toggle" class:locked>
-                    <input
-                        type="checkbox"
-                        checked={frames.keepsAllFrames}
-                        disabled={locked}
-                        onchange={(event) => (keepAllFrames = event.currentTarget.checked)}
-                    />
+                <label class="animated-toggle">
+                    <input type="checkbox" bind:checked={keepAllFrames} />
                     <span>
                         {pages ? $t('convert.keepAllPages') : $t('convert.keepAllFrames')}
                     </span>
                 </label>
-                {#if locked}
+                {#if frames.overwriteKeepsFrames}
                     <p class="background-hint">
                         {pages
-                            ? $t('convert.keepAllPagesLocked')
-                            : $t('convert.keepAllFramesLocked')}
+                            ? $t('convert.overwriteKeepsPages')
+                            : $t('convert.overwriteKeepsFrames')}
                     </p>
                 {/if}
             </div>
@@ -607,10 +606,6 @@
         gap: var(--space-sm);
         cursor: pointer;
         font-size: var(--font-lg);
-    }
-
-    .animated-toggle.locked {
-        cursor: default;
     }
 
     .frame-preview {

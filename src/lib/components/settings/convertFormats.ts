@@ -71,35 +71,28 @@ export function keepsEveryFrame(sourceExtension: string, format: OutputFormat): 
 }
 
 export interface FrameChoice {
-    /** `locked` shows the option checked and disabled. */
-    keepAllToggle: 'hidden' | 'optional' | 'locked';
+    showsKeepAllToggle: boolean;
     keepsAllFrames: boolean;
     showsFrameSelector: boolean;
+    /** One frame of the source's own format: a write over the source still keeps every frame. */
+    overwriteKeepsFrames: boolean;
 }
 
-/**
- * Frame controls for a source of `frameCount` frames. The source's own format always keeps every
- * frame: the default destination is the source itself, and a write over it drops no frames.
- */
+/** Frame controls for a source of `frameCount` frames. */
 export function frameChoice(
     sourceExtension: string,
     format: OutputFormat,
     frameCount: number,
     keepAllFrames: boolean
 ): FrameChoice {
-    if (frameCount <= 1) {
-        return { keepAllToggle: 'hidden', keepsAllFrames: false, showsFrameSelector: false };
-    }
-    if (!keepsEveryFrame(sourceExtension, format)) {
-        return { keepAllToggle: 'hidden', keepsAllFrames: false, showsFrameSelector: true };
-    }
-    if (containerOf(sourceExtension) === format) {
-        return { keepAllToggle: 'locked', keepsAllFrames: true, showsFrameSelector: false };
-    }
+    const several = frameCount > 1;
+    const toggle = several && keepsEveryFrame(sourceExtension, format);
+    const keepsAllFrames = toggle && keepAllFrames;
     return {
-        keepAllToggle: 'optional',
-        keepsAllFrames: keepAllFrames,
-        showsFrameSelector: !keepAllFrames
+        showsKeepAllToggle: toggle,
+        keepsAllFrames,
+        showsFrameSelector: several && !keepsAllFrames,
+        overwriteKeepsFrames: toggle && !keepAllFrames && containerOf(sourceExtension) === format
     };
 }
 

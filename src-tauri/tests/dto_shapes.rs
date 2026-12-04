@@ -7,7 +7,7 @@ use rinva_lib::commands::batch::{BatchEditOutcome, FileFailure};
 use rinva_lib::commands::duplicates::{
     DeleteDuplicatesOutcome, DuplicateGroup, DuplicateImage, ScanProgress, ScanRequest,
 };
-use rinva_lib::commands::file_ops::{ConvertSource, FileDates, FramePreview};
+use rinva_lib::commands::file_ops::{ConvertSource, Converted, FileDates, FramePreview};
 use rinva_lib::commands::print::PaperSize;
 use rinva_lib::commands::trash_restore::{DeletedImageInfo, TrashOutcome};
 use rinva_lib::date_taken::{DateChange, DatePreview};
@@ -87,6 +87,10 @@ fn dto_shapes_snapshot() {
     let frame_info = FrameInfo {
         frame_count: 16,
         kind: FrameKind::Animation,
+    };
+
+    let converted = Converted {
+        kept_every_frame: true,
     };
 
     let convert_source = ConvertSource {
@@ -181,6 +185,7 @@ fn dto_shapes_snapshot() {
             "FileDates": file_dates,
             "FrameInfo": frame_info,
             "ConvertSource": convert_source,
+            "Converted": converted,
             "FramePreview": frame_preview,
             "ImageMetadata": image_metadata,
             "MetadataPatch": metadata_patch,

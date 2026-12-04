@@ -587,10 +587,14 @@ async fn converting_an_animation_into_its_own_format_keeps_every_frame() {
     for path in animations(dir.path()) {
         let before = composed(&path);
 
-        convert_image_cancellable(convert_over(&path, Some(1)), Default::default())
+        let converted = convert_image_cancellable(convert_over(&path, Some(1)), Default::default())
             .await
             .unwrap();
 
+        assert!(
+            converted.kept_every_frame,
+            "{path:?}: the dialog must say so"
+        );
         assert_converted(&path, &composed(&path), &before);
         assert_eq!(plays(&path), PLAYS, "{path:?}");
     }
@@ -616,6 +620,21 @@ async fn converting_into_a_new_file_of_the_same_format_keeps_every_frame() {
 
         assert_converted(&copy, &composed(&copy), &composed(&path));
         assert_eq!(plays(&copy), PLAYS, "{copy:?}");
+
+        let single = dir.path().join(format!("single.{}", ext(&path)));
+        let converted = convert_image_cancellable(
+            ConvertOptions {
+                dest_path: text(&single),
+                existing: ExistingDestination::Refuse,
+                ..convert_over(&path, Some(1))
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!converted.kept_every_frame, "{single:?}");
+        let frames = rinva_lib::frames::frame_info(&text(&single)).unwrap();
+        assert_eq!(frames.frame_count, 1, "{single:?}: the chosen frame alone");
     }
 
     let path = dir.path().join("pages.tiff");

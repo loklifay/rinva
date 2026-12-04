@@ -5,6 +5,7 @@ import type { ImageData, ImageEntry } from './image';
 import type {
     BatchEditOutcome,
     ConvertSource,
+    Converted,
     DateChange,
     DatePreview,
     FileDates,
@@ -139,6 +140,10 @@ const samples: Record<string, unknown> = {
         kind: 'animation',
         hasAlpha: false
     } satisfies ConvertSource,
+
+    Converted: {
+        keptEveryFrame: false
+    } satisfies Converted,
 
     FramePreview: {
         dataUrl: '',

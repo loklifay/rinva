@@ -49,10 +49,16 @@ export interface TraceOptions {
     pathPrecision?: number;
 }
 
+export interface Converted {
+    /** The chosen frame was ignored: the result replaced its own multi-frame source. */
+    keptEveryFrame: boolean;
+}
+
 /** `requestId` is the cancellation key; animated WebP compression can run for a long time. */
-export async function convertImage(requestId: number, options: ConvertOptions): Promise<void> {
-    await invoke('convert_image', { requestId, options });
+export async function convertImage(requestId: number, options: ConvertOptions): Promise<Converted> {
+    const converted = await invoke<Converted>('convert_image', { requestId, options });
     reportOwnWrites([options.destPath]);
+    return converted;
 }
 
 export async function getFrameInfo(path: string): Promise<FrameInfo> {

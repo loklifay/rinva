@@ -1896,12 +1896,20 @@ pub struct TraceOptions {
     pub path_precision: Option<u32>,
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Converted {
+    /// The chosen frame was ignored: the result replaced its own multi-frame source, which keeps
+    /// every frame.
+    pub kept_every_frame: bool,
+}
+
 #[tauri::command]
 pub async fn convert_image(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
     request_id: u64,
     options: ConvertOptions,
-) -> CommandResult<()> {
+) -> CommandResult<Converted> {
     let guard = cancel.begin(request_id);
     convert_image_cancellable(options, guard.token()).await
 }
@@ -1911,7 +1919,7 @@ pub async fn convert_image(
 pub async fn convert_image_cancellable(
     options: ConvertOptions,
     token: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> CommandResult<()> {
+) -> CommandResult<Converted> {
     crate::archive::ensure_ready(&options.source_path).await?;
     crate::read_only::deny_write(&options.dest_path)?;
 
@@ -1919,7 +1927,7 @@ pub async fn convert_image_cancellable(
     let source_path = options.source_path.clone();
     let format = options.format.to_lowercase();
 
-    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+    tokio::task::spawn_blocking(move || -> CommandResult<Converted> {
         stop.interrupted()?;
         let target_format = output_format(&format)?;
 
@@ -1958,8 +1966,13 @@ pub async fn convert_image_cancellable(
                 Some(&stop),
             )?;
             destination.commit();
-            return Ok(());
+            return Ok(Converted {
+                kept_every_frame: replaces && options.frame.is_some(),
+            });
         }
+        let as_asked = Converted {
+            kept_every_frame: false,
+        };
         if all_frames && crate::frame_rewrite::converts_animation(&source_path, target_format) {
             crate::frame_rewrite::convert_animation(
                 &source_path,
@@ -1969,7 +1982,7 @@ pub async fn convert_image_cancellable(
                 Some(&stop),
             )?;
             destination.commit();
-            return Ok(());
+            return Ok(as_asked);
         }
         let source_ext = ext_of(&source_path);
 
@@ -2045,10 +2058,9 @@ pub async fn convert_image_cancellable(
             Ok(())
         })?;
         destination.commit();
-        Ok(())
+        Ok(as_asked)
     })
-    .await??;
-    Ok(())
+    .await?
 }
 
 /// Fails with `FileExists` if only an unclaimed `.xmp` sidecar has this name. Call before
