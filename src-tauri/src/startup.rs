@@ -51,12 +51,29 @@ struct Rect {
     h: u32,
 }
 
+/// Part of the title bar that must lie on a screen for the window to be dragged back, in physical
+/// pixels: the full width of a narrower window and half the height of the strip.
+const GRAB_WIDTH: u32 = 96;
+const GRAB_HEIGHT: u32 = 24;
+
 impl Rect {
-    fn intersects(self, other: Rect) -> bool {
-        self.overlap_area(other) > 0
+    /// Whether the window can be grabbed by its title bar on `screen`. A corner that merely
+    /// touches the screen does not count.
+    fn title_bar_on(self, screen: Rect) -> bool {
+        let strip = Rect {
+            h: GRAB_HEIGHT.min(self.h),
+            ..self
+        };
+        let (width, height) = strip.overlap(screen);
+        width >= u64::from(GRAB_WIDTH.min(self.w)) && height * 2 >= u64::from(strip.h)
     }
 
     fn overlap_area(self, other: Rect) -> u64 {
+        let (width, height) = self.overlap(other);
+        width * height
+    }
+
+    fn overlap(self, other: Rect) -> (u64, u64) {
         let left = i64::from(self.x).max(i64::from(other.x));
         let right =
             (i64::from(self.x) + i64::from(self.w)).min(i64::from(other.x) + i64::from(other.w));
@@ -65,7 +82,7 @@ impl Rect {
             (i64::from(self.y) + i64::from(self.h)).min(i64::from(other.y) + i64::from(other.h));
         let width = u64::try_from(right - left).unwrap_or(0);
         let height = u64::try_from(bottom - top).unwrap_or(0);
-        width * height
+        (width, height)
     }
 }
 
@@ -224,9 +241,9 @@ fn placement(
     };
     let (fallback_rect, fallback_scale) = fallback;
     let stays = if open_with_file {
-        r.intersects(fallback_rect)
+        r.title_bar_on(fallback_rect)
     } else {
-        screens.iter().any(|&(screen, _)| r.intersects(screen))
+        screens.iter().any(|&(screen, _)| r.title_bar_on(screen))
     };
     if stays {
         return Placement::Saved(r);
@@ -390,7 +407,7 @@ pub fn move_hidden_window_to_cursor_monitor(window: &WebviewWindow) {
         w: size.width,
         h: size.height,
     };
-    if current.intersects(monitor_rect(&monitor)) {
+    if current.title_bar_on(monitor_rect(&monitor)) {
         return;
     }
     let (w, h) = match window.scale_factor() {
@@ -461,6 +478,37 @@ mod tests {
         assert_eq!(
             placement(Some(straddling), &screens, (above, 1.0), true),
             Placement::Centered(667, 400)
+        );
+    }
+
+    #[test]
+    fn a_window_whose_title_bar_is_off_screen_is_centered() {
+        let corner_only = Rect {
+            x: -1270,
+            y: -790,
+            w: 1280,
+            h: 800,
+        };
+        let below_the_title_bar = Rect {
+            x: 100,
+            y: 1070,
+            w: 1280,
+            h: 800,
+        };
+        let edge_strip = window_at(1910, 1280, 800);
+        let screens = [(LEFT, 1.0)];
+
+        for lost in [corner_only, below_the_title_bar, edge_strip] {
+            assert_eq!(
+                placement(Some(lost), &screens, (LEFT, 1.0), false),
+                Placement::Centered(1280, 800),
+                "{lost:?}"
+            );
+        }
+        let mostly_off = window_at(1700, 1280, 800);
+        assert_eq!(
+            placement(Some(mostly_off), &screens, (LEFT, 1.0), false),
+            Placement::Saved(mostly_off)
         );
     }
 
