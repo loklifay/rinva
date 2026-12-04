@@ -2459,6 +2459,8 @@
         "loading": "Загрузка принтеров...",
         "success": "Отправлено на печать",
         "error": "Ошибка печати",
+        "paperSubstituted": "Принтер печатает на {actual}, а не на выбранном {selected}",
+        "paperMillimeters": "{width} × {height} мм",
         "preview": "Предпросмотр",
         "offline": "не в сети",
         "layout": "Снимков на листе",

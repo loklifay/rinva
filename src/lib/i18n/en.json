@@ -2459,6 +2459,8 @@
         "loading": "Loading printers...",
         "success": "Sent to printer",
         "error": "Print failed",
+        "paperSubstituted": "The printer prints on {actual}, not on the selected {selected}",
+        "paperMillimeters": "{width} × {height} mm",
         "preview": "Preview",
         "offline": "offline",
         "layout": "Photos per sheet",

@@ -429,17 +429,27 @@ export async function getPrinters(): Promise<PrinterInfo[]> {
     return await invoke<PrinterInfo[]>('get_printers');
 }
 
+export interface PaperSize {
+    widthMm: number;
+    heightMm: number;
+}
+
 /**
- * Paper size is in millimeters and already in print orientation, as for the preview.
- * Needed by printing without GDI, where the backend lays out the sheet itself.
+ * Paper size in millimeters and print orientation, for printing without GDI. Returns the paper
+ * the driver put in place of the requested one, `null` when it kept it.
  */
 export async function printImages(
     items: PrintItem[],
     settings: PrintSettings,
     paperWidth: number,
     paperHeight: number
-): Promise<void> {
-    return await invoke('print_images', { items, settings, paperWidth, paperHeight });
+): Promise<PaperSize | null> {
+    return await invoke<PaperSize | null>('print_images', {
+        items,
+        settings,
+        paperWidth,
+        paperHeight
+    });
 }
 
 /** Preview sheet; `page` is the sheet shown, the last one if the requested sheet no longer exists. */

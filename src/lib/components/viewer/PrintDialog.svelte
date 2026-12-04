@@ -13,6 +13,7 @@
         printImages
     } from '#lib/services/tauri/index.js';
     import type {
+        PaperSize,
         PrintCaption,
         PrinterInfo,
         PrintItem,
@@ -325,12 +326,38 @@
         return path ? (thumbs[path] ?? null) : null;
     }
 
+    /** The dialog's name for a sheet of that size in either orientation, else its size. */
+    function paperLabel({ widthMm, heightMm }: PaperSize): string {
+        const [short, long] = [Math.min(widthMm, heightMm), Math.max(widthMm, heightMm)];
+        const named = Object.entries(PAPER_SIZES).find(
+            ([, size]) => Math.abs(size.w - short) <= 2 && Math.abs(size.h - long) <= 2
+        );
+        if (named) return named[0];
+        return $t('print.paperMillimeters', {
+            values: { width: Math.round(widthMm), height: Math.round(heightMm) }
+        });
+    }
+
     async function handlePrint() {
         if (!selectedPrinter) return;
         printing = true;
+        const selected = paperSize;
         try {
-            await printImages(items, currentSettings(), paper.width, paper.height);
-            toast.success($t('print.success'));
+            const substituted = await printImages(
+                items,
+                currentSettings(),
+                paper.width,
+                paper.height
+            );
+            if (substituted) {
+                toast.warning(
+                    $t('print.paperSubstituted', {
+                        values: { actual: paperLabel(substituted), selected }
+                    })
+                );
+            } else {
+                toast.success($t('print.success'));
+            }
             open = false;
         } catch (e) {
             toast.error(`${$t('print.error')}: ${errorText(e)}`);

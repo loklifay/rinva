@@ -742,7 +742,7 @@ mod win {
         items: &[PrintItem],
         settings: &PrintSettings,
         paper_mm: (f64, f64),
-    ) -> CommandResult<()> {
+    ) -> CommandResult<Option<PaperSize>> {
         let winspool = to_wide("WINSPOOL");
         let printer = to_wide(&settings.printer_name);
         let devmode = devmode_for_sheet(
@@ -771,10 +771,10 @@ mod win {
         let _dc_guard = HdcGuard(dc);
 
         // SAFETY: the device context was just created and is live.
-        let sheet = unsafe {
+        let (sheet, reports_paper) = unsafe {
             let caps = |index| f64::from(GetDeviceCaps(Some(dc), index));
             let (printable_width, printable_height) = (caps(HORZRES), caps(VERTRES));
-            DeviceSheet {
+            let sheet = DeviceSheet {
                 // Some virtual devices report no physical size: their printable area is the paper.
                 paper_width: caps(PHYSICALWIDTH).max(printable_width),
                 paper_height: caps(PHYSICALHEIGHT).max(printable_height),
@@ -784,8 +784,21 @@ mod win {
                 printable_height,
                 dpi_x: caps(LOGPIXELSX),
                 dpi_y: caps(LOGPIXELSY),
-            }
+            };
+            (
+                sheet,
+                caps(PHYSICALWIDTH) > 0.0 && caps(PHYSICALHEIGHT) > 0.0,
+            )
         };
+        let substituted = (reports_paper && sheet.dpi_x > 0.0 && sheet.dpi_y > 0.0)
+            .then(|| {
+                let printed = (
+                    sheet.paper_width / sheet.dpi_x * 25.4,
+                    sheet.paper_height / sheet.dpi_y * 25.4,
+                );
+                substituted_paper(paper_mm, printed)
+            })
+            .flatten();
         let grid = device_grid(sheet, &settings.layout)?;
         let pages = page_slots(items.len(), settings.layout.copies(), grid.cells.len());
         let caption_font = (CAPTION_FONT_MM / 25.4 * sheet.dpi_y).round() as i32;
@@ -880,7 +893,7 @@ mod win {
             return Err(CommandError::new(ErrorCode::PrintFailed, "EndDoc failed"));
         }
 
-        Ok(())
+        Ok(substituted)
     }
 
     #[cfg(test)]
@@ -1037,7 +1050,7 @@ mod unix {
         items: &[PrintItem],
         settings: &PrintSettings,
         paper_mm: (f64, f64),
-    ) -> CommandResult<()> {
+    ) -> CommandResult<Option<PaperSize>> {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -1065,7 +1078,8 @@ mod unix {
                 format!("lp failed: {stderr}"),
             ));
         }
-        Ok(())
+        // `lp` does not report the paper it chose.
+        Ok(None)
     }
 }
 
@@ -1082,6 +1096,31 @@ pub async fn get_printers() -> CommandResult<Vec<PrinterInfo>> {
         }
     })
     .await?
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaperSize {
+    pub width_mm: f64,
+    pub height_mm: f64,
+}
+
+/// The dialog rounds Letter and Legal to whole millimeters, and a device reports its paper in
+/// whole pixels.
+const SAME_PAPER_MM: f64 = 2.0;
+
+/// The paper a device prints on when it is not the `requested` one. Both sizes are in
+/// millimeters, and orientation is ignored: a turned sheet is the same paper.
+pub fn substituted_paper(requested: (f64, f64), printed: (f64, f64)) -> Option<PaperSize> {
+    let sides = |(width, height): (f64, f64)| (width.min(height), width.max(height));
+    let (requested_short, requested_long) = sides(requested);
+    let (printed_short, printed_long) = sides(printed);
+    let same = (requested_short - printed_short).abs() <= SAME_PAPER_MM
+        && (requested_long - printed_long).abs() <= SAME_PAPER_MM;
+    (!same).then_some(PaperSize {
+        width_mm: printed.0,
+        height_mm: printed.1,
+    })
 }
 
 /// Sheet size in print-device pixels.
@@ -1488,15 +1527,15 @@ pub async fn preview_print_page(
     tokio::task::spawn_blocking(move || plan.lay_out(&items, &layout)).await?
 }
 
-/// GDI asks the driver for the paper and lays out the sheet it confirms, while `lp` receives
-/// sheets pre-rendered at the paper size ([`sheets_pdf`]).
+/// GDI lays out the sheet the driver confirms, `lp` gets pre-rendered sheets ([`sheets_pdf`]).
+/// Returns the paper the driver put in place of the requested one.
 #[tauri::command]
 pub async fn print_images(
     items: Vec<PrintItem>,
     settings: PrintSettings,
     paper_width: f64,
     paper_height: f64,
-) -> CommandResult<()> {
+) -> CommandResult<Option<PaperSize>> {
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {
@@ -1563,6 +1602,44 @@ mod tests {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(settings(1, value).custom_scale_factor(), 1.0);
         }
+    }
+
+    #[test]
+    fn the_requested_paper_in_either_orientation_is_not_a_substitution() {
+        // The dialog's Letter against the driver's, and A4 measured in whole 600 dpi pixels.
+        let kept = [
+            ((216.0, 279.0), (215.9, 279.4)),
+            (
+                (210.0, 297.0),
+                (4961.0 / 600.0 * 25.4, 7016.0 / 600.0 * 25.4),
+            ),
+            ((297.0, 210.0), (210.0, 297.0)),
+        ];
+        for (requested, printed) in kept {
+            assert_eq!(
+                substituted_paper(requested, printed),
+                None,
+                "{requested:?} printed as {printed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_paper_from_the_driver_is_reported_as_printed() {
+        assert_eq!(
+            substituted_paper((100.0, 150.0), (215.9, 279.4)),
+            Some(PaperSize {
+                width_mm: 215.9,
+                height_mm: 279.4
+            })
+        );
+        assert_eq!(
+            substituted_paper((297.0, 210.0), (279.4, 215.9)),
+            Some(PaperSize {
+                width_mm: 279.4,
+                height_mm: 215.9
+            })
+        );
     }
 }
 

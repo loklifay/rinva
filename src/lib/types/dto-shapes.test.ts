@@ -11,6 +11,7 @@ import type {
     FrameInfo,
     ImageMetadata,
     MetadataPatch,
+    PaperSize,
     StorageInfo
 } from '#lib/services/tauri/index.js';
 import type { DeletedImageInfo, TrashOutcome } from '#lib/services/tauri/trashService.js';
@@ -136,6 +137,8 @@ const samples: Record<string, unknown> = {
         root: '',
         marker: ''
     } satisfies StorageInfo,
+
+    PaperSize: { widthMm: 0, heightMm: 0 } satisfies PaperSize,
 
     ImageMetadata: {
         title: '',

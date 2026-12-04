@@ -36,17 +36,21 @@ const mockPreview = vi.fn(
 );
 
 const thumbnails: { path: string; resolve: (result: { data: string }) => void }[] = [];
+const mockPrint = vi.fn();
 
 vi.mock('#lib/services/tauri/index.js', () => ({
     getPrinters: () => Promise.resolve([{ name: 'Office', isDefault: true, isOnline: true }]),
     previewPrintPage: (...args: unknown[]) => mockPreview(...args),
     generateThumbnail: (path: string) =>
         new Promise((resolve) => thumbnails.push({ path, resolve })),
-    printImages: vi.fn()
+    printImages: (...args: unknown[]) => mockPrint(...args)
 }));
 
 const mockDiscard = vi.hoisted(() => vi.fn());
 vi.mock('#lib/services/thumbnail-cache.js', () => ({ discardThumbUrl: mockDiscard }));
+
+const mockToast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn() }));
+vi.mock('#lib/stores/toast.svelte.js', () => ({ toast: mockToast }));
 
 const ITEMS = [{ path: 'C:/a.png' }, { path: 'C:/b.png' }, { path: 'C:/c.png' }];
 
@@ -189,5 +193,19 @@ describe('print preview', () => {
         await deliverThumbnail('C:/b.png', 'blob:b');
 
         expect(mockDiscard.mock.calls.map(([url]) => url)).toEqual(['blob:a', 'blob:b']);
+    });
+
+    it('a paper the driver put in place of the chosen one is reported instead of success', async () => {
+        mockPrint.mockResolvedValueOnce({ widthMm: 215.9, heightMm: 279.4 });
+        mockToast.success.mockClear();
+        mockToast.warning.mockClear();
+        await open();
+        await vi.waitFor(() => expect(button('print.printButton').disabled).toBe(false));
+
+        button('print.printButton').click();
+
+        await vi.waitFor(() => expect(mockToast.warning).toHaveBeenCalledTimes(1));
+        expect(mockToast.warning).toHaveBeenCalledWith('print.paperSubstituted');
+        expect(mockToast.success).not.toHaveBeenCalled();
     });
 });

@@ -8,6 +8,7 @@ use rinva_lib::commands::duplicates::{
     DeleteDuplicatesOutcome, DuplicateGroup, DuplicateImage, ScanProgress, ScanRequest,
 };
 use rinva_lib::commands::file_ops::FileDates;
+use rinva_lib::commands::print::PaperSize;
 use rinva_lib::commands::trash_restore::{DeletedImageInfo, TrashOutcome};
 use rinva_lib::date_taken::{DateChange, DatePreview};
 use rinva_lib::error::{CommandError, ErrorCode};
@@ -153,6 +154,11 @@ fn dto_shapes_snapshot() {
         marker: "portable.txt".into(),
     };
 
+    let paper_size = PaperSize {
+        width_mm: 215.9,
+        height_mm: 279.4,
+    };
+
     insta::assert_json_snapshot!(
         "dto_shapes",
         json!({
@@ -175,6 +181,7 @@ fn dto_shapes_snapshot() {
             "DateChangeFromModified": date_changes[2],
             "DatePreview": date_preview,
             "StorageInfo": storage_info,
+            "PaperSize": paper_size,
         })
     );
 }
