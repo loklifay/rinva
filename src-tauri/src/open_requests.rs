@@ -27,18 +27,23 @@ struct Burst {
 #[derive(Default)]
 pub struct OpenRequests(Mutex<Burst>);
 
-pub fn image_arguments(args: &[String]) -> Vec<String> {
+/// Image files among the arguments, as absolute paths. Relative ones are resolved against
+/// `cwd`, which a second instance forwards.
+pub fn image_arguments(args: &[String], cwd: &Path) -> Vec<String> {
     args.iter()
         .skip(1)
-        .filter(|arg| {
-            let path = Path::new(arg.as_str());
+        .map(|arg| {
+            let joined = cwd.join(arg);
+            std::path::absolute(&joined).unwrap_or(joined)
+        })
+        .filter(|path| {
             path.is_file()
                 && path
                     .extension()
                     .and_then(|extension| extension.to_str())
                     .is_some_and(crate::utils::is_supported_extension)
         })
-        .cloned()
+        .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -157,7 +162,24 @@ mod tests {
             as_string(&dir.path().join("missing.jpg")),
         ];
 
-        assert_eq!(image_arguments(&args), vec![as_string(&image)]);
+        assert_eq!(image_arguments(&args, dir.path()), vec![as_string(&image)]);
+    }
+
+    #[test]
+    fn a_relative_argument_is_resolved_against_the_sender_directory() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let sender = dir.path().join("sender");
+        std::fs::create_dir(&sender).expect("create sender dir");
+        let image = sender.join("a.png");
+        std::fs::write(&image, b"png").expect("write image");
+
+        let args = vec!["rinva.exe".to_string(), "a.png".to_string()];
+
+        assert_eq!(
+            image_arguments(&args, &sender),
+            vec![image.to_string_lossy().to_string()]
+        );
+        assert!(image_arguments(&args, dir.path()).is_empty());
     }
 
     #[cfg(windows)]

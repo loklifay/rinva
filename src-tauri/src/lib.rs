@@ -93,8 +93,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(window_state_plugin())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            open_requests::forward(app, open_requests::image_arguments(&args));
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let files = open_requests::image_arguments(&args, std::path::Path::new(&cwd));
+            open_requests::forward(app, files);
         }))
         .on_menu_event(resident::on_menu_event)
         .on_tray_icon_event(resident::on_tray_icon_event)
@@ -268,7 +269,10 @@ pub fn run() {
         .setup(|app| {
             // Debug and past the single-instance check, so a normal launch creates no log file.
             tracing::debug!("application storage: {}", app_dirs::describe());
-            let boot_files = open_requests::image_arguments(&std::env::args().collect::<Vec<_>>());
+            let boot_files = open_requests::image_arguments(
+                &std::env::args().collect::<Vec<_>>(),
+                &std::env::current_dir().unwrap_or_default(),
+            );
             let boot_file = boot_files.first().cloned();
 
             let settings = commands::settings::load_settings_sync();
