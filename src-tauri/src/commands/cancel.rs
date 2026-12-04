@@ -5,16 +5,60 @@
 
 use crate::error::CommandResult;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Registry size that triggers a warning; not a cap, since dropping live entries breaks cancel.
 const TRACKED_WARN_AT: usize = 256;
 
+/// How long a cancellation of an unregistered id waits for its command. The command and the
+/// cancellation travel over IPC independently, so the cancellation can arrive first.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(10);
+
+/// Most cancellations also arrive after their command finished and are never claimed.
+const EARLY_CANCEL_CAP: usize = 256;
+
 #[derive(Default)]
-pub struct BatchCancelState(Mutex<HashMap<u64, CancelSignal>>);
+pub struct BatchCancelState(Mutex<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    tracked: HashMap<u64, CancelSignal>,
+    /// Cancellations of ids with no registration, oldest first.
+    early: VecDeque<(u64, Instant)>,
+}
+
+impl Registry {
+    fn forget_expired_early(&mut self, now: Instant) {
+        while self
+            .early
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) > EARLY_CANCEL_TTL)
+        {
+            self.early.pop_front();
+        }
+    }
+
+    fn take_early(&mut self, id: u64, now: Instant) -> bool {
+        self.forget_expired_early(now);
+        let Some(position) = self.early.iter().position(|&(early, _)| early == id) else {
+            return false;
+        };
+        self.early.remove(position);
+        true
+    }
+
+    fn remember_early(&mut self, id: u64, now: Instant) {
+        self.forget_expired_early(now);
+        if self.early.len() >= EARLY_CANCEL_CAP {
+            self.early.pop_front();
+        }
+        self.early.push_back((id, now));
+    }
+}
 
 /// Cancellation of one job in two forms: blocking tasks poll the flag between units of work,
 /// async tasks (network waits, semaphore queue) await the signal.
@@ -86,12 +130,20 @@ pub(crate) fn cancelled_error() -> crate::error::CommandError {
 }
 
 impl BatchCancelState {
-    /// Registers a job under the frontend id. The guard unregisters it, since a command can end
-    /// by error or by a panic in the blocking task.
+    /// Registers a job under the frontend id, already cancelled if its cancellation came first.
+    /// The guard unregisters it, since a command can end by error or by a panic in the blocking task.
     pub fn begin(&self, id: u64) -> CancelGuard<'_> {
+        self.begin_at(id, Instant::now())
+    }
+
+    fn begin_at(&self, id: u64, now: Instant) -> CancelGuard<'_> {
         let registration = CancelSignal::new();
         {
-            let mut tracked = self.0.lock();
+            let mut registry = self.0.lock();
+            if registry.take_early(id, now) {
+                registration.cancel();
+            }
+            let tracked = &mut registry.tracked;
             if tracked.len() >= TRACKED_WARN_AT {
                 tracked.retain(|_, entry| !entry.flag.load(Ordering::Relaxed));
                 if tracked.len() >= TRACKED_WARN_AT {
@@ -111,16 +163,23 @@ impl BatchCancelState {
     }
 
     pub(crate) fn cancel(&self, id: u64) {
+        self.cancel_at(id, Instant::now());
+    }
+
+    fn cancel_at(&self, id: u64, now: Instant) {
+        let mut registry = self.0.lock();
         // The entry stays until the guard drops, so the command sees the raised flag.
-        if let Some(entry) = self.0.lock().get(&id) {
+        if let Some(entry) = registry.tracked.get(&id) {
             entry.cancel();
+        } else {
+            registry.remember_early(id, now);
         }
     }
 
     /// Removes only the caller's own entry. The pointer comparison is required: the frontend
     /// counter restarts after a WebView reload, so another command may hold the same id.
     fn finish(&self, id: u64, flag: &Arc<AtomicBool>) {
-        let mut tracked = self.0.lock();
+        let tracked = &mut self.0.lock().tracked;
         if tracked
             .get(&id)
             .is_some_and(|existing| Arc::ptr_eq(&existing.flag, flag))
@@ -198,8 +257,8 @@ impl webpx::Stop for StopToken {
     }
 }
 
-/// Cancels the listed jobs. An unknown id is not an error: the job may have finished while the
-/// request was in transit over IPC.
+/// Cancels the listed jobs. An unknown id is not an error: the job may have finished, or not
+/// started yet, while the request was in transit over IPC.
 #[tauri::command]
 pub async fn cancel_batches(
     state: tauri::State<'_, BatchCancelState>,
@@ -258,8 +317,47 @@ mod tests {
         let state = BatchCancelState::default();
         drop(state.begin(3));
 
-        assert!(state.0.lock().is_empty());
+        assert!(state.0.lock().tracked.is_empty());
         state.cancel(3);
+    }
+
+    #[test]
+    fn a_cancellation_ahead_of_its_command_cancels_it_on_registration() {
+        let state = BatchCancelState::default();
+        state.cancel(9);
+
+        let guard = state.begin(9);
+
+        assert!(guard.is_cancelled());
+        drop(guard);
+        assert!(
+            !state.begin(9).is_cancelled(),
+            "an early cancellation is claimed only once"
+        );
+    }
+
+    #[test]
+    fn an_early_cancellation_expires_unclaimed() {
+        let state = BatchCancelState::default();
+        let now = Instant::now();
+        state.cancel_at(11, now);
+
+        let guard = state.begin_at(11, now + EARLY_CANCEL_TTL + Duration::from_secs(1));
+
+        assert!(!guard.is_cancelled());
+    }
+
+    #[test]
+    fn unclaimed_early_cancellations_stay_bounded() {
+        let state = BatchCancelState::default();
+        let flood = EARLY_CANCEL_CAP as u64 * 2;
+        for id in 0..flood {
+            state.cancel(id);
+        }
+
+        assert_eq!(state.0.lock().early.len(), EARLY_CANCEL_CAP);
+        assert!(!state.begin(0).is_cancelled(), "the oldest one is dropped");
+        assert!(state.begin(flood - 1).is_cancelled());
     }
 
     #[test]
