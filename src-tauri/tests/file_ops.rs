@@ -485,6 +485,98 @@ async fn conversion_over_an_animation_into_another_format_is_refused() {
     assert_eq!(std::fs::read(&source).expect("re-read source"), before);
 }
 
+fn isobmff_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A full box: version and flags before the body.
+fn isobmff_full_box(kind: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+    let mut payload = vec![version, 0, 0, 0];
+    payload.extend_from_slice(body);
+    isobmff_box(kind, &payload)
+}
+
+/// AVIF sequence of `frames` samples in a picture track. Only the boxes the frame count reads
+/// are present, so no pixels can be decoded from it.
+fn avif_sequence(frames: u32) -> Vec<u8> {
+    let mut file = isobmff_box(b"ftyp", b"avis\0\0\0\0avismif1");
+    let mut hdlr = 0u32.to_be_bytes().to_vec();
+    hdlr.extend_from_slice(b"pict");
+    hdlr.extend_from_slice(&[0; 12]);
+    let mut stsz = 0u32.to_be_bytes().to_vec();
+    stsz.extend_from_slice(&frames.to_be_bytes());
+    let stbl = isobmff_box(b"stbl", &isobmff_full_box(b"stsz", 0, &stsz));
+    let mut mdia = isobmff_full_box(b"hdlr", 0, &hdlr);
+    mdia.extend_from_slice(&isobmff_box(b"minf", &stbl));
+    let trak = isobmff_box(b"trak", &isobmff_box(b"mdia", &mdia));
+    file.extend_from_slice(&isobmff_box(b"moov", &trak));
+    file.extend_from_slice(&isobmff_box(b"mdat", &[0; 16]));
+    file
+}
+
+/// HEIF collection of `items` independent HEVC images.
+fn heif_collection(items: u16) -> Vec<u8> {
+    let mut file = isobmff_box(b"ftyp", b"heic\0\0\0\0mif1heic");
+    let mut iinf = items.to_be_bytes().to_vec();
+    for id in 1..=items {
+        let mut infe = id.to_be_bytes().to_vec();
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(b"hvc1");
+        iinf.extend_from_slice(&isobmff_full_box(b"infe", 2, &infe));
+    }
+    let meta = isobmff_full_box(b"meta", 0, &isobmff_full_box(b"iinf", 0, &iinf));
+    file.extend_from_slice(&meta);
+    file
+}
+
+/// The frame rewrite does not write HEIF or AVIF, so one frame over such a file would drop the rest.
+#[tokio::test]
+async fn pixel_writes_over_heif_sequences_and_collections_are_refused() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, bytes) in [
+        ("sequence.avif", avif_sequence(3)),
+        ("collection.heic", heif_collection(2)),
+    ] {
+        let source = dir.path().join(name);
+        std::fs::write(&source, &bytes).expect("write source");
+        let path = source.to_string_lossy().to_string();
+        let overwrite = ExistingDestination::Overwrite;
+
+        let saved = save_image_as(
+            path.clone(),
+            path.clone(),
+            overwrite,
+            90,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a rotation over the file must be refused");
+        let resized = resize_image(path.clone(), path.clone(), overwrite, 4, 3, true, None)
+            .await
+            .expect_err("a resize over the file must be refused");
+        let converted = convert_image_cancellable(
+            convert_options(&source, &source, overwrite),
+            Default::default(),
+        )
+        .await
+        .expect_err("a conversion over the file must be refused");
+
+        for error in [saved, resized, converted] {
+            assert_eq!(error.code(), ErrorCode::FramesWouldBeLost, "{name}");
+        }
+        assert_eq!(std::fs::read(&source).expect("re-read source"), bytes);
+    }
+}
+
 #[tokio::test]
 async fn save_as_writes_the_frame_the_viewer_shows() {
     let dir = tempfile::tempdir().expect("tempdir");

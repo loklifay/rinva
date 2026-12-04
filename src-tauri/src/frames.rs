@@ -69,12 +69,20 @@ pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
 /// Images the file stores, counting also those [`frame_info`] does not offer for paging: HEIF and
 /// AVIF sequences and collections, JPEG XL animation. Read without decoding pixels.
 pub fn stored_image_count(path: &str) -> CommandResult<u32> {
+    match unpaged_image_count(path)? {
+        Some(count) => Ok(count),
+        None => Ok(frame_info(path)?.frame_count),
+    }
+}
+
+/// Images of a format whose frames [`frame_info`] does not page; `None` for the formats it does.
+pub(crate) fn unpaged_image_count(path: &str) -> CommandResult<Option<u32>> {
     let count = match ext_of(path).as_str() {
         "heic" | "heif" | "avif" => crate::heif_images::image_count(path)?,
         "jxl" => count_jxl_frames(path)?,
-        _ => return Ok(frame_info(path)?.frame_count),
+        _ => return Ok(None),
     };
-    Ok(count.clamp(1, MAX_FRAMES))
+    Ok(Some(count.clamp(1, MAX_FRAMES)))
 }
 
 /// jxl-oxide reads frame headers and keeps the coded data, decoding only on render.

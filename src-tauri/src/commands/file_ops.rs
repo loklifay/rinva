@@ -5,7 +5,8 @@ use crate::commands::batch::FileFailure;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::{FileEdit, FileEditSet, FileRevision, OwnEdits};
 use crate::frame_rewrite::{
-    Encoding, ExactEdit, FrameEdit, replaces_frames, rewrite as rewrite_frames,
+    Encoding, ExactEdit, FrameEdit, frames_would_be_lost, replaces_frames,
+    rewrite as rewrite_frames,
 };
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder, PixelSource};
 use crate::utils::{
@@ -976,7 +977,7 @@ fn clip_webp(
     let ext = crate::utils::ext_of(path);
     if ext == "webp"
         || !options.formats.contains(&ext)
-        || crate::frames::frame_info(path).map_or(true, |info| info.frame_count > 1)
+        || crate::frames::stored_image_count(path).map_or(true, |count| count > 1)
     {
         return None;
     }
@@ -2111,17 +2112,6 @@ pub(crate) fn refuse_frame_loss(source: &str, edit: &FileEdit) -> CommandResult<
         return Err(frames_would_be_lost(source));
     }
     Ok(())
-}
-
-fn frames_would_be_lost(source: &str) -> CommandError {
-    let name = Path::new(source)
-        .file_name()
-        .map_or_else(|| source.into(), |name| name.to_string_lossy());
-    CommandError::new(
-        ErrorCode::FramesWouldBeLost,
-        format!("Writing one frame over {source} would drop its other frames"),
-    )
-    .with("name", name)
 }
 
 impl ChosenDestination {

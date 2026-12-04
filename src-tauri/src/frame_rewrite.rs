@@ -20,8 +20,27 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Whether a write through `edit` replaces `source` itself while it holds several frames or pages.
+/// A source with images [`rewrite`] cannot carry (HEIF and AVIF sequences and collections, JPEG XL
+/// animation) is refused, since one frame written over it drops the rest.
 pub(crate) fn replaces_frames(source: &str, edit: &FileEdit) -> CommandResult<bool> {
-    Ok(edit.targets(source) && crate::frames::frame_info(source)?.frame_count > 1)
+    if !edit.targets(source) {
+        return Ok(false);
+    }
+    if crate::frames::unpaged_image_count(source)?.is_some_and(|count| count > 1) {
+        return Err(frames_would_be_lost(source));
+    }
+    Ok(crate::frames::frame_info(source)?.frame_count > 1)
+}
+
+pub(crate) fn frames_would_be_lost(source: &str) -> CommandError {
+    let name = Path::new(source)
+        .file_name()
+        .map_or_else(|| source.into(), |name| name.to_string_lossy());
+    CommandError::new(
+        ErrorCode::FramesWouldBeLost,
+        format!("Writing one frame over {source} would drop its other frames"),
+    )
+    .with("name", name)
 }
 
 /// Whether [`rewrite`] can write `source` back as `format`: the same container, all frames kept.
