@@ -1934,15 +1934,16 @@ pub async fn convert_image_cancellable(
         if replaces && !keeps_container {
             return Err(frames_would_be_lost(&source_path));
         }
-        if keeps_container && (replaces || (several_frames && options.frame.is_none())) {
-            let encoding = Encoding {
-                webp_quality: Some(options.quality.unwrap_or(80)),
-                png_compression: match options.png_compression.unwrap_or(6) {
-                    0..=2 => png::Compression::Fast,
-                    3..=6 => png::Compression::Balanced,
-                    _ => png::Compression::High,
-                },
-            };
+        let all_frames = several_frames && options.frame.is_none();
+        let encoding = Encoding {
+            webp_quality: Some(options.quality.unwrap_or(80)),
+            png_compression: match options.png_compression.unwrap_or(6) {
+                0..=2 => png::Compression::Fast,
+                3..=6 => png::Compression::Balanced,
+                _ => png::Compression::High,
+            },
+        };
+        if keeps_container && (replaces || all_frames) {
             let unchanged: fn(DynamicImage) -> CommandResult<DynamicImage> = Ok;
             let change = FrameEdit {
                 exact: Some(ExactEdit::UNCHANGED),
@@ -1959,18 +1960,18 @@ pub async fn convert_image_cancellable(
             destination.commit();
             return Ok(());
         }
-        let source_ext = ext_of(&source_path);
-
-        if source_ext == "gif" && format == "webp" && options.frame.is_none() {
-            crate::frame_rewrite::gif_to_animated_webp(
+        if all_frames && crate::frame_rewrite::converts_animation(&source_path, target_format) {
+            crate::frame_rewrite::convert_animation(
                 &source_path,
                 destination.edit(),
-                options.quality.unwrap_or(80),
-                &stop,
+                target_format,
+                encoding,
+                Some(&stop),
             )?;
             destination.commit();
             return Ok(());
         }
+        let source_ext = ext_of(&source_path);
 
         let PixelSource {
             image: img,

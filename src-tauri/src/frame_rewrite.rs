@@ -59,6 +59,15 @@ pub(crate) fn keeps_container(source: &str, format: ImageFormat) -> bool {
     )
 }
 
+/// Whether [`convert_animation`] can write the animation `source` as `format`.
+pub(crate) fn converts_animation(source: &str, format: ImageFormat) -> bool {
+    matches!(ext_of(source).as_str(), "gif" | "png" | "webp")
+        && matches!(
+            format,
+            ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP
+        )
+}
+
 /// Pixel rectangle covering `x..x + width` and `y..y + height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rect {
@@ -966,20 +975,52 @@ pub(crate) fn animated_webp(
         .context("Failed to finish WebP animation")
 }
 
-/// Writes the GIF `source` as a lossy animated WebP that plays as many times as the GIF.
-pub(crate) fn gif_to_animated_webp(
+/// Writes the animation `source` as another animated container (see [`converts_animation`]),
+/// keeping the frame delays and the number of plays.
+pub(crate) fn convert_animation(
     source: &str,
     edit: &FileEdit,
-    quality: u8,
-    stop: &StopToken,
+    format: ImageFormat,
+    encoding: Encoding,
+    stop: Option<&StopToken>,
 ) -> CommandResult<()> {
-    // WebP counts every play, the same number APNG stores.
-    let plays = crate::timelapse::gif_plays(gif_repeat(source)?);
-    let quality = f32::from(quality.clamp(1, 100));
-    let encoded = animated_webp(image_frames(source)?, Some(quality), plays, Some(stop))?;
-    write_image_atomic(edit, |writer| {
-        writer.write_all(&encoded).context("Failed to write WebP")
-    })
+    let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
+    // Every count is in plays: the GIF repeat count is translated on reading and on writing.
+    let (plays, frames) = match ext_of(source).as_str() {
+        "gif" => (
+            crate::timelapse::gif_plays(gif_repeat(source)?),
+            image_frames(source)?,
+        ),
+        "png" => (StoredApng::open(source)?.plays, image_frames(source)?),
+        "webp" => webp_frames(source)?,
+        ext => return Err(unconvertible(ext)),
+    };
+    let container = match format {
+        ImageFormat::Gif => Recomposed::Gif(AnimationHeader {
+            plays,
+            icc: None,
+            exif: None,
+            keeps_repeats: true,
+        }),
+        ImageFormat::Png => Recomposed::Apng(plays, &metadata),
+        ImageFormat::WebP => Recomposed::WebP(encoding.webp_quality, plays),
+        other => return Err(unconvertible(other.extensions_str().first().unwrap_or(&""))),
+    };
+    let unchanged: fn(DynamicImage) -> CommandResult<DynamicImage> = Ok;
+    let change = FrameEdit {
+        exact: None,
+        frame: &unchanged,
+        same_size_pages: false,
+    };
+    recompose(source, edit, &change, frames, container, orientation, stop)
+}
+
+fn unconvertible(format: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::UnsupportedFormat,
+        format!("Format .{format} holds no animation to convert"),
+    )
+    .with("format", format)
 }
 
 /// A page of a TIFF: the offset of its directory and its size as displayed.

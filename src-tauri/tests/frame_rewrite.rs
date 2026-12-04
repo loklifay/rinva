@@ -637,6 +637,44 @@ async fn converting_into_a_new_file_of_the_same_format_keeps_every_frame() {
     assert_eq!(pages(&copy), pages(&path));
 }
 
+/// Every pair of animated containers keeps the frames, their delays and the number of plays,
+/// though GIF stores repeats after the first play and APNG and WebP store all plays.
+#[tokio::test]
+async fn converting_an_animation_into_another_animated_format_keeps_its_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in animations(dir.path()) {
+        let source = composed(&path);
+        for format in ["gif", "png", "webp"] {
+            if format == ext(&path) {
+                continue;
+            }
+            let copy = dir.path().join(format!("from_{}.{format}", ext(&path)));
+
+            convert_image_cancellable(
+                ConvertOptions {
+                    dest_path: text(&copy),
+                    existing: ExistingDestination::Refuse,
+                    format: format.to_string(),
+                    ..convert_over(&path, None)
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+            let converted = composed(&copy);
+            assert_eq!(converted.len(), source.len(), "{copy:?}: frame count");
+            for (index, ((frame, delay), (wanted, wanted_delay))) in
+                converted.iter().zip(&source).enumerate()
+            {
+                assert_eq!(delay, wanted_delay, "{copy:?}: delay of frame {index}");
+                assert_eq!(frame.dimensions(), wanted.dimensions(), "{copy:?}");
+            }
+            assert_eq!(plays(&copy), PLAYS, "{copy:?}");
+        }
+    }
+}
+
 /// The decoder fails on the last frame, after the earlier ones were already written.
 #[tokio::test]
 async fn a_failure_on_a_late_frame_leaves_the_file_untouched() {
