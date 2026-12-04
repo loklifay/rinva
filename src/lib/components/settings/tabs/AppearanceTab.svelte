@@ -7,9 +7,11 @@
         ToggleGroup,
         ToggleOption
     } from '#lib/components/ui/index.js';
-    import { t } from '#lib/i18n/index.js';
+    import { locale, t } from '#lib/i18n/index.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { clearThumbnailCache } from '#lib/services/thumbnail-cache.js';
+    import { clearThumbCache } from '#lib/services/tauri/index.js';
+    import { formatFileSize } from '#lib/utils.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { confirm } from '#lib/stores/confirm.svelte.js';
     import type { AppIconStyle, ScaleMode, SettingsScale, Theme } from '#lib/types/index.js';
@@ -108,6 +110,8 @@
         }
     ]);
 
+    let clearingCache = $state(false);
+
     async function handleClearCache() {
         const confirmed = await confirm({
             title: $t('dialogs.clearCacheTitle'),
@@ -118,7 +122,22 @@
         });
         if (!confirmed) return;
         clearThumbnailCache();
-        toast.success($t('toast.cacheCleared'));
+        clearingCache = true;
+        try {
+            const freed = await clearThumbCache();
+            toast.success(
+                freed === null
+                    ? $t('toast.cacheCleared')
+                    : $t('toast.cacheClearedFreed', {
+                          values: { size: formatFileSize(freed, $locale ?? undefined) }
+                      })
+            );
+        } catch (error) {
+            console.error('Failed to clear the thumbnail cache:', error);
+            toast.error($t('toast.cacheClearFailed'));
+        } finally {
+            clearingCache = false;
+        }
     }
 </script>
 
@@ -317,7 +336,12 @@
 
 <SettingsSection title={$t('settings.cache')} icon="package">
     <SettingRow label={$t('settings.clearCache')} description={$t('settings.clearCacheDesc')}>
-        <IconButton title={$t('settings.clearCacheBtn')} danger onclick={handleClearCache}>
+        <IconButton
+            title={$t('settings.clearCacheBtn')}
+            danger
+            disabled={clearingCache}
+            onclick={handleClearCache}
+        >
             <Icon name="delete" size={18} />
         </IconButton>
     </SettingRow>

@@ -210,6 +210,11 @@ export async function isThumbCacheAvailable(): Promise<boolean> {
     return await invoke<boolean>('is_thumb_cache_available');
 }
 
+/** Deletes the disk thumbnail cache and resolves to the bytes freed, `null` without a disk cache. */
+export async function clearThumbCache(): Promise<number | null> {
+    return await invoke<number | null>('clear_thumb_cache');
+}
+
 export async function volumeHasSeekPenalty(path: string): Promise<boolean> {
     return await invoke<boolean>('volume_has_seek_penalty', { path });
 }

@@ -133,6 +133,7 @@ pub fn run() {
             cancel_batches,
             probe_image_dimensions,
             is_thumb_cache_available,
+            clear_thumb_cache,
             volume_has_seek_penalty,
             move_file,
             copy_file,

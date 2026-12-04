@@ -5,6 +5,7 @@ use crate::key_turns::{Holder, KeyTurns, Ticket};
 use crate::utils::{ext_of, is_raw_format, raw_developed_image, raw_embedded_image};
 use fast_image_resize as fir;
 use image::DynamicImage;
+use parking_lot::{RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use std::sync::atomic::AtomicBool;
@@ -74,7 +75,15 @@ fn thumb_db_path() -> Option<std::path::PathBuf> {
     Some(dir.join("thumbs.redb"))
 }
 
-static THUMB_DB: LazyLock<Option<Database>> = LazyLock::new(open_thumb_db);
+/// Compaction ([`clear_database`]) takes the lock exclusively, since it needs every transaction
+/// closed. Hold a [`thumb_db`] guard for as long as its transactions live, and never take a second
+/// one on the same thread: a waiting compaction would block it.
+static THUMB_DB: LazyLock<Option<RwLock<Database>>> =
+    LazyLock::new(|| open_thumb_db().map(RwLock::new));
+
+fn thumb_db() -> Option<RwLockReadGuard<'static, Database>> {
+    THUMB_DB.as_ref().map(RwLock::read)
+}
 
 fn open_thumb_db() -> Option<Database> {
     open_thumb_db_at(&thumb_db_path()?)
@@ -121,22 +130,19 @@ pub async fn is_thumb_cache_available() -> bool {
 /// Background cleanup: above the limit, deletes the oldest entries down to ~70 % of it and
 /// drops unused content epochs. Freed pages are reused, so the file stops growing.
 pub fn gc_thumb_cache() {
-    let Some(db) = THUMB_DB.as_ref() else { return };
+    let Some(db) = thumb_db() else { return };
 
-    if let Err(e) = drop_legacy_tables(db) {
+    if let Err(e) = drop_legacy_tables(&db) {
         tracing::warn!("thumb cache: failed to drop tables of the previous schema: {e}");
     }
 
-    match gc_database(db, THUMB_CACHE_MAX_BYTES) {
+    match gc_database(&db, THUMB_CACHE_MAX_BYTES) {
         Ok(0) => {}
         Ok(freed) => tracing::info!("thumb cache GC: freed {} MB", freed / (1024 * 1024)),
         Err(e) => tracing::warn!("thumb cache GC failed: {e}"),
     }
 
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    match drop_stale_epochs(db, now_secs, MAX_STORED_EPOCHS) {
+    match drop_stale_epochs(&db, unix_now_secs(), MAX_STORED_EPOCHS) {
         Ok(0) => {}
         Ok(dropped) => tracing::info!("thumb cache GC: dropped {dropped} content epochs"),
         Err(e) => tracing::warn!("thumb cache GC of content epochs failed: {e}"),
@@ -270,10 +276,10 @@ fn content_epoch(path: &str) -> u64 {
 /// Epochs from earlier sessions in the order of `ids`, `0` for an absent one, `None` if the
 /// table cannot be read. Stored here to be written in one transaction with the new thumbnail.
 pub(crate) fn stored_content_epochs(ids: &[u128]) -> Option<Vec<u64>> {
-    let Some(db) = THUMB_DB.as_ref() else {
+    let Some(db) = thumb_db() else {
         return Some(vec![0; ids.len()]);
     };
-    read_content_epochs(db, ids)
+    read_content_epochs(&db, ids)
 }
 
 fn read_content_epochs(db: &Database, ids: &[u128]) -> Option<Vec<u64>> {
@@ -340,10 +346,13 @@ fn drop_stale_epochs(
 /// Entry layout: `[u64 creation unix time][u32 w][u32 h][u32 length][thumbnail]`. Bytes after
 /// the thumbnail are ignored on read.
 fn pack_entry(w: u32, h: u32, thumbnail: &[u8]) -> Vec<u8> {
-    let ts = std::time::SystemTime::now()
+    pack_entry_at(unix_now_secs(), w, h, thumbnail)
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    pack_entry_at(ts, w, h, thumbnail)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn pack_entry_at(ts: u64, w: u32, h: u32, thumbnail: &[u8]) -> Vec<u8> {
@@ -377,7 +386,7 @@ fn thumb_cache_get(key: u128) -> Option<(u32, u32, Vec<u8>)> {
     if let Some(held) = PENDING_WRITES.get(key) {
         return unpack_entry(&held);
     }
-    let db = THUMB_DB.as_ref()?;
+    let db = thumb_db()?;
     let txn = db.begin_read().ok()?;
     let table = txn.open_table(THUMBS_TABLE).ok()?;
     let value = table.get(key).ok()??;
@@ -392,8 +401,8 @@ fn thumb_cache_get_many(keys: &[u128]) -> Vec<Option<(u32, u32, Vec<u8>)>> {
         .into_iter()
         .map(|held| held.and_then(|entry| unpack_entry(&entry)))
         .collect();
-    if let Some(db) = THUMB_DB.as_ref() {
-        read_missing_entries(db, keys, &mut found);
+    if let Some(db) = thumb_db() {
+        read_missing_entries(&db, keys, &mut found);
     }
     found
 }
@@ -401,8 +410,8 @@ fn thumb_cache_get_many(keys: &[u128]) -> Vec<Option<(u32, u32, Vec<u8>)>> {
 /// Key presence without reading values, so thumbnail pages stay untouched.
 fn thumb_cache_contains_many(keys: &[u128]) -> Vec<bool> {
     let held = PENDING_WRITES.get_many(keys);
-    let stored = match THUMB_DB.as_ref() {
-        Some(db) => contains_many(db, keys),
+    let stored = match thumb_db() {
+        Some(db) => contains_many(&db, keys),
         None => vec![false; keys.len()],
     };
     held.into_iter()
@@ -510,8 +519,14 @@ fn write_epochs(txn: &redb::WriteTransaction, epochs: &[(u128, u64)]) -> Result<
 
 enum ThumbWrite {
     Entry(ThumbEntry),
-    /// Commit everything accumulated durably, then acknowledge.
+    Barrier(Barrier),
+}
+
+/// Closes the batch: everything queued before it is committed durably first.
+enum Barrier {
     Flush(std::sync::mpsc::Sender<()>),
+    /// Then deletes every thumbnail and compacts the file ([`clear_database`]).
+    Clear(std::sync::mpsc::Sender<Result<(), redb::Error>>),
 }
 
 /// Queue capacity before producers wait for the writer. Warm-up generates thumbnails faster
@@ -528,14 +543,11 @@ const THUMB_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Write-behind: entries accumulate and commit in batches of one transaction.
 static THUMB_WRITER: LazyLock<Option<std::sync::mpsc::SyncSender<ThumbWrite>>> =
     LazyLock::new(|| {
-        THUMB_DB.as_ref()?;
+        let db = THUMB_DB.as_ref()?;
         let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(THUMB_WRITE_QUEUE);
         std::thread::Builder::new()
             .name("thumb-cache-writer".into())
-            .spawn(move || {
-                let Some(db) = THUMB_DB.as_ref() else { return };
-                run_thumb_writer(db, &rx, &PENDING_WRITES);
-            })
+            .spawn(move || run_thumb_writer(db, &rx, &PENDING_WRITES))
             .ok()?;
         Some(tx)
     });
@@ -603,32 +615,32 @@ static PENDING_WRITES: LazyLock<PendingWrites> = LazyLock::new(PendingWrites::de
 /// Writer thread body, separate for tests. Batch entries are released even after a failed
 /// commit so they do not hold the budget forever.
 fn run_thumb_writer(
-    db: &Database,
+    db: &RwLock<Database>,
     rx: &std::sync::mpsc::Receiver<ThumbWrite>,
     pending: &PendingWrites,
 ) {
     let mut last_durable = std::time::Instant::now();
     while let Ok(first) = rx.recv() {
         let mut batch = Vec::with_capacity(THUMB_BATCH_MAX);
-        let mut ack = None;
+        let mut barrier = None;
         match first {
             ThumbWrite::Entry(entry) => batch.push(entry),
-            ThumbWrite::Flush(sender) => ack = Some(sender),
+            ThumbWrite::Barrier(closing) => barrier = Some(closing),
         }
 
-        // A flush closes the batch: the channel preserves order, so everything before it is in.
+        // The channel preserves order, so everything before the barrier is in the batch.
         let deadline = std::time::Instant::now() + THUMB_BATCH_WINDOW;
-        while ack.is_none() && batch.len() < THUMB_BATCH_MAX {
+        while barrier.is_none() && batch.len() < THUMB_BATCH_MAX {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match rx.recv_timeout(left) {
                 Ok(ThumbWrite::Entry(entry)) => batch.push(entry),
-                Ok(ThumbWrite::Flush(sender)) => ack = Some(sender),
+                Ok(ThumbWrite::Barrier(closing)) => barrier = Some(closing),
                 Err(_) => break,
             }
         }
 
-        let durable = ack.is_some() || last_durable.elapsed() >= DURABLE_COMMIT_INTERVAL;
-        match commit_batch(db, &batch, durable) {
+        let durable = barrier.is_some() || last_durable.elapsed() >= DURABLE_COMMIT_INTERVAL;
+        match commit_batch(&db.read(), &batch, durable) {
             Ok(()) if durable => last_durable = std::time::Instant::now(),
             Ok(()) => {}
             Err(e) => tracing::warn!(
@@ -638,10 +650,64 @@ fn run_thumb_writer(
         }
         pending.release(&batch);
 
-        if let Some(sender) = ack {
-            let _ = sender.send(());
+        match barrier {
+            Some(Barrier::Flush(sender)) => {
+                let _ = sender.send(());
+            }
+            Some(Barrier::Clear(sender)) => {
+                let _ = sender.send(clear_database(db, unix_now_secs()));
+            }
+            None => {}
         }
     }
+}
+
+/// Deletes every thumbnail and the content epochs no longer needed, then compacts the file, so
+/// the freed pages return to the disk.
+fn clear_database(db: &RwLock<Database>, now_secs: u64) -> Result<(), redb::Error> {
+    {
+        let db = db.read();
+        let txn = db.begin_write()?;
+        txn.delete_table(THUMBS_TABLE)?;
+        txn.delete_table(THUMBS_BY_AGE_TABLE)?;
+        txn.delete_table(THUMBS_META_TABLE)?;
+        txn.commit()?;
+        drop_stale_epochs(&db, now_secs, MAX_STORED_EPOCHS)?;
+    }
+    db.write().compact(redb::CompactionMode::Balanced)?;
+    Ok(())
+}
+
+/// Deletes the disk thumbnail cache and returns how many bytes its file shrank by, `None` without
+/// a disk cache.
+#[tauri::command]
+pub async fn clear_thumb_cache() -> CommandResult<Option<u64>> {
+    tokio::task::spawn_blocking(clear_thumb_cache_sync)
+        .await
+        .context("Task failed")?
+}
+
+fn clear_thumb_cache_sync() -> CommandResult<Option<u64>> {
+    let (Some(tx), Some(path)) = (THUMB_WRITER.as_ref(), thumb_db_path()) else {
+        return Ok(None);
+    };
+    let file_size = || std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+    let before = file_size();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    tx.send(ThumbWrite::Barrier(Barrier::Clear(reply_tx)))
+        .map_err(|_| {
+            CommandError::new(ErrorCode::Internal, "The thumbnail cache writer stopped")
+        })?;
+    reply_rx
+        .recv()
+        .map_err(|_| CommandError::new(ErrorCode::Internal, "The thumbnail cache writer stopped"))?
+        .map_err(|e| {
+            CommandError::new(
+                ErrorCode::Internal,
+                format!("Failed to clear the thumbnail cache: {e}"),
+            )
+        })?;
+    Ok(Some(before.saturating_sub(file_size())))
 }
 
 fn thumb_cache_put(key: u128, w: u32, h: u32, thumbnail: &[u8]) {
@@ -681,7 +747,7 @@ fn flush_within(
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    let mut flush = ThumbWrite::Flush(ack_tx);
+    let mut flush = ThumbWrite::Barrier(Barrier::Flush(ack_tx));
     loop {
         match tx.try_send(flush) {
             Ok(()) => break,
@@ -2677,7 +2743,7 @@ mod tests {
     #[test]
     fn writer_commits_everything_queued_before_acknowledging_a_flush() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::create(dir.path().join("thumbs.redb")).unwrap();
+        let db = RwLock::new(Database::create(dir.path().join("thumbs.redb")).unwrap());
         let pending = PendingWrites::default();
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(THUMB_WRITE_QUEUE);
@@ -2685,7 +2751,8 @@ mod tests {
         pending.hold(42, &entry);
         tx.send(ThumbWrite::Entry((42, entry.clone()))).unwrap();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        tx.send(ThumbWrite::Flush(ack_tx)).unwrap();
+        tx.send(ThumbWrite::Barrier(Barrier::Flush(ack_tx)))
+            .unwrap();
         drop(tx);
 
         run_thumb_writer(&db, &rx, &pending);
@@ -2693,9 +2760,44 @@ mod tests {
         ack_rx
             .try_recv()
             .expect("the write acknowledgement did not arrive");
+        let db = db.read();
         assert_eq!(read_stored(&db, &[42]), vec![Some((4, 4, vec![1, 2, 3]))]);
         assert_eq!(live_bytes(&db).unwrap(), entry.len() as u64);
         assert!(pending.get(42).is_none());
+    }
+
+    #[test]
+    fn clearing_through_the_writer_empties_and_shrinks_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thumbs.redb");
+        let db = RwLock::new(Database::create(&path).unwrap());
+        let batch: Vec<ThumbEntry> = (0..2_000u128)
+            .map(|key| (key, pack_entry_at(100, 8, 8, &[7u8; 4096]).into()))
+            .collect();
+        commit_batch(&db.read(), &batch, true).unwrap();
+        let filled = std::fs::metadata(&path).unwrap().len();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(THUMB_WRITE_QUEUE);
+        let queued: Arc<[u8]> = pack_entry_at(200, 4, 4, &[1]).into();
+        tx.send(ThumbWrite::Entry((5_000, queued))).unwrap();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(ThumbWrite::Barrier(Barrier::Clear(reply_tx)))
+            .unwrap();
+        drop(tx);
+        run_thumb_writer(&db, &rx, &PendingWrites::default());
+
+        reply_rx
+            .try_recv()
+            .expect("the clear was not answered")
+            .expect("the clear failed");
+        let cleared = db.read();
+        assert_eq!(read_stored(&cleared, &[0, 5_000]), vec![None, None]);
+        assert_eq!(live_bytes(&cleared).unwrap(), 0);
+        let shrunk = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            shrunk < filled / 4,
+            "the file kept {shrunk} of {filled} bytes"
+        );
     }
 
     #[test]

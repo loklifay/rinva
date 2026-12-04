@@ -550,6 +550,8 @@
         "imageCropped": "Изображение обрезано",
         "cropFailed": "Не удалось обрезать изображение",
         "cacheCleared": "Кэш галереи очищен",
+        "cacheClearedFreed": "Кэш галереи очищен, освобождено {size}",
+        "cacheClearFailed": "Не удалось очистить кэш миниатюр на диске",
         "backgroundRemoved": "Фон удалён и сохранён",
         "backgroundRemovalFailed": "Не удалось удалить фон",
         "settingsSaveFailed": "Не удалось сохранить настройки",

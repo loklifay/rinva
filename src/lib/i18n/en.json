@@ -550,6 +550,8 @@
         "imageCropped": "Image cropped successfully",
         "cropFailed": "Failed to crop image",
         "cacheCleared": "Gallery cache cleared",
+        "cacheClearedFreed": "Gallery cache cleared, {size} freed",
+        "cacheClearFailed": "Could not clear the thumbnail cache on disk",
         "backgroundRemoved": "Background removed and saved",
         "backgroundRemovalFailed": "Failed to remove background",
         "settingsSaveFailed": "Failed to save settings",

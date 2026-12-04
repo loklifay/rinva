@@ -75,8 +75,8 @@ pub use settings::{
     save_settings,
 };
 pub use thumbnail::{
-    generate_thumbnail, is_thumb_cache_available, probe_image_dimensions, stream_thumbnails,
-    warm_thumbnails,
+    clear_thumb_cache, generate_thumbnail, is_thumb_cache_available, probe_image_dimensions,
+    stream_thumbnails, warm_thumbnails,
 };
 pub use timelapse::{abort_timelapse, add_timelapse_frame, begin_timelapse, finish_timelapse};
 pub use trash_restore::{
