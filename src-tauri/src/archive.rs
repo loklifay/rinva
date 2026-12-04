@@ -58,7 +58,7 @@ const SOURCE_MARKER: &str = "source.txt";
 
 #[must_use]
 pub fn is_archive_extension(extension: &str) -> bool {
-    ARCHIVE_EXTENSIONS.contains(&extension.to_lowercase().as_str())
+    crate::utils::classify_extension(extension) == Some(crate::utils::ExtensionClass::Archive)
 }
 
 #[must_use]

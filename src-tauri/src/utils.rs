@@ -679,19 +679,46 @@ pub fn ext_of<P: AsRef<Path>>(path: P) -> String {
         .to_lowercase()
 }
 
+/// What a gallery tile with this extension is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionClass {
+    Image,
+    Raw,
+    /// Opens as a folder, not an image ([`is_supported_extension`]).
+    Archive,
+}
+
+/// Classifies an extension in any letter case without allocating, `None` if the gallery does not
+/// list it.
+#[must_use]
+pub fn classify_extension(ext: &str) -> Option<ExtensionClass> {
+    let known = |list: &[&str]| list.iter().any(|item| item.eq_ignore_ascii_case(ext));
+    if known(RAW_EXTENSIONS) {
+        Some(ExtensionClass::Raw)
+    } else if known(SUPPORTED_EXTENSIONS) {
+        Some(ExtensionClass::Image)
+    } else if known(crate::archive::ARCHIVE_EXTENSIONS) {
+        Some(ExtensionClass::Archive)
+    } else {
+        None
+    }
+}
+
 pub fn is_raw_format(ext: &str) -> bool {
-    RAW_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+    classify_extension(ext) == Some(ExtensionClass::Raw)
 }
 
 pub fn is_supported_extension(ext: &str) -> bool {
-    SUPPORTED_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+    matches!(
+        classify_extension(ext),
+        Some(ExtensionClass::Image | ExtensionClass::Raw)
+    )
 }
 
-/// Extension the gallery shows as a tile: an image or an archive. An archive is not an image
-/// ([`is_supported_extension`]); it only opens as a folder.
+/// Extension the gallery shows as a tile: an image or an archive.
 #[must_use]
 pub fn is_listable_extension(ext: &str) -> bool {
-    is_supported_extension(ext) || crate::archive::is_archive_extension(ext)
+    classify_extension(ext).is_some()
 }
 
 pub fn get_format_from_extension(ext: &str) -> Option<ImageFormat> {
@@ -899,6 +926,15 @@ mod tests {
         for ext in RAW_EXTENSIONS {
             assert!(is_raw_format(ext), "{} should be recognized as RAW", ext);
         }
+    }
+
+    #[test]
+    fn extensions_are_classified_in_any_case() {
+        assert_eq!(classify_extension("JPG"), Some(ExtensionClass::Image));
+        assert_eq!(classify_extension("Cr3"), Some(ExtensionClass::Raw));
+        assert_eq!(classify_extension("CBZ"), Some(ExtensionClass::Archive));
+        assert_eq!(classify_extension("txt"), None);
+        assert_eq!(classify_extension(""), None);
     }
 
     #[test]

@@ -1,8 +1,8 @@
-use crate::archive::is_archive_extension;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::models::ImageEntry;
 use crate::utils::{
-    SUPPORTED_EXTENSIONS, ext_of, is_listable_extension, is_raw_format, modified_unix_secs,
+    ExtensionClass, SUPPORTED_EXTENSIONS, classify_extension, ext_of, is_listable_extension,
+    modified_unix_secs,
 };
 use std::path::Path;
 use std::sync::OnceLock;
@@ -303,10 +303,7 @@ mod windows_listing {
         modified: u64,
     ) -> Option<ImageEntry> {
         let extension = ext_of(file_name);
-
-        if !super::is_listable_extension(&extension) {
-            return None;
-        }
+        let class = super::classify_extension(&extension)?;
 
         let path = Path::new(directory)
             .join(file_name)
@@ -317,24 +314,26 @@ mod windows_listing {
             path,
             file_name.to_string(),
             extension,
+            class,
             size,
             modified,
         ))
     }
 }
 
-/// Gallery entry from ready fields. `is_raw`/`is_archive` are derived only here so that all
-/// listings agree on what counts as RAW and what as an archive.
+/// Gallery entry from ready fields. `is_raw` and `is_archive` come only from
+/// [`classify_extension`], so all listings agree on them.
 fn image_entry(
     path: String,
     name: String,
     extension: String,
+    class: ExtensionClass,
     size: u64,
     modified: u64,
 ) -> ImageEntry {
     ImageEntry {
-        is_raw: is_raw_format(&extension),
-        is_archive: is_archive_extension(&extension),
+        is_raw: class == ExtensionClass::Raw,
+        is_archive: class == ExtensionClass::Archive,
         path,
         name,
         extension,
@@ -482,9 +481,9 @@ fn list_folder(
         }
 
         let extension = ext_of(&path);
-        if !is_listable_extension(&extension) {
+        let Some(class) = classify_extension(&extension) else {
             continue;
-        }
+        };
 
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() => metadata,
@@ -499,6 +498,7 @@ fn list_folder(
             path.to_string_lossy().into_owned(),
             entry.file_name().to_string_lossy().into_owned(),
             extension,
+            class,
             metadata.len(),
             modified_unix_secs(&metadata),
         ))?;
@@ -543,7 +543,8 @@ fn entry_for_path(path: &str) -> Option<ImageEntry> {
 fn entry_from_metadata(path: &str, metadata: &std::fs::Metadata) -> Option<ImageEntry> {
     let file = Path::new(path);
     let extension = ext_of(file);
-    if !is_listable_extension(&extension) || !metadata.is_file() {
+    let class = classify_extension(&extension)?;
+    if !metadata.is_file() {
         return None;
     }
 
@@ -551,6 +552,7 @@ fn entry_from_metadata(path: &str, metadata: &std::fs::Metadata) -> Option<Image
         path.to_string(),
         file.file_name()?.to_string_lossy().to_string(),
         extension,
+        class,
         metadata.len(),
         modified_unix_secs(metadata),
     ))
@@ -955,7 +957,7 @@ pub async fn list_images_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::is_supported_extension;
+    use crate::utils::{is_raw_format, is_supported_extension};
 
     /// The type name depends on system registrations, so the contract is checked, not the text.
     /// Windows invents a name like `ZZZ File` even for an extension the shell does not know.
