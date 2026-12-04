@@ -1896,21 +1896,6 @@ pub struct TraceOptions {
     pub path_precision: Option<u32>,
 }
 
-/// Streams frames one by one, with [`crate::utils::decode_limits`] checked before allocation.
-fn encode_gif_to_animated_webp(
-    path: &str,
-    quality: f32,
-    stop: &crate::commands::cancel::StopToken,
-) -> CommandResult<Vec<u8>> {
-    let frames = crate::frames::composed_frames(path)?.ok_or("GIF has no frames")?;
-    let frames = frames.map(|frame| {
-        let frame = frame.context("Failed to decode GIF frames")?;
-        let (num, den) = frame.delay().numer_denom_ms();
-        Ok((frame.into_buffer(), num.checked_div(den).unwrap_or(100)))
-    });
-    crate::frame_rewrite::animated_webp(frames, Some(quality), 0, Some(stop))
-}
-
 #[tauri::command]
 pub async fn convert_image(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
@@ -1974,11 +1959,12 @@ pub async fn convert_image_cancellable(
         let source_ext = ext_of(&source_path);
 
         if source_ext == "gif" && format == "webp" && options.frame.is_none() {
-            let quality = options.quality.unwrap_or(80).clamp(1, 100) as f32;
-            let encoded = encode_gif_to_animated_webp(&source_path, quality, &stop)?;
-            write_image_atomic(destination.edit(), |writer| {
-                writer.write_all(&encoded).context("Failed to write output")
-            })?;
+            crate::frame_rewrite::gif_to_animated_webp(
+                &source_path,
+                destination.edit(),
+                options.quality.unwrap_or(80),
+                &stop,
+            )?;
             destination.commit();
             return Ok(());
         }

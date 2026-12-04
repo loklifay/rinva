@@ -966,6 +966,22 @@ pub(crate) fn animated_webp(
         .context("Failed to finish WebP animation")
 }
 
+/// Writes the GIF `source` as a lossy animated WebP that plays as many times as the GIF.
+pub(crate) fn gif_to_animated_webp(
+    source: &str,
+    edit: &FileEdit,
+    quality: u8,
+    stop: &StopToken,
+) -> CommandResult<()> {
+    // WebP counts every play, the same number APNG stores.
+    let plays = crate::timelapse::gif_plays(gif_repeat(source)?);
+    let quality = f32::from(quality.clamp(1, 100));
+    let encoded = animated_webp(image_frames(source)?, Some(quality), plays, Some(stop))?;
+    write_image_atomic(edit, |writer| {
+        writer.write_all(&encoded).context("Failed to write WebP")
+    })
+}
+
 /// A page of a TIFF: the offset of its directory and its size as displayed.
 struct Page {
     directory: u64,

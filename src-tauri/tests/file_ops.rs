@@ -419,6 +419,7 @@ async fn the_background_color_is_parsed_only_for_formats_without_alpha() {
     }
 }
 
+/// Repeats twice after the first play, so a copied loop count differs from the endless default.
 fn write_gif(path: &Path, width: u32, height: u32, colors: &[[u8; 4]]) {
     let frames = colors.iter().map(|color| {
         image::Frame::from_parts(
@@ -429,9 +430,11 @@ fn write_gif(path: &Path, width: u32, height: u32, colors: &[[u8; 4]]) {
         )
     });
     let file = std::fs::File::create(path).expect("create gif");
-    image::codecs::gif::GifEncoder::new(file)
-        .encode_frames(frames)
-        .expect("write gif");
+    let mut encoder = image::codecs::gif::GifEncoder::new(file);
+    encoder
+        .set_repeat(image::codecs::gif::Repeat::Finite(2))
+        .expect("set repeat");
+    encoder.encode_frames(frames).expect("write gif");
 }
 
 #[tokio::test]
@@ -461,6 +464,13 @@ async fn a_gif_converts_to_an_animated_webp_with_every_frame() {
         .expect("decode frames");
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].buffer().dimensions(), (8, 6));
+    // The GIF loop count repeats after the first play, the WebP one counts every play.
+    let animation = std::fs::read(&dest).expect("read result");
+    let loops = webpx::AnimationDecoder::new(&animation)
+        .expect("decode animation")
+        .info()
+        .loop_count;
+    assert_eq!(loops, 3);
 }
 
 /// A PNG holds the frames only as APNG, which the conversion does not write from a GIF, so the
