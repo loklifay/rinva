@@ -38,9 +38,10 @@ pub fn render(svg: &[u8], max_side: u32) -> Option<Thumbnail> {
         &mut pixmap.as_mut(),
     );
 
-    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for pixel in pixmap.pixels() {
-        bgra.extend_from_slice(&[pixel.blue(), pixel.green(), pixel.red(), pixel.alpha()]);
+    // Swapping channels keeps the premultiplied alpha that GDI expects.
+    let mut bgra = pixmap.take();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
 
     Some(Thumbnail {
@@ -73,6 +74,13 @@ mod tests {
         assert_eq!(thumb.width, 8);
         assert_eq!(thumb.height, 8);
         assert_eq!(&thumb.bgra[0..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_translucent_square_stays_premultiplied() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#f00" fill-opacity="0.5"/></svg>"##;
+        let thumb = render(svg, 8).expect("must rasterize");
+        assert_eq!(&thumb.bgra[0..4], &[0, 0, 128, 128]);
     }
 
     #[test]
