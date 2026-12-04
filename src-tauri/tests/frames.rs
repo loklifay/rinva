@@ -1,12 +1,17 @@
-//! Animation frames from a sequential decode session. The session resumes the decoder from its
-//! last position, yet a frame must equal what plain extraction from frame zero yields.
+//! Frames of a sequential decode session and of the conversion preview must equal plain
+//! extraction from frame zero.
 
 // Test data is built in helper functions, which the `clippy.toml` relaxation does not cover.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use image::{DynamicImage, RgbaImage};
+use rinva_lib::commands::file_ops::{frame_preview_cancellable, get_convert_source};
+use rinva_lib::error::ErrorCode;
 use rinva_lib::frames::{extract_frame, frame_info, sequential_frame};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 const SIDE: u32 = 8;
 
@@ -260,4 +265,104 @@ fn recolored_gif() -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// The conversion dialog offers a background exactly for the frames it would show through.
+#[tokio::test]
+async fn a_frame_preview_reports_whether_the_frame_is_transparent() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = [
+        write(dir.path(), "disposal.gif", &gif_with_disposal()),
+        write(dir.path(), "blend.png", &apng_with_blend_and_disposal()),
+        write(dir.path(), "transparent.webp", &webp_with_transparency()),
+    ];
+
+    let mut seen = Vec::new();
+    for path in &sources {
+        for (index, frame) in direct_frames(path).iter().enumerate() {
+            let preview = frame_preview_cancellable(path.clone(), index as u32, 4, not_cancelled())
+                .await
+                .unwrap();
+            let transparent = frame.to_rgba8().pixels().any(|pixel| pixel[3] < 255);
+            assert_eq!(preview.transparent, transparent, "{path}: frame {index}");
+            seen.push(transparent);
+        }
+    }
+    assert!(
+        seen.contains(&true) && seen.contains(&false),
+        "needs both opaque and transparent frames, otherwise there is nothing to tell apart"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_frame_preview_stops_before_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "disposal.gif", &gif_with_disposal());
+
+    let error = frame_preview_cancellable(path, 3, 4, Arc::new(AtomicBool::new(true)))
+        .await
+        .expect_err("a cancelled preview must not be decoded");
+
+    assert_eq!(error.code(), ErrorCode::Cancelled);
+}
+
+/// The alpha the dialog assumes before any frame is decoded, read from the header.
+#[tokio::test]
+async fn the_conversion_source_reports_alpha_from_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reported = BTreeMap::new();
+    for name in [
+        "clear.ico",
+        "clear.tiff",
+        "clear.png",
+        "plain.png",
+        "plain.jpg",
+    ] {
+        let path = dir.path().join(name);
+        let opaque = name.starts_with("plain");
+        let image = DynamicImage::ImageRgba8(canvas([10, 20, 30, if opaque { 255 } else { 0 }]));
+        if opaque {
+            DynamicImage::ImageRgb8(image.to_rgb8())
+                .save(&path)
+                .unwrap();
+        } else {
+            image.save(&path).unwrap();
+        }
+
+        let source = get_convert_source(path.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        reported.insert(name, source.has_alpha);
+    }
+    reported.insert(
+        "transparent.gif",
+        get_convert_source(write(dir.path(), "transparent.gif", &gif_with_disposal()))
+            .await
+            .unwrap()
+            .has_alpha,
+    );
+    reported.insert(
+        "opaque.gif",
+        get_convert_source(write(dir.path(), "opaque.gif", &recolored_gif()))
+            .await
+            .unwrap()
+            .has_alpha,
+    );
+
+    assert_eq!(
+        reported,
+        BTreeMap::from([
+            ("clear.ico", true),
+            ("clear.png", true),
+            ("clear.tiff", true),
+            ("opaque.gif", false),
+            ("plain.jpg", false),
+            ("plain.png", false),
+            ("transparent.gif", true),
+        ])
+    );
+}
+
+fn not_cancelled() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
 }

@@ -4,11 +4,13 @@ import { resolve } from 'node:path';
 import type { ImageData, ImageEntry } from './image';
 import type {
     BatchEditOutcome,
+    ConvertSource,
     DateChange,
     DatePreview,
     FileDates,
     FileFailure,
     FrameInfo,
+    FramePreview,
     ImageMetadata,
     MetadataPatch,
     PaperSize,
@@ -131,6 +133,17 @@ const samples: Record<string, unknown> = {
         frameCount: 0,
         kind: 'animation'
     } satisfies FrameInfo,
+
+    ConvertSource: {
+        frameCount: 0,
+        kind: 'animation',
+        hasAlpha: false
+    } satisfies ConvertSource,
+
+    FramePreview: {
+        dataUrl: '',
+        transparent: false
+    } satisfies FramePreview,
 
     StorageInfo: {
         portable: false,

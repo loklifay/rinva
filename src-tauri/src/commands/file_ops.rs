@@ -2140,19 +2140,69 @@ pub async fn get_frame_info(path: String) -> CommandResult<crate::frames::FrameI
         .context("Task failed")?
 }
 
-/// Returns a data URL: the preview only lives while the dialog is open.
+/// The source as the conversion dialog sees it before a frame is chosen.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertSource {
+    #[serde(flatten)]
+    pub frames: crate::frames::FrameInfo,
+    /// Judged from the header: the background of a format without alpha may show through.
+    pub has_alpha: bool,
+}
+
+#[tauri::command]
+pub async fn get_convert_source(path: String) -> CommandResult<ConvertSource> {
+    crate::archive::ensure_ready(&path).await?;
+    tokio::task::spawn_blocking(move || {
+        Ok(ConvertSource {
+            frames: crate::frames::frame_info(&path)?,
+            has_alpha: crate::frame_geometry::may_have_alpha(&path),
+        })
+    })
+    .await
+    .context("Task failed")?
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FramePreview {
+    /// A PNG data URL: the preview only lives while the dialog is open.
+    pub data_url: String,
+    /// The frame has a pixel that is not fully opaque.
+    pub transparent: bool,
+}
+
+/// A newer preview of the same dialog cancels this one by `request_id`.
 #[tauri::command]
 pub async fn get_frame_preview(
+    cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
+    request_id: u64,
     path: String,
     frame_index: u32,
     max_size: u32,
-) -> CommandResult<String> {
+) -> CommandResult<FramePreview> {
+    let guard = cancel.begin(request_id);
+    frame_preview_cancellable(path, frame_index, max_size, guard.token()).await
+}
+
+/// [`get_frame_preview`] without the Tauri plumbing, for tests.
+pub async fn frame_preview_cancellable(
+    path: String,
+    frame_index: u32,
+    max_size: u32,
+    token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> CommandResult<FramePreview> {
     crate::archive::ensure_ready(&path).await?;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::io::Cursor;
 
-    tokio::task::spawn_blocking(move || -> CommandResult<String> {
-        let frame = crate::frames::extract_frame(&path, frame_index)?;
+    let stop = crate::commands::cancel::StopToken::new(token);
+    tokio::task::spawn_blocking(move || -> CommandResult<FramePreview> {
+        let frame = crate::frames::extract_frame_within(&path, frame_index, max_size, Some(&stop))?;
+        let transparent = match frame.as_rgba8() {
+            Some(pixels) => pixels.pixels().any(|pixel| pixel[3] < u8::MAX),
+            None => frame.color().has_alpha(),
+        };
 
         let preview = if frame.width() > max_size || frame.height() > max_size {
             frame.resize(max_size, max_size, image::imageops::FilterType::Triangle)
@@ -2165,10 +2215,13 @@ pub async fn get_frame_preview(
             .write_to(&mut buffer, ImageFormat::Png)
             .context("Failed to encode preview")?;
 
-        Ok(format!(
-            "data:image/png;base64,{}",
-            STANDARD.encode(buffer.into_inner())
-        ))
+        Ok(FramePreview {
+            data_url: format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(buffer.into_inner())
+            ),
+            transparent,
+        })
     })
     .await?
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { untrack } from 'svelte';
     import { t } from '#lib/i18n/index.js';
     import { imageStore } from '#lib/stores/image.svelte.js';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
@@ -17,7 +18,7 @@
     } from './convertFormats.js';
     import {
         convertImage,
-        getFrameInfo,
+        getConvertSource,
         getFramePreview,
         traceToSvg,
         getSvgInfo,
@@ -64,17 +65,19 @@
     let error = $state('');
 
     let sourceFormat = $state('');
-    let hasTransparency = $state(false);
+    /** Judged from the header of the whole file. A preview refines it for the shown frame. */
+    let sourceHasAlpha = $state(false);
 
     let frameInfo = $state<FrameInfo | null>(null);
     let selectedFrame = $state(0);
     let keepAllFrames = $state(true);
     let framePreview = $state('');
+    let previewedFrame = $state<{ frame: number; transparent: boolean } | null>(null);
     let loadingFramePreview = $state(false);
-    let framePreviewToken = 0;
+    /** The preview request in flight, cancelled when a newer frame or a closed selector replaces it. */
+    let framePreviewRequest: number | null = null;
     /** Source info arriving after the window was reopened belongs to the previous file. */
     let sourceInfoToken = 0;
-    let framePreviewDebounce: ReturnType<typeof setTimeout> | null = null;
 
     let isSourceSvg = $state(false);
     let svgOriginalWidth = $state(0);
@@ -86,11 +89,6 @@
 
     let traceColorMode = $state<'color' | 'binary'>('color');
     let traceFilterSpeckle = $state(4);
-
-    let needsBackgroundColor = $derived(
-        hasTransparency &&
-            !OUTPUT_FORMATS.find((f) => f.value === selectedFormat)?.supportsTransparency
-    );
 
     let showSvgExportOptions = $derived(isSourceSvg && selectedFormat !== 'svg');
 
@@ -106,8 +104,24 @@
         hasSeveralFrames && !(showKeepAllFramesToggle && keepAllFrames)
     );
 
+    let hasTransparency = $derived(
+        showFrameSelector && previewedFrame?.frame === selectedFrame
+            ? previewedFrame.transparent
+            : sourceHasAlpha
+    );
+
+    let needsBackgroundColor = $derived(
+        hasTransparency &&
+            !OUTPUT_FORMATS.find((f) => f.value === selectedFormat)?.supportsTransparency
+    );
+
     let frameLabel = $derived(
         frameInfo?.kind === 'pages' ? $t('frames.pages') : $t('frames.frames')
+    );
+
+    /** Frames are decoded only for a visible selector. */
+    let previewPath = $derived(
+        open && showFrameSelector ? (galleryStore.currentImage?.path ?? null) : null
     );
 
     $effect(() => {
@@ -117,7 +131,10 @@
                 const ext = currentImage.name.split('.').pop()?.toLowerCase() || '';
                 sourceFormat = ext;
                 isSourceSvg = ext === 'svg';
-                hasTransparency = ['png', 'webp', 'gif', 'svg'].includes(ext);
+                sourceHasAlpha = false;
+                framePreview = '';
+                previewedFrame = null;
+                loadingFramePreview = false;
 
                 jpegQuality = settingsStore.state.convert.jpegQuality;
                 webpQuality = settingsStore.state.convert.webpQuality;
@@ -133,7 +150,7 @@
                 frameInfo = null;
 
                 const token = ++sourceInfoToken;
-                loadFrameInfo(currentImage.path, token);
+                loadConvertSource(currentImage.path, token);
 
                 if (isSourceSvg) {
                     loadSvgInfo(currentImage.path, token);
@@ -142,38 +159,47 @@
         }
     });
 
-    async function loadFrameInfo(path: string, token: number) {
+    async function loadConvertSource(path: string, token: number) {
         try {
-            const info = await getFrameInfo(path);
+            const source = await getConvertSource(path);
             if (token !== sourceInfoToken) return;
-            frameInfo = info;
+            frameInfo = source;
+            sourceHasAlpha = source.hasAlpha;
             selectedFrame = 0;
-            if (info.frameCount > 1) {
-                await loadFramePreview(path, 0);
-            }
         } catch (e) {
             if (token !== sourceInfoToken) return;
             console.error('Failed to load frame info:', e);
             toast.warning($t('toast.frameInfoFailed'));
             frameInfo = null;
+            sourceHasAlpha = true;
         }
     }
 
-    async function loadFramePreview(path: string, frameIndex: number) {
-        const token = ++framePreviewToken;
+    async function loadFramePreview(path: string, frame: number) {
+        const requestId = nextBatchId();
+        framePreviewRequest = requestId;
         loadingFramePreview = true;
         try {
-            const data = await getFramePreview(path, frameIndex, 200);
-            if (token !== framePreviewToken) return;
-            framePreview = data;
+            const preview = await getFramePreview(requestId, path, frame, 200);
+            if (requestId !== framePreviewRequest) return;
+            framePreview = preview.dataUrl;
+            previewedFrame = { frame, transparent: preview.transparent };
         } catch (e) {
-            if (token !== framePreviewToken) return;
+            if (requestId !== framePreviewRequest) return;
             console.error('Failed to load frame preview:', e);
             toast.warning($t('toast.framePreviewFailed'));
             framePreview = '';
         } finally {
-            if (token === framePreviewToken) loadingFramePreview = false;
+            if (requestId === framePreviewRequest) {
+                framePreviewRequest = null;
+                loadingFramePreview = false;
+            }
         }
+    }
+
+    function abandonFramePreview() {
+        if (framePreviewRequest !== null) cancelBatch(framePreviewRequest);
+        framePreviewRequest = null;
     }
 
     async function loadSvgInfo(path: string, token: number) {
@@ -196,18 +222,15 @@
     }
 
     $effect(() => {
-        if (open && frameInfo && frameInfo.frameCount > 1 && selectedFrame >= 0) {
-            const currentImage = galleryStore.currentImage;
-            const frame = selectedFrame;
-            if (currentImage) {
-                if (framePreviewDebounce) clearTimeout(framePreviewDebounce);
-                framePreviewDebounce = setTimeout(() => {
-                    loadFramePreview(currentImage.path, frame);
-                }, 180);
-            }
-        }
+        const path = previewPath;
+        const frame = selectedFrame;
+        if (path === null) return;
+        // The first preview goes at once, later ones wait for the slider to settle.
+        const delay = untrack(() => framePreview) ? 180 : 0;
+        const timer = setTimeout(() => loadFramePreview(path, frame), delay);
         return () => {
-            if (framePreviewDebounce) clearTimeout(framePreviewDebounce);
+            clearTimeout(timer);
+            abandonFramePreview();
         };
     });
 

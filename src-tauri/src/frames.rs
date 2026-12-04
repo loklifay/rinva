@@ -4,6 +4,7 @@
 //! document pages (multi-page TIFF: scans and faxes). The one user-visible difference is that an
 //! animation also plays by itself and pages do not.
 
+use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::png_chunks;
 use crate::utils::{decode_limits, ext_of};
@@ -99,23 +100,36 @@ fn count_jxl_frames(path: &str) -> CommandResult<u32> {
 /// Frame or page by index. Animations store frames as differences, so frame N decodes through
 /// all earlier ones; TIFF pages are read directly.
 pub fn extract_frame(path: &str, index: u32) -> CommandResult<DynamicImage> {
+    extract_frame_within(path, index, crate::utils::MAX_IMAGE_DIMENSIONS, None)
+}
+
+/// [`extract_frame`] for a preview: TIFF pages are decoded within `target` on a side, animation
+/// frames at full size. `stop` is checked before each decoded frame.
+pub fn extract_frame_within(
+    path: &str,
+    index: u32,
+    target: u32,
+    stop: Option<&StopToken>,
+) -> CommandResult<DynamicImage> {
+    let interrupted = || stop.map_or(Ok(()), StopToken::interrupted);
     if let Some(animation) = Animation::open(path)? {
         let mut frames = animation.frames;
         for _ in 0..index {
+            interrupted()?;
             next_frame(&mut frames, index)?;
         }
+        interrupted()?;
         return Ok(DynamicImage::ImageRgba8(
             next_frame(&mut frames, index)?.into_buffer(),
         ));
     }
 
+    interrupted()?;
     let ext = ext_of(path);
     match ext.as_str() {
         #[cfg(target_os = "windows")]
-        "tiff" | "tif" => {
-            crate::windows_wic::decode_frame(path, index, crate::utils::MAX_IMAGE_DIMENSIONS)
-                .map_err(|error| CommandError::new(ErrorCode::DecodeFailed, error))
-        }
+        "tiff" | "tif" => crate::windows_wic::decode_frame(path, index, target)
+            .map_err(|error| CommandError::new(ErrorCode::DecodeFailed, error)),
         _ => Err(CommandError::new(
             ErrorCode::UnsupportedFormat,
             format!("Format .{ext} has no frames to extract"),

@@ -23,6 +23,17 @@ export interface FrameInfo {
     kind: FrameKind;
 }
 
+export interface ConvertSource extends FrameInfo {
+    /** Judged from the header: the background of a format without alpha may show through. */
+    hasAlpha: boolean;
+}
+
+export interface FramePreview {
+    dataUrl: string;
+    /** The frame has a pixel that is not fully opaque. */
+    transparent: boolean;
+}
+
 export interface TraceOptions {
     sourcePath: string;
     destPath: string;
@@ -48,13 +59,19 @@ export async function getFrameInfo(path: string): Promise<FrameInfo> {
     return await invoke<FrameInfo>('get_frame_info', { path });
 }
 
-/** Downscaled frame as a data URL. */
+export async function getConvertSource(path: string): Promise<ConvertSource> {
+    return await invoke<ConvertSource>('get_convert_source', { path });
+}
+
+/** Downscaled frame. `requestId` cancels a preview that a newer one replaced. */
 export async function getFramePreview(
+    requestId: number,
     path: string,
     frameIndex: number,
     maxSize: number = 200
-): Promise<string> {
-    return await invoke<string>('get_frame_preview', {
+): Promise<FramePreview> {
+    return await invoke<FramePreview>('get_frame_preview', {
+        requestId,
         path,
         frameIndex,
         maxSize

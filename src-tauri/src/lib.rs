@@ -156,6 +156,7 @@ pub fn run() {
             open_in_explorer,
             convert_image,
             get_frame_info,
+            get_convert_source,
             get_frame_preview,
             trace_to_svg,
             get_svg_info,

@@ -81,6 +81,23 @@ impl SourceHeader {
     }
 }
 
+/// Whether the decoded image can hold transparent pixels, judged from the header. A header this
+/// module cannot read (HEIC, HEIF, AVIF) counts as transparent.
+pub(crate) fn may_have_alpha(path: &str) -> bool {
+    let ext = ext_of(path);
+    match ext.as_str() {
+        "svg" => true,
+        "gif" => crate::frames::gif_declares_transparency(path).unwrap_or(true),
+        "jxl" => jxl_oxide::JxlImage::builder()
+            .open(path)
+            .map_or(true, |image| image.pixel_format().has_alpha()),
+        _ if is_raw_format(&ext) => false,
+        _ => SourceHeader::read(path, &ext)
+            .color_type
+            .is_none_or(image::ColorType::has_alpha),
+    }
+}
+
 /// Logical SVG size, the same that `load_image` reports to the viewer.
 fn svg_dimensions(path: &str) -> Option<(u32, u32)> {
     let size = crate::utils::read_svg_tree(path).ok()?.size();
