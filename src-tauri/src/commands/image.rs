@@ -932,6 +932,7 @@ enum FrameRoute {
     Jxl,
     /// The embedded preview, not a sensor development.
     Raw,
+    /// Decoded by the system codec: HEIC, HEIF and the first image of an AVIF collection.
     #[cfg(target_os = "windows")]
     Heif,
     /// Shown by the WebView, with dimensions and pixels from the system codec: the `image` crate
@@ -969,6 +970,11 @@ impl FrameRoute {
             _ if is_raw_format(ext) => return Ok(Self::Raw),
             #[cfg(target_os = "windows")]
             "heic" | "heif" => return Ok(Self::Heif),
+            // The WebView shows the primary item, which need not be the codec's frame 0.
+            #[cfg(target_os = "windows")]
+            "avif" if crate::frames::frame_info(path)?.kind == crate::frames::FrameKind::Frames => {
+                return Ok(Self::Heif);
+            }
             #[cfg(target_os = "windows")]
             "avif" => return Ok(Self::Avif),
             _ if is_browser_native(ext) => return Self::browser(path),
@@ -2027,6 +2033,49 @@ mod tests {
         assert_ne!(managed.data, plain.data);
         assert!(icc_of_cached(&managed.data).is_some());
         assert_eq!(icc_of_cached(&plain.data), None);
+    }
+
+    /// AVIF of `items` independent AV1 images. Only the item table the frame count reads is
+    /// present, which is all the route needs.
+    #[cfg(target_os = "windows")]
+    fn avif_items(items: u16) -> Vec<u8> {
+        fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+        fn full(kind: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+            let mut payload = vec![version, 0, 0, 0];
+            payload.extend_from_slice(body);
+            boxed(kind, &payload)
+        }
+
+        let mut iinf = items.to_be_bytes().to_vec();
+        for id in 1..=items {
+            let mut infe = id.to_be_bytes().to_vec();
+            infe.extend_from_slice(&0u16.to_be_bytes());
+            infe.extend_from_slice(b"av01");
+            iinf.extend_from_slice(&full(b"infe", 2, &infe));
+        }
+        let mut file = boxed(b"ftyp", b"avif\0\0\0\0mif1avif");
+        file.extend_from_slice(&full(b"meta", 0, &full(b"iinf", 0, &iinf)));
+        file
+    }
+
+    /// The codec numbers the images of a collection, so the first one comes from it too.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_first_image_of_an_avif_collection_comes_from_the_system_codec() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let mut routes = Vec::new();
+        for items in [1, 2] {
+            let source = dir.path().join(format!("{items}.avif"));
+            std::fs::write(&source, avif_items(items)).expect("write avif");
+            routes.push(FrameRoute::select(&source.to_string_lossy(), "avif", 0).expect("route"));
+        }
+
+        assert_eq!(routes, [FrameRoute::Avif, FrameRoute::Heif]);
     }
 
     #[test]
