@@ -6,7 +6,9 @@
 
     "windows": ["main"],
     "permissions": [
-        "core:default",
+        "core:event:default",
+        "core:resources:default",
+        "core:webview:allow-internal-toggle-devtools",
         "core:window:default",
 
         "core:window:allow-start-dragging",
@@ -25,8 +27,6 @@
         "core:window:allow-hide",
 
         "dialog:default",
-        "opener:default",
-
-        "window-state:default"
+        "opener:default"
     ]
 }
