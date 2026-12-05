@@ -245,6 +245,31 @@ fn upright_exif(mut chunk: Vec<u8>) -> Vec<u8> {
     chunk
 }
 
+/// The EXIF block `chunk` (empty for none) rebuilt by `little_exif` with the density fields
+/// [`ExifBlock`] cannot add. `None` if the block does not parse.
+fn with_resolution_fields(chunk: &[u8], resolution: Resolution) -> Option<Vec<u8>> {
+    use little_exif::exif_tag::ExifTag;
+    use little_exif::filetype::FileExtension;
+    use little_exif::metadata::Metadata;
+    use little_exif::rational::uR64;
+
+    let mut metadata = if chunk.is_empty() {
+        Metadata::new()
+    } else {
+        Metadata::new_from_vec(&chunk.to_vec(), FileExtension::TIFF).ok()?
+    };
+    let fraction = |(nominator, denominator): (u32, u32)| {
+        vec![uR64 {
+            nominator,
+            denominator,
+        }]
+    };
+    metadata.set_tag(ExifTag::XResolution(fraction(resolution.x())));
+    metadata.set_tag(ExifTag::YResolution(fraction(resolution.y())));
+    metadata.set_tag(ExifTag::ResolutionUnit(vec![resolution.unit()]));
+    metadata.encode().ok()
+}
+
 fn exif_without_gps(mut chunk: Vec<u8>) -> Option<Vec<u8>> {
     ExifBlock::new(&mut chunk)?.drop_gps()?;
     Some(chunk)
@@ -351,14 +376,19 @@ impl CarriedMetadata {
     }
 
     /// The EXIF block with the pixel dimensions of a `width`×`height` frame and the carried
-    /// resolution, in the fields the block already has.
+    /// resolution.
     pub(crate) fn exif_for(&self, width: u32, height: u32) -> Option<Vec<u8>> {
         let mut exif = self.exif.clone()?;
+        let mut lacks_resolution = false;
         if let Some(mut block) = ExifBlock::new(&mut exif) {
             let _ = block.set_pixel_dimensions(width, height);
             if let Some(resolution) = self.resolution {
                 let _ = block.set_resolution(resolution);
+                lacks_resolution = block.resolution() != Some(resolution);
             }
+        }
+        if lacks_resolution && let Some(resolution) = self.resolution {
+            return Some(with_resolution_fields(&exif, resolution).unwrap_or(exif));
         }
         Some(exif)
     }
@@ -395,9 +425,10 @@ impl CarriedMetadata {
         if let Some(icc) = &self.icc {
             webp = webpx::embed_icc(&webp, icc).context(failed)?;
         }
-        let exif = self
-            .exif_for(width, height)
-            .or_else(|| self.resolution.map(Resolution::exif_block));
+        let exif = self.exif_for(width, height).or_else(|| {
+            self.resolution
+                .and_then(|resolution| with_resolution_fields(&[], resolution))
+        });
         if let Some(exif) = exif {
             webp = webpx::embed_exif(&webp, &exif).context(failed)?;
         }
@@ -1035,7 +1066,7 @@ mod tests {
     fn the_resolution_of_a_block_is_read_and_rewritten_in_place() {
         let resolution =
             Resolution::new((204, 1), (98, 1), crate::resolution::UNIT_INCH).expect("resolution");
-        let mut chunk = resolution.exif_block();
+        let mut chunk = with_resolution_fields(&[], resolution).expect("new block");
         let turned = resolution.turned(crate::utils::Orientation::from_exif(6));
 
         let mut block = ExifBlock::new(&mut chunk).expect("block");
@@ -1043,6 +1074,27 @@ mod tests {
         block.set_resolution(turned).expect("set resolution");
         assert_eq!(block.resolution(), Some(turned));
         assert_eq!(turned.x(), (98, 1));
+    }
+
+    /// A block without the density fields gets them and keeps its other fields.
+    #[test]
+    fn missing_resolution_fields_are_added() {
+        let resolution =
+            Resolution::new((300, 1), (300, 1), crate::resolution::UNIT_INCH).expect("resolution");
+        let metadata = CarriedMetadata {
+            exif: Some(sample_exif()),
+            resolution: Some(resolution),
+            ..CarriedMetadata::default()
+        };
+
+        let mut chunk = metadata.exif_for(40, 20).expect("exif");
+
+        assert_eq!(
+            Orientation::from_exif_chunk(&chunk),
+            Some(Orientation::Rotate90)
+        );
+        let block = ExifBlock::new(&mut chunk).expect("block");
+        assert_eq!(block.resolution(), Some(resolution));
     }
 
     #[test]

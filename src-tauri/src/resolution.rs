@@ -212,34 +212,6 @@ impl Resolution {
         png.splice(AFTER_IHDR..AFTER_IHDR, self.png_chunk());
         png
     }
-
-    /// A little-endian EXIF block of only the three fields, for a container that has no density
-    /// field of its own and no EXIF to put it in.
-    pub(crate) fn exif_block(self) -> Vec<u8> {
-        const TYPE_SHORT: u16 = 3;
-        const TYPE_RATIONAL: u16 = 5;
-        // Header, then the directory at 8: a count, three entries and the link to the next one.
-        // The two fractions follow it at 50 and 58.
-        let mut exif = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
-        exif.extend_from_slice(&3u16.to_le_bytes());
-        for (tag, offset) in [(0x011Au16, 50u32), (0x011B, 58)] {
-            exif.extend_from_slice(&tag.to_le_bytes());
-            exif.extend_from_slice(&TYPE_RATIONAL.to_le_bytes());
-            exif.extend_from_slice(&1u32.to_le_bytes());
-            exif.extend_from_slice(&offset.to_le_bytes());
-        }
-        exif.extend_from_slice(&0x0128u16.to_le_bytes());
-        exif.extend_from_slice(&TYPE_SHORT.to_le_bytes());
-        exif.extend_from_slice(&1u32.to_le_bytes());
-        exif.extend_from_slice(&self.unit.to_le_bytes());
-        exif.extend_from_slice(&[0, 0]);
-        exif.extend_from_slice(&0u32.to_le_bytes());
-        for (numerator, denominator) in [self.x, self.y] {
-            exif.extend_from_slice(&numerator.to_le_bytes());
-            exif.extend_from_slice(&denominator.to_le_bytes());
-        }
-        exif
-    }
 }
 
 #[cfg(test)]
