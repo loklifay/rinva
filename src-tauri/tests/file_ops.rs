@@ -1875,6 +1875,93 @@ async fn resizing_a_small_tiff_in_place_keeps_its_profile() {
     );
 }
 
+/// Size, resolution along each axis and compression of a single-page TIFF.
+fn tiff_page_facts(
+    path: &Path,
+) -> (
+    (u32, u32),
+    [Option<tiff::decoder::ifd::Value>; 3],
+    Option<tiff::decoder::ifd::Value>,
+) {
+    use tiff::tags::Tag;
+
+    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(path).expect("open result"),
+    ))
+    .expect("tiff decoder");
+    let mut tag = |tag| decoder.find_tag(tag).expect("read tag");
+    let resolution = [
+        tag(Tag::XResolution),
+        tag(Tag::YResolution),
+        tag(Tag::ResolutionUnit),
+    ];
+    let compression = tag(Tag::Compression);
+    (
+        decoder.dimensions().expect("dimensions"),
+        resolution,
+        compression,
+    )
+}
+
+/// A standard fax is denser across than down: a quarter turn swaps the axes of its resolution,
+/// a resize keeps the values, and the page is written with Deflate.
+#[tokio::test]
+async fn rewriting_a_tiff_keeps_its_resolution_along_the_turned_axes() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use tiff::decoder::ifd::Value;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("fax.tiff");
+    {
+        let file = std::fs::File::create(&path).expect("create source");
+        let mut encoder = tiff::encoder::TiffEncoder::new(file).expect("tiff encoder");
+        let mut page = encoder
+            .new_image::<tiff::encoder::colortype::RGB8>(6, 4)
+            .expect("tiff page");
+        page.x_resolution(tiff::encoder::Rational { n: 204, d: 1 });
+        page.y_resolution(tiff::encoder::Rational { n: 98, d: 1 });
+        page.resolution_unit(tiff::tags::ResolutionUnit::Inch);
+        page.write_data(&[90u8; 6 * 4 * 3]).expect("write pixels");
+    }
+    let path_text = path.to_string_lossy().to_string();
+    let turned_resolution = [
+        Some(Value::Rational(98, 1)),
+        Some(Value::Rational(204, 1)),
+        Some(Value::Short(2)),
+    ];
+    let deflate = Some(Value::Short(8));
+
+    save_image_as(
+        path_text.clone(),
+        path_text.clone(),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("turn");
+    assert_eq!(
+        tiff_page_facts(&path),
+        ((4, 6), turned_resolution.clone(), deflate.clone())
+    );
+
+    resize_image(
+        path_text.clone(),
+        path_text,
+        ExistingDestination::Overwrite,
+        2,
+        3,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
+    assert_eq!(tiff_page_facts(&path), ((2, 3), turned_resolution, deflate));
+}
+
 /// An XMP packet larger than a JPEG segment is stored as main and extended parts; the decoder
 /// returns only the main one.
 #[tokio::test]

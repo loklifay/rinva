@@ -1458,6 +1458,7 @@ pub async fn save_image_as(
             .to_string_lossy()
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, existing)?;
+        let turn = crate::utils::Orientation::from_view(rotation, flip_horizontal, flip_vertical);
         if replaces_frames(&source_path, destination.edit())? {
             let transform = |image| {
                 Ok(apply_view_transform(
@@ -1469,15 +1470,8 @@ pub async fn save_image_as(
                 ))
             };
             let change = FrameEdit {
-                exact: Some(ExactEdit {
-                    orientation: crate::utils::Orientation::from_view(
-                        rotation,
-                        flip_horizontal,
-                        flip_vertical,
-                    ),
-                    invert,
-                    crop: None,
-                }),
+                turn,
+                exact: Some(ExactEdit { invert, crop: None }),
                 frame: &transform,
                 same_size_pages: false,
             };
@@ -1510,6 +1504,7 @@ pub async fn save_image_as(
         // The angle is relative to the frame already rotated by EXIF.
         let PixelSource { image, metadata } = crate::pixel_source::read_frame(&source_path, frame)?;
         metadata.refuse_xmp_loss(destination.edit())?;
+        let metadata = metadata.turned(turn);
         let img = apply_view_transform(image, rotation, flip_horizontal, flip_vertical, invert);
 
         let format = get_format_from_path(&dest_path)?;
@@ -1585,6 +1580,7 @@ pub async fn resize_image(
         if replaces_frames(&source_path, destination.edit())? {
             let resize = |image| resized(shown.apply(image), (width, height), maintain_aspect);
             let change = FrameEdit {
+                turn: shown.turn(),
                 exact: None,
                 frame: &resize,
                 same_size_pages: false,
@@ -1604,6 +1600,7 @@ pub async fn resize_image(
         let PixelSource { image, metadata } =
             crate::pixel_source::read_frame(&source_path, shown.frame)?;
         metadata.refuse_xmp_loss(destination.edit())?;
+        let metadata = metadata.turned(shown.turn());
         let resized = resized(shown.apply(image), (width, height), maintain_aspect)?;
 
         let format = get_format_from_path(&dest_path)?;
@@ -1957,6 +1954,7 @@ pub async fn convert_image_cancellable(
         if keeps_container && (replaces || all_frames) {
             let unchanged: fn(DynamicImage) -> CommandResult<DynamicImage> = Ok;
             let change = FrameEdit {
+                turn: crate::utils::Orientation::IDENTITY,
                 exact: Some(ExactEdit::UNCHANGED),
                 frame: &unchanged,
                 same_size_pages: false,

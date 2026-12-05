@@ -1,10 +1,9 @@
 //! Edits written back over a file with several frames or pages: turns, flips, crops, resizing
 //! and conversion into the same format.
 //!
-//! Turns, flips, inversion and crops without straightening move the stored pixels of GIF and APNG
-//! frames, keeping offsets, delays, disposal, blending, palettes and bit depth. Resizing,
-//! straightening and every WebP edit encode the composed frames anew. TIFF pages are edited one
-//! by one with their own orientation, profile and XMP. Frames stream one at a time.
+//! GIF and APNG frames keep their stored pixels, offsets, delays and palettes unless resizing
+//! or straightening needs a new encode, as every WebP edit does. TIFF pages are edited one by
+//! one with their own orientation and metadata. Frames stream one at a time.
 
 use crate::commands::cancel::StopToken;
 use crate::commands::file_ops::write_image_atomic;
@@ -12,6 +11,7 @@ use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
 use crate::frames::{ComposedFrames, WebPAnimation};
 use crate::pixel_source::CarriedMetadata;
+use crate::tiff_write::{PageTags, Resolution};
 use crate::timelapse::{AnimationHeader, TimelapseEncoder, TimelapseFormat};
 use crate::utils::{MAX_DECODE_ALLOC, Orientation, decode_limits, ensure_max_dimensions, ext_of};
 use image::{DynamicImage, ImageDecoder, ImageFormat, RgbaImage};
@@ -137,11 +137,10 @@ impl Rect {
     }
 }
 
-/// An edit that moves stored pixels one to one, so a frame keeps its encoding.
+/// An edit that moves stored pixels one to one, so a frame keeps its encoding. The turn is
+/// [`FrameEdit::turn`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExactEdit {
-    /// Turns and flips of the displayed frame, which already has the file's own orientation.
-    pub(crate) orientation: Orientation,
     pub(crate) invert: bool,
     /// Box on the turned frame, `None` keeps all of it.
     pub(crate) crop: Option<Rect>,
@@ -149,7 +148,6 @@ pub(crate) struct ExactEdit {
 
 impl ExactEdit {
     pub(crate) const UNCHANGED: Self = Self {
-        orientation: Orientation::IDENTITY,
         invert: false,
         crop: None,
     };
@@ -157,6 +155,9 @@ impl ExactEdit {
 
 /// What happens to each frame or page.
 pub(crate) struct FrameEdit<'a> {
+    /// Turns and flips of the displayed frame, which already has the file's own orientation.
+    /// `frame` applies them too. TIFF pages also swap their resolution axes with them.
+    pub(crate) turn: Orientation,
     /// The edit as pixel moves, when it is one: GIF and APNG frames then keep their storage.
     pub(crate) exact: Option<ExactEdit>,
     /// The edit of one displayed frame, as the single-frame command applies it.
@@ -185,7 +186,7 @@ pub(crate) fn rewrite(
     match ext_of(source).as_str() {
         "tif" | "tiff" => rewrite_pages(source, edit, change, stop),
         "gif" => match change.exact {
-            Some(exact) => rewrite_gif(source, edit, exact, stop),
+            Some(exact) => rewrite_gif(source, edit, change.turn, exact, stop),
             None => {
                 let header = AnimationHeader {
                     plays: crate::timelapse::gif_plays(gif_repeat(source)?),
@@ -212,11 +213,8 @@ pub(crate) fn rewrite(
             if let Some(exact) = change.exact
                 && (exact.crop.is_none() || apng.can_blank)
             {
-                let exact = ExactEdit {
-                    orientation: exact.orientation.after(orientation.into()),
-                    ..exact
-                };
-                return apng.rewrite(edit, exact, &metadata, encoding, stop);
+                let turn = change.turn.after(orientation.into());
+                return apng.rewrite(edit, turn, exact, &metadata, encoding, stop);
             }
             let plays = apng.plays;
             drop(apng);
@@ -449,13 +447,14 @@ fn blank_gif_frame(stored: &gif::Frame<'_>) -> gif::Frame<'static> {
 fn rewrite_gif(
     source: &str,
     edit: &FileEdit,
+    turn: Orientation,
     exact: ExactEdit,
     stop: Option<&StopToken>,
 ) -> CommandResult<()> {
     let mut decoder = gif_decoder(source)?;
     let canvas = (u32::from(decoder.width()), u32::from(decoder.height()));
     ensure_max_dimensions(canvas.0, canvas.1)?;
-    let plan = Plan::new(canvas, exact.orientation, exact.crop)?;
+    let plan = Plan::new(canvas, turn, exact.crop)?;
     let (width, height) = plan.size();
     let mut global = decoder
         .global_palette()
@@ -694,16 +693,17 @@ impl StoredApng {
         })
     }
 
-    /// `exact.orientation` includes the file's own orientation.
+    /// `turn` includes the file's own orientation.
     fn rewrite(
         mut self,
         edit: &FileEdit,
+        turn: Orientation,
         exact: ExactEdit,
         metadata: &CarriedMetadata,
         encoding: Encoding,
         stop: Option<&StopToken>,
     ) -> CommandResult<()> {
-        let plan = Plan::new(self.canvas, exact.orientation, exact.crop)?;
+        let plan = Plan::new(self.canvas, turn, exact.crop)?;
         let (width, height) = plan.size();
         let layout = self.layout;
         let source = self.reader.info();
@@ -977,6 +977,7 @@ pub(crate) fn convert_animation(
     };
     let unchanged: fn(DynamicImage) -> CommandResult<DynamicImage> = Ok;
     let change = FrameEdit {
+        turn: Orientation::IDENTITY,
         exact: None,
         frame: &unchanged,
         same_size_pages: false,
@@ -992,10 +993,11 @@ fn unconvertible(format: &str) -> CommandError {
     .with("format", format)
 }
 
-/// A page of a TIFF: the offset of its directory and its size as displayed.
+/// A page of a TIFF: the offset of its directory, and its size and resolution as displayed.
 struct Page {
     directory: u64,
     size: (u32, u32),
+    resolution: Option<Resolution>,
 }
 
 fn tiff_pages(source: &str) -> CommandResult<Vec<Page>> {
@@ -1011,6 +1013,8 @@ fn tiff_pages(source: &str) -> CommandResult<Vec<Page>> {
         pages.push(Page {
             directory,
             size: orientation.dimensions(size),
+            resolution: Resolution::of_page(&mut decoder)
+                .map(|resolution| resolution.turned(orientation)),
         });
         if !decoder.more_images() || pages.len() >= crate::frames::MAX_FRAMES as usize {
             return Ok(pages);
@@ -1125,90 +1129,8 @@ fn read_page(source: &str, page: &Page) -> CommandResult<PageSource> {
     Ok(PageSource { image, icc, xmp })
 }
 
-fn encode_failed(error: tiff::TiffError) -> CommandError {
-    match error {
-        tiff::TiffError::IoError(io) => CommandError::from(io),
-        other => CommandError::new(ErrorCode::EncodeFailed, other.to_string()),
-    }
-}
-
-/// TIFF tag of an embedded XMP packet.
-const TAG_XMP: tiff::tags::Tag = tiff::tags::Tag::Unknown(700);
-
-fn write_page_as<W, C>(
-    encoder: &mut tiff::encoder::TiffEncoder<W>,
-    (width, height): (u32, u32),
-    samples: &[C::Inner],
-    page: &PageSource,
-) -> CommandResult<()>
-where
-    W: Write + Seek,
-    C: tiff::encoder::colortype::ColorType,
-    [C::Inner]: tiff::encoder::TiffValue,
-{
-    let mut image = encoder
-        .new_image::<C>(width, height)
-        .map_err(encode_failed)?;
-    if let Some(icc) = &page.icc {
-        image
-            .encoder()
-            .write_tag(tiff::tags::Tag::IccProfile, icc.as_slice())
-            .map_err(encode_failed)?;
-    }
-    if let Some(xmp) = &page.xmp {
-        image
-            .encoder()
-            .write_tag(TAG_XMP, xmp.as_bytes())
-            .map_err(encode_failed)?;
-    }
-    image.write_data(samples).map_err(encode_failed)
-}
-
-/// Gray with alpha has no TIFF writer here and goes as RGBA of the same depth.
-fn write_page<W: Write + Seek>(
-    encoder: &mut tiff::encoder::TiffEncoder<W>,
-    page: &PageSource,
-) -> CommandResult<()> {
-    use tiff::encoder::colortype as color;
-
-    let size = (page.image.width(), page.image.height());
-    match &page.image {
-        DynamicImage::ImageLuma8(pixels) => {
-            write_page_as::<_, color::Gray8>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageRgb8(pixels) => {
-            write_page_as::<_, color::RGB8>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageLuma16(pixels) => {
-            write_page_as::<_, color::Gray16>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageRgb16(pixels) => {
-            write_page_as::<_, color::RGB16>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageRgba16(pixels) => {
-            write_page_as::<_, color::RGBA16>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageLumaA16(_) => {
-            let pixels = page.image.to_rgba16();
-            write_page_as::<_, color::RGBA16>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageRgb32F(pixels) => {
-            write_page_as::<_, color::RGB32Float>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageRgba32F(pixels) => {
-            write_page_as::<_, color::RGBA32Float>(encoder, size, pixels.as_raw(), page)
-        }
-        DynamicImage::ImageRgba8(pixels) => {
-            write_page_as::<_, color::RGBA8>(encoder, size, pixels.as_raw(), page)
-        }
-        other => {
-            let pixels = other.to_rgba8();
-            write_page_as::<_, color::RGBA8>(encoder, size, pixels.as_raw(), page)
-        }
-    }
-}
-
-/// Pages are compressed with Deflate, which keeps samples exact.
+/// Each page keeps its profile, XMP and resolution. The resolution keeps its value through a
+/// resize, so the page's printed size follows its pixels, as when an editor resamples.
 fn rewrite_pages(
     source: &str,
     edit: &FileEdit,
@@ -1231,20 +1153,18 @@ fn rewrite_pages(
     }
 
     write_image_atomic(edit, |writer| {
-        let mut encoder = tiff::encoder::TiffEncoder::new(&mut *writer)
-            .map_err(encode_failed)?
-            .with_compression(tiff::encoder::Compression::Deflate(
-                tiff::encoder::compression::DeflateLevel::Balanced,
-            ));
+        let mut encoder = crate::tiff_write::encoder(&mut *writer)?;
         for page in &pages {
             interrupted(stop)?;
             let PageSource { image, icc, xmp } = read_page(source, page)?;
-            let edited = PageSource {
-                image: (change.frame)(image)?,
-                icc,
-                xmp,
+            let tags = PageTags {
+                icc: icc.as_deref(),
+                xmp: xmp.as_deref(),
+                resolution: page
+                    .resolution
+                    .map(|resolution| resolution.turned(change.turn)),
             };
-            write_page(&mut encoder, &edited)?;
+            crate::tiff_write::write_page(&mut encoder, &(change.frame)(image)?, &tags)?;
         }
         Ok(())
     })

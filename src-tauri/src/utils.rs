@@ -210,6 +210,11 @@ pub struct ShownFrame {
 }
 
 impl ShownFrame {
+    /// The turns and flips [`Self::apply`] makes.
+    pub fn turn(self) -> Orientation {
+        Orientation::from_view(self.rotation, self.flip_horizontal, self.flip_vertical)
+    }
+
     #[must_use]
     pub fn apply(self, img: DynamicImage) -> DynamicImage {
         apply_view_transform(

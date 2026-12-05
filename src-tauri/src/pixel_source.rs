@@ -9,23 +9,25 @@
 //! |----------|------|-----|------|------|-------|
 //! | ICC | yes | yes | yes | yes | no |
 //! | EXIF | yes | yes | no | yes | no |
-//! | XMP | yes | yes | no | yes | no |
+//! | XMP | yes | yes | yes | yes | no |
+//! | resolution | no | no | yes | no | no |
 //!
-//! JPEG, PNG and TIFF get ICC and EXIF from their `image` crate encoders, JPEG and PNG get XMP
-//! from [`crate::xmp`], and WebP chunks are added by the libwebp muxer. The carried packet is the
-//! one the viewer reads, a sidecar included, and captions found only in IPTC IIM (`APP13`) are
-//! moved into it, since no encoder writes IIM. Sources decoded by the viewer's own codecs (JXL, HEIF, AVIF) give their
-//! embedded metadata through [`crate::bmff_metadata`].
+//! JPEG and PNG get ICC and EXIF from their `image` crate encoders and XMP from [`crate::xmp`].
+//! TIFF is written by [`crate::tiff_write`], WebP chunks are added by the libwebp muxer. Only a
+//! TIFF source gives a resolution, turned with the pixels. The carried packet is the one the
+//! viewer reads, a sidecar included, and captions found only in IPTC IIM (`APP13`) are moved into
+//! it, since no encoder writes IIM. Sources decoded by the viewer's own codecs (JXL, HEIF, AVIF)
+//! give their embedded metadata through [`crate::bmff_metadata`].
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
+use crate::tiff_write::Resolution;
 use crate::utils::{
     decode_limits, decoder_with_tags, ext_of, is_raw_format, raw_developed_image,
     raw_embedded_image, try_decode_with_formats,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::codecs::tiff::TiffEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 use std::io::{Cursor, Write};
@@ -46,6 +48,9 @@ pub(crate) struct CarriedMetadata {
     /// Source whose XMP packet is not carried whole: unreadable, over the read limit, or with an
     /// extended part that cannot be merged.
     xmp_left_in: Option<String>,
+    /// Along the axes of the frame as written: commands that turn the frame turn it with
+    /// [`Self::turned`].
+    resolution: Option<Resolution>,
 }
 
 /// Reads the source. Files the `image` crate cannot parse itself (see
@@ -170,6 +175,10 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         });
     let xmp = crate::metadata::with_iim_captions(path, xmp);
+    let resolution = matches!(ext_of(path).as_str(), "tif" | "tiff")
+        .then(|| Resolution::of_first_page(path))
+        .flatten()
+        .map(|resolution| resolution.turned(orientation.into()));
     (
         orientation,
         CarriedMetadata {
@@ -177,6 +186,7 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
             exif: exif.map(upright_exif),
             xmp: xmp.map(|packet| upright_xmp(packet, orientation)),
             xmp_left_in: (!carried.complete).then(|| path.to_string()),
+            resolution,
         },
     )
 }
@@ -207,6 +217,7 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
         exif: embedded.exif.map(upright_exif),
         xmp: xmp.map(without_xmp_orientation),
         xmp_left_in: None,
+        resolution: None,
     })
 }
 
@@ -252,7 +263,26 @@ fn without_xmp_orientation(packet: String) -> String {
 
 impl CarriedMetadata {
     pub(crate) fn is_empty(&self) -> bool {
-        self.icc.is_none() && self.exif.is_none() && self.xmp.is_none()
+        self.icc.is_none() && self.exif.is_none() && self.xmp.is_none() && self.resolution.is_none()
+    }
+
+    /// Metadata for the frame after `orientation` turns it.
+    pub(crate) fn turned(self, orientation: crate::utils::Orientation) -> Self {
+        Self {
+            resolution: self
+                .resolution
+                .map(|resolution| resolution.turned(orientation)),
+            ..self
+        }
+    }
+
+    /// Metadata without the source's pixel density, for output that is not the source's pixel
+    /// grid turned or scaled as a whole.
+    pub(crate) fn without_resolution(self) -> Self {
+        Self {
+            resolution: None,
+            ..self
+        }
     }
 
     /// Fails if the result would replace its own source while part of the source's XMP is not
@@ -388,41 +418,30 @@ impl CarriedMetadata {
     }
 
     /// Encodes the frame with a configured encoder: ICC and EXIF go to the encoder, the XMP packet
-    /// is inserted afterwards. TIFF always encodes in memory because its encoder needs to seek.
+    /// of a JPEG or PNG is inserted afterwards. The TIFF writer stores the packet itself.
     pub(crate) fn encode_with(
         &self,
         image: &DynamicImage,
         encoder: MetadataEncoder,
         writer: &mut impl Write,
     ) -> CommandResult<()> {
-        let save_failed = |e| CommandError::from(e).context("Failed to save image");
-        if self.xmp.is_none()
-            && let Some(written) = self.encode_sequential(image, encoder, &mut *writer)
-        {
-            return written.map_err(save_failed);
+        if self.xmp.is_none() || matches!(encoder, MetadataEncoder::Tiff) {
+            return self.encode_to(image, encoder, writer);
         }
 
-        let mut encoded = Cursor::new(Vec::new());
-        let written = self
-            .encode_sequential(image, encoder, &mut encoded)
-            .unwrap_or_else(|| {
-                let mut tiff = TiffEncoder::new(&mut encoded);
-                self.hand_to(&mut tiff, image.width(), image.height());
-                image.write_with_encoder(tiff)
-            });
-        written.map_err(save_failed)?;
-        let bytes = self.with_xmp(encoder.format(), encoded.into_inner())?;
+        let mut encoded = Vec::new();
+        self.encode_to(image, encoder, &mut encoded)?;
+        let bytes = self.with_xmp(encoder.format(), encoded)?;
         writer.write_all(&bytes).context("Failed to write image")
     }
 
-    /// Encodes with encoders that write sequentially; `None` if the encoder needs to seek
-    /// ([`MetadataEncoder::Tiff`]).
-    fn encode_sequential(
+    fn encode_to(
         &self,
         image: &DynamicImage,
         encoder: MetadataEncoder,
-        out: impl Write,
-    ) -> Option<image::ImageResult<()>> {
+        out: &mut impl Write,
+    ) -> CommandResult<()> {
+        let save_failed = |e| CommandError::from(e).context("Failed to save image");
         let (width, height) = (image.width(), image.height());
         match encoder {
             MetadataEncoder::Jpeg { quality } => {
@@ -431,7 +450,7 @@ impl CarriedMetadata {
                     None => JpegEncoder::new(out),
                 };
                 self.hand_to(&mut encoder, width, height);
-                Some(image.write_with_encoder(encoder))
+                image.write_with_encoder(encoder).map_err(save_failed)
             }
             MetadataEncoder::Png {
                 compression,
@@ -439,9 +458,16 @@ impl CarriedMetadata {
             } => {
                 let mut encoder = PngEncoder::new_with_quality(out, compression, filter);
                 self.hand_to(&mut encoder, width, height);
-                Some(image.write_with_encoder(encoder))
+                image.write_with_encoder(encoder).map_err(save_failed)
             }
-            MetadataEncoder::Tiff => None,
+            MetadataEncoder::Tiff => {
+                let tags = crate::tiff_write::PageTags {
+                    icc: self.icc.as_deref(),
+                    xmp: self.xmp.as_deref(),
+                    resolution: self.resolution,
+                };
+                crate::tiff_write::write_single(image, &tags, out)
+            }
         }
     }
 }

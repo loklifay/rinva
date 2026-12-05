@@ -716,13 +716,15 @@ impl MetadataCarry<'_> {
         Ok(())
     }
 
-    /// The ICC profile is not carried: the designer document is built on a WebView canvas, which
-    /// converts the image to sRGB when decoding.
+    /// Neither the ICC profile nor the density is carried: the WebView canvas converts to
+    /// sRGB, and the document may be turned or framed unlike the source.
     fn read(&self) -> CarriedMetadata {
         let Some(source) = self.source else {
             return CarriedMetadata::default();
         };
-        let mut metadata = crate::pixel_source::read_metadata(source).without_profile();
+        let mut metadata = crate::pixel_source::read_metadata(source)
+            .without_profile()
+            .without_resolution();
         if self.strip_gps {
             metadata = metadata.without_gps();
         }
@@ -778,7 +780,8 @@ fn encode_designer_image<W: Write + Seek>(
                 .write_all(&encoded)
                 .map_err(|e| CommandError::from(e).context("Failed to save image"))
         }
-        _ if metadata.is_empty() => img
+        // TIFF goes through `metadata` even without any, for the compression it writes with.
+        _ if metadata.is_empty() && format != ImageFormat::Tiff => img
             .write_to(writer, format)
             .map_err(|e| CommandError::from(e).context("Failed to save image")),
         _ => metadata.encode(img, format, writer),

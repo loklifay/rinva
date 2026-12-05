@@ -1806,17 +1806,18 @@ fn crop_image_sync(
         .as_deref()
         .map(crate::commands::file_ops::edit_destination)
         .transpose()?;
+    let turn = crate::utils::Orientation::from_view(
+        transform.rotation,
+        transform.flip_horizontal,
+        transform.flip_vertical,
+    );
     if let Some(edit) = &dest_edit
         && crate::frame_rewrite::replaces_frames(path, edit)?
     {
         let crop = |image| crop_shown(image, &region, &transform);
         let change = crate::frame_rewrite::FrameEdit {
+            turn,
             exact: (straighten_degrees == 0.0).then_some(crate::frame_rewrite::ExactEdit {
-                orientation: crate::utils::Orientation::from_view(
-                    transform.rotation,
-                    transform.flip_horizontal,
-                    transform.flip_vertical,
-                ),
                 invert: transform.invert,
                 crop: Some(crate::frame_rewrite::Rect {
                     x: region.x,
@@ -1856,7 +1857,8 @@ fn crop_image_sync(
             )
         }
     };
-    crate::commands::file_ops::save_image_with_metadata(&cropped, &edit, format, &source.metadata)?;
+    let metadata = source.metadata.turned(turn);
+    crate::commands::file_ops::save_image_with_metadata(&cropped, &edit, format, &metadata)?;
     if let Some(reserved) = reserved {
         reserved.commit();
     }

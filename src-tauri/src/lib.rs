@@ -47,6 +47,7 @@ mod resident;
 mod startup;
 mod svg_thumbnail;
 mod system_theme;
+mod tiff_write;
 mod wallpaper;
 mod window_native;
 

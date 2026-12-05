@@ -1,0 +1,187 @@
+//! TIFF pages written with the metadata a pixel rewrite carries: ICC profile, XMP packet and pixel
+//! density. Single-page writes ([`crate::pixel_source`]) and page-by-page rewrites
+//! ([`crate::frame_rewrite`]) share it, so both compress and tag pages alike.
+//!
+//! Pages are compressed with Deflate (compression tag 8, which libtiff, Photoshop and the Windows
+//! codec read), which keeps samples exact.
+
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::utils::Orientation;
+use image::DynamicImage;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, Write};
+use tiff::encoder::compression::DeflateLevel;
+use tiff::encoder::{Compression, Rational, TiffEncoder, colortype};
+use tiff::tags::Tag;
+
+const TAG_XMP: Tag = Tag::Unknown(700);
+/// `ResolutionUnit` when the tag is absent, per the TIFF specification.
+const UNIT_INCH: u16 = 2;
+
+/// Pixel density of a page: pixels per unit along each axis, as the stored fractions, so a
+/// rewrite does not round them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Resolution {
+    x: (u32, u32),
+    y: (u32, u32),
+    /// `ResolutionUnit`: 1 for none (the values give only the pixel aspect), 2 for inch, 3 for
+    /// centimeter.
+    unit: u16,
+}
+
+impl Resolution {
+    /// Density of the decoder's current page; `None` without both axes or with a zero fraction.
+    pub(crate) fn of_page<R: Read + Seek>(decoder: &mut tiff::decoder::Decoder<R>) -> Option<Self> {
+        let mut axis = |tag| match decoder.find_tag(tag).ok()?? {
+            tiff::decoder::ifd::Value::Rational(numerator, denominator) => {
+                (numerator > 0 && denominator > 0).then_some((numerator, denominator))
+            }
+            _ => None,
+        };
+        let x = axis(Tag::XResolution)?;
+        let y = axis(Tag::YResolution)?;
+        let unit = decoder
+            .find_tag_unsigned::<u16>(Tag::ResolutionUnit)
+            .ok()
+            .flatten()
+            .unwrap_or(UNIT_INCH);
+        Some(Self { x, y, unit })
+    }
+
+    /// Density of the first page of the TIFF at `path`.
+    pub(crate) fn of_first_page(path: &str) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        Self::of_page(&mut tiff::decoder::Decoder::new(BufReader::new(file)).ok()?)
+    }
+
+    /// The density after `orientation` turns the page: a quarter turn swaps the axes, which
+    /// matters for a standard fax, scanned at 204 by 98 dots per inch.
+    pub(crate) fn turned(self, orientation: Orientation) -> Self {
+        if !orientation.swaps_axes() {
+            return self;
+        }
+        Self {
+            x: self.y,
+            y: self.x,
+            ..self
+        }
+    }
+}
+
+/// What a page carries besides its pixels.
+pub(crate) struct PageTags<'a> {
+    pub(crate) icc: Option<&'a [u8]>,
+    pub(crate) xmp: Option<&'a str>,
+    pub(crate) resolution: Option<Resolution>,
+}
+
+fn encode_failed(error: tiff::TiffError) -> CommandError {
+    match error {
+        tiff::TiffError::IoError(io) => CommandError::from(io),
+        other => CommandError::new(ErrorCode::EncodeFailed, other.to_string()),
+    }
+}
+
+/// Encoder whose pages [`write_page`] adds. The encoder seeks back to link pages, so `writer`
+/// is usually an in-memory buffer or a file.
+pub(crate) fn encoder<W: Write + Seek>(writer: W) -> CommandResult<TiffEncoder<W>> {
+    Ok(TiffEncoder::new(writer)
+        .map_err(encode_failed)?
+        .with_compression(Compression::Deflate(DeflateLevel::Balanced)))
+}
+
+/// Encodes one TIFF of a single page into `writer`.
+pub(crate) fn write_single(
+    image: &DynamicImage,
+    tags: &PageTags<'_>,
+    writer: &mut impl Write,
+) -> CommandResult<()> {
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    write_page(&mut encoder(&mut encoded)?, image, tags)?;
+    writer
+        .write_all(encoded.get_ref())
+        .context("Failed to write image")
+}
+
+/// Appends `image` as a page. Gray with alpha has no TIFF writer here and goes as RGBA of the
+/// same depth.
+pub(crate) fn write_page<W: Write + Seek>(
+    encoder: &mut TiffEncoder<W>,
+    image: &DynamicImage,
+    tags: &PageTags<'_>,
+) -> CommandResult<()> {
+    let size = (image.width(), image.height());
+    match image {
+        DynamicImage::ImageLuma8(pixels) => {
+            write_page_as::<_, colortype::Gray8>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageRgb8(pixels) => {
+            write_page_as::<_, colortype::RGB8>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageLuma16(pixels) => {
+            write_page_as::<_, colortype::Gray16>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageRgb16(pixels) => {
+            write_page_as::<_, colortype::RGB16>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageRgba16(pixels) => {
+            write_page_as::<_, colortype::RGBA16>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageLumaA16(_) => {
+            let pixels = image.to_rgba16();
+            write_page_as::<_, colortype::RGBA16>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageRgb32F(pixels) => {
+            write_page_as::<_, colortype::RGB32Float>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageRgba32F(pixels) => {
+            write_page_as::<_, colortype::RGBA32Float>(encoder, size, pixels.as_raw(), tags)
+        }
+        DynamicImage::ImageRgba8(pixels) => {
+            write_page_as::<_, colortype::RGBA8>(encoder, size, pixels.as_raw(), tags)
+        }
+        other => {
+            let pixels = other.to_rgba8();
+            write_page_as::<_, colortype::RGBA8>(encoder, size, pixels.as_raw(), tags)
+        }
+    }
+}
+
+fn write_page_as<W, C>(
+    encoder: &mut TiffEncoder<W>,
+    (width, height): (u32, u32),
+    samples: &[C::Inner],
+    tags: &PageTags<'_>,
+) -> CommandResult<()>
+where
+    W: Write + Seek,
+    C: colortype::ColorType,
+    [C::Inner]: tiff::encoder::TiffValue,
+{
+    let mut image = encoder
+        .new_image::<C>(width, height)
+        .map_err(encode_failed)?;
+    let directory = image.encoder();
+    if let Some(icc) = tags.icc {
+        directory
+            .write_tag(Tag::IccProfile, icc)
+            .map_err(encode_failed)?;
+    }
+    if let Some(xmp) = tags.xmp {
+        directory
+            .write_tag(TAG_XMP, xmp.as_bytes())
+            .map_err(encode_failed)?;
+    }
+    // Replaces the encoder's default of 1/1 without a unit.
+    if let Some(Resolution { x, y, unit }) = tags.resolution {
+        for (tag, (n, d)) in [(Tag::XResolution, x), (Tag::YResolution, y)] {
+            directory
+                .write_tag(tag, Rational { n, d })
+                .map_err(encode_failed)?;
+        }
+        directory
+            .write_tag(Tag::ResolutionUnit, unit)
+            .map_err(encode_failed)?;
+    }
+    image.write_data(samples).map_err(encode_failed)
+}

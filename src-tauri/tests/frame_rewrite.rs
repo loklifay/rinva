@@ -828,13 +828,17 @@ struct TiffPage {
     samples: tiff::decoder::DecodingResult,
     icc: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
+    /// `XResolution`, `YResolution` and `ResolutionUnit`.
+    resolution: [Option<tiff::decoder::ifd::Value>; 3],
 }
 
 const TAG_XMP: tiff::tags::Tag = tiff::tags::Tag::Unknown(700);
 
-/// An 8-bit RGB page with a profile and XMP, then a 16-bit gray page of `second` size.
+/// An 8-bit RGB page with a profile, XMP and the resolution of a standard fax, then a 16-bit gray
+/// page of `second` size at a resolution in centimeters with a fraction.
 fn write_tiff(path: &Path, second: (u32, u32)) {
-    use tiff::encoder::colortype;
+    use tiff::encoder::{Rational, colortype};
+    use tiff::tags::ResolutionUnit;
 
     let mut encoder = tiff::encoder::TiffEncoder::new(File::create(path).unwrap()).unwrap();
     let rgb = DynamicImage::ImageRgba8(backdrop()).into_rgb8();
@@ -843,25 +847,36 @@ fn write_tiff(path: &Path, second: (u32, u32)) {
         .write_tag(tiff::tags::Tag::IccProfile, PROFILE)
         .unwrap();
     page.encoder().write_tag(TAG_XMP, XMP.as_bytes()).unwrap();
+    page.x_resolution(Rational { n: 204, d: 1 });
+    page.y_resolution(Rational { n: 98, d: 1 });
+    page.resolution_unit(ResolutionUnit::Inch);
     page.write_data(rgb.as_raw()).unwrap();
 
     let gray: Vec<u16> = (0..second.0 * second.1)
         .map(|index| (index * 997) as u16)
         .collect();
-    encoder
-        .write_image::<colortype::Gray16>(second.0, second.1, &gray)
+    let mut page = encoder
+        .new_image::<colortype::Gray16>(second.0, second.1)
         .unwrap();
+    page.x_resolution(Rational { n: 236, d: 2 });
+    page.y_resolution(Rational { n: 118, d: 1 });
+    page.resolution_unit(ResolutionUnit::Centimeter);
+    page.write_data(&gray).unwrap();
 }
 
 fn tiff_pages(path: &Path) -> Vec<TiffPage> {
+    use tiff::tags::Tag;
+
     let mut decoder =
         tiff::decoder::Decoder::new(BufReader::new(File::open(path).unwrap())).unwrap();
     let mut pages = Vec::new();
     loop {
         pages.push(TiffPage {
             size: decoder.dimensions().unwrap(),
-            icc: decoder.get_tag_u8_vec(tiff::tags::Tag::IccProfile).ok(),
+            icc: decoder.get_tag_u8_vec(Tag::IccProfile).ok(),
             xmp: decoder.get_tag_u8_vec(TAG_XMP).ok(),
+            resolution: [Tag::XResolution, Tag::YResolution, Tag::ResolutionUnit]
+                .map(|tag| decoder.find_tag(tag).unwrap()),
             samples: decoder.read_image().unwrap(),
         });
         if !decoder.more_images() {
@@ -887,7 +902,8 @@ fn page_image(page: &TiffPage) -> DynamicImage {
     .expect("an 8-bit RGB or a 16-bit gray page")
 }
 
-/// Each page is turned with its sample type, and keeps its own profile and XMP.
+/// Each page is turned with its sample type, and keeps its own profile, XMP and resolution, whose
+/// axes the quarter turn swaps.
 #[tokio::test]
 async fn turning_a_tiff_turns_every_page() {
     let dir = tempfile::tempdir().unwrap();
@@ -915,17 +931,21 @@ async fn turning_a_tiff_turns_every_page() {
         assert_eq!(page_image(turned), expected);
         assert_eq!(turned.icc, page.icc);
         assert_eq!(turned.xmp, page.xmp);
+        let [x, y, unit] = page.resolution.clone();
+        assert_eq!(turned.resolution, [y, x, unit]);
     }
     assert_eq!(after[0].icc.as_deref(), Some(PROFILE));
     assert_eq!(after[0].xmp.as_deref(), Some(XMP.as_bytes()));
 }
 
-/// Each page is fitted into the box by its own proportions.
+/// Each page is fitted into the box by its own proportions and keeps its resolution, so its
+/// printed size follows the new pixel count.
 #[tokio::test]
 async fn resizing_a_tiff_fits_every_page() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pages.tiff");
     write_tiff(&path, (4, 8));
+    let before = tiff_pages(&path);
 
     resize_image(
         text(&path),
@@ -946,6 +966,9 @@ async fn resizing_a_tiff_fits_every_page() {
         after[1].samples,
         tiff::decoder::DecodingResult::U16(_)
     ));
+    for (resized, page) in after.iter().zip(&before) {
+        assert_eq!(resized.resolution, page.resolution);
+    }
 }
 
 #[tokio::test]
