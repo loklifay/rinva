@@ -394,6 +394,8 @@ async fn install_watcher(
     let (watcher, watched, unwatched) = tokio::task::spawn_blocking(move || -> CommandResult<_> {
         let mut watcher =
             notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
+                // The notification buffer overflowed, so which paths changed is unknown.
+                Ok(event) if event.need_rescan() => emitter.emit_lost(),
                 Ok(event) => emitter.add(event),
                 Err(e) => {
                     tracing::error!("Watch error: {:?}", e);
