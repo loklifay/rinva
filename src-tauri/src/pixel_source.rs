@@ -1,9 +1,6 @@
-//! Source for commands that write new pixels: resize, convert, "save as" with re-encoding,
-//! background removal.
-//!
-//! Pixels arrive rotated per EXIF, as the viewer shows them, so dialog sizes and rotation angles
-//! refer to the visible frame. Container metadata is captured in the same parse and carried into
-//! the result so replacing pixels does not erase ratings, captions, capture date or color profile.
+//! Source for commands that write new pixels: resize, convert, re-encoding save as, background
+//! removal. Pixels arrive upright as the viewer shows them, and the container metadata is
+//! carried into the result:
 //!
 //! | Metadata | JPEG | PNG | TIFF | WebP | other |
 //! |----------|------|-----|------|------|-------|
@@ -212,16 +209,22 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
         ),
         _ => return None,
     };
-    let xmp = match (crate::xmp::read_packet(path), embedded.xmp) {
-        (Some(sidecar), Some(embedded)) => Some(crate::xmp::merged(&sidecar, &embedded)),
-        (sidecar, embedded) => sidecar.or(embedded),
-    };
+    // EXIF fields follow the stored axes, which its orientation tag turns.
+    let resolution = embedded.exif.clone().and_then(|mut chunk| {
+        let turn = Orientation::from_exif_chunk(&chunk).unwrap_or(Orientation::NoTransforms);
+        Some(
+            ExifBlock::new(&mut chunk)?
+                .resolution()?
+                .turned(turn.into()),
+        )
+    });
     Some(CarriedMetadata {
         icc,
         exif: embedded.exif.map(upright_exif),
-        xmp: xmp.map(without_xmp_orientation),
+        // The packet the viewer shows: the sidecar merged over the embedded one.
+        xmp: crate::xmp::read_packet(path).map(without_xmp_orientation),
         xmp_left_in: None,
-        resolution: None,
+        resolution,
     })
 }
 

@@ -2636,6 +2636,100 @@ async fn resizing_a_jxl_merges_its_sidecar_over_the_embedded_packet() {
     assert_eq!(carried.list(SUBJECT), keywords.as_slice());
 }
 
+/// The viewer shows a JPEG XL's own packet under its sidecar, and a field cleared in the sidecar
+/// stays cleared although the file still holds it.
+#[tokio::test]
+async fn a_jxl_shows_its_embedded_packet_under_the_sidecar() {
+    use rinva_lib::marks::{self, Marks};
+    use rinva_lib::metadata::{self, ListEdit, MetadataPatch};
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const RATING: Property = Property {
+        qname: "xmp:Rating",
+        namespace: "http://ns.adobe.com/xap/1.0/",
+    };
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jxl");
+    let embedded = xmp::new_packet(&[
+        (RATING, Some(Value::Simple("1".to_string()))),
+        (SUBJECT, Some(Value::Bag(vec!["sea".to_string()]))),
+    ]);
+    jxl_with_metadata(&source, &[], &embedded);
+    let path = source.to_string_lossy().to_string();
+    let bytes = std::fs::read(&source).expect("read source");
+
+    let rated = |rating| Marks {
+        rating,
+        label: None,
+    };
+    assert_eq!(marks::read(&path), rated(1));
+    marks::write(&path, &rated(4)).expect("write marks");
+    assert_eq!(marks::read(&path), rated(4));
+    assert_eq!(metadata::read(&path).keywords, ["sea"]);
+
+    metadata::update(
+        &path,
+        &MetadataPatch {
+            keywords: Some(ListEdit {
+                add: Vec::new(),
+                remove: vec!["sea".to_string()],
+            }),
+            ..MetadataPatch::default()
+        },
+    )
+    .expect("clear keywords");
+    assert_eq!(metadata::read(&path).keywords, Vec::<String>::new());
+    assert_eq!(marks::read(&path), rated(4));
+    assert_eq!(std::fs::read(&source).expect("read source"), bytes);
+}
+
+/// A JPEG XL keeps its density only in EXIF. A TIFF made from it gets the same values.
+#[tokio::test]
+async fn a_jxl_gives_its_exif_density_to_the_result() {
+    use little_exif::exif_tag::ExifTag;
+    use little_exif::rational::uR64;
+    use tiff::decoder::ifd::Value;
+
+    let fraction = |nominator| {
+        vec![uR64 {
+            nominator,
+            denominator: 1,
+        }]
+    };
+    let mut tags = little_exif::metadata::Metadata::new();
+    tags.set_tag(ExifTag::XResolution(fraction(300)));
+    tags.set_tag(ExifTag::YResolution(fraction(150)));
+    tags.set_tag(ExifTag::ResolutionUnit(vec![2]));
+    let exif = tags.encode().expect("encode exif");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("scan.jxl");
+    jxl_with_metadata(&source, &exif, "");
+    let dest = dir.path().join("scan.tiff");
+
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "tiff".to_string(),
+            ..convert_options(&source, &dest, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+
+    assert_eq!(
+        tiff_page_facts(&dest).1,
+        [
+            Some(Value::Rational(300, 1)),
+            Some(Value::Rational(150, 1)),
+            Some(Value::Short(2)),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn background_removal_writes_the_visible_frame_with_its_profile() {
     use rinva_lib::commands::background::remove_background_with;

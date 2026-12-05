@@ -1,17 +1,14 @@
-//! XMP packet location, parsing, editing and storage.
-//!
-//! The packet is shared by ratings with labels ([`crate::marks`]) and descriptive fields
-//! ([`crate::metadata`]). Where it lives depends on the container:
+//! XMP packet location, parsing, editing and storage, shared by [`crate::marks`] and
+//! [`crate::metadata`]:
 //!
 //! | Format | Location |
 //! |--------|----------|
-//! | JPEG   | `APP1` segment; a large packet splits into standard and extended parts (`extended`) |
+//! | JPEG   | `APP1` segment, a large packet splits into standard and extended parts |
 //! | PNG    | `iTXt` chunk |
-//! | other  | `<name>.xmp` sidecar next to the file; the original is untouched |
+//! | other  | `<name>.xmp` sidecar next to the untouched file |
 //!
-//! Only JPEG and PNG are written in place, since insertion there is cheap and unambiguous. RAW,
-//! HEIC, TIFF and WebP get a sidecar, as in Lightroom and digiKam, so a large scan is not
-//! rewritten for a caption. A packet inside a WebP or TIFF is still read, merged under the sidecar.
+//! Other formats get a sidecar, as in Lightroom and digiKam, so a large scan is not rewritten
+//! for a caption. A packet inside a WebP, TIFF, HEIF, AVIF or JPEG XL is read under the sidecar.
 
 use crate::atomic_write::{Durability, write_file_atomic};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
@@ -32,10 +29,8 @@ mod extended;
 /// (PNG chunks reach 4 GB).
 const MAX_PACKET_BYTES: usize = 1024 * 1024;
 
-/// The packet from the container, else from a sidecar (also for JPEG and PNG). A written packet
-/// shadows the sidecar, so the first edit stores a patched copy in the container or the file's
-/// own `<file name>.xmp`; a foreign sidecar is untouched. A WebP or TIFF packet, which edits
-/// leave in place, is merged under the sidecar ([`read_left_in_place`]).
+/// The packet from the container, else from a sidecar. Edits go to the container or the file's
+/// own `<file name>.xmp`, merged over a packet they leave in place ([`read_left_in_place`]).
 pub fn read_packet(path: &str) -> Option<String> {
     read_packet_from(path, Path::new(path))
 }
@@ -62,10 +57,12 @@ pub(crate) fn read_embedded(path: &str) -> Option<String> {
     }
 }
 
-/// The packet inside a WebP or TIFF. Edits of these files go to a sidecar and leave this packet
-/// as it is, so the sidecar's properties win and this one fills in the rest.
+/// The packet inside a WebP, TIFF, HEIF, AVIF or JPEG XL. Edits of these files go to a sidecar and
+/// leave this packet as it is, so the sidecar's properties win and this one fills in the rest.
 fn read_left_in_place(path: &str) -> Option<String> {
     let packet = match ext_of(path).as_str() {
+        "heic" | "heif" | "avif" => return crate::bmff_metadata::heif(path).xmp,
+        "jxl" => return crate::bmff_metadata::jxl_file(path).xmp,
         "webp" => webp::read_packet(path)?,
         "tif" | "tiff" => {
             let file = File::open(path).ok()?;

@@ -62,6 +62,14 @@ fn heif_from(reader: &mut (impl Read + Seek)) -> Option<Embedded> {
     Some(embedded)
 }
 
+/// [`jxl`] of the file at `path`, nothing if `jxl-oxide` cannot open it.
+pub(crate) fn jxl_file(path: &str) -> Embedded {
+    jxl_oxide::JxlImage::builder()
+        .open(path)
+        .map(|image| jxl(&image))
+        .unwrap_or_default()
+}
+
 /// EXIF and XMP boxes of a JPEG XL container already read by `jxl-oxide`. A bare codestream has
 /// neither.
 pub(crate) fn jxl(image: &jxl_oxide::JxlImage) -> Embedded {
