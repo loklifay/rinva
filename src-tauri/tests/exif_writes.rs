@@ -115,15 +115,19 @@ async fn coordinates_without_an_altitude_drop_the_stored_one() {
 /// Every property a catalog reads the date taken from, and a caption that must stay.
 const DATED_PACKET: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmp:CreateDate="2024-01-15T10:30:00+03:00" photoshop:DateCreated="2024-01-15T10:30:00" exif:DateTimeOriginal="2024-01-15T10:30:00" exif:DateTimeDigitized="2024-01-15T10:30:00">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmp:CreateDate="2024-01-15T10:30:00+03:00" xmp:ModifyDate="2024-02-01T08:00:00" photoshop:DateCreated="2024-01-15T10:30:00" exif:DateTimeOriginal="2024-01-15T10:30:00" exif:DateTimeDigitized="2024-01-15T10:30:00">
 <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Пристань</rdf:li></rdf:Alt></dc:title>
 </rdf:Description>
 </rdf:RDF>
 </x:xmpmeta>"#;
 
-const XMP_DATES: [Property; 4] = [
+const XMP_DATES: [Property; 5] = [
     Property {
         qname: "xmp:CreateDate",
+        namespace: "http://ns.adobe.com/xap/1.0/",
+    },
+    Property {
+        qname: "xmp:ModifyDate",
         namespace: "http://ns.adobe.com/xap/1.0/",
     },
     Property {

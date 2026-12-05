@@ -1,15 +1,9 @@
-//! Date taken: reading, recomputing by a chosen rule and a consistent write.
+//! Date taken: reading, recomputing by a chosen rule and writing.
 //!
-//! Reading matches the EXIF panel: `DateTimeOriginal`, falling back to `DateTime`; a shift is
-//! computed from that same date.
-//!
-//! Writing updates EXIF (`DateTimeOriginal` and `DateTimeDigitized`) together with those of
-//! [`XMP_DATES`] already present in the file's packet: Lightroom and digiKam read the date from
-//! XMP, Explorer and the app panel from EXIF.
-//!
-//! The time zone is left alone: `OffsetTime*` is not written, and the zone suffix of an XMP value
-//! is carried over to the new value unchanged. Removing the date takes off `DateTime` too, which
-//! reading falls back to, the qualifying `SubSecTime*` and `OffsetTime*`, and the XMP dates.
+//! Reading matches the EXIF panel: `DateTimeOriginal`, else `DateTime`. Writing updates
+//! `DateTimeOriginal`, `DateTimeDigitized` and the [`XMP_DATES`] already in the packet, which
+//! Lightroom and digiKam read. Time zones stay as they are. Removing the date also takes off
+//! `DateTime`, `SubSecTime*`, `OffsetTime*` and the XMP dates with `xmp:ModifyDate`.
 
 use crate::commands::exif::{open_for_write, write_metadata_with_xmp};
 use crate::error::{CommandError, CommandResult, ErrorCode};
@@ -39,6 +33,13 @@ const XMP_DATES: [Property; 4] = [
         namespace: "http://ns.adobe.com/xap/1.0/",
     },
 ];
+
+/// XMP twin of EXIF `DateTime`: not written with the date, but removed with it like `DateTime`,
+/// since catalogs fall back to it.
+const XMP_MODIFY_DATE: Property = Property {
+    qname: "xmp:ModifyDate",
+    namespace: "http://ns.adobe.com/xap/1.0/",
+};
 
 /// How to obtain a file's new date taken.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,10 +226,11 @@ pub(crate) fn xmp_edits(
         .collect()
 }
 
-/// Removals of the XMP date properties present in the packet.
+/// Removals of the XMP date properties present in the packet, [`XMP_MODIFY_DATE`] included.
 pub(crate) fn xmp_removals(properties: &xmp::Properties) -> Vec<(Property, Option<Value>)> {
     XMP_DATES
         .iter()
+        .chain([&XMP_MODIFY_DATE])
         .filter(|property| properties.text(**property).is_some())
         .map(|property| (*property, None))
         .collect()
