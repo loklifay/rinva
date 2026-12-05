@@ -13,6 +13,8 @@ use tiff::tags::{Predictor, Tag};
 const TAG_XMP: Tag = Tag::Unknown(700);
 /// `ResolutionUnit` when the tag is absent, per the TIFF specification.
 const UNIT_INCH: u16 = 2;
+/// `ResolutionUnit` of values that give only the pixel aspect.
+const UNIT_NONE: u16 = 1;
 
 /// Pixel density of a page: pixels per unit along each axis, as the stored fractions, so a
 /// rewrite does not round them.
@@ -26,7 +28,16 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
-    /// Density of the decoder's current page; `None` without both axes or with a zero fraction.
+    /// Written for a page without its own: the density Photoshop and libtiff assume. The `tiff`
+    /// crate's default of 1/1 without a unit reads as 1 dpi in the Windows codec.
+    const UNKNOWN: Self = Self {
+        x: (72, 1),
+        y: (72, 1),
+        unit: UNIT_INCH,
+    };
+
+    /// Density of the decoder's current page; `None` without both axes, with a zero fraction, or
+    /// with square pixels and no unit, which says nothing a page without the tags does not.
     pub(crate) fn of_page<R: Read + Seek>(decoder: &mut tiff::decoder::Decoder<R>) -> Option<Self> {
         let mut axis = |tag| match decoder.find_tag(tag).ok()?? {
             tiff::decoder::ifd::Value::Rational(numerator, denominator) => {
@@ -41,7 +52,8 @@ impl Resolution {
             .ok()
             .flatten()
             .unwrap_or(UNIT_INCH);
-        Some(Self { x, y, unit })
+        let square = u64::from(x.0) * u64::from(y.1) == u64::from(y.0) * u64::from(x.1);
+        (unit != UNIT_NONE || !square).then_some(Self { x, y, unit })
     }
 
     /// Density of the first page of the TIFF at `path`.
@@ -176,15 +188,14 @@ where
             .map_err(encode_failed)?;
     }
     // Replaces the encoder's default of 1/1 without a unit.
-    if let Some(Resolution { x, y, unit }) = tags.resolution {
-        for (tag, (n, d)) in [(Tag::XResolution, x), (Tag::YResolution, y)] {
-            directory
-                .write_tag(tag, Rational { n, d })
-                .map_err(encode_failed)?;
-        }
+    let Resolution { x, y, unit } = tags.resolution.unwrap_or(Resolution::UNKNOWN);
+    for (tag, (n, d)) in [(Tag::XResolution, x), (Tag::YResolution, y)] {
         directory
-            .write_tag(Tag::ResolutionUnit, unit)
+            .write_tag(tag, Rational { n, d })
             .map_err(encode_failed)?;
     }
+    directory
+        .write_tag(Tag::ResolutionUnit, unit)
+        .map_err(encode_failed)?;
     image.write_data(samples).map_err(encode_failed)
 }

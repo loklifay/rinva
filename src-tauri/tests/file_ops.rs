@@ -1962,6 +1962,39 @@ async fn rewriting_a_tiff_keeps_its_resolution_along_the_turned_axes() {
     assert_eq!(tiff_page_facts(&path), ((2, 3), turned_resolution, deflate));
 }
 
+/// A source without a resolution gives 72 dots per inch, not the bare 1/1 that the Windows codec
+/// reads as 1 dpi.
+#[tokio::test]
+async fn a_tiff_from_a_source_without_a_resolution_says_72_dpi() {
+    use tiff::decoder::ifd::Value;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("plain.png");
+    image::RgbImage::from_pixel(4, 2, image::Rgb([9, 8, 7]))
+        .save(&source)
+        .expect("write source");
+    let dest = dir.path().join("plain.tiff");
+
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "tiff".to_string(),
+            ..convert_options(&source, &dest, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+
+    assert_eq!(
+        tiff_page_facts(&dest).1,
+        [
+            Some(Value::Rational(72, 1)),
+            Some(Value::Rational(72, 1)),
+            Some(Value::Short(2)),
+        ]
+    );
+}
+
 /// An XMP packet larger than a JPEG segment is stored as main and extended parts; the decoder
 /// returns only the main one.
 #[tokio::test]
