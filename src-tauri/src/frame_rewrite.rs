@@ -10,6 +10,7 @@ use crate::commands::cancel::StopToken;
 use crate::commands::file_ops::write_image_atomic;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
+use crate::frames::{ComposedFrames, WebPAnimation};
 use crate::pixel_source::CarriedMetadata;
 use crate::timelapse::{AnimationHeader, TimelapseEncoder, TimelapseFormat};
 use crate::utils::{MAX_DECODE_ALLOC, Orientation, decode_limits, ensure_max_dimensions, ext_of};
@@ -189,7 +190,7 @@ pub(crate) fn rewrite(
                     source,
                     edit,
                     change,
-                    image_frames(source)?,
+                    composed_frames(source)?,
                     Recomposed::Gif(header),
                     image::metadata::Orientation::NoTransforms,
                     stop,
@@ -216,7 +217,7 @@ pub(crate) fn rewrite(
                 source,
                 edit,
                 change,
-                image_frames(source)?,
+                composed_frames(source)?,
                 Recomposed::Apng(plays, &metadata),
                 orientation,
                 stop,
@@ -224,13 +225,13 @@ pub(crate) fn rewrite(
         }
         "webp" => {
             let (orientation, _) = crate::pixel_source::read_oriented_metadata(source);
-            let (loops, frames) = webp_frames(source)?;
+            let webp = WebPAnimation::open(source)?;
             recompose(
                 source,
                 edit,
                 change,
-                frames,
-                Recomposed::WebP(encoding.webp_quality, loops),
+                webp.frames,
+                Recomposed::WebP(encoding.webp_quality, webp.loops),
                 orientation,
                 stop,
             )
@@ -815,56 +816,9 @@ enum Recomposed<'a> {
     WebP(Option<u8>, u32),
 }
 
-/// Full frames with their delays in milliseconds.
-type ComposedFrames = Box<dyn Iterator<Item = CommandResult<(RgbaImage, u32)>>>;
-
-fn delay_ms(delay: image::Delay) -> u32 {
-    let (numerator, denominator) = delay.numer_denom_ms();
-    if denominator == 0 {
-        return 0;
-    }
-    (numerator + denominator / 2) / denominator
-}
-
-/// GIF and APNG frames composed by `image`, as the viewer extracts them.
-fn image_frames(source: &str) -> CommandResult<ComposedFrames> {
-    let frames =
-        crate::frames::composed_frames(source)?.ok_or("The file has no animation frames")?;
-    Ok(Box::new(frames.map(|frame| {
-        let frame = frame.context("Failed to decode frame")?;
-        let delay = delay_ms(frame.delay());
-        Ok((frame.into_buffer(), delay))
-    })))
-}
-
-/// WebP frames composed by libwebp, and the loop count. The `image` decoder blends a frame over
-/// the one before with an error of one level, which a rewrite would bake into the file.
-fn webp_frames(source: &str) -> CommandResult<(u32, ComposedFrames)> {
-    let size = std::fs::metadata(source)
-        .context("Failed to read WebP")?
-        .len();
-    if size > MAX_DECODE_ALLOC {
-        return Err(CommandError::new(
-            ErrorCode::ImageTooLarge,
-            format!("WebP of {size} bytes exceeds the read limit"),
-        ));
-    }
-    let data = std::fs::read(source).context("Failed to read WebP")?;
-    let mut limits = webpx::Limits::none()
-        .with_max_width(crate::utils::MAX_IMAGE_DIMENSIONS)
-        .with_max_height(crate::utils::MAX_IMAGE_DIMENSIONS);
-    limits.max_input_bytes = Some(MAX_DECODE_ALLOC);
-    let mut decoder =
-        webpx::AnimationDecoder::with_options_limits(&data, webpx::ColorMode::Rgba, false, &limits)
-            .context("Failed to decode WebP")?;
-    let loops = decoder.info().loop_count;
-    let frames = std::iter::from_fn(move || decoder.next_frame().transpose()).map(|frame| {
-        let frame = frame.context("Failed to decode WebP frame")?;
-        let image = RgbaImage::from_raw(frame.width, frame.height, frame.data)
-            .ok_or("WebP frame holds fewer pixels than declared")?;
-        Ok((image, frame.duration_ms))
-    });
-    Ok((loops, Box::new(frames)))
+/// Frames composed as the viewer extracts them.
+fn composed_frames(source: &str) -> CommandResult<ComposedFrames> {
+    Ok(crate::frames::composed_frames(source)?.ok_or("The file has no animation frames")?)
 }
 
 /// Each composed frame, turned by the file's `orientation`, goes through `change.frame`.
@@ -989,10 +943,13 @@ pub(crate) fn convert_animation(
     let (plays, frames) = match ext_of(source).as_str() {
         "gif" => (
             crate::timelapse::gif_plays(gif_repeat(source)?),
-            image_frames(source)?,
+            composed_frames(source)?,
         ),
-        "png" => (StoredApng::open(source)?.plays, image_frames(source)?),
-        "webp" => webp_frames(source)?,
+        "png" => (StoredApng::open(source)?.plays, composed_frames(source)?),
+        "webp" => {
+            let webp = WebPAnimation::open(source)?;
+            (webp.loops, webp.frames)
+        }
         ext => return Err(unconvertible(ext)),
     };
     let container = match format {

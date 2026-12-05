@@ -267,7 +267,7 @@ static RENDERS_IN_FLIGHT: LazyLock<
 
 /// Part of every [`RenderIdentity`]: raising it retires renders of pixels the code now produces
 /// differently, such as a changed orientation rule.
-const RENDER_GENERATION: u32 = 2;
+const RENDER_GENERATION: u32 = 3;
 
 impl RenderIdentity {
     fn new(kind: &str, path: &str, details: std::fmt::Arguments<'_>) -> Self {

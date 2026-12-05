@@ -7,8 +7,8 @@
 use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::png_chunks;
-use crate::utils::{decode_limits, ext_of};
-use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder};
+use crate::utils::{MAX_DECODE_ALLOC, MAX_IMAGE_DIMENSIONS, decode_limits, ext_of};
+use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, RgbaImage};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::ops::ControlFlow;
@@ -119,9 +119,7 @@ pub fn extract_frame_within(
             next_frame(&mut frames, index)?;
         }
         interrupted()?;
-        return Ok(DynamicImage::ImageRgba8(
-            next_frame(&mut frames, index)?.into_buffer(),
-        ));
+        return Ok(DynamicImage::ImageRgba8(next_frame(&mut frames, index)?));
     }
 
     interrupted()?;
@@ -158,11 +156,16 @@ fn page_dimensions(_path: &str, _index: u32) -> Option<(u32, u32)> {
     None
 }
 
+/// Full frames composed on the canvas, with their delays in milliseconds.
+pub(crate) type ComposedFrames = Box<dyn Iterator<Item = CommandResult<(RgbaImage, u32)>>>;
+
 /// Frame assembler shared by one-off extraction and the sequential session.
 struct Animation {
-    frames: Frames<'static>,
-    /// Bytes of the RGBA8 canvas the decoder keeps between frames.
+    frames: ComposedFrames,
+    /// Bytes of one RGBA8 canvas the decoder keeps between frames.
     canvas_bytes: u64,
+    /// Bytes of the encoded file the decoder holds in memory, zero for a streamed one.
+    source_bytes: u64,
 }
 
 impl Animation {
@@ -189,31 +192,100 @@ impl Animation {
                 )
             }
             "webp" => {
-                let mut decoder = image::codecs::webp::WebPDecoder::new(open_buffered(path)?)
-                    .context("Failed to decode WebP")?;
-                decoder.set_limits(decode_limits())?;
-                (decoder.dimensions(), decoder.into_frames())
+                let webp = WebPAnimation::open(path)?;
+                return Ok(Some(Self {
+                    canvas_bytes: webp.canvas_bytes,
+                    source_bytes: webp.source_bytes,
+                    frames: webp.frames,
+                }));
             }
             _ => return Ok(None),
         };
         let (width, height) = decoder_canvas;
         Ok(Some(Self {
-            frames,
+            frames: image_frames(frames),
             canvas_bytes: u64::from(width) * u64::from(height) * 4,
+            source_bytes: 0,
         }))
+    }
+}
+
+fn image_frames(frames: Frames<'static>) -> ComposedFrames {
+    Box::new(frames.map(|frame| {
+        let frame = frame.context("Failed to decode frame")?;
+        let delay = delay_ms(frame.delay());
+        Ok((frame.into_buffer(), delay))
+    }))
+}
+
+fn delay_ms(delay: image::Delay) -> u32 {
+    let (numerator, denominator) = delay.numer_denom_ms();
+    if denominator == 0 {
+        return 0;
+    }
+    (numerator + denominator / 2) / denominator
+}
+
+/// Animated WebP composed by libwebp. The `image` decoder (`image-webp` 0.2) blends even opaque
+/// pixels over the canvas and darkens them by one level, which libwebp skips.
+pub(crate) struct WebPAnimation {
+    pub(crate) frames: ComposedFrames,
+    /// Times the animation plays, zero for endlessly.
+    pub(crate) loops: u32,
+    canvas_bytes: u64,
+    source_bytes: u64,
+}
+
+impl WebPAnimation {
+    pub(crate) fn open(path: &str) -> CommandResult<Self> {
+        let size = std::fs::metadata(path)
+            .context("Failed to read WebP")?
+            .len();
+        if size > MAX_DECODE_ALLOC {
+            return Err(CommandError::new(
+                ErrorCode::ImageTooLarge,
+                format!("WebP of {size} bytes exceeds the read limit"),
+            ));
+        }
+        let data = std::fs::read(path).context("Failed to read WebP")?;
+        let limits = webpx::Limits::none()
+            .with_max_width(MAX_IMAGE_DIMENSIONS)
+            .with_max_height(MAX_IMAGE_DIMENSIONS)
+            .with_max_input_bytes(MAX_DECODE_ALLOC);
+        let mut decoder = webpx::AnimationDecoder::with_options_limits(
+            &data,
+            webpx::ColorMode::Rgba,
+            false,
+            &limits,
+        )
+        .context("Failed to decode WebP")?;
+        let info = decoder.info();
+        let (loops, width, height) = (info.loop_count, info.width, info.height);
+        let frames = std::iter::from_fn(move || decoder.next_frame().transpose()).map(|frame| {
+            let frame = frame.context("Failed to decode WebP frame")?;
+            let image = RgbaImage::from_raw(frame.width, frame.height, frame.data)
+                .ok_or("WebP frame holds fewer pixels than declared")?;
+            Ok((image, frame.duration_ms))
+        });
+        Ok(Self {
+            frames: Box::new(frames),
+            loops,
+            canvas_bytes: u64::from(width) * u64::from(height) * 4,
+            source_bytes: data.len() as u64,
+        })
     }
 }
 
 /// Frames of an animation, each composed on the full canvas as [`extract_frame`] returns it, under
 /// [`decode_limits`]. `None` if the format has no animation frames.
-pub(crate) fn composed_frames(path: &str) -> CommandResult<Option<Frames<'static>>> {
+pub(crate) fn composed_frames(path: &str) -> CommandResult<Option<ComposedFrames>> {
     Ok(Animation::open(path)?.map(|animation| animation.frames))
 }
 
 /// Next frame; `wanted` is the index being sought, used in the error text.
-fn next_frame(frames: &mut Frames<'static>, wanted: u32) -> CommandResult<image::Frame> {
+fn next_frame(frames: &mut ComposedFrames, wanted: u32) -> CommandResult<RgbaImage> {
     match frames.next() {
-        Some(frame) => frame.context("Failed to decode frame"),
+        Some(frame) => frame.map(|(image, _)| image),
         None => Err(CommandError::new(
             ErrorCode::RegionOutOfBounds,
             format!("Frame index {wanted} out of bounds"),
@@ -297,7 +369,10 @@ fn frame_from(
         *slot = Some(AnimationCursor {
             path: request.path.clone(),
             version: request.version.clone(),
-            retained: animation.canvas_bytes.saturating_mul(SESSION_CANVASES)
+            retained: animation
+                .canvas_bytes
+                .saturating_mul(SESSION_CANVASES)
+                .saturating_add(animation.source_bytes)
                 <= SESSION_BUDGET_BYTES,
             frames: animation.frames,
             next: 0,
@@ -321,7 +396,7 @@ struct AnimationCursor {
     /// Whether the state fits [`SESSION_BUDGET_BYTES`]; otherwise the decoder is released after
     /// each reply.
     retained: bool,
-    frames: Frames<'static>,
+    frames: ComposedFrames,
     /// Index of the frame the decoder yields next.
     next: u32,
     last: Option<(u32, DynamicImage)>,
@@ -348,7 +423,7 @@ impl AnimationCursor {
             next_frame(&mut self.frames, index)?;
             self.next += 1;
         }
-        let image = DynamicImage::ImageRgba8(next_frame(&mut self.frames, index)?.into_buffer());
+        let image = DynamicImage::ImageRgba8(next_frame(&mut self.frames, index)?);
         self.next += 1;
         self.last = Some((index, image.clone()));
         Ok(image)

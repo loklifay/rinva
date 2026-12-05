@@ -239,6 +239,31 @@ fn sequential_frames_match_direct_extraction() {
     }
 }
 
+/// libwebp is the reference decoder: blending an opaque pixel over the canvas must keep its color.
+#[test]
+fn webp_frames_match_libwebp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "transparent.webp", &webp_with_transparency());
+    let reference = webpx::AnimationDecoder::new(&std::fs::read(&path).unwrap())
+        .unwrap()
+        .decode_all()
+        .unwrap();
+
+    let direct = direct_frames(&path);
+    assert_eq!(direct.len(), reference.len());
+    for (index, (frame, expected)) in direct.iter().zip(&reference).enumerate() {
+        assert!(
+            frame.to_rgba8().as_raw() == &expected.data,
+            "frame {index} differs from libwebp"
+        );
+        let sequential = sequential_frame(&path, "v1", index as u32).unwrap();
+        assert!(
+            sequential.to_rgba8().as_raw() == &expected.data,
+            "frame {index} from the session differs from libwebp"
+        );
+    }
+}
+
 #[test]
 fn a_rewritten_source_starts_a_new_session() {
     let dir = tempfile::tempdir().unwrap();
