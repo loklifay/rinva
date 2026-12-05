@@ -10,18 +10,14 @@
 //! | ICC | yes | yes | yes | yes | no |
 //! | EXIF | yes | yes | no | yes | no |
 //! | XMP | yes | yes | yes | yes | no |
-//! | resolution | no | no | yes | no | no |
+//! | resolution | JFIF, EXIF | `pHYs`, EXIF | tags | EXIF | no |
 //!
-//! JPEG and PNG get ICC and EXIF from their `image` crate encoders and XMP from [`crate::xmp`].
-//! TIFF is written by [`crate::tiff_write`], WebP chunks are added by the libwebp muxer. Only a
-//! TIFF source gives a resolution, turned with the pixels. The carried packet is the one the
-//! viewer reads, a sidecar included, and captions found only in IPTC IIM (`APP13`) are moved into
-//! it, since no encoder writes IIM. Sources decoded by the viewer's own codecs (JXL, HEIF, AVIF)
-//! give their embedded metadata through [`crate::bmff_metadata`].
+//! The carried packet is the one the viewer reads, a sidecar and IPTC IIM captions included.
+//! JXL, HEIF and AVIF give their metadata through [`crate::bmff_metadata`].
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
-use crate::tiff_write::Resolution;
+use crate::resolution::Resolution;
 use crate::utils::{
     decode_limits, decoder_with_tags, ext_of, is_raw_format, raw_developed_image,
     raw_embedded_image, try_decode_with_formats,
@@ -175,10 +171,18 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         });
     let xmp = crate::metadata::with_iim_captions(path, xmp);
-    let resolution = matches!(ext_of(path).as_str(), "tif" | "tiff")
-        .then(|| Resolution::of_first_page(path))
-        .flatten()
-        .map(|resolution| resolution.turned(orientation.into()));
+    let from_exif = || {
+        exif.clone()
+            .and_then(|mut chunk| ExifBlock::new(&mut chunk)?.resolution())
+    };
+    // A container's own field first: EXIF beside it is often a camera's untouched 72 dpi.
+    let resolution = match ext_of(path).as_str() {
+        "tif" | "tiff" => Resolution::of_first_tiff_page(path),
+        "jpg" | "jpeg" => Resolution::of_jfif(path).or_else(from_exif),
+        "png" => Resolution::of_png(path).or_else(from_exif),
+        _ => from_exif(),
+    }
+    .map(|resolution| resolution.turned(orientation.into()));
     (
         orientation,
         CarriedMetadata {
@@ -346,29 +350,42 @@ impl CarriedMetadata {
         self.icc.as_deref()
     }
 
-    /// The EXIF block with the pixel dimensions of a `width`×`height` frame.
+    /// The EXIF block with the pixel dimensions of a `width`×`height` frame and the carried
+    /// resolution, in the fields the block already has.
     pub(crate) fn exif_for(&self, width: u32, height: u32) -> Option<Vec<u8>> {
         let mut exif = self.exif.clone()?;
         if let Some(mut block) = ExifBlock::new(&mut exif) {
             let _ = block.set_pixel_dimensions(width, height);
+            if let Some(resolution) = self.resolution {
+                let _ = block.set_resolution(resolution);
+            }
         }
         Some(exif)
     }
 
-    pub(crate) fn has_xmp(&self) -> bool {
-        self.xmp.is_some()
+    /// Whether an encoded PNG needs [`Self::finish_png`].
+    pub(crate) fn completes_png(&self) -> bool {
+        self.xmp.is_some() || self.resolution.is_some()
+    }
+
+    /// Adds the `pHYs` chunk and the XMP packet to an encoded PNG, which its encoder cannot write.
+    pub(crate) fn finish_png(&self, mut encoded: Vec<u8>) -> CommandResult<Vec<u8>> {
+        if let Some(resolution) = self.resolution {
+            encoded = resolution.into_png(encoded);
+        }
+        self.with_xmp(ImageFormat::Png, encoded)
     }
 
     /// Inserts the XMP packet into an encoded JPEG or PNG, other containers come back unchanged.
-    pub(crate) fn with_xmp(&self, format: ImageFormat, encoded: Vec<u8>) -> CommandResult<Vec<u8>> {
+    fn with_xmp(&self, format: ImageFormat, encoded: Vec<u8>) -> CommandResult<Vec<u8>> {
         match &self.xmp {
             Some(packet) => crate::xmp::embed_packet(format, encoded, packet),
             None => Ok(encoded),
         }
     }
 
-    /// Adds ICC, EXIF and XMP chunks to an encoded WebP, still or animated, whose canvas is
-    /// `width`×`height`.
+    /// Adds ICC, EXIF and XMP chunks to an encoded WebP with a `width`×`height` canvas. A
+    /// density without EXIF gets an EXIF block, as WebP has no field for it.
     pub(crate) fn embed_in_webp(
         &self,
         mut webp: Vec<u8>,
@@ -378,7 +395,10 @@ impl CarriedMetadata {
         if let Some(icc) = &self.icc {
             webp = webpx::embed_icc(&webp, icc).context(failed)?;
         }
-        if let Some(exif) = self.exif_for(width, height) {
+        let exif = self
+            .exif_for(width, height)
+            .or_else(|| self.resolution.map(Resolution::exif_block));
+        if let Some(exif) = exif {
             webp = webpx::embed_exif(&webp, &exif).context(failed)?;
         }
         if let Some(packet) = &self.xmp {
@@ -417,21 +437,29 @@ impl CarriedMetadata {
         self.encode_with(image, encoder, writer)
     }
 
-    /// Encodes the frame with a configured encoder: ICC and EXIF go to the encoder, the XMP packet
-    /// of a JPEG or PNG is inserted afterwards. The TIFF writer stores the packet itself.
+    /// Encodes the frame with its metadata. The XMP of a JPEG or PNG and the PNG density
+    /// are inserted after encoding, the rest goes through the encoder.
     pub(crate) fn encode_with(
         &self,
         image: &DynamicImage,
         encoder: MetadataEncoder,
         writer: &mut impl Write,
     ) -> CommandResult<()> {
-        if self.xmp.is_none() || matches!(encoder, MetadataEncoder::Tiff) {
+        let completed_after = match encoder {
+            MetadataEncoder::Jpeg { .. } => self.xmp.is_some(),
+            MetadataEncoder::Png { .. } => self.completes_png(),
+            MetadataEncoder::Tiff => false,
+        };
+        if !completed_after {
             return self.encode_to(image, encoder, writer);
         }
 
         let mut encoded = Vec::new();
         self.encode_to(image, encoder, &mut encoded)?;
-        let bytes = self.with_xmp(encoder.format(), encoded)?;
+        let bytes = match encoder {
+            MetadataEncoder::Png { .. } => self.finish_png(encoded)?,
+            _ => self.with_xmp(encoder.format(), encoded)?,
+        };
         writer.write_all(&bytes).context("Failed to write image")
     }
 
@@ -449,6 +477,9 @@ impl CarriedMetadata {
                     Some(quality) => JpegEncoder::new_with_quality(out, quality),
                     None => JpegEncoder::new(out),
                 };
+                if let Some(resolution) = self.resolution {
+                    encoder.set_pixel_density(resolution.jfif());
+                }
                 self.hand_to(&mut encoder, width, height);
                 image.write_with_encoder(encoder).map_err(save_failed)
             }
@@ -557,9 +588,13 @@ const TAG_STRIP_OFFSETS: u16 = 0x0111;
 const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
 const TAG_JPEG_INTERCHANGE_FORMAT: u16 = 0x0201;
 const TAG_JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 0x0202;
+const TAG_X_RESOLUTION: u16 = 0x011A;
+const TAG_Y_RESOLUTION: u16 = 0x011B;
+const TAG_RESOLUTION_UNIT: u16 = 0x0128;
 const TIFF_HEADER_SIZE: usize = 8;
 const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
+const TYPE_RATIONAL: u16 = 5;
 const ENTRY_SIZE: usize = 12;
 
 impl<'a> ExifBlock<'a> {
@@ -726,6 +761,57 @@ impl<'a> ExifBlock<'a> {
                 Some(TYPE_LONG) => self.put_u32(entry + 8, value)?,
                 _ => {}
             }
+        }
+        Some(())
+    }
+
+    /// Offset of the value of the single RATIONAL `tag` in the first directory.
+    fn rational_at(&self, tag: u16) -> Option<usize> {
+        let entry = self.entry(self.first_ifd()?, tag)?;
+        if self.u16_at(entry + 2) != Some(TYPE_RATIONAL) || self.u32_at(entry + 4) != Some(1) {
+            return None;
+        }
+        usize::try_from(self.u32_at(entry + 8)?).ok()
+    }
+
+    /// Offset of the inline value of the single SHORT `ResolutionUnit` in the first directory.
+    fn unit_at(&self) -> Option<usize> {
+        let entry = self.entry(self.first_ifd()?, TAG_RESOLUTION_UNIT)?;
+        (self.u16_at(entry + 2) == Some(TYPE_SHORT) && self.u32_at(entry + 4) == Some(1))
+            .then_some(entry + 8)
+    }
+
+    /// `XResolution`, `YResolution` and `ResolutionUnit` of the image, not of the thumbnail.
+    fn resolution(&self) -> Option<Resolution> {
+        let fraction = |tag| {
+            let at = self.rational_at(tag)?;
+            Some((self.u32_at(at)?, self.u32_at(at + 4)?))
+        };
+        let unit = self
+            .unit_at()
+            .and_then(|at| self.u16_at(at))
+            .unwrap_or(crate::resolution::UNIT_INCH);
+        Resolution::new(
+            fraction(TAG_X_RESOLUTION)?,
+            fraction(TAG_Y_RESOLUTION)?,
+            unit,
+        )
+    }
+
+    /// Stores `resolution` in the fields the block has. A missing field stays missing, since the
+    /// block is not rebuilt.
+    fn set_resolution(&mut self, resolution: Resolution) -> Option<()> {
+        for (tag, (numerator, denominator)) in [
+            (TAG_X_RESOLUTION, resolution.x()),
+            (TAG_Y_RESOLUTION, resolution.y()),
+        ] {
+            if let Some(at) = self.rational_at(tag) {
+                self.put_u32(at, numerator)?;
+                self.put_u32(at + 4, denominator)?;
+            }
+        }
+        if let Some(at) = self.unit_at() {
+            self.put_u16(at, resolution.unit())?;
         }
         Some(())
     }
@@ -942,6 +1028,21 @@ mod tests {
         let y = block.entry(38, TAG_PIXEL_Y_DIMENSION).expect("y entry");
         assert_eq!(block.u16_at(x + 8), Some(320));
         assert_eq!(block.u32_at(y + 8), Some(70000));
+    }
+
+    /// The density is rewritten in the fields the block has, so a turned frame swaps them.
+    #[test]
+    fn the_resolution_of_a_block_is_read_and_rewritten_in_place() {
+        let resolution =
+            Resolution::new((204, 1), (98, 1), crate::resolution::UNIT_INCH).expect("resolution");
+        let mut chunk = resolution.exif_block();
+        let turned = resolution.turned(crate::utils::Orientation::from_exif(6));
+
+        let mut block = ExifBlock::new(&mut chunk).expect("block");
+        assert_eq!(block.resolution(), Some(resolution));
+        block.set_resolution(turned).expect("set resolution");
+        assert_eq!(block.resolution(), Some(turned));
+        assert_eq!(turned.x(), (98, 1));
     }
 
     #[test]

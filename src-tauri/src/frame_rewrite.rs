@@ -11,7 +11,8 @@ use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
 use crate::frames::{ComposedFrames, WebPAnimation};
 use crate::pixel_source::CarriedMetadata;
-use crate::tiff_write::{PageTags, Resolution};
+use crate::resolution::Resolution;
+use crate::tiff_write::PageTags;
 use crate::timelapse::{AnimationHeader, TimelapseEncoder, TimelapseFormat};
 use crate::utils::{MAX_DECODE_ALLOC, Orientation, decode_limits, ensure_max_dimensions, ext_of};
 use image::{DynamicImage, ImageDecoder, ImageFormat, RgbaImage};
@@ -208,6 +209,7 @@ pub(crate) fn rewrite(
         "png" => {
             let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
             metadata.refuse_xmp_loss(edit)?;
+            let metadata = metadata.turned(change.turn);
             let apng = StoredApng::open(source)?;
             // A crop must be able to blank frames it removes, which an opaque layout cannot.
             if let Some(exact) = change.exact
@@ -231,6 +233,7 @@ pub(crate) fn rewrite(
         "webp" => {
             let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
             metadata.refuse_xmp_loss(edit)?;
+            let metadata = metadata.turned(change.turn);
             let webp = WebPAnimation::open(source)?;
             recompose(
                 source,
@@ -804,12 +807,12 @@ impl StoredApng {
         };
 
         write_image_atomic(edit, |writer| {
-            if !metadata.has_xmp() {
+            if !metadata.completes_png() {
                 return encode(writer);
             }
             let mut encoded = Vec::new();
             encode(&mut encoded)?;
-            let bytes = metadata.with_xmp(ImageFormat::Png, encoded)?;
+            let bytes = metadata.finish_png(encoded)?;
             writer.write_all(&bytes).context("Failed to write image")
         })
     }
@@ -885,10 +888,10 @@ fn recompose(
         encoder.finish()
     };
     write_image_atomic(edit, |writer| match metadata {
-        Some(metadata) if metadata.has_xmp() => {
+        Some(metadata) if metadata.completes_png() => {
             let mut encoded = Vec::new();
             encode(&mut encoded)?;
-            let bytes = metadata.with_xmp(ImageFormat::Png, encoded)?;
+            let bytes = metadata.finish_png(encoded)?;
             writer.write_all(&bytes).context("Failed to write image")
         }
         _ => encode(writer),
@@ -1013,7 +1016,7 @@ fn tiff_pages(source: &str) -> CommandResult<Vec<Page>> {
         pages.push(Page {
             directory,
             size: orientation.dimensions(size),
-            resolution: Resolution::of_page(&mut decoder)
+            resolution: Resolution::of_tiff_page(&mut decoder)
                 .map(|resolution| resolution.turned(orientation)),
         });
         if !decoder.more_images() || pages.len() >= crate::frames::MAX_FRAMES as usize {

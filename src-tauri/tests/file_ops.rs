@@ -1903,8 +1903,21 @@ fn tiff_page_facts(
     )
 }
 
-/// A standard fax is denser across than down: a quarter turn swaps the axes of its resolution,
-/// a resize keeps the values, and the page is written with Deflate.
+/// A 6×4 page at the 204 by 98 dots per inch of a standard fax, denser across than down.
+fn write_fax_tiff(path: &Path) {
+    let file = std::fs::File::create(path).expect("create source");
+    let mut encoder = tiff::encoder::TiffEncoder::new(file).expect("tiff encoder");
+    let mut page = encoder
+        .new_image::<tiff::encoder::colortype::RGB8>(6, 4)
+        .expect("tiff page");
+    page.x_resolution(tiff::encoder::Rational { n: 204, d: 1 });
+    page.y_resolution(tiff::encoder::Rational { n: 98, d: 1 });
+    page.resolution_unit(tiff::tags::ResolutionUnit::Inch);
+    page.write_data(&[90u8; 6 * 4 * 3]).expect("write pixels");
+}
+
+/// A quarter turn swaps the axes of a fax's resolution, a resize keeps the values, and the page
+/// is written with Deflate.
 #[tokio::test]
 async fn rewriting_a_tiff_keeps_its_resolution_along_the_turned_axes() {
     use rinva_lib::commands::file_ops::resize_image;
@@ -1912,17 +1925,7 @@ async fn rewriting_a_tiff_keeps_its_resolution_along_the_turned_axes() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("fax.tiff");
-    {
-        let file = std::fs::File::create(&path).expect("create source");
-        let mut encoder = tiff::encoder::TiffEncoder::new(file).expect("tiff encoder");
-        let mut page = encoder
-            .new_image::<tiff::encoder::colortype::RGB8>(6, 4)
-            .expect("tiff page");
-        page.x_resolution(tiff::encoder::Rational { n: 204, d: 1 });
-        page.y_resolution(tiff::encoder::Rational { n: 98, d: 1 });
-        page.resolution_unit(tiff::tags::ResolutionUnit::Inch);
-        page.write_data(&[90u8; 6 * 4 * 3]).expect("write pixels");
-    }
+    write_fax_tiff(&path);
     let path_text = path.to_string_lossy().to_string();
     let turned_resolution = [
         Some(Value::Rational(98, 1)),
@@ -1992,6 +1995,167 @@ async fn a_tiff_from_a_source_without_a_resolution_says_72_dpi() {
             Some(Value::Rational(72, 1)),
             Some(Value::Short(2)),
         ]
+    );
+}
+
+/// The density a file stores, in its container's own fields: the JFIF header of a JPEG, `pHYs` of
+/// a PNG (per meter), EXIF of a WebP and the tags of a TIFF.
+fn stored_density(path: &Path) -> String {
+    let bytes = std::fs::read(path).expect("read result");
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("jpg") => {
+            let at = bytes
+                .windows(5)
+                .position(|window| window == b"JFIF\0")
+                .expect("JFIF header");
+            let number = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+            format!(
+                "JFIF unit {} {}x{}",
+                bytes[at + 7],
+                number(at + 8),
+                number(at + 10)
+            )
+        }
+        Some("png") => {
+            let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .expect("read png");
+            let dims = reader.info().pixel_dims.expect("pHYs chunk");
+            format!("pHYs {:?} {}x{}", dims.unit, dims.xppu, dims.yppu)
+        }
+        Some("webp") => {
+            let exif = exif::Reader::new()
+                .read_from_container(&mut std::io::Cursor::new(bytes))
+                .expect("read exif");
+            let field = |tag| {
+                exif.get_field(tag, exif::In::PRIMARY)
+                    .map(|field| field.display_value().to_string())
+                    .expect("density field")
+            };
+            format!(
+                "EXIF unit {} {}x{}",
+                field(exif::Tag::ResolutionUnit),
+                field(exif::Tag::XResolution),
+                field(exif::Tag::YResolution)
+            )
+        }
+        _ => format!("TIFF {:?}", tiff_page_facts(path).1),
+    }
+}
+
+/// A fax converted into each container keeps its density, and converting the result back to TIFF
+/// restores it: whole densities exactly, the PNG one to within its whole pixels per meter.
+#[tokio::test]
+async fn conversion_carries_the_resolution_between_formats() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fax = dir.path().join("fax.tiff");
+    write_fax_tiff(&fax);
+
+    let mut stored = Vec::new();
+    for format in ["jpg", "png", "webp"] {
+        let converted = dir.path().join(format!("fax.{format}"));
+        convert_image_cancellable(
+            ConvertOptions {
+                format: format.to_string(),
+                ..convert_options(&fax, &converted, ExistingDestination::Refuse)
+            },
+            Default::default(),
+        )
+        .await
+        .expect("convert");
+        let back = dir.path().join(format!("from_{format}.tiff"));
+        convert_image_cancellable(
+            ConvertOptions {
+                format: "tiff".to_string(),
+                ..convert_options(&converted, &back, ExistingDestination::Refuse)
+            },
+            Default::default(),
+        )
+        .await
+        .expect("convert back");
+        stored.push(stored_density(&converted));
+        stored.push(stored_density(&back));
+    }
+
+    assert_eq!(
+        stored,
+        [
+            "JFIF unit 1 204x98",
+            "TIFF [Some(Rational(204, 1)), Some(Rational(98, 1)), Some(Short(2))]",
+            "pHYs Meter 8031x3858",
+            "TIFF [Some(Rational(1019937, 5000)), Some(Rational(489966, 5000)), Some(Short(2))]",
+            "EXIF unit inch 204x98",
+            "TIFF [Some(Rational(204, 1)), Some(Rational(98, 1)), Some(Short(2))]",
+        ]
+    );
+}
+
+/// A quarter turn that rewrites the pixels swaps the density axes of a JPEG and a PNG.
+#[tokio::test]
+async fn turning_a_jpeg_or_a_png_swaps_its_density_axes() {
+    use image::ImageEncoder;
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::utils::ShownFrame;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let frame = image::RgbImage::from_pixel(6, 4, image::Rgb([90, 60, 30]));
+    let jpeg = dir.path().join("scan.jpg");
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&jpeg).expect("create jpeg"));
+    encoder.set_pixel_density(image::codecs::jpeg::PixelDensity {
+        density: (300, 150),
+        unit: image::codecs::jpeg::PixelDensityUnit::Inches,
+    });
+    encoder
+        .write_image(frame.as_raw(), 6, 4, image::ExtendedColorType::Rgb8)
+        .expect("encode jpeg");
+    let png = dir.path().join("scan.png");
+    {
+        let file = std::fs::File::create(&png).expect("create png");
+        let mut encoder = png::Encoder::new(file, 6, 4);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: 11811,
+            yppu: 5906,
+            unit: png::Unit::Meter,
+        }));
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(frame.as_raw()).expect("png data");
+    }
+
+    // A JPEG turned by `save_image_as` only changes its orientation tag, so it is resized.
+    let jpeg_text = jpeg.to_string_lossy().to_string();
+    resize_image(
+        jpeg_text.clone(),
+        jpeg_text,
+        ExistingDestination::Overwrite,
+        2,
+        3,
+        true,
+        Some(ShownFrame {
+            rotation: 90,
+            ..ShownFrame::default()
+        }),
+    )
+    .await
+    .expect("turn jpeg");
+    let png_text = png.to_string_lossy().to_string();
+    save_image_as(
+        png_text.clone(),
+        png_text,
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("turn png");
+
+    assert_eq!(
+        [stored_density(&jpeg), stored_density(&png)],
+        ["JFIF unit 1 150x300", "pHYs Meter 5906x11811"]
     );
 }
 

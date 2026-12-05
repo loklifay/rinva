@@ -2,79 +2,14 @@
 //! page-by-page rewrites. Pages use fast Deflate with the horizontal predictor.
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::utils::Orientation;
+use crate::resolution::Resolution;
 use image::DynamicImage;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{Seek, Write};
 use tiff::encoder::compression::DeflateLevel;
 use tiff::encoder::{Compression, Rational, TiffEncoder, colortype};
 use tiff::tags::{Predictor, Tag};
 
 pub(crate) const TAG_XMP: Tag = Tag::Unknown(700);
-/// `ResolutionUnit` when the tag is absent, per the TIFF specification.
-const UNIT_INCH: u16 = 2;
-/// `ResolutionUnit` of values that give only the pixel aspect.
-const UNIT_NONE: u16 = 1;
-
-/// Pixel density of a page: pixels per unit along each axis, as the stored fractions, so a
-/// rewrite does not round them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Resolution {
-    x: (u32, u32),
-    y: (u32, u32),
-    /// `ResolutionUnit`: 1 for none (the values give only the pixel aspect), 2 for inch, 3 for
-    /// centimeter.
-    unit: u16,
-}
-
-impl Resolution {
-    /// Written for a page without its own: the density Photoshop and libtiff assume. The `tiff`
-    /// crate's default of 1/1 without a unit reads as 1 dpi in the Windows codec.
-    const UNKNOWN: Self = Self {
-        x: (72, 1),
-        y: (72, 1),
-        unit: UNIT_INCH,
-    };
-
-    /// Density of the decoder's current page; `None` without both axes, with a zero fraction, or
-    /// with square pixels and no unit, which says nothing a page without the tags does not.
-    pub(crate) fn of_page<R: Read + Seek>(decoder: &mut tiff::decoder::Decoder<R>) -> Option<Self> {
-        let mut axis = |tag| match decoder.find_tag(tag).ok()?? {
-            tiff::decoder::ifd::Value::Rational(numerator, denominator) => {
-                (numerator > 0 && denominator > 0).then_some((numerator, denominator))
-            }
-            _ => None,
-        };
-        let x = axis(Tag::XResolution)?;
-        let y = axis(Tag::YResolution)?;
-        let unit = decoder
-            .find_tag_unsigned::<u16>(Tag::ResolutionUnit)
-            .ok()
-            .flatten()
-            .unwrap_or(UNIT_INCH);
-        let square = u64::from(x.0) * u64::from(y.1) == u64::from(y.0) * u64::from(x.1);
-        (unit != UNIT_NONE || !square).then_some(Self { x, y, unit })
-    }
-
-    /// Density of the first page of the TIFF at `path`.
-    pub(crate) fn of_first_page(path: &str) -> Option<Self> {
-        let file = File::open(path).ok()?;
-        Self::of_page(&mut tiff::decoder::Decoder::new(BufReader::new(file)).ok()?)
-    }
-
-    /// The density after `orientation` turns the page: a quarter turn swaps the axes, which
-    /// matters for a standard fax, scanned at 204 by 98 dots per inch.
-    pub(crate) fn turned(self, orientation: Orientation) -> Self {
-        if !orientation.swaps_axes() {
-            return self;
-        }
-        Self {
-            x: self.y,
-            y: self.x,
-            ..self
-        }
-    }
-}
 
 /// What a page carries besides its pixels.
 pub(crate) struct PageTags<'a> {
@@ -188,14 +123,17 @@ where
             .map_err(encode_failed)?;
     }
     // Replaces the encoder's default of 1/1 without a unit.
-    let Resolution { x, y, unit } = tags.resolution.unwrap_or(Resolution::UNKNOWN);
-    for (tag, (n, d)) in [(Tag::XResolution, x), (Tag::YResolution, y)] {
+    let resolution = tags.resolution.unwrap_or(Resolution::UNKNOWN);
+    for (tag, (n, d)) in [
+        (Tag::XResolution, resolution.x()),
+        (Tag::YResolution, resolution.y()),
+    ] {
         directory
             .write_tag(tag, Rational { n, d })
             .map_err(encode_failed)?;
     }
     directory
-        .write_tag(Tag::ResolutionUnit, unit)
+        .write_tag(Tag::ResolutionUnit, resolution.unit())
         .map_err(encode_failed)?;
     image.write_data(samples).map_err(encode_failed)
 }

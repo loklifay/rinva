@@ -44,6 +44,7 @@ mod own_writes;
 mod pixel_source;
 mod png_chunks;
 mod resident;
+mod resolution;
 mod startup;
 mod svg_thumbnail;
 mod system_theme;
