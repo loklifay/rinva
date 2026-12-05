@@ -16,11 +16,20 @@ export interface ConvertOptions {
     svgHeight?: number;
 }
 
-export type FrameKind = 'single' | 'animation' | 'pages';
+/**
+ * `animation` is played by the WebView and paged, `pages` and `frames` are only paged. The frames
+ * of a `sequence` (a HEIF or AVIF picture track) are counted but cannot be decoded one by one.
+ */
+export type FrameKind = 'single' | 'animation' | 'pages' | 'frames' | 'sequence';
 
 export interface FrameInfo {
     frameCount: number;
     kind: FrameKind;
+}
+
+/** Frames the viewer and the conversion dialog can page through. */
+export function pagedFrameCount(info: FrameInfo): number {
+    return info.kind === 'sequence' ? 1 : info.frameCount;
 }
 
 export interface ConvertSource extends FrameInfo {

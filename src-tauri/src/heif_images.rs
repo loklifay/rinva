@@ -1,7 +1,5 @@
-//! Image count of HEIF and AVIF files (ISO/IEC 23008-12), read from box headers without decoding.
-//!
-//! Still images are items in `meta`, image sequences are tracks in `moov`. Items that only serve
-//! another image (thumbnails, auxiliary planes such as alpha or depth, grid tiles) are not counted.
+//! Images of HEIF and AVIF files from box headers: items in `meta` and tracks in `moov`.
+//! Thumbnails, auxiliary planes and grid tiles are not counted.
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use std::collections::HashSet;
@@ -20,9 +18,17 @@ const IMAGE_ITEMS: [&[u8; 4]; 11] = [
 /// Track handlers of picture sequences. `auxv` (alpha or depth of a sequence) is not one.
 const PICTURE_TRACKS: [&[u8; 4]; 2] = [b"pict", b"vide"];
 
-/// Master images or frames of the longest picture track, whichever is more. A file that is not
-/// ISOBMFF, or is cut before its tables, counts as one image.
-pub(crate) fn image_count(path: &str) -> CommandResult<u32> {
+/// What a HEIF or AVIF file stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredImages {
+    /// Master images or frames of the longest picture track, whichever is more, at least one.
+    pub(crate) count: u32,
+    /// The count comes from a picture track, whose frames the system codec does not hand out.
+    pub(crate) sequence: bool,
+}
+
+/// A file that is not ISOBMFF, or is cut before its tables, stores one image.
+pub(crate) fn stored_images(path: &str) -> CommandResult<StoredImages> {
     let mut reader = BufReader::new(File::open(path).context("Failed to open file")?);
     let mut items = 0u32;
     let mut frames = 0u32;
@@ -30,7 +36,7 @@ pub(crate) fn image_count(path: &str) -> CommandResult<u32> {
 
     while let Some((kind, length)) = next_top_box(&mut reader)? {
         if first && kind != *b"ftyp" {
-            return Ok(1);
+            break;
         }
         first = false;
 
@@ -67,7 +73,10 @@ pub(crate) fn image_count(path: &str) -> CommandResult<u32> {
             },
         }
     }
-    Ok(items.max(frames).max(1))
+    Ok(StoredImages {
+        count: items.max(frames).max(1),
+        sequence: frames > items.max(1),
+    })
 }
 
 /// Type and body length of the next top-level box, `None` length for a box that runs to the end
@@ -339,11 +348,15 @@ mod tests {
         boxed(b"trak", &boxed(b"mdia", &mdia))
     }
 
-    fn count(bytes: &[u8]) -> u32 {
+    fn stored(bytes: &[u8]) -> StoredImages {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("image.heic");
         std::fs::write(&path, bytes).expect("write file");
-        image_count(&path.to_string_lossy()).expect("image count")
+        stored_images(&path.to_string_lossy()).expect("stored images")
+    }
+
+    fn count(bytes: &[u8]) -> u32 {
+        stored(bytes).count
     }
 
     #[test]
@@ -380,7 +393,13 @@ mod tests {
         let mut file = ftyp(b"heic");
         file.extend_from_slice(&meta(&items, &[]));
 
-        assert_eq!(count(&file), 3);
+        assert_eq!(
+            stored(&file),
+            StoredImages {
+                count: 3,
+                sequence: false
+            }
+        );
     }
 
     #[test]
@@ -393,7 +412,13 @@ mod tests {
         file.extend_from_slice(&boxed(b"moov", &moov));
         file.extend_from_slice(&boxed(b"mdat", &[0; 32]));
 
-        assert_eq!(count(&file), 24);
+        assert_eq!(
+            stored(&file),
+            StoredImages {
+                count: 24,
+                sequence: true
+            }
+        );
     }
 
     #[test]

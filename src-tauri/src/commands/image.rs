@@ -1170,6 +1170,12 @@ fn svg_frame(path: &str) -> CommandResult<DynamicImage> {
 }
 
 pub(crate) fn jxl_frame(path: &str) -> CommandResult<DynamicImage> {
+    jxl_keyframe(path, 0)
+}
+
+/// Animation frame `index`, composed on the canvas and turned by the image's orientation, as the
+/// first frame is.
+pub(crate) fn jxl_keyframe(path: &str, index: u32) -> CommandResult<DynamicImage> {
     let file = std::fs::File::open(path).context("Failed to open JXL file")?;
     let mut decoder =
         jxl_oxide::integration::JxlDecoder::new(file).context("Failed to decode JXL")?;
@@ -1177,6 +1183,11 @@ pub(crate) fn jxl_frame(path: &str) -> CommandResult<DynamicImage> {
     decoder
         .set_limits(crate::utils::decode_limits())
         .context("JXL image is too large")?;
+    if index > 0 {
+        decoder
+            .select_keyframe(index as usize)
+            .context("Failed to read JXL frame")?;
+    }
 
     DynamicImage::from_decoder(decoder).context("Failed to convert JXL to image")
 }
@@ -1850,9 +1861,15 @@ fn crop_image_sync(
 /// HEIC/HEIF and AVIF via the system codec, a Store extension that may be missing.
 #[cfg(target_os = "windows")]
 fn wic_frame(path: &str, ext: &str) -> CommandResult<DynamicImage> {
+    crate::windows_wic::decode_native(path).map_err(|error| wic_error(error, ext))
+}
+
+/// A system codec failure on a file with extension `ext`, telling a missing codec apart.
+#[cfg(target_os = "windows")]
+pub(crate) fn wic_error(error: crate::windows_wic::DecodeError, ext: &str) -> CommandError {
     use crate::windows_wic::DecodeError;
 
-    crate::windows_wic::decode_native(path).map_err(|error| match error {
+    match error {
         DecodeError::NoCodec => CommandError::from(format!(
             "Failed to decode {}. Ensure the matching Media Extensions are installed",
             ext.to_uppercase()
@@ -1861,7 +1878,7 @@ fn wic_frame(path: &str, ext: &str) -> CommandResult<DynamicImage> {
         DecodeError::Failed(message) => {
             CommandError::from(message).context(format!("Failed to decode {ext}"))
         }
-    })
+    }
 }
 
 #[cfg(test)]

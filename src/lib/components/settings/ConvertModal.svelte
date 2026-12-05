@@ -22,6 +22,7 @@
         getFramePreview,
         traceToSvg,
         getSvgInfo,
+        pagedFrameCount,
         type FrameInfo
     } from '#lib/services/tauri/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
@@ -94,9 +95,9 @@
 
     let showSvgTraceOptions = $derived(!isSourceSvg && selectedFormat === 'svg');
 
-    let frames = $derived(
-        frameChoice(sourceFormat, selectedFormat, frameInfo?.frameCount ?? 1, keepAllFrames)
-    );
+    let pagedFrames = $derived(frameInfo ? pagedFrameCount(frameInfo) : 1);
+
+    let frames = $derived(frameChoice(sourceFormat, selectedFormat, pagedFrames, keepAllFrames));
 
     let showFrameSelector = $derived(frames.showsFrameSelector);
 
@@ -408,14 +409,14 @@
                         <Slider
                             bind:value={selectedFrame}
                             min={0}
-                            max={(frameInfo?.frameCount ?? 1) - 1}
+                            max={pagedFrames - 1}
                             label={$t('convert.selectFrame')}
                             showLabel={false}
                             showValue={false}
                         />
                         <span class="frame-info">
                             {frameLabel}
-                            {selectedFrame + 1} / {frameInfo?.frameCount ?? 1}
+                            {selectedFrame + 1} / {pagedFrames}
                         </span>
                     </div>
                 </div>

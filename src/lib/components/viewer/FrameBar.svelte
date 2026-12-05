@@ -8,7 +8,9 @@
     let animated = $derived(imageStore.state.frameKind === 'animation');
     let playing = $derived(animated && !imageStore.state.still);
 
-    let label = $derived(animated ? $t('frames.frames') : $t('frames.pages'));
+    let label = $derived(
+        imageStore.state.frameKind === 'pages' ? $t('frames.pages') : $t('frames.frames')
+    );
 </script>
 
 {#if frameCount > 1}

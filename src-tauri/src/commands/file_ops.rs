@@ -977,7 +977,7 @@ fn clip_webp(
     let ext = crate::utils::ext_of(path);
     if ext == "webp"
         || !options.formats.contains(&ext)
-        || crate::frames::stored_image_count(path).map_or(true, |count| count > 1)
+        || crate::frames::frame_info(path).map_or(true, |info| info.frame_count > 1)
     {
         return None;
     }

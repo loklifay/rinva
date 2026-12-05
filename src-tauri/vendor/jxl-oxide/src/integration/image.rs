@@ -65,6 +65,7 @@ pub struct JxlDecoder<R> {
     current_memory_limit: usize,
     buf: Vec<u8>,
     buf_valid: usize,
+    keyframe: usize,
 }
 
 impl<R: Read> JxlDecoder<R> {
@@ -106,6 +107,7 @@ impl<R: Read> JxlDecoder<R> {
             current_crop: crop,
             buf,
             buf_valid,
+            keyframe: 0,
         };
 
         // Convert CMYK to sRGB
@@ -187,6 +189,26 @@ impl<R: Read> JxlDecoder<R> {
         Ok(())
     }
 
+    /// Selects the keyframe (animation frame) that `read_image` renders, reading the stream until
+    /// it is loaded. Fails if the stream ends before that keyframe.
+    pub fn select_keyframe(&mut self, keyframe_index: usize) -> ImageResult<()> {
+        self.load_until_condition(|image| Ok(image.ctx.loaded_keyframes() > keyframe_index))
+            .map_err(|e| {
+                ImageError::Decoding(DecodingError::new(
+                    ImageFormatHint::PathExtension("jxl".into()),
+                    e,
+                ))
+            })?;
+        if self.image.frame_by_keyframe(keyframe_index).is_none() {
+            return Err(ImageError::Decoding(DecodingError::new(
+                ImageFormatHint::PathExtension("jxl".into()),
+                format!("the stream holds no keyframe {keyframe_index}"),
+            )));
+        }
+        self.keyframe = keyframe_index;
+        Ok(())
+    }
+
     fn load_until_exif(&mut self) -> crate::Result<()> {
         self.load_until_condition(|image| Ok(!image.aux_boxes().first_exif()?.is_decoding()))
     }
@@ -224,8 +246,8 @@ impl<R: Read> JxlDecoder<R> {
 
         self.load_until_first_keyframe()?;
 
-        let render = if self.image.num_loaded_keyframes() > 0 {
-            self.image.render_frame(0)
+        let render = if self.image.num_loaded_keyframes() > self.keyframe {
+            self.image.render_frame(self.keyframe)
         } else {
             self.image.render_loading_frame()
         };

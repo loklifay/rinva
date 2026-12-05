@@ -547,16 +547,24 @@ fn heif_collection(items: u16) -> Vec<u8> {
 async fn pixel_writes_over_heif_sequences_and_collections_are_refused() {
     use rinva_lib::commands::file_ops::resize_image;
     use rinva_lib::error::ErrorCode;
+    use rinva_lib::frames::FrameKind;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    for (name, bytes) in [
-        ("sequence.avif", avif_sequence(3)),
-        ("collection.heic", heif_collection(2)),
+    for (name, bytes, kind) in [
+        ("sequence.avif", avif_sequence(3), FrameKind::Sequence),
+        ("collection.heic", heif_collection(2), FrameKind::Frames),
     ] {
         let source = dir.path().join(name);
         std::fs::write(&source, &bytes).expect("write source");
         let path = source.to_string_lossy().to_string();
         let overwrite = ExistingDestination::Overwrite;
+        assert_eq!(
+            rinva_lib::frames::frame_info(&path)
+                .expect("frame info")
+                .kind,
+            kind,
+            "{name}"
+        );
 
         let saved = save_image_as(
             path.clone(),

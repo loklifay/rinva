@@ -1,8 +1,6 @@
-//! Animation frames and document pages.
-//!
-//! Two different things are paged alike: animation frames (GIF, APNG, animated WebP) and
-//! document pages (multi-page TIFF: scans and faxes). The one user-visible difference is that an
-//! animation also plays by itself and pages do not.
+//! Animation frames (GIF, APNG, WebP, JPEG XL), document pages (TIFF) and HEIF or AVIF
+//! collections, paged alike. [`frame_info`] is the one count used for paging and for refusing
+//! writes that would drop frames.
 
 use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
@@ -24,6 +22,12 @@ pub enum FrameKind {
     Animation,
     /// Document pages.
     Pages,
+    /// Frames that are paged but not played: JPEG XL animation, which the WebView cannot show, and
+    /// the images of a HEIF or AVIF collection.
+    Frames,
+    /// Frames of a HEIF or AVIF picture track. They are counted but not paged: the system codec
+    /// hands out only the still image of such a file. The WebView plays an AVIF sequence itself.
+    Sequence,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -45,7 +49,7 @@ impl FrameInfo {
 /// Frame cap when walking a container, so crafted files terminate.
 pub(crate) const MAX_FRAMES: u32 = 65_536;
 
-/// Frames or pages in a file, read from the container without decoding pixels.
+/// Frames, pages or images the file stores, read from the container without decoding pixels.
 pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
     let ext = ext_of(path);
 
@@ -54,6 +58,16 @@ pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
         "png" => (count_apng_frames(path)?, FrameKind::Animation),
         "webp" => (count_webp_frames(path)?, FrameKind::Animation),
         "tiff" | "tif" => (count_tiff_pages(path)?, FrameKind::Pages),
+        "heic" | "heif" | "avif" => {
+            let stored = crate::heif_images::stored_images(path)?;
+            let kind = if stored.sequence {
+                FrameKind::Sequence
+            } else {
+                FrameKind::Frames
+            };
+            (stored.count, kind)
+        }
+        "jxl" => (count_jxl_frames(path)?, FrameKind::Frames),
         _ => return Ok(FrameInfo::single()),
     };
 
@@ -62,28 +76,9 @@ pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
     }
 
     Ok(FrameInfo {
-        frame_count: count,
+        frame_count: count.min(MAX_FRAMES),
         kind,
     })
-}
-
-/// Images the file stores, counting also those [`frame_info`] does not offer for paging: HEIF and
-/// AVIF sequences and collections, JPEG XL animation. Read without decoding pixels.
-pub fn stored_image_count(path: &str) -> CommandResult<u32> {
-    match unpaged_image_count(path)? {
-        Some(count) => Ok(count),
-        None => Ok(frame_info(path)?.frame_count),
-    }
-}
-
-/// Images of a format whose frames [`frame_info`] does not page; `None` for the formats it does.
-pub(crate) fn unpaged_image_count(path: &str) -> CommandResult<Option<u32>> {
-    let count = match ext_of(path).as_str() {
-        "heic" | "heif" | "avif" => crate::heif_images::image_count(path)?,
-        "jxl" => count_jxl_frames(path)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(count.clamp(1, MAX_FRAMES)))
 }
 
 /// jxl-oxide reads frame headers and keeps the coded data, decoding only on render.
@@ -97,14 +92,14 @@ fn count_jxl_frames(path: &str) -> CommandResult<u32> {
     Ok(u32::try_from(image.num_loaded_keyframes()).unwrap_or(MAX_FRAMES))
 }
 
-/// Frame or page by index. Animations store frames as differences, so frame N decodes through
-/// all earlier ones; TIFF pages are read directly and turned by their own orientation.
+/// Frame or page by index. Animation frames decode through all earlier ones, TIFF pages are
+/// read directly. Every frame is turned by its own orientation, JPEG XL ones by the image's.
 pub fn extract_frame(path: &str, index: u32) -> CommandResult<DynamicImage> {
     extract_frame_within(path, index, crate::utils::MAX_IMAGE_DIMENSIONS, None)
 }
 
-/// [`extract_frame`] for a preview: TIFF pages are decoded within `target` on a side, animation
-/// frames at full size. `stop` is checked before each decoded frame.
+/// [`extract_frame`] for a preview: TIFF pages and HEIF images are decoded within `target` on a
+/// side, animation frames at full size. `stop` is checked before each decoded frame.
 pub fn extract_frame_within(
     path: &str,
     index: u32,
@@ -132,6 +127,14 @@ pub fn extract_frame_within(
             page.apply_orientation(tiff_page_orientation(path, index));
             Ok(page)
         }
+        #[cfg(target_os = "windows")]
+        "heic" | "heif" | "avif" => crate::windows_wic::decode_frame_detailed(
+            path,
+            index,
+            crate::windows_wic::FrameSize::Within(target),
+        )
+        .map_err(|error| crate::commands::image::wic_error(error, &ext)),
+        "jxl" => crate::commands::image::jxl_keyframe(path, index),
         _ => Err(CommandError::new(
             ErrorCode::UnsupportedFormat,
             format!("Format .{ext} has no frames to extract"),
@@ -145,6 +148,16 @@ pub fn frame_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
     match ext_of(path).as_str() {
         "gif" | "png" | "webp" => crate::frame_geometry::header_dimensions(path),
         "tiff" | "tif" => page_dimensions(path, index),
+        #[cfg(target_os = "windows")]
+        "heic" | "heif" | "avif" => crate::windows_wic::frame_dimensions_within(
+            path,
+            index,
+            crate::utils::MAX_IMAGE_DIMENSIONS,
+        )
+        .ok(),
+        "jxl" => jxl_oxide::integration::JxlDecoder::new(File::open(path).ok()?)
+            .ok()
+            .map(|decoder| decoder.dimensions()),
         _ => None,
     }
 }

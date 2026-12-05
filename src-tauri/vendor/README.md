@@ -15,6 +15,7 @@ changes.
 | Crate | Version | Change | Why |
 |---|---|---|---|
 | `jxl-oxide` | 0.12.6 | `brotli-decompressor` 5 → 6.2 | A single Brotli decoder in the process, shared with `tauri-utils`: two versions put two copies of the 122,784-byte dictionary into the EXE. The `DecompressorWriter` API is the same in 5 and 6. The `[[example]]` section is removed because the fork has no `examples/` directory. |
+| `jxl-oxide` | 0.12.6 | `JxlDecoder::select_keyframe` (`src/integration/image.rs`) | The `image` integration renders only the first keyframe. Animation frames are paged through the same decoder, with its limits, bit depths and CMYK conversion. |
 | `jxl-jbr` | 0.2.1 | `brotli-decompressor` 5 → 6.2 | Same as above. |
 | `little_exif` | 0.6.23 | `brotli` 8 → `brotli-decompressor` 6.2 | Same as above. The crate only needs to decompress the `brob` box in JXL. |
 | `little_exif` | 0.6.23 | `quick-xml` 0.37 → 0.42 (`src/xmp.rs`) | A single copy of the XML parser, shared with Rinva's own code and `plist`. This also resolves `RUSTSEC-2026-0194`/`0195`, which both concern 0.37. |

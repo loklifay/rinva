@@ -5,6 +5,7 @@ import {
     loadImage,
     loadImageFrame,
     loadImagesBatch,
+    pagedFrameCount,
     transformImage,
     type FrameKind
 } from '#lib/services/tauri/index.js';
@@ -238,7 +239,7 @@ async function preloadBatch(paths: string[]): Promise<void> {
 }
 
 /** Extensions that can hold several frames; other files skip the frame IPC. */
-const MULTI_FRAME_EXTENSIONS = ['gif', 'png', 'webp', 'tiff', 'tif'];
+const MULTI_FRAME_EXTENSIONS = ['gif', 'png', 'webp', 'tiff', 'tif', 'heic', 'heif', 'avif', 'jxl'];
 
 /** CSS pixels of the frame that panning keeps in the window on each axis. */
 const PAN_KEEP_VISIBLE = 64;
@@ -513,7 +514,7 @@ function createImageStore() {
         try {
             const info = await getFrameInfo(path);
             if (token !== loadToken || state.path !== path) return;
-            state.frameCount = info.frameCount;
+            state.frameCount = pagedFrameCount(info);
             state.frameKind = info.kind;
         } catch {
             // A file without frames leaves the browse strip empty.

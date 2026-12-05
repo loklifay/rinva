@@ -170,7 +170,8 @@ pub fn decode_frame(path: &str, index: u32, target: u32) -> Result<DynamicImage,
     decode_frame_detailed(path, index, FrameSize::Within(target)).map_err(|e| e.to_string())
 }
 
-fn decode_frame_detailed(
+/// Frame `index` at `size`, reporting a missing codec apart.
+pub fn decode_frame_detailed(
     path: &str,
     index: u32,
     size: FrameSize,

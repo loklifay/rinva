@@ -20,22 +20,29 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// Whether a write through `edit` replaces `source` itself while it holds several frames or pages.
-/// A source with images [`rewrite`] cannot carry (HEIF and AVIF sequences and collections, JPEG XL
-/// animation) is refused, since one frame written over it drops the rest.
+/// Whether a write through `edit` replaces a multi-frame `source` itself. Such a write must go
+/// through [`rewrite`], and HEIF, AVIF and JPEG XL, which it cannot write, are refused.
 pub(crate) fn replaces_frames(source: &str, edit: &FileEdit) -> CommandResult<bool> {
     replaces_frames_of(source, edit.targets(source))
 }
 
 /// [`replaces_frames`] for a write whose target is or is not `source`.
 pub(crate) fn replaces_frames_of(source: &str, targets_source: bool) -> CommandResult<bool> {
-    if !targets_source {
+    if !targets_source || crate::frames::frame_info(source)?.frame_count <= 1 {
         return Ok(false);
     }
-    if crate::frames::unpaged_image_count(source)?.is_some_and(|count| count > 1) {
+    if !rewrites_in_place(source) {
         return Err(frames_would_be_lost(source));
     }
-    Ok(crate::frames::frame_info(source)?.frame_count > 1)
+    Ok(true)
+}
+
+/// Whether [`rewrite`] writes every frame of `source` back into its own container.
+fn rewrites_in_place(source: &str) -> bool {
+    matches!(
+        ext_of(source).as_str(),
+        "gif" | "png" | "webp" | "tif" | "tiff"
+    )
 }
 
 pub(crate) fn frames_would_be_lost(source: &str) -> CommandError {
