@@ -419,14 +419,14 @@ function dropStaleMetadata(path: string) {
 
 /**
  * A reported file counts as rewritten even with the same size and time; mtime has
- * one-second granularity.
+ * one-second granularity. `redated` keeps caches: the creation time is not in any cache key.
  */
 function revisionOf(
     old: ImageEntry,
     fresh: ImageEntry,
     reported: Set<string>,
     touchesMetadata: (path: string) => boolean
-): 'same' | 'rewritten' | 'relabelled' {
+): 'same' | 'redated' | 'rewritten' | 'relabelled' {
     if (
         reported.has(pathKey(fresh.path)) ||
         old.size !== fresh.size ||
@@ -434,7 +434,8 @@ function revisionOf(
     ) {
         return 'rewritten';
     }
-    return touchesMetadata(fresh.path) ? 'relabelled' : 'same';
+    if (touchesMetadata(fresh.path)) return 'relabelled';
+    return old.created === fresh.created ? 'same' : 'redated';
 }
 
 interface SyncRequest {
@@ -735,7 +736,8 @@ function createGalleryStore() {
             if (!old) return entry;
             const revision = lost ? 'rewritten' : revisionOf(old, entry, reported, touchesMetadata);
             if (revision === 'same') return old;
-            (revision === 'rewritten' ? changed : relabelled).add(entry.path);
+            if (revision === 'rewritten') changed.add(entry.path);
+            else if (revision === 'relabelled') relabelled.add(entry.path);
             return entry;
         });
 
@@ -846,7 +848,7 @@ function createGalleryStore() {
                 if (revision === 'same') continue;
                 replaced.set(old, entry);
                 if (revision === 'rewritten') dropStaleCaches(entry.path, 'changed');
-                else dropStaleMetadata(entry.path);
+                else if (revision === 'relabelled') dropStaleMetadata(entry.path);
             }
         }
         if (removed.size === 0 && replaced.size === 0 && added.length === 0) return true;

@@ -520,6 +520,23 @@ describe('galleryStore', () => {
             expect(galleryStore.state.images[1].size).toBe(999);
         });
 
+        it('takes a new creation date without dropping the cached preview', async () => {
+            const cache = await import('#lib/services/thumbnail-cache.js');
+            const { galleryCache } = await import('./galleryCache.svelte');
+            const path = 'C:\\test\\b.jpg';
+            galleryCache.deliver(path, 'blob:old', 256);
+            vi.mocked(cache.removeFromThumbnailCache).mockClear();
+
+            await mockListing(
+                sampleImages.map((img) => (img.path === path ? { ...img, created: 9000 } : img))
+            );
+            await galleryStore.syncDirectory();
+
+            expect(galleryStore.state.images.find((img) => img.path === path)?.created).toBe(9000);
+            expect(cache.removeFromThumbnailCache).not.toHaveBeenCalled();
+            expect(galleryCache.isDelivered(path, 256)).toBe(true);
+        });
+
         it('keeps the tile picture of a rewritten file until a new one arrives', async () => {
             const { galleryCache } = await import('./galleryCache.svelte');
             const path = 'C:\\test\\b.jpg';
