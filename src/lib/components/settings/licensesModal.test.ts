@@ -19,6 +19,11 @@ vi.mock('#lib/i18n/index.js', () => ({
     }
 }));
 
+// The real file is ~770 KB: transforming it on a loaded machine outlasts the `waitFor` window.
+vi.mock('#lib/third-party-licenses.txt?raw', () => ({
+    default: "License texts of Rinva's third-party components\n"
+}));
+
 describe('licenses modal', () => {
     let instance: Record<string, unknown> | undefined;
 
