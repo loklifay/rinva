@@ -4,6 +4,8 @@ export interface ImageEntry {
     extension: string;
     size: number;
     modified: number;
+    /** Unix seconds, zero where the file system does not keep a creation time. */
+    created: number;
     isRaw: boolean;
     /** A ZIP or CBZ archive; shown as a folder in the gallery and skipped by viewer browsing. */
     isArchive: boolean;

@@ -1,8 +1,8 @@
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::models::ImageEntry;
 use crate::utils::{
-    ExtensionClass, SUPPORTED_EXTENSIONS, classify_extension, ext_of, is_listable_extension,
-    modified_unix_secs,
+    ExtensionClass, SUPPORTED_EXTENSIONS, classify_extension, created_unix_secs, ext_of,
+    is_listable_extension, modified_unix_secs,
 };
 use std::path::Path;
 use std::sync::OnceLock;
@@ -206,7 +206,7 @@ mod windows_listing {
 
     /// Entries of one directory: image and archive files and, with [`ListingDepth::Subtree`],
     /// the subfolders worth entering. A subfolder is recognised by `FILE_ATTRIBUTE_DIRECTORY`.
-    pub struct DirectoryIterator {
+    pub(super) struct DirectoryIterator {
         handle: HANDLE,
         find_data: WIN32_FIND_DATAW,
         depth: ListingDepth,
@@ -240,7 +240,7 @@ mod windows_listing {
     }
 
     impl Iterator for DirectoryIterator {
-        type Item = (String, u64, u64, u32);
+        type Item = (String, EntryStats, u32);
 
         fn next(&mut self) -> Option<Self::Item> {
             if self.done {
@@ -277,10 +277,13 @@ mod windows_listing {
                     }
 
                     let file_name = string_from_wide(&self.find_data.cFileName);
-                    let size = ((self.find_data.nFileSizeHigh as u64) << 32)
-                        | (self.find_data.nFileSizeLow as u64);
-                    let modified = crate::filetime::to_unix_secs(&self.find_data.ftLastWriteTime);
-                    return Some((file_name, size, modified, attrs));
+                    let stats = EntryStats {
+                        size: ((self.find_data.nFileSizeHigh as u64) << 32)
+                            | (self.find_data.nFileSizeLow as u64),
+                        modified: crate::filetime::to_unix_secs(&self.find_data.ftLastWriteTime),
+                        created: crate::filetime::to_unix_secs(&self.find_data.ftCreationTime),
+                    };
+                    return Some((file_name, stats, attrs));
                 }
             }
         }
@@ -299,8 +302,7 @@ mod windows_listing {
     pub fn to_image_entry(
         directory: &str,
         file_name: &str,
-        size: u64,
-        modified: u64,
+        stats: EntryStats,
     ) -> Option<ImageEntry> {
         let extension = ext_of(file_name);
         let class = super::classify_extension(&extension)?;
@@ -315,9 +317,26 @@ mod windows_listing {
             file_name.to_string(),
             extension,
             class,
-            size,
-            modified,
+            stats,
         ))
+    }
+}
+
+/// Size and times of a listed file, in bytes and Unix seconds.
+#[derive(Debug, Clone, Copy)]
+struct EntryStats {
+    size: u64,
+    modified: u64,
+    created: u64,
+}
+
+impl EntryStats {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            size: metadata.len(),
+            modified: modified_unix_secs(metadata),
+            created: created_unix_secs(metadata),
+        }
     }
 }
 
@@ -328,9 +347,13 @@ fn image_entry(
     name: String,
     extension: String,
     class: ExtensionClass,
-    size: u64,
-    modified: u64,
+    stats: EntryStats,
 ) -> ImageEntry {
+    let EntryStats {
+        size,
+        modified,
+        created,
+    } = stats;
     ImageEntry {
         is_raw: class == ExtensionClass::Raw,
         is_archive: class == ExtensionClass::Archive,
@@ -339,6 +362,7 @@ fn image_entry(
         extension,
         size,
         modified,
+        created,
     }
 }
 
@@ -442,10 +466,10 @@ fn list_folder(
         Ok(iter) => iter,
         Err(error) => return Ok(Err(error)),
     };
-    for (name, size, modified, attrs) in iter.by_ref() {
+    for (name, stats, attrs) in iter.by_ref() {
         if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
             subfolders.push_back(Path::new(folder).join(&name).to_string_lossy().into_owned());
-        } else if let Some(entry) = windows_listing::to_image_entry(folder, &name, size, modified) {
+        } else if let Some(entry) = windows_listing::to_image_entry(folder, &name, stats) {
             sink.entry(entry)?;
         }
     }
@@ -499,8 +523,7 @@ fn list_folder(
             entry.file_name().to_string_lossy().into_owned(),
             extension,
             class,
-            metadata.len(),
-            modified_unix_secs(&metadata),
+            EntryStats::of(&metadata),
         ))?;
     }
     Ok(Ok(()))
@@ -553,8 +576,7 @@ fn entry_from_metadata(path: &str, metadata: &std::fs::Metadata) -> Option<Image
         file.file_name()?.to_string_lossy().to_string(),
         extension,
         class,
-        metadata.len(),
-        modified_unix_secs(metadata),
+        EntryStats::of(metadata),
     ))
 }
 
@@ -1088,14 +1110,19 @@ mod tests {
         let entry = to_image_entry(
             dir.to_str().expect("dir to str"),
             "photo.jpg",
-            4,
-            1700000000,
+            EntryStats {
+                size: 4,
+                modified: 1700000000,
+                created: 1600000000,
+            },
         );
         assert!(entry.is_some(), "valid jpg should produce an entry");
         let entry = entry.expect("entry");
         assert_eq!(entry.name, "photo.jpg");
         assert_eq!(entry.extension, "jpg");
         assert_eq!(entry.size, 4);
+        assert_eq!(entry.modified, 1700000000);
+        assert_eq!(entry.created, 1600000000);
         assert!(!entry.is_raw);
 
         let _ = std::fs::remove_file(&path);
@@ -1105,7 +1132,15 @@ mod tests {
     #[test]
     fn to_image_entry_unsupported_ext() {
         use super::windows_listing::to_image_entry;
-        let entry = to_image_entry("C:\\fake", "doc.txt", 100, 1700000000);
+        let entry = to_image_entry(
+            "C:\\fake",
+            "doc.txt",
+            EntryStats {
+                size: 100,
+                modified: 1700000000,
+                created: 1700000000,
+            },
+        );
         assert!(entry.is_none(), "unsupported extension should return None");
     }
 
@@ -1124,8 +1159,11 @@ mod tests {
         let entry = to_image_entry(
             dir.to_str().expect("dir to str"),
             "photo.cr2",
-            100,
-            1700000000,
+            EntryStats {
+                size: 100,
+                modified: 1700000000,
+                created: 1700000000,
+            },
         );
         assert!(entry.is_some());
         assert!(entry.expect("entry").is_raw);

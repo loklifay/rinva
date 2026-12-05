@@ -79,6 +79,7 @@ pub fn save_at(png: &[u8], root: &Path) -> CommandResult<ImageEntry> {
         extension: "png".to_string(),
         size: metadata.len(),
         modified: crate::utils::modified_unix_secs(&metadata),
+        created: crate::utils::created_unix_secs(&metadata),
         is_raw: false,
         is_archive: false,
     })

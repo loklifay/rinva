@@ -59,6 +59,7 @@ const sampleImages = [
         extension: 'png',
         size: 100,
         modified: 1000,
+        created: 4000,
         isRaw: false,
         isArchive: false
     },
@@ -68,6 +69,7 @@ const sampleImages = [
         extension: 'jpg',
         size: 200,
         modified: 2000,
+        created: 100,
         isRaw: false,
         isArchive: false
     },
@@ -77,6 +79,7 @@ const sampleImages = [
         extension: 'gif',
         size: 50,
         modified: 500,
+        created: 2500,
         isRaw: false,
         isArchive: false
     },
@@ -86,6 +89,7 @@ const sampleImages = [
         extension: 'webp',
         size: 300,
         modified: 3000,
+        created: 1200,
         isRaw: false,
         isArchive: false
     },
@@ -95,6 +99,7 @@ const sampleImages = [
         extension: 'bmp',
         size: 150,
         modified: 1500,
+        created: 700,
         isRaw: false,
         isArchive: false
     }
@@ -433,6 +438,7 @@ describe('galleryStore', () => {
                 extension: 'png',
                 size: 400,
                 modified: 4000,
+                created: 4000,
                 isRaw: false,
                 isArchive: false
             };
@@ -626,6 +632,7 @@ describe('galleryStore', () => {
                 extension: 'nef',
                 size: 900,
                 modified: 900,
+                created: 900,
                 isRaw: true,
                 isArchive: false
             };
@@ -691,6 +698,7 @@ describe('galleryStore', () => {
                 extension: name.slice(name.lastIndexOf('.') + 1),
                 size,
                 modified,
+                created: modified,
                 isRaw: false,
                 isArchive: false
             };
@@ -906,6 +914,17 @@ describe('galleryStore', () => {
             expect(galleryStore.state.images[4].name).toBe('d.webp');
         });
 
+        it('sorts by creation date apart from modification date', () => {
+            galleryStore.sort('created', 'asc');
+            expect(galleryStore.state.images.map((image) => image.name)).toEqual([
+                'b.jpg',
+                'e.bmp',
+                'd.webp',
+                'c.gif',
+                'a.png'
+            ]);
+        });
+
         // a.png and c.gif have no capture date, e.bmp is not read yet.
         it.each([
             ['asc', ['d.webp', 'b.jpg', 'c.gif', 'a.png', 'e.bmp']],
@@ -961,6 +980,7 @@ describe('galleryStore', () => {
                     extension: 'png',
                     size: 100,
                     modified: 1000,
+                    created: 1000,
                     isRaw: false,
                     isArchive: false
                 },
@@ -970,6 +990,7 @@ describe('galleryStore', () => {
                     extension: 'png',
                     size: 100,
                     modified: 1000,
+                    created: 1000,
                     isRaw: false,
                     isArchive: false
                 },
@@ -979,6 +1000,7 @@ describe('galleryStore', () => {
                     extension: 'png',
                     size: 100,
                     modified: 1000,
+                    created: 1000,
                     isRaw: false,
                     isArchive: false
                 }
@@ -1004,6 +1026,7 @@ describe('galleryStore', () => {
                 extension: name.slice(name.lastIndexOf('.') + 1),
                 size,
                 modified,
+                created: modified,
                 isRaw: false,
                 isArchive: false
             };
@@ -1128,6 +1151,7 @@ describe('galleryStore', () => {
                     extension: 'gif',
                     size: 1,
                     modified: 1,
+                    created: 1,
                     isRaw: false,
                     isArchive: false
                 },
@@ -1137,6 +1161,7 @@ describe('galleryStore', () => {
                     extension: 'png',
                     size: 1,
                     modified: 1,
+                    created: 1,
                     isRaw: false,
                     isArchive: false
                 },
@@ -1146,6 +1171,7 @@ describe('galleryStore', () => {
                     extension: 'jpg',
                     size: 1,
                     modified: 1,
+                    created: 1,
                     isRaw: false,
                     isArchive: false
                 }
@@ -1265,6 +1291,7 @@ describe('galleryStore', () => {
             extension: 'jpg',
             size: 10,
             modified: 1,
+            created: 1,
             isRaw: false,
             isArchive: false
         };
@@ -1274,6 +1301,7 @@ describe('galleryStore', () => {
             extension: 'jpg',
             size: 20,
             modified: 2,
+            created: 2,
             isRaw: false,
             isArchive: false
         };
@@ -1360,6 +1388,7 @@ describe('galleryStore', () => {
             extension: 'png',
             size: 10,
             modified: 5,
+            created: 5,
             isRaw: false,
             isArchive: false
         };
@@ -1416,6 +1445,7 @@ describe('galleryStore', () => {
             extension: 'png',
             size: 10,
             modified: 5,
+            created: 5,
             isRaw: false,
             isArchive: false
         };

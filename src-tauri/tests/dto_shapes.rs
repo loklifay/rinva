@@ -27,6 +27,7 @@ fn dto_shapes_snapshot() {
         extension: "jpg".into(),
         size: 1,
         modified: 2,
+        created: 5,
         is_raw: false,
         is_archive: false,
     };

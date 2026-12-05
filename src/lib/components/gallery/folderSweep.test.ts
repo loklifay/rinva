@@ -20,6 +20,7 @@ function image(name: string): ImageEntry {
         extension: 'png',
         size: 100,
         modified: 1000,
+        created: 1000,
         isRaw: false,
         isArchive: false
     };

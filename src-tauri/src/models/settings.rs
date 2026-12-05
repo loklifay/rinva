@@ -43,6 +43,7 @@ pub enum BackgroundType {
 pub enum SortBy {
     /// Modification date.
     Date,
+    Created,
     /// Capture date from EXIF or XMP (see [`crate::date_taken::read`]).
     Taken,
     /// Localized file type name, as in the Explorer "Type" column (see

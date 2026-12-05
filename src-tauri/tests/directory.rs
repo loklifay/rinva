@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use rinva_lib::commands::directory::list_images;
+use rinva_lib::commands::directory::{entries_for_paths, list_images};
 
 #[tokio::test]
 async fn missing_directory_reports_an_error_instead_of_an_empty_list() {
@@ -44,6 +44,38 @@ async fn an_empty_directory_lists_nothing_without_an_error() {
         .expect("an empty directory is read without error");
 
     assert!(images.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn listing_and_path_entries_report_creation_and_modification_times() {
+    use std::os::windows::fs::FileTimesExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("photo.png");
+    std::fs::write(&file, b"fake").expect("write photo");
+    let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+    let times = std::fs::FileTimes::new()
+        .set_modified(at(1_800_000_000))
+        .set_created(at(1_600_000_000));
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .and_then(|handle| handle.set_times(times))
+        .expect("set file times");
+
+    let listed = list_images(dir.path().to_string_lossy().to_string(), false)
+        .await
+        .expect("list folder");
+    let by_path = entries_for_paths(vec![file.to_string_lossy().to_string()])
+        .await
+        .expect("entries for paths");
+
+    for entries in [listed, by_path] {
+        let times: Vec<(u64, u64)> = entries.iter().map(|e| (e.modified, e.created)).collect();
+        assert_eq!(times, vec![(1_800_000_000, 1_600_000_000)]);
+    }
 }
 
 fn listed_names(images: &[rinva_lib::models::ImageEntry]) -> Vec<&str> {
@@ -265,6 +297,7 @@ fn listing_payload_size_for_a_huge_directory() {
             extension: "jpg".to_string(),
             size: 4_500_000,
             modified: 1_800_000_000,
+            created: 1_700_000_000,
             is_raw: false,
             is_archive: false,
         })

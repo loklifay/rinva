@@ -20,6 +20,7 @@ function makeImages(count: number, offset = 0): ImageEntry[] {
         extension: 'jpg',
         size: 100,
         modified: 1000,
+        created: 1000,
         isRaw: false,
         isArchive: false
     }));

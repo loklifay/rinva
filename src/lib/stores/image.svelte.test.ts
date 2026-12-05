@@ -901,6 +901,7 @@ describe('imageStore', () => {
                 extension: 'png',
                 size: 1,
                 modified: 0,
+                created: 0,
                 isRaw: false,
                 isArchive: false
             }));
@@ -927,6 +928,7 @@ describe('imageStore', () => {
                 extension: 'png',
                 size: 1,
                 modified: 0,
+                created: 0,
                 isRaw: false,
                 isArchive: false
             }));

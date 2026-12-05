@@ -430,6 +430,7 @@ pub fn open_with_limit(
     let file = File::open(source).context("Failed to open archive")?;
     let metadata = file.metadata().context("Failed to read archive metadata")?;
     let modified = crate::utils::modified_unix_secs(&metadata);
+    let created = crate::utils::created_unix_secs(&metadata);
     let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|e| unreadable(source, e))?;
 
     let mut candidates = Vec::new();
@@ -501,8 +502,9 @@ pub fn open_with_limit(
             is_archive: false,
             extension,
             size,
-            // ZIP stores MS-DOS times without a time zone, so every entry gets the archive date.
+            // ZIP stores MS-DOS times without a time zone, so every entry gets the archive dates.
             modified,
+            created,
         });
         entries.push(EntryRef {
             key,

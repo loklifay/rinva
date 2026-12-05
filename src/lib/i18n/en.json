@@ -2397,6 +2397,7 @@
         "sortBy": "Sort by",
         "byName": "Name",
         "byDate": "Date",
+        "byDateCreated": "Date created",
         "byDateTaken": "Date taken",
         "byType": "Type",
         "bySize": "Size",

@@ -71,6 +71,7 @@ const samples: Record<string, unknown> = {
         extension: '',
         size: 0,
         modified: 0,
+        created: 0,
         isRaw: false,
         isArchive: false
     } satisfies ImageEntry,

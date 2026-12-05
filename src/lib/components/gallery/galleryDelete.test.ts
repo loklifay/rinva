@@ -52,6 +52,7 @@ function entry(path: string): ImageEntry {
         extension: 'jpg',
         size: 1,
         modified: 1,
+        created: 1,
         isRaw: false,
         isArchive: false
     };

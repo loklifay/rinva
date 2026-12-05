@@ -9,6 +9,8 @@ pub struct ImageEntry {
     pub extension: String,
     pub size: u64,
     pub modified: u64,
+    /// Creation time in Unix seconds, zero where the file system does not keep it.
+    pub created: u64,
     pub is_raw: bool,
     /// ZIP or CBZ archive: the gallery opens it as a directory and viewer paging skips it.
     pub is_archive: bool,

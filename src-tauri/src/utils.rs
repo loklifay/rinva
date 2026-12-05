@@ -676,6 +676,12 @@ pub fn modified_unix_secs(metadata: &std::fs::Metadata) -> u64 {
     since_unix_epoch(metadata.modified()).map_or(0, |since| since.as_secs())
 }
 
+/// Creation time on the [`modified_unix_secs`] scale, zero if the file system does not keep it.
+#[must_use]
+pub fn created_unix_secs(metadata: &std::fs::Metadata) -> u64 {
+    since_unix_epoch(metadata.created()).map_or(0, |since| since.as_secs())
+}
+
 pub fn ext_of<P: AsRef<Path>>(path: P) -> String {
     path.as_ref()
         .extension()

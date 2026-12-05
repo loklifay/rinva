@@ -278,6 +278,10 @@ function orderingOf(
                 comparison = a.modified - b.modified;
                 break;
 
+            case 'created':
+                comparison = a.created - b.created;
+                break;
+
             case 'taken': {
                 const takenA = captureDatesStore.of(a.path) ?? null;
                 const takenB = captureDatesStore.of(b.path) ?? null;
@@ -364,7 +368,8 @@ function sameOrderKeys(a: ImageEntry, b: ImageEntry): boolean {
         a.name === b.name &&
         a.extension === b.extension &&
         a.size === b.size &&
-        a.modified === b.modified
+        a.modified === b.modified &&
+        a.created === b.created
     );
 }
 

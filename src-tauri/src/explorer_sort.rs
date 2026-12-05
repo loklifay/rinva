@@ -6,7 +6,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplorerSort {
-    pub by: &'static str,          // name | date | taken | type | size
+    pub by: &'static str,          // name | date | created | taken | type | size
     pub order: &'static str,       // asc | desc
     pub group_by: &'static str,    // none | name | date | type | size
     pub group_order: &'static str, // asc | desc
@@ -204,9 +204,8 @@ mod imp {
     const FMTID_PHOTO_DATE_TAKEN: GUID = GUID::from_u128(0x14B81DA1_0135_4D31_96D9_6CBFC9671A99);
     const PID_PHOTO_DATE_TAKEN: u32 = 36867;
 
-    /// `date` is the modification time, `taken` the capture date. Creation time and
-    /// `System.ItemDate`, which places undated photos by creation or modification time instead
-    /// of last, have no matching key, so the folder keeps its own order.
+    /// `System.ItemDate` has no key: it places undated photos by the earlier of creation and
+    /// modification time, which the capture date reader cannot match file for file.
     pub(super) fn map_sort_column(key: &PROPERTYKEY) -> Option<&'static str> {
         if key.fmtid == FMTID_PHOTO_DATE_TAKEN && key.pid == PID_PHOTO_DATE_TAKEN {
             return Some("taken");
@@ -221,13 +220,14 @@ mod imp {
             10 => Some("name"),
             12 => Some("size"),
             14 => Some("date"),
+            15 => Some("created"),
             _ => None,
         }
     }
 
-    /// Grouping has no capture date mode, so such a column yields no groups.
+    /// Grouping has no capture or creation date mode, so such a column yields no groups.
     pub(super) fn map_group_column(key: &PROPERTYKEY) -> Option<&'static str> {
-        map_sort_column(key).filter(|&by| by != "taken")
+        map_sort_column(key).filter(|&by| !matches!(by, "taken" | "created"))
     }
 
     /// Runs `work` in this thread's COM STA apartment; `CoUninitialize` follows a successful init.
@@ -480,7 +480,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn explorer_date_columns_map_to_modification_and_capture_dates_only() {
+    fn explorer_date_columns_map_to_their_own_dates_except_item_date() {
         use windows::Win32::Foundation::PROPERTYKEY;
         use windows::core::GUID;
 
@@ -495,10 +495,11 @@ mod tests {
         let date_taken = key(0x14B81DA1_0135_4D31_96D9_6CBFC9671A99, 36867);
 
         assert_eq!(imp::map_sort_column(&modified), Some("date"));
-        assert_eq!(imp::map_sort_column(&created), None);
+        assert_eq!(imp::map_sort_column(&created), Some("created"));
         assert_eq!(imp::map_sort_column(&item_date), None);
         assert_eq!(imp::map_sort_column(&date_taken), Some("taken"));
         assert_eq!(imp::map_group_column(&date_taken), None);
+        assert_eq!(imp::map_group_column(&created), None);
         assert_eq!(imp::map_group_column(&modified), Some("date"));
     }
 

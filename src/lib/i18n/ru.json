@@ -1002,6 +1002,7 @@
         "sortBy": "Сортировать по",
         "byName": "Имени",
         "byDate": "Дате",
+        "byDateCreated": "Дате создания",
         "byDateTaken": "Дате съёмки",
         "byType": "Типу",
         "bySize": "Размеру",

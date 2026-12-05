@@ -120,6 +120,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "width": 3
   },
   "ImageEntry": {
+    "created": 5,
     "extension": "jpg",
     "isArchive": false,
     "isRaw": false,
