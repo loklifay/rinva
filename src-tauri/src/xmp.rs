@@ -11,7 +11,7 @@
 //!
 //! Only JPEG and PNG are written in place, since insertion there is cheap and unambiguous. RAW,
 //! HEIC, TIFF and WebP get a sidecar, as in Lightroom and digiKam, so a large scan is not
-//! rewritten for a caption.
+//! rewritten for a caption. A packet inside a WebP or TIFF is still read, merged under the sidecar.
 
 use crate::atomic_write::{Durability, write_file_atomic};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
@@ -34,14 +34,22 @@ const MAX_PACKET_BYTES: usize = 1024 * 1024;
 
 /// The packet from the container, else from a sidecar (also for JPEG and PNG). A written packet
 /// shadows the sidecar, so the first edit stores a patched copy in the container or the file's
-/// own `<file name>.xmp`; a foreign sidecar is untouched.
+/// own `<file name>.xmp`; a foreign sidecar is untouched. A WebP or TIFF packet, which edits
+/// leave in place, is merged under the sidecar ([`read_left_in_place`]).
 pub fn read_packet(path: &str) -> Option<String> {
-    read_embedded(path).or_else(|| read_sidecar(path))
+    read_packet_from(path, Path::new(path))
 }
 
 /// [`read_packet`] of `path` whose container bytes are staged in `source`, an unpublished copy.
 pub(crate) fn read_packet_from(path: &str, source: &Path) -> Option<String> {
-    read_embedded(&source.to_string_lossy()).or_else(|| read_sidecar(path))
+    let source = source.to_string_lossy();
+    if let Some(packet) = read_embedded(&source) {
+        return Some(packet);
+    }
+    match (read_sidecar(path), read_left_in_place(&source)) {
+        (Some(sidecar), Some(embedded)) => Some(merged(&sidecar, &embedded)),
+        (sidecar, embedded) => sidecar.or(embedded),
+    }
 }
 
 /// The packet inside a JPEG or PNG, ignoring sidecars. A JPEG's extended part is already merged
@@ -52,6 +60,24 @@ pub(crate) fn read_embedded(path: &str) -> Option<String> {
         "png" => png::read_packet(path),
         _ => None,
     }
+}
+
+/// The packet inside a WebP or TIFF. Edits of these files go to a sidecar and leave this packet
+/// as it is, so the sidecar's properties win and this one fills in the rest.
+fn read_left_in_place(path: &str) -> Option<String> {
+    let packet = match ext_of(path).as_str() {
+        "webp" => webp::read_packet(path)?,
+        "tif" | "tiff" => {
+            let file = File::open(path).ok()?;
+            // The decoder's default limits cap a tag value at 1 MiB, as `MAX_PACKET_BYTES` does.
+            let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file)).ok()?;
+            decoder.get_tag_u8_vec(crate::tiff_write::TAG_XMP).ok()?
+        }
+        _ => return None,
+    };
+    let packet = String::from_utf8(packet).ok()?;
+    // Some writers pad the packet with NUL bytes, which the XML parser rejects.
+    Some(packet.trim_end_matches('\0').to_string())
 }
 
 /// The file's own `<file name>.xmp`, else a foreign `<stem>.xmp` ([`foreign_sidecar`]).
@@ -524,8 +550,28 @@ fn next_packet_from(
             ));
         }
     };
-    Ok(patched_packet(existing.as_deref(), edits)
+    let left_in_place = read_left_in_place(source).map(|packet| parse(&packet));
+    let edits = shadowing_removals(edits, left_in_place.as_ref());
+    Ok(patched_packet(existing.as_deref(), &edits)
         .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[]))))
+}
+
+/// `edits` for a sidecar merged over `left_in_place`: a removed property it holds is stored as
+/// an empty value, which readers take as no field.
+fn shadowing_removals(
+    edits: &[(Property, Option<Value>)],
+    left_in_place: Option<&Properties>,
+) -> Vec<(Property, Option<Value>)> {
+    edits
+        .iter()
+        .map(|(property, value)| {
+            let held = left_in_place.is_some_and(|packet| packet.0.contains_key(property.qname));
+            match value {
+                None if held => (*property, Some(Value::Simple(String::new()))),
+                _ => (*property, value.clone()),
+            }
+        })
+        .collect()
 }
 
 /// A container's packet as an edit sees it. The writer drops every old packet it recognizes, so
@@ -1423,6 +1469,39 @@ pub fn patched_packet(
         },
         None if empty => None,
         None => Some(new_packet(edits)),
+    }
+}
+
+/// `XMP ` chunk of a WebP, found by walking the RIFF chunks without reading the image data.
+mod webp {
+    use super::*;
+
+    pub(super) fn read_packet(path: &str) -> Option<Vec<u8>> {
+        let mut reader = BufReader::new(File::open(path).ok()?);
+        let mut header = [0u8; 12];
+        reader.read_exact(&mut header).ok()?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" {
+            return None;
+        }
+        loop {
+            let mut chunk = [0u8; 8];
+            reader.read_exact(&mut chunk).ok()?;
+            let [a, b, c, d] = [chunk[4], chunk[5], chunk[6], chunk[7]];
+            let length = u32::from_le_bytes([a, b, c, d]);
+            if &chunk[..4] == b"XMP " {
+                let length = usize::try_from(length).ok()?;
+                if length > MAX_PACKET_BYTES {
+                    return None;
+                }
+                let mut packet = vec![0u8; length];
+                reader.read_exact(&mut packet).ok()?;
+                return Some(packet);
+            }
+            // Chunks are padded to an even length.
+            reader
+                .seek_relative(i64::from(length) + i64::from(length & 1))
+                .ok()?;
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use tiff::encoder::compression::DeflateLevel;
 use tiff::encoder::{Compression, Rational, TiffEncoder, colortype};
 use tiff::tags::{Predictor, Tag};
 
-const TAG_XMP: Tag = Tag::Unknown(700);
+pub(crate) const TAG_XMP: Tag = Tag::Unknown(700);
 /// `ResolutionUnit` when the tag is absent, per the TIFF specification.
 const UNIT_INCH: u16 = 2;
 /// `ResolutionUnit` of values that give only the pixel aspect.
