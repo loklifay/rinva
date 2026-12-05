@@ -12,9 +12,10 @@
 //! | XMP | yes | yes | no | no |
 //!
 //! These are the output containers whose `image` crate encoders accept metadata, and the two that
-//! [`crate::xmp`] can write an XMP packet into. IPTC IIM (`APP13`) is not carried: the encoder
-//! does not write it and captions are stored in XMP. Sources decoded by the viewer's own codecs
-//! (JXL, HEIF, AVIF) give their embedded metadata through [`crate::bmff_metadata`].
+//! [`crate::xmp`] can write an XMP packet into. The carried packet is the one the viewer reads,
+//! a sidecar included, and captions found only in IPTC IIM (`APP13`) are moved into it, since no
+//! encoder writes IIM. Sources decoded by the viewer's own codecs (JXL, HEIF, AVIF) give their
+//! embedded metadata through [`crate::bmff_metadata`].
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
@@ -153,21 +154,24 @@ fn developed_dimensions(_path: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// The XMP packet comes from [`crate::xmp`] by the writer's rules, so a PNG packet after `IDAT`
-/// is carried too. It falls back to the decoder, which for JPEG returns the main part without
-/// the extended one.
+/// The XMP packet is the one the viewer reads, sidecar and IIM captions included, found by the
+/// writer's rules ([`crate::xmp::packet_to_carry`]), so a PNG packet after `IDAT` is carried too.
 fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, CarriedMetadata) {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
     let exif = decoder.exif_metadata().ok().flatten();
     let carried = crate::xmp::packet_to_carry(path);
-    let xmp = carried.packet.or_else(|| {
-        decoder
-            .xmp_metadata()
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-    });
+    let xmp = carried
+        .packet
+        .or_else(|| crate::xmp::read_packet(path))
+        .or_else(|| {
+            decoder
+                .xmp_metadata()
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        });
+    let xmp = crate::metadata::with_iim_captions(path, xmp);
     (
         orientation,
         CarriedMetadata {
@@ -180,7 +184,8 @@ fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, Carr
 }
 
 /// Metadata of a format [`crate::commands::image::foreign_codec_frame`] decodes, or `None` for
-/// other formats. Its frame is already upright, so every orientation tag is reset.
+/// other formats. Its frame is already upright, so every orientation tag is reset. The viewer
+/// shows a sidecar's packet, not the embedded one, so the sidecar wins.
 fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     let (icc, embedded) = match ext {
         "jxl" => {
@@ -199,7 +204,9 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     Some(CarriedMetadata {
         icc,
         exif: embedded.exif.map(upright_exif),
-        xmp: embedded.xmp.map(without_xmp_orientation),
+        xmp: crate::xmp::read_packet(path)
+            .or(embedded.xmp)
+            .map(without_xmp_orientation),
         xmp_left_in: None,
     })
 }
@@ -907,5 +914,52 @@ mod tests {
         for length in 0..with_thumbnail.len() {
             let _ = upright_exif(with_thumbnail[..length].to_vec());
         }
+    }
+
+    /// JPEG whose title and city exist only in IIM.
+    fn jpeg_with_iim_captions(dir: &std::path::Path) -> String {
+        use crate::iptc::field;
+        use crate::iptc::fixtures::{app13, iim, jpeg_with_segment, resource};
+
+        let block = iim(&[(2, field::TITLE, b"Sunset"), (2, field::CITY, b"Sochi")]);
+        jpeg_with_segment(dir, "stock.jpg", &app13(&resource(0x0404, &block)))
+    }
+
+    fn rewrite_as_jpeg(source: PixelSource, metadata: CarriedMetadata, path: &str) {
+        let mut file = std::fs::File::create(path).expect("create result");
+        metadata
+            .encode(&source.image, ImageFormat::Jpeg, &mut file)
+            .expect("encode result");
+    }
+
+    #[test]
+    fn captions_only_in_iim_move_into_the_packet_of_the_result() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = jpeg_with_iim_captions(dir.path());
+        let result = dir.path().join("result.jpg").to_string_lossy().to_string();
+
+        let mut source = read(&path).expect("read source");
+        let metadata = std::mem::take(&mut source.metadata);
+        rewrite_as_jpeg(source, metadata, &result);
+
+        let captions = crate::metadata::read(&result);
+        assert!(crate::iptc::read(&result).is_empty());
+        assert_eq!(captions.title, "Sunset");
+        assert_eq!(captions.city, "Sochi");
+    }
+
+    #[test]
+    fn place_names_from_iim_are_dropped_with_the_place_names_option() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = jpeg_with_iim_captions(dir.path());
+        let result = dir.path().join("result.jpg").to_string_lossy().to_string();
+
+        let mut source = read(&path).expect("read source");
+        let metadata = std::mem::take(&mut source.metadata).without_place_names();
+        rewrite_as_jpeg(source, metadata, &result);
+
+        let captions = crate::metadata::read(&result);
+        assert_eq!(captions.title, "Sunset");
+        assert_eq!(captions.city, "");
     }
 }

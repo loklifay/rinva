@@ -1865,6 +1865,44 @@ async fn resizing_in_place_keeps_an_extended_xmp_packet() {
     assert_eq!(marks::read(&path_text), rated);
 }
 
+/// The source's sidecar does not apply to a result under another name, so its packet goes inside.
+#[tokio::test]
+async fn resizing_into_a_new_file_keeps_the_rating_and_captions_of_a_sidecar() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::{marks, metadata};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.jpg");
+    oriented_jpeg(&path);
+    std::fs::write(
+        dir.path().join("photo.jpg.xmp"),
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\
+<xmp:Rating>4</xmp:Rating>\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Закат</rdf:li></rdf:Alt></dc:title>\
+</rdf:Description></rdf:RDF></x:xmpmeta>",
+    )
+    .expect("write sidecar");
+    let small = dir.path().join("small.jpg").to_string_lossy().to_string();
+
+    resize_image(
+        path.to_string_lossy().to_string(),
+        small.clone(),
+        ExistingDestination::Refuse,
+        10,
+        20,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
+
+    assert_eq!(marks::read(&small).rating, 4);
+    assert_eq!(metadata::read(&small).title, "Закат");
+}
+
 /// Adds an XMP `iTXt` chunk with `prefix` (compression flag, method, language, translated
 /// keyword) before `IEND`, after the pixels.
 fn append_png_packet(path: &Path, prefix: &[u8], text: &[u8]) {
@@ -2145,6 +2183,40 @@ async fn resizing_and_saving_a_jxl_keep_its_date_captions_and_profile() {
         assert_eq!(carried.list(SUBJECT), keywords.as_slice(), "{result_text}");
         assert_eq!(carried.text(TIFF_ORIENTATION), None, "{result_text}");
     }
+}
+
+/// The viewer reads a JPEG XL's rating from its sidecar, not from the `xml ` box.
+#[tokio::test]
+async fn resizing_a_jxl_carries_the_rating_of_its_sidecar_over_the_embedded_packet() {
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::marks;
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const RATING: Property = Property {
+        qname: "xmp:Rating",
+        namespace: "http://ns.adobe.com/xap/1.0/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jxl");
+    let embedded = xmp::new_packet(&[(RATING, Some(Value::Simple("1".to_string())))]);
+    jxl_with_metadata(&source, &[], &embedded);
+    let sidecar = xmp::new_packet(&[(RATING, Some(Value::Simple("5".to_string())))]);
+    std::fs::write(dir.path().join("photo.jxl.xmp"), sidecar).expect("write sidecar");
+    let resized = dir.path().join("resized.jpg").to_string_lossy().to_string();
+
+    resize_image(
+        source.to_string_lossy().to_string(),
+        resized.clone(),
+        ExistingDestination::Refuse,
+        3,
+        3,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
+
+    assert_eq!(marks::read(&resized).rating, 5);
 }
 
 #[tokio::test]

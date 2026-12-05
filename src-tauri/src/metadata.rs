@@ -221,6 +221,31 @@ pub fn read(path: &str) -> Metadata {
     Sources::read(path).metadata(path)
 }
 
+/// `packet` of the file at `path` with the captions only its IIM holds, for a pixel rewrite that
+/// writes no IIM. EXIF fallbacks are left out: the rewrite carries EXIF itself.
+pub(crate) fn with_iim_captions(path: &str, packet: Option<String>) -> Option<String> {
+    let sources = Sources {
+        packet: packet.as_deref().map(xmp::parse),
+        iim: iptc::read(path),
+    };
+    if sources.iim.is_empty() || sources.reconciled() {
+        return packet;
+    }
+    let shown = resolve(sources.packet.as_ref(), &sources.iim, &ExifFallback(None));
+    let edits: Vec<(Property, Option<Value>)> = sources
+        .packet_view()
+        .edits()
+        .into_iter()
+        .zip(shown.edits())
+        .filter(|((_, before), (_, after))| before != after)
+        .map(|(_, after)| after)
+        .collect();
+    if edits.is_empty() {
+        return packet;
+    }
+    xmp::patched_packet(packet.as_deref(), &edits)
+}
+
 /// XMP packet and IIM records of a file, not yet merged into captions.
 struct Sources {
     packet: Option<xmp::Properties>,
@@ -238,17 +263,20 @@ impl Sources {
     /// Captions as the user sees them. If the packet's digest matches the IIM block, the packet
     /// absorbed that IIM, so a field missing from it was cleared and must not return from IIM.
     fn metadata(&self, path: &str) -> Metadata {
-        let reconciled = self.iim.digest().is_some_and(|digest| {
-            self.packet
-                .as_ref()
-                .and_then(|packet| packet.text(LEGACY_IPTC_DIGEST))
-                .is_some_and(|stored| stored.eq_ignore_ascii_case(&hex(&digest)))
-        });
-        if reconciled {
+        if self.reconciled() {
             self.xmp_view(path)
         } else {
             self.resolved(path, &self.iim)
         }
+    }
+
+    fn reconciled(&self) -> bool {
+        self.iim.digest().is_some_and(|digest| {
+            self.packet
+                .as_ref()
+                .and_then(|packet| packet.text(LEGACY_IPTC_DIGEST))
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(&hex(&digest)))
+        })
     }
 
     /// Captions without IIM, which is what the packet says once IIM stops contributing.
