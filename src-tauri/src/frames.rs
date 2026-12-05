@@ -98,7 +98,7 @@ fn count_jxl_frames(path: &str) -> CommandResult<u32> {
 }
 
 /// Frame or page by index. Animations store frames as differences, so frame N decodes through
-/// all earlier ones; TIFF pages are read directly.
+/// all earlier ones; TIFF pages are read directly and turned by their own orientation.
 pub fn extract_frame(path: &str, index: u32) -> CommandResult<DynamicImage> {
     extract_frame_within(path, index, crate::utils::MAX_IMAGE_DIMENSIONS, None)
 }
@@ -126,8 +126,12 @@ pub fn extract_frame_within(
     let ext = ext_of(path);
     match ext.as_str() {
         #[cfg(target_os = "windows")]
-        "tiff" | "tif" => crate::windows_wic::decode_frame(path, index, target)
-            .map_err(|error| CommandError::new(ErrorCode::DecodeFailed, error)),
+        "tiff" | "tif" => {
+            let mut page = crate::windows_wic::decode_frame(path, index, target)
+                .map_err(|error| CommandError::new(ErrorCode::DecodeFailed, error))?;
+            page.apply_orientation(tiff_page_orientation(path, index));
+            Ok(page)
+        }
         _ => Err(CommandError::new(
             ErrorCode::UnsupportedFormat,
             format!("Format .{ext} has no frames to extract"),
@@ -147,8 +151,34 @@ pub fn frame_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "windows")]
 fn page_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
-    crate::windows_wic::frame_dimensions_within(path, index, crate::utils::MAX_IMAGE_DIMENSIONS)
+    let (width, height) = crate::windows_wic::frame_dimensions_within(
+        path,
+        index,
+        crate::utils::MAX_IMAGE_DIMENSIONS,
+    )
+    .ok()?;
+    Some(crate::frame_geometry::oriented_dimensions(
+        tiff_page_orientation(path, index),
+        width,
+        height,
+    ))
+}
+
+/// The `Orientation` tag of the page itself, as `image` reads it for the first page and the
+/// rewrite for every page. WIC decodes a page as stored.
+#[cfg(target_os = "windows")]
+fn tiff_page_orientation(path: &str, index: u32) -> image::metadata::Orientation {
+    let read_tag = || -> tiff::TiffResult<Option<u16>> {
+        let mut decoder = tiff::decoder::Decoder::new(BufReader::new(File::open(path)?))?;
+        decoder.seek_to_image(index as usize)?;
+        decoder.find_tag_unsigned(tiff::tags::Tag::Orientation)
+    };
+    read_tag()
         .ok()
+        .flatten()
+        .and_then(|tag| u8::try_from(tag).ok())
+        .and_then(image::metadata::Orientation::from_exif)
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
 
 #[cfg(not(target_os = "windows"))]

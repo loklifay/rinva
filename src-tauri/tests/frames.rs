@@ -7,7 +7,7 @@
 use image::{DynamicImage, RgbaImage};
 use rinva_lib::commands::file_ops::{frame_preview_cancellable, get_convert_source};
 use rinva_lib::error::ErrorCode;
-use rinva_lib::frames::{extract_frame, frame_info, sequential_frame};
+use rinva_lib::frames::{extract_frame, frame_dimensions, frame_info, sequential_frame};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -390,4 +390,41 @@ async fn the_conversion_source_reports_alpha_from_the_header() {
 
 fn not_cancelled() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
+}
+
+/// Two 4×2 gray pages stored dark on the left and light on the right: the first turned by 180°,
+/// the second by 90° clockwise.
+#[cfg(windows)]
+fn tiff_with_turned_pages(path: &Path) {
+    let pixels = [10u8, 10, 200, 200].repeat(2);
+    let mut encoder =
+        tiff::encoder::TiffEncoder::new(std::fs::File::create(path).unwrap()).unwrap();
+    for orientation in [3u16, 6] {
+        let mut page = encoder
+            .new_image::<tiff::encoder::colortype::Gray8>(4, 2)
+            .unwrap();
+        page.encoder()
+            .write_tag(tiff::tags::Tag::Orientation, orientation)
+            .unwrap();
+        page.write_data(&pixels).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn every_tiff_page_is_turned_by_its_own_orientation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.tiff");
+    tiff_with_turned_pages(&path);
+    let path = path.to_string_lossy().into_owned();
+
+    let first = extract_frame(&path, 0).unwrap().to_luma8();
+    assert_eq!(first.dimensions(), (4, 2));
+    assert_eq!(first.as_raw(), &[200, 200, 10, 10, 200, 200, 10, 10]);
+    assert_eq!(frame_dimensions(&path, 0), Some((4, 2)));
+
+    let second = extract_frame(&path, 1).unwrap().to_luma8();
+    assert_eq!(second.dimensions(), (2, 4));
+    assert_eq!(second.as_raw(), &[10, 10, 10, 10, 200, 200, 200, 200]);
+    assert_eq!(frame_dimensions(&path, 1), Some((2, 4)));
 }
