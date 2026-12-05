@@ -1,5 +1,5 @@
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,25 @@ pub fn limited_reader(path: &str) -> image::ImageResult<ImageReader<BufReader<Fi
     let mut reader = ImageReader::open(path)?;
     reader.limits(decode_limits());
     Ok(reader)
+}
+
+/// Decoder of `reader` under `limits`, with `read_tags` run before the limits apply:
+/// `TiffDecoder::set_limits` caps tag values at the page's pixel bytes and loses a small page's ICC.
+pub fn decoder_with_tags<T>(
+    mut reader: ImageReader<BufReader<File>>,
+    limits: image::Limits,
+    read_tags: impl FnOnce(&mut dyn ImageDecoder) -> T,
+) -> image::ImageResult<(Box<dyn ImageDecoder>, T)> {
+    if reader.format() == Some(ImageFormat::Tiff) {
+        let mut decoder = image::codecs::tiff::TiffDecoder::new(reader.into_inner())?;
+        let tags = read_tags(&mut decoder);
+        decoder.set_limits(limits)?;
+        return Ok((Box::new(decoder), tags));
+    }
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let tags = read_tags(&mut decoder);
+    Ok((Box::new(decoder), tags))
 }
 
 /// Decodes an in-memory image under [`decode_limits`].

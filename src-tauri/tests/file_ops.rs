@@ -1821,6 +1821,52 @@ async fn resizing_in_place_keeps_metadata_and_the_visible_orientation() {
     assert!(tmp_leftovers(dir.path()).is_empty());
 }
 
+/// The profile outweighs the pixels of the page: a tag read capped at the pixel bytes loses it.
+#[tokio::test]
+async fn resizing_a_small_tiff_in_place_keeps_its_profile() {
+    use rinva_lib::commands::file_ops::resize_image;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("small.tiff");
+    let profile = SAMPLE_ICC.repeat(16);
+    {
+        let file = std::fs::File::create(&path).expect("create source");
+        let mut encoder = tiff::encoder::TiffEncoder::new(file).expect("tiff encoder");
+        let mut page = encoder
+            .new_image::<tiff::encoder::colortype::RGB8>(4, 4)
+            .expect("tiff page");
+        page.encoder()
+            .write_tag(tiff::tags::Tag::IccProfile, profile.as_slice())
+            .expect("write profile");
+        page.write_data(&[90u8; 4 * 4 * 3]).expect("write pixels");
+    }
+    let path_text = path.to_string_lossy().to_string();
+
+    resize_image(
+        path_text.clone(),
+        path_text,
+        ExistingDestination::Overwrite,
+        2,
+        2,
+        true,
+        None,
+    )
+    .await
+    .expect("resize");
+
+    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&path).expect("open result"),
+    ))
+    .expect("tiff decoder");
+    assert_eq!(decoder.dimensions().expect("dimensions"), (2, 2));
+    assert_eq!(
+        decoder
+            .get_tag_u8_vec(tiff::tags::Tag::IccProfile)
+            .expect("profile"),
+        profile
+    );
+}
+
 /// An XMP packet larger than a JPEG segment is stored as main and extended parts; the decoder
 /// returns only the main one.
 #[tokio::test]

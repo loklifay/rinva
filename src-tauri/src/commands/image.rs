@@ -447,16 +447,11 @@ fn source_icc_profile(path: &str, ext: &str) -> Option<Vec<u8>> {
         return crate::windows_wic::color_profile(path);
     }
 
-    // A tiny TIFF with a large profile hits the IFD limit and shows as sRGB; the limit must stay.
-    ImageReader::open(path)
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let read_profile = |decoder: &mut dyn ImageDecoder| decoder.icc_profile().ok().flatten();
+    crate::utils::decoder_with_tags(reader, image::Limits::default(), read_profile)
         .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?
-        .icc_profile()
-        .ok()
-        .flatten()
+        .1
 }
 
 /// Whether to apply the embedded profile to the displayed frame. `Ignore` means the "Apply

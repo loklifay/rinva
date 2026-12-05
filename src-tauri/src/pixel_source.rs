@@ -20,14 +20,14 @@
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
 use crate::utils::{
-    ext_of, is_raw_format, limited_reader, raw_developed_image, raw_embedded_image,
-    try_decode_with_formats,
+    decode_limits, decoder_with_tags, ext_of, is_raw_format, raw_developed_image,
+    raw_embedded_image, try_decode_with_formats,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::tiff::TiffEncoder;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 use std::io::{Cursor, Write};
 
 /// Frame rotated per EXIF and the metadata that must survive writing it.
@@ -65,14 +65,13 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
             metadata: foreign_codec_metadata(path, &ext).unwrap_or_default(),
         });
     }
-    if let Ok(reader) = limited_reader(path)
-        && let Ok(mut decoder) = reader.into_decoder()
+    if let Ok(reader) = ImageReader::open(path)
+        && let Ok((decoder, (orientation, metadata))) =
+            decoder_with_tags(reader, decode_limits(), |decoder| carried_by(path, decoder))
+        && let Ok(mut image) = DynamicImage::from_decoder(decoder)
     {
-        let (orientation, metadata) = carried_by(path, &mut decoder);
-        if let Ok(mut image) = DynamicImage::from_decoder(decoder) {
-            image.apply_orientation(orientation);
-            return Ok(PixelSource { image, metadata });
-        }
+        image.apply_orientation(orientation);
+        return Ok(PixelSource { image, metadata });
     }
     Ok(PixelSource {
         image: try_decode_with_formats(path)?,
@@ -98,13 +97,12 @@ pub(crate) fn read_oriented_metadata(path: &str) -> (Orientation, CarriedMetadat
     if let Some(metadata) = foreign_codec_metadata(path, &ext) {
         return (Orientation::NoTransforms, metadata);
     }
-    let Ok(reader) = limited_reader(path) else {
-        return nothing;
-    };
-    let Ok(mut decoder) = reader.into_decoder() else {
-        return nothing;
-    };
-    carried_by(path, &mut decoder)
+    ImageReader::open(path)
+        .ok()
+        .and_then(|reader| {
+            decoder_with_tags(reader, decode_limits(), |decoder| carried_by(path, decoder)).ok()
+        })
+        .map_or(nothing, |(_, carried)| carried)
 }
 
 /// RAW frame the viewer shows: the embedded preview when large enough, otherwise the developed
@@ -156,7 +154,7 @@ fn developed_dimensions(_path: &str) -> Option<(u32, u32)> {
 
 /// The XMP packet is the one the viewer reads, sidecar and IIM captions included, found by the
 /// writer's rules ([`crate::xmp::packet_to_carry`]), so a PNG packet after `IDAT` is carried too.
-fn carried_by(path: &str, decoder: &mut impl ImageDecoder) -> (Orientation, CarriedMetadata) {
+fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, CarriedMetadata) {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
     let exif = decoder.exif_metadata().ok().flatten();
