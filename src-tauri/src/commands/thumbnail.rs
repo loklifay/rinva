@@ -5,9 +5,10 @@ use crate::key_turns::{Holder, KeyTurns, Ticket};
 use crate::utils::{ext_of, is_raw_format, raw_developed_image, raw_embedded_image};
 use fast_image_resize as fir;
 use image::DynamicImage;
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rayon::prelude::*;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 
@@ -75,14 +76,78 @@ fn thumb_db_path() -> Option<std::path::PathBuf> {
     Some(dir.join("thumbs.redb"))
 }
 
-/// Compaction ([`clear_database`]) takes the lock exclusively, since it needs every transaction
-/// closed. Hold a [`thumb_db`] guard for as long as its transactions live, and never take a second
-/// one on the same thread: a waiting compaction would block it.
-static THUMB_DB: LazyLock<Option<RwLock<Database>>> =
-    LazyLock::new(|| open_thumb_db().map(RwLock::new));
+static THUMB_DB: LazyLock<Option<ThumbDb>> = LazyLock::new(|| open_thumb_db().map(ThumbDb::new));
 
+/// `None` while the file is compacted ([`ThumbDb::read`]).
 fn thumb_db() -> Option<RwLockReadGuard<'static, Database>> {
-    THUMB_DB.as_ref().map(RwLock::read)
+    THUMB_DB.as_ref()?.read()
+}
+
+/// The disk cache. Compaction holds `db` exclusively, since redb needs every transaction closed.
+/// Readers do not wait for it: compaction follows a clear, so there are no thumbnails to miss.
+struct ThumbDb {
+    db: RwLock<Database>,
+    /// Content epochs left after the clear, readable from memory during compaction.
+    epochs_while_compacting: parking_lot::Mutex<Option<HashMap<u128, u64>>>,
+}
+
+/// The exclusive hold of [`ThumbDb::lock_for_compaction`]. Fields drop in order: the lock is
+/// released before the epochs are withdrawn.
+struct Compacting<'a> {
+    db: RwLockWriteGuard<'a, Database>,
+    _epochs: PublishedEpochs<'a>,
+}
+
+struct PublishedEpochs<'a>(&'a parking_lot::Mutex<Option<HashMap<u128, u64>>>);
+
+impl Drop for PublishedEpochs<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = None;
+    }
+}
+
+impl ThumbDb {
+    fn new(db: Database) -> Self {
+        Self {
+            db: RwLock::new(db),
+            epochs_while_compacting: parking_lot::Mutex::default(),
+        }
+    }
+
+    /// `None` instead of waiting for compaction. Hold the guard for as long as its transactions
+    /// live.
+    fn read(&self) -> Option<RwLockReadGuard<'_, Database>> {
+        self.db.try_read()
+    }
+
+    fn stored_epochs(&self, ids: &[u128]) -> Option<Vec<u64>> {
+        if let Some(db) = self.read() {
+            return read_content_epochs(&db, ids);
+        }
+        let published = self.epochs_while_compacting.lock();
+        let epochs = published.as_ref()?;
+        Some(
+            ids.iter()
+                .map(|id| epochs.get(id).copied().unwrap_or(0))
+                .collect(),
+        )
+    }
+
+    fn is_compacting(&self) -> bool {
+        self.epochs_while_compacting.lock().is_some()
+    }
+
+    /// The epochs are published before the lock is requested: once it is, readers stop reading
+    /// the file.
+    fn lock_for_compaction(&self) -> Result<Compacting<'_>, redb::Error> {
+        let epochs = all_content_epochs(&self.db.read())?;
+        *self.epochs_while_compacting.lock() = Some(epochs);
+        let epochs = PublishedEpochs(&self.epochs_while_compacting);
+        Ok(Compacting {
+            db: self.db.write(),
+            _epochs: epochs,
+        })
+    }
 }
 
 fn open_thumb_db() -> Option<Database> {
@@ -276,10 +341,26 @@ fn content_epoch(path: &str) -> u64 {
 /// Epochs from earlier sessions in the order of `ids`, `0` for an absent one, `None` if the
 /// table cannot be read. Stored here to be written in one transaction with the new thumbnail.
 pub(crate) fn stored_content_epochs(ids: &[u128]) -> Option<Vec<u64>> {
-    let Some(db) = thumb_db() else {
-        return Some(vec![0; ids.len()]);
+    match THUMB_DB.as_ref() {
+        Some(cache) => cache.stored_epochs(ids),
+        None => Some(vec![0; ids.len()]),
+    }
+}
+
+fn all_content_epochs(db: &Database) -> Result<HashMap<u128, u64>, redb::Error> {
+    let txn = db.begin_read()?;
+    let table = match txn.open_table(CONTENT_EPOCHS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(HashMap::new()),
+        Err(e) => return Err(e.into()),
     };
-    read_content_epochs(&db, ids)
+    table
+        .iter()?
+        .map(|item| {
+            let (id, epoch) = item?;
+            Ok((id.value(), epoch.value()))
+        })
+        .collect()
 }
 
 fn read_content_epochs(db: &Database, ids: &[u128]) -> Option<Vec<u64>> {
@@ -615,7 +696,7 @@ static PENDING_WRITES: LazyLock<PendingWrites> = LazyLock::new(PendingWrites::de
 /// Writer thread body, separate for tests. Batch entries are released even after a failed
 /// commit so they do not hold the budget forever.
 fn run_thumb_writer(
-    db: &RwLock<Database>,
+    db: &ThumbDb,
     rx: &std::sync::mpsc::Receiver<ThumbWrite>,
     pending: &PendingWrites,
 ) {
@@ -640,7 +721,7 @@ fn run_thumb_writer(
         }
 
         let durable = barrier.is_some() || last_durable.elapsed() >= DURABLE_COMMIT_INTERVAL;
-        match commit_batch(&db.read(), &batch, durable) {
+        match commit_batch(&db.db.read(), &batch, durable) {
             Ok(()) if durable => last_durable = std::time::Instant::now(),
             Ok(()) => {}
             Err(e) => tracing::warn!(
@@ -664,9 +745,9 @@ fn run_thumb_writer(
 
 /// Deletes every thumbnail and the content epochs no longer needed, then compacts the file, so
 /// the freed pages return to the disk.
-fn clear_database(db: &RwLock<Database>, now_secs: u64) -> Result<(), redb::Error> {
+fn clear_database(cache: &ThumbDb, now_secs: u64) -> Result<(), redb::Error> {
     {
-        let db = db.read();
+        let db = cache.db.read();
         let txn = db.begin_write()?;
         txn.delete_table(THUMBS_TABLE)?;
         txn.delete_table(THUMBS_BY_AGE_TABLE)?;
@@ -674,7 +755,10 @@ fn clear_database(db: &RwLock<Database>, now_secs: u64) -> Result<(), redb::Erro
         txn.commit()?;
         drop_stale_epochs(&db, now_secs, MAX_STORED_EPOCHS)?;
     }
-    db.write().compact(redb::CompactionMode::Balanced)?;
+    cache
+        .lock_for_compaction()?
+        .db
+        .compact(redb::CompactionMode::Balanced)?;
     Ok(())
 }
 
@@ -718,9 +802,22 @@ fn thumb_cache_put(key: u128, w: u32, h: u32, thumbnail: &[u8]) {
     tests::count(&tests::WRITTEN, key);
     let entry: Arc<[u8]> = pack_entry(w, h, thumbnail).into();
     PENDING_WRITES.hold(key, &entry);
-    if let Err(std::sync::mpsc::SendError(ThumbWrite::Entry(lost))) =
-        tx.send(ThumbWrite::Entry((key, entry)))
-    {
+    let write = ThumbWrite::Entry((key, entry));
+    // The writer is compacting, and a full queue would stall the decode until it finishes.
+    let rejected = if THUMB_DB.as_ref().is_some_and(ThumbDb::is_compacting) {
+        match tx.try_send(write) {
+            Ok(()) => None,
+            Err(
+                std::sync::mpsc::TrySendError::Full(write)
+                | std::sync::mpsc::TrySendError::Disconnected(write),
+            ) => Some(write),
+        }
+    } else {
+        tx.send(write)
+            .err()
+            .map(|std::sync::mpsc::SendError(write)| write)
+    };
+    if let Some(ThumbWrite::Entry(lost)) = rejected {
         PENDING_WRITES.release(std::slice::from_ref(&lost));
     }
 }
@@ -2743,7 +2840,7 @@ mod tests {
     #[test]
     fn writer_commits_everything_queued_before_acknowledging_a_flush() {
         let dir = tempfile::tempdir().unwrap();
-        let db = RwLock::new(Database::create(dir.path().join("thumbs.redb")).unwrap());
+        let db = ThumbDb::new(Database::create(dir.path().join("thumbs.redb")).unwrap());
         let pending = PendingWrites::default();
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(THUMB_WRITE_QUEUE);
@@ -2760,7 +2857,7 @@ mod tests {
         ack_rx
             .try_recv()
             .expect("the write acknowledgement did not arrive");
-        let db = db.read();
+        let db = db.db.read();
         assert_eq!(read_stored(&db, &[42]), vec![Some((4, 4, vec![1, 2, 3]))]);
         assert_eq!(live_bytes(&db).unwrap(), entry.len() as u64);
         assert!(pending.get(42).is_none());
@@ -2770,11 +2867,11 @@ mod tests {
     fn clearing_through_the_writer_empties_and_shrinks_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thumbs.redb");
-        let db = RwLock::new(Database::create(&path).unwrap());
+        let db = ThumbDb::new(Database::create(&path).unwrap());
         let batch: Vec<ThumbEntry> = (0..2_000u128)
             .map(|key| (key, pack_entry_at(100, 8, 8, &[7u8; 4096]).into()))
             .collect();
-        commit_batch(&db.read(), &batch, true).unwrap();
+        commit_batch(&db.db.read(), &batch, true).unwrap();
         let filled = std::fs::metadata(&path).unwrap().len();
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(THUMB_WRITE_QUEUE);
@@ -2790,7 +2887,7 @@ mod tests {
             .try_recv()
             .expect("the clear was not answered")
             .expect("the clear failed");
-        let cleared = db.read();
+        let cleared = db.db.read();
         assert_eq!(read_stored(&cleared, &[0, 5_000]), vec![None, None]);
         assert_eq!(live_bytes(&cleared).unwrap(), 0);
         let shrunk = std::fs::metadata(&path).unwrap().len();
@@ -2798,6 +2895,23 @@ mod tests {
             shrunk < filled / 4,
             "the file kept {shrunk} of {filled} bytes"
         );
+    }
+
+    /// An epoch read as absent during compaction would put the path back on its earlier key.
+    #[test]
+    fn reads_during_compaction_do_not_wait_and_still_see_content_epochs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbDb::new(Database::create(dir.path().join("thumbs.redb")).unwrap());
+        commit_batch_with_epochs(&cache.db.read(), &[], &[(7, 5 * SECOND)], true).unwrap();
+
+        let compacting = cache.lock_for_compaction().unwrap();
+        assert!(cache.read().is_none(), "a reader waits for compaction");
+        assert!(cache.is_compacting());
+        assert_eq!(cache.stored_epochs(&[7, 8]), Some(vec![5 * SECOND, 0]));
+
+        drop(compacting);
+        assert!(!cache.is_compacting());
+        assert_eq!(cache.stored_epochs(&[7, 8]), Some(vec![5 * SECOND, 0]));
     }
 
     #[test]
