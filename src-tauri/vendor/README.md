@@ -21,6 +21,8 @@ changes.
 | `little_exif` | 0.6.23 | `quick-xml` 0.37 → 0.42 (`src/xmp.rs`) | A single copy of the XML parser, shared with Rinva's own code and `plist`. This also resolves `RUSTSEC-2026-0194`/`0195`, which both concern 0.37. |
 | `little_exif` | 0.6.23 | Depth counting in `remove_exif_from_xmp` | Removing an `exif:` field with a nested `rdf:Seq` (for example, `exif:ISOSpeedRatings`) left closing tags without opening ones in the packet. Test: `tests/exif_writes.rs`. |
 | `little_exif` | 0.6.23 | Errors instead of a truncated packet and `assert_eq!` in `remove_exif_from_xmp` | An XMP parse error wrote a truncated packet into the file, and an unclosed `exif:` element crashed the process (`panic = "abort"`). |
+| `little_exif` | 0.6.23 | `miniz_oxide` 0.8 → 0.9 | A single DEFLATE implementation, shared with `flate2`. The zlib functions the crate calls have the same signatures in both versions. |
+| `little_exif` | 0.6.23 | `crc` 3 → `crc32fast` (`src/png/mod.rs`) | PNG chunk CRCs use the CRC-32 that Rinva, `png` and `zip` already link, instead of a second implementation. The hasher reads the name and data in place, without copying them into one buffer. |
 | `little_exif` | 0.6.23 | Length checks in `src/jxl.rs` | An `Exif`/`brob` box shorter than four bytes, or decompressed EXIF shorter than its header, caused an overflow or a panic on a foreign file. |
 
 ## How to update

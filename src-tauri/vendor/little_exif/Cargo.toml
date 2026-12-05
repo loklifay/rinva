@@ -54,14 +54,14 @@ path = "src/lib.rs"
 [dependencies.brotli-decompressor]
 version = "6.2.0"
 
-[dependencies.crc]
-version = "3.3.0"
+[dependencies.crc32fast]
+version = "1.5"
 
 [dependencies.log]
 version = "0.4"
 
 [dependencies.miniz_oxide]
-version = "0.8.8"
+version = "0.9"
 
 [dependencies.paste]
 version = "1.0.15"

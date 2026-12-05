@@ -58,8 +58,9 @@ resvg = "0.50"
 kamadak-exif = "0.6.2"
 little_exif = "0.6"
 # Inflates the EXIF that `little_exif` stores in a PNG `zTXt` chunk; same version as
-# `little_exif` and `png`.
-miniz_oxide = "0.8"
+# `little_exif` and `flate2`. `png` still declares 0.8 but decodes and encodes through
+# `fdeflate` and `flate2`, so no 0.8 code is linked.
+miniz_oxide = "0.9"
 # Capture-date calendar: shifts EXIF values and converts file modification times to local time
 # with DST. Already pulled by `tauri` via `cookie`; `local-offset` adds no Windows dependencies.
 time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }

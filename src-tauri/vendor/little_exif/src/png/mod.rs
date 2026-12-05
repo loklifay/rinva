@@ -15,8 +15,7 @@ use std::io::Write;
 use std::ops::Neg;
 use std::path::Path;
 
-use crc::Crc;
-use crc::CRC_32_ISO_HDLC;
+use crc32fast::Hasher;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use text::construct_similar_with_new_data;
 use text::get_data_from_text_chunk;
@@ -192,12 +191,10 @@ get_next_chunk_descriptor
     let chunk_crc    = read_chunk_crc(cursor)?;
 
     // Compute CRC on chunk
-    let mut crc_input = Vec::new();
-    crc_input.extend(chunk_name.bytes());
-    crc_input.extend(chunk_data.iter());
-
-    let crc_struct = Crc::<u32>::new(&CRC_32_ISO_HDLC);
-    let checksum = crc_struct.checksum(&crc_input);
+    let mut crc_hasher = Hasher::new();
+    crc_hasher.update(chunk_name.as_bytes());
+    crc_hasher.update(&chunk_data);
+    let checksum = crc_hasher.finalize();
 
     for (i, crc_byte) in chunk_crc.iter().enumerate().take(4)
     {
@@ -613,17 +610,11 @@ write_chunk
 )
 -> Result<(), std::io::Error>
 {
-    // Create a new vec for computing the CRC
-    let mut data = chunk_name.as_bytes().to_vec();
-    data.extend(chunk_data);
-
-    // Compute CRC and append it to the data vector
-    let crc_struct = Crc::<u32>::new(&CRC_32_ISO_HDLC);
-    let checksum = crc_struct.checksum(&data);
-    for i in 0..4
-    {
-        data.push( (checksum >> (8 * (3-i))) as u8);		
-    }
+    // Compute CRC over the chunk name and data
+    let mut crc_hasher = Hasher::new();
+    crc_hasher.update(chunk_name.as_bytes());
+    crc_hasher.update(chunk_data);
+    let checksum = crc_hasher.finalize();
 
     // Prepare writing: 
     // - Backup cursor position 
@@ -634,7 +625,7 @@ write_chunk
     cursor.read_to_end(&mut buffer)?;
     cursor.seek(SeekFrom::Start(backup_cursor_position))?;
 
-    // Write length of the new chunk (which is 8 bytes shorter than `data`)
+    // Write length of the new chunk (data only, without name and CRC)
     let chunk_data_len = chunk_data.len() as u32;
     for i in 0..4
     {
@@ -645,7 +636,9 @@ write_chunk
     // Write data of new chunk, remember that position, write remaining PNG
     // data and revert position so that cursor now points to the chunk right
     // after the one that has been written
-    cursor.write_all(&data)?;
+    cursor.write_all(chunk_name.as_bytes())?;
+    cursor.write_all(chunk_data)?;
+    cursor.write_all(&checksum.to_be_bytes())?;
     let end_of_written_chunk_cursor_position = cursor.stream_position()?;
     cursor.write_all(&buffer)?;
     cursor.seek(SeekFrom::Start(end_of_written_chunk_cursor_position))?;

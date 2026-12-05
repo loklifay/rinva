@@ -192,3 +192,38 @@ async fn removing_the_date_clears_every_place_it_is_read_from() {
         assert_eq!(packet.text(TITLE), Some("Пристань"), "{name}");
     }
 }
+
+/// Chunk CRCs that `little_exif` writes into a PNG match an independent CRC-32 in big-endian
+/// order, and a chunk with a damaged CRC is refused on read.
+#[test]
+fn exif_written_into_a_png_carries_valid_chunk_crcs() {
+    use little_exif::exif_tag::ExifTag;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([3, 4, 5]))
+        .save(&path)
+        .expect("write sample");
+    let mut exif = little_exif::metadata::Metadata::new();
+    exif.set_tag(ExifTag::DateTimeOriginal("2024:01:15 10:30:00".to_string()));
+    exif.write_to_file(&path).expect("write exif");
+
+    let mut bytes = std::fs::read(&path).expect("read file");
+    let mut kinds = Vec::new();
+    let mut rest = bytes.get(8..).expect("signature");
+    while let Some((length, after_length)) = rest.split_first_chunk::<4>() {
+        let length = usize::try_from(u32::from_be_bytes(*length)).expect("length");
+        let (checked, after_data) = after_length.split_at(4 + length);
+        let (stored, after_chunk) = after_data.split_first_chunk::<4>().expect("crc");
+        let kind = String::from_utf8_lossy(&checked[..4]).to_string();
+        assert_eq!(*stored, crc32fast::hash(checked).to_be_bytes(), "{kind}");
+        kinds.push(kind);
+        rest = after_chunk;
+    }
+    assert!(kinds.iter().any(|kind| kind == "zTXt"), "{kinds:?}");
+
+    let last = bytes.last_mut().expect("non-empty file");
+    *last ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("damage the IEND CRC");
+    assert!(little_exif::metadata::Metadata::new_from_path(&path).is_err());
+}
