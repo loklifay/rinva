@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
@@ -14,9 +15,17 @@ pub(crate) struct WatcherInner {
     /// Shared with the timer task, which adds directories that become available later.
     _watcher: Arc<Mutex<RecommendedWatcher>>,
     cancel: CancellationToken,
-    /// Gallery directories and recursion for [`crate::xmp::watch_stem_counts`]. Set and cleared
-    /// with the watcher under the slot lock.
-    stems: Option<(Vec<PathBuf>, bool)>,
+    /// Set and cleared with the watcher under the slot lock.
+    stems: Option<StemRoots>,
+}
+
+/// Gallery directories and recursion for [`crate::xmp::watch_stem_counts`].
+struct StemRoots {
+    roots: Vec<PathBuf>,
+    recursive: bool,
+    /// Receives the generation on install. Shared with the emitter, which reports roots lost and
+    /// regained under it ([`crate::xmp::set_stem_root_watched`]).
+    generation: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -46,8 +55,10 @@ impl WatcherState {
         let mut slot = self.0.lock();
         let current = slot.revision == ticket.0;
         if current {
-            if let Some((roots, recursive)) = &inner.stems {
-                crate::xmp::watch_stem_counts(roots.clone(), *recursive);
+            if let Some(stems) = &inner.stems {
+                let generation =
+                    crate::xmp::watch_stem_counts(stems.roots.clone(), stems.recursive);
+                stems.generation.store(generation, Ordering::Release);
             }
             slot.inner = Some(inner);
         }
@@ -264,17 +275,16 @@ impl Unwatched {
         }
     }
 
-    /// Records the watched directories whose watch `result` reports as ended and returns whether
-    /// there were any. The backend reports a removed directory as its removal and a failed read
-    /// as an error naming the directory, and stops watching it in both cases.
-    fn note_ended(&self, result: &notify::Result<Event>) -> bool {
+    /// Records and returns the watched directories whose watch `result` ended: the backend
+    /// stops watching a removed or unreadable directory.
+    fn note_ended(&self, result: &notify::Result<Event>) -> Vec<PathBuf> {
         let ended = match result {
             Ok(event) if event.kind == EventKind::Remove(RemoveKind::Folder) => &event.paths,
-            Ok(_) => return false,
+            Ok(_) => return Vec::new(),
             Err(error) => &error.paths,
         };
         let mut directories = self.directories.lock();
-        let before = directories.len();
+        let mut noted = Vec::new();
         for path in ended {
             let key = path_compare_key(path);
             if self.roots.contains(&key)
@@ -283,9 +293,10 @@ impl Unwatched {
                     .any(|directory| path_compare_key(directory) == key)
             {
                 directories.push(path.clone());
+                noted.push(path.clone());
             }
         }
-        directories.len() > before
+        noted
     }
 
     fn take(&self) -> Vec<PathBuf> {
@@ -302,6 +313,8 @@ struct DebouncedEmitter {
     coalescer: Mutex<Coalescer>,
     target: Target,
     unwatched: Unwatched,
+    /// Generation of the gallery's stem counts ([`StemRoots::generation`]), `0` before install.
+    stem_generation: Arc<AtomicU64>,
 }
 
 impl DebouncedEmitter {
@@ -315,14 +328,23 @@ impl DebouncedEmitter {
             coalescer: Mutex::new(Coalescer::default()),
             target,
             unwatched: Unwatched::new(&roots),
+            stem_generation: Arc::default(),
         })
     }
 
-    fn handle(self: &Arc<Self>, result: notify::Result<Event>) {
-        if self.unwatched.note_ended(&result) && matches!(self.target, Target::Directory(_)) {
-            // Image counts per stem stay cached only while a watcher sees their directory change.
-            crate::xmp::unwatch_stem_counts();
+    /// Image counts per stem stay cached only while a watcher sees their directory change.
+    fn set_stem_roots_watched(&self, roots: &[PathBuf], watched: bool) {
+        if !matches!(self.target, Target::Directory(_)) {
+            return;
         }
+        let generation = self.stem_generation.load(Ordering::Acquire);
+        for root in roots {
+            crate::xmp::set_stem_root_watched(generation, root, watched);
+        }
+    }
+
+    fn handle(self: &Arc<Self>, result: notify::Result<Event>) {
+        self.set_stem_roots_watched(&self.unwatched.note_ended(&result), false);
         match result {
             // The notification buffer overflowed, so which paths changed is unknown.
             Ok(event) if event.need_rescan() => self.emit_lost(),
@@ -409,11 +431,15 @@ impl DebouncedEmitter {
         }
     }
 
-    /// Directories that were not watched and now are. Changes made meanwhile were not seen, so
-    /// the gallery resyncs as after lost events, and layers reread the linked files in them.
-    fn emit_returned(self: &Arc<Self>, directories: &[PathBuf]) {
+    /// Directories watched again. The gallery relists them and layers reread linked files,
+    /// without new content epochs that would evict the thumbnail cache.
+    fn emit_returned(&self, directories: &[PathBuf]) {
         match &self.target {
-            Target::Directory(_) => self.emit_lost(),
+            Target::Directory(_) => {
+                self.set_stem_roots_watched(directories, true);
+                // No paths: the frontend relists the folder.
+                self.emit(DIRECTORY_EVENT, &[]);
+            }
             Target::LinkedFiles(files) => {
                 let paths = files.within(directories);
                 if !paths.is_empty() {
@@ -494,7 +520,11 @@ async fn install_watcher(
         WatcherInner {
             _watcher: watcher,
             cancel,
-            stems: is_gallery.then(|| (watched.clone(), mode == RecursiveMode::Recursive)),
+            stems: is_gallery.then(|| StemRoots {
+                roots: watched.clone(),
+                recursive: mode == RecursiveMode::Recursive,
+                generation: Arc::clone(&emitter_clone.stem_generation),
+            }),
         },
     );
     if !installed {
@@ -799,13 +829,23 @@ mod tests {
         let (watched, _) = watch_each(&mut watcher, vec![root.clone()], RecursiveMode::Recursive);
         assert_eq!(watched, vec![root.clone()]);
 
-        assert!(!unwatched.note_ended(&Ok(event(
-            EventKind::Remove(RemoveKind::Folder),
-            &[&root.join("sub").to_string_lossy()],
-        ))));
+        assert!(
+            unwatched
+                .note_ended(&Ok(event(
+                    EventKind::Remove(RemoveKind::Folder),
+                    &[&root.join("sub").to_string_lossy()],
+                )))
+                .is_empty()
+        );
         std::fs::remove_dir(&root).expect("remove root");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !unwatched.note_ended(&next(deadline)) {}
+        let ended = loop {
+            let ended = unwatched.note_ended(&next(deadline));
+            if !ended.is_empty() {
+                break ended;
+            }
+        };
+        assert_eq!(ended, vec![root.clone()]);
         let retried = unwatched.take();
         assert_eq!(retried, vec![root.clone()]);
 

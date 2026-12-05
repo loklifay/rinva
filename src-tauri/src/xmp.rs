@@ -178,6 +178,8 @@ type StemCell = Arc<OnceLock<Option<StemCounts>>>;
 /// ([`changes_stem_counts`]), the app's own writes included.
 #[derive(Default)]
 struct WatchedStems {
+    /// Bumped by every [`watch_stem_counts`] and [`unwatch_stem_counts`]. `0` is never issued.
+    generation: u64,
     roots: Vec<PathBuf>,
     recursive: bool,
     directories: HashMap<String, StemCell>,
@@ -195,18 +197,55 @@ impl WatchedStems {
 
 static WATCHED_STEMS: LazyLock<parking_lot::Mutex<WatchedStems>> = LazyLock::new(Default::default);
 
-/// The gallery watcher moved to `roots`, so earlier counts are stale.
-pub(crate) fn watch_stem_counts(roots: Vec<PathBuf>, recursive: bool) {
-    *WATCHED_STEMS.lock() = WatchedStems {
+/// The gallery watcher moved to `roots`, so earlier counts are stale. Returns the generation for
+/// [`set_stem_root_watched`].
+pub(crate) fn watch_stem_counts(roots: Vec<PathBuf>, recursive: bool) -> u64 {
+    let mut watched = WATCHED_STEMS.lock();
+    let generation = next_generation(watched.generation);
+    *watched = WatchedStems {
+        generation,
         roots,
         recursive,
         directories: HashMap::new(),
     };
+    generation
 }
 
 /// The watcher is gone: changes are invisible, so counts must not outlive a batch.
 pub(crate) fn unwatch_stem_counts() {
-    *WATCHED_STEMS.lock() = WatchedStems::default();
+    let mut watched = WATCHED_STEMS.lock();
+    *watched = WatchedStems {
+        generation: next_generation(watched.generation),
+        ..WatchedStems::default()
+    };
+}
+
+fn next_generation(generation: u64) -> u64 {
+    generation.wrapping_add(1).max(1)
+}
+
+/// The watcher of `generation` lost or regained `root`. Ignored once another watcher replaced it:
+/// a stale call would cache counts of a directory nobody watches.
+pub(crate) fn set_stem_root_watched(generation: u64, root: &Path, watched: bool) {
+    WATCHED_STEMS
+        .lock()
+        .set_root_watched(generation, root, watched);
+}
+
+impl WatchedStems {
+    fn set_root_watched(&mut self, generation: u64, root: &Path, watched: bool) {
+        if generation == 0 || self.generation != generation {
+            return;
+        }
+        let key = crate::utils::path_compare_key(root);
+        self.roots
+            .retain(|known| crate::utils::path_compare_key(known) != key);
+        if watched {
+            self.roots.push(root.to_path_buf());
+        }
+        // Counts listed while the root was not watched may be stale.
+        self.directories.clear();
+    }
 }
 
 /// Whether `path` appearing or disappearing can change the image counts of its directory. Sidecars
@@ -1716,6 +1755,34 @@ mod tests {
         qname: "dc:creator",
         namespace: DC,
     };
+
+    #[test]
+    fn a_lost_root_stops_caching_stem_counts_until_its_own_watcher_regains_it() {
+        let root = PathBuf::from("C:/photos");
+        let mut stems = WatchedStems {
+            generation: 2,
+            roots: vec![root.clone()],
+            recursive: true,
+            directories: HashMap::from([(
+                crate::utils::path_compare_key(&root),
+                StemCell::default(),
+            )]),
+        };
+        let nested = root.join("trip");
+
+        stems.set_root_watched(2, &root, false);
+        assert!(!stems.watches(&nested));
+        assert!(stems.directories.is_empty(), "stale counts are kept");
+
+        stems.set_root_watched(1, &root, true);
+        assert!(
+            !stems.watches(&nested),
+            "a replaced watcher regained the root"
+        );
+
+        stems.set_root_watched(2, &root, true);
+        assert!(stems.watches(&nested));
+    }
 
     #[test]
     fn both_forms_of_a_value_are_read() {
