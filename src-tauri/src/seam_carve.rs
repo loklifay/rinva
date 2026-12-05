@@ -192,15 +192,18 @@ fn resample(
     height: u32,
 ) -> Result<Vec<u8>, ScaleError> {
     let source =
-        fir::images::Image::from_vec_u8(from_width, from_height, raw, fir::PixelType::U8x4)
+        fir::images::TypedImageRef::<fir::pixels::U8x4>::from_buffer(from_width, from_height, &raw)
             .map_err(|error| ScaleError::Resample(error.to_string()))?;
-    let mut target = fir::images::Image::new(width, height, fir::PixelType::U8x4);
+    let mut resampled = vec![0; width as usize * height as usize * 4];
+    let mut target =
+        fir::images::TypedImage::<fir::pixels::U8x4>::from_buffer(width, height, &mut resampled)
+            .map_err(|error| ScaleError::Resample(error.to_string()))?;
     let options = fir::ResizeOptions::new()
         .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom));
     fir::Resizer::new()
-        .resize(&source, &mut target, &options)
+        .resize_typed(&source, &mut target, &options)
         .map_err(|error| ScaleError::Resample(error.to_string()))?;
-    Ok(target.into_vec())
+    Ok(resampled)
 }
 
 /// Skin-tone rule of Kovac et al. (2003) on the color channels.

@@ -266,14 +266,15 @@ pub fn prepare_bitmap(
 
     let layout = placement.layout;
     let (width, height) = resample_size(&layout);
-    let source = fir::images::Image::from_vec_u8(
+    let source = fir::images::TypedImageRef::<fir::pixels::U8x4>::from_buffer(
         rgba.width(),
         rgba.height(),
-        rgba.into_raw(),
-        fir::PixelType::U8x4,
+        rgba.as_raw(),
     )?;
-    let mut target = fir::images::Image::new(width, height, fir::PixelType::U8x4);
-    fir::Resizer::new().resize(
+    let mut bgra = vec![0; width as usize * height as usize * 4];
+    let mut target =
+        fir::images::TypedImage::<fir::pixels::U8x4>::from_buffer(width, height, &mut bgra)?;
+    fir::Resizer::new().resize_typed(
         &source,
         &mut target,
         &fir::ResizeOptions::new()
@@ -281,7 +282,6 @@ pub fn prepare_bitmap(
             .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3)),
     )?;
 
-    let mut bgra = target.into_vec();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

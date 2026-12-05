@@ -2923,36 +2923,62 @@ async fn an_oversized_resize_is_refused_with_a_message() {
     );
 }
 
+/// Each color type is resized in its own pixel type: 16-bit and float channels are not cut to
+/// eight bits.
 #[tokio::test]
-async fn resizing_keeps_sixteen_bits_per_channel() {
+async fn resizing_keeps_the_color_type_of_every_frame() {
+    use image::{ColorType, DynamicImage};
     use rinva_lib::commands::file_ops::resize_image;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("deep.png");
-    image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
-        16,
-        16,
-        image::Rgb([1000u16, 30000, 65535]),
-    ))
-    .save(&path)
-    .expect("write source");
-    let path_text = path.to_string_lossy().to_string();
+    let colors = [
+        (ColorType::L8, "png"),
+        (ColorType::La8, "png"),
+        (ColorType::Rgb8, "png"),
+        (ColorType::Rgba8, "png"),
+        (ColorType::L16, "png"),
+        (ColorType::La16, "png"),
+        (ColorType::Rgb16, "png"),
+        (ColorType::Rgba16, "png"),
+        (ColorType::Rgb32F, "tiff"),
+        (ColorType::Rgba32F, "tiff"),
+    ];
+    for (color, extension) in colors {
+        let path = dir.path().join(format!("{color:?}.{extension}"));
+        let gradient = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(16, 16, |x, y| {
+            image::Rgba([x as u16 * 4000, y as u16 * 4000, 30000, 65535])
+        }));
+        let source = match color {
+            ColorType::L8 => DynamicImage::ImageLuma8(gradient.to_luma8()),
+            ColorType::La8 => DynamicImage::ImageLumaA8(gradient.to_luma_alpha8()),
+            ColorType::Rgb8 => DynamicImage::ImageRgb8(gradient.to_rgb8()),
+            ColorType::Rgba8 => DynamicImage::ImageRgba8(gradient.to_rgba8()),
+            ColorType::L16 => DynamicImage::ImageLuma16(gradient.to_luma16()),
+            ColorType::La16 => DynamicImage::ImageLumaA16(gradient.to_luma_alpha16()),
+            ColorType::Rgb16 => DynamicImage::ImageRgb16(gradient.to_rgb16()),
+            ColorType::Rgb32F => DynamicImage::ImageRgb32F(gradient.to_rgb32f()),
+            ColorType::Rgba32F => DynamicImage::ImageRgba32F(gradient.to_rgba32f()),
+            _ => gradient,
+        };
+        source.save(&path).expect("write source");
+        let path_text = path.to_string_lossy().to_string();
 
-    resize_image(
-        path_text.clone(),
-        path_text,
-        ExistingDestination::Overwrite,
-        8,
-        8,
-        false,
-        None,
-    )
-    .await
-    .expect("resize");
+        resize_image(
+            path_text.clone(),
+            path_text,
+            ExistingDestination::Overwrite,
+            8,
+            8,
+            false,
+            None,
+        )
+        .await
+        .expect("resize");
 
-    let result = image::open(&path).expect("decode result");
-    assert_eq!(result.color(), image::ColorType::Rgb16);
-    assert_eq!(result.dimensions(), (8, 8));
+        let result = image::open(&path).expect("decode result");
+        assert_eq!(result.color(), color);
+        assert_eq!(result.dimensions(), (8, 8), "{color:?}");
+    }
 }
 
 /// Explorer moves only the listed files, so a sidecar missing from the cut stays behind with

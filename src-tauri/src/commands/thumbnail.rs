@@ -1011,13 +1011,7 @@ pub(crate) fn fast_resize(
             image::RgbImage::from_raw(
                 dst_width,
                 dst_height,
-                resize_pixels(
-                    rgb.into_raw(),
-                    source,
-                    target,
-                    fir::PixelType::U8x3,
-                    algorithm,
-                )?,
+                resize_pixels::<fir::pixels::U8x3>(rgb.into_raw(), source, target, algorithm)?,
             )
             .ok_or_else(missing)?,
         ),
@@ -1025,13 +1019,7 @@ pub(crate) fn fast_resize(
             image::GrayImage::from_raw(
                 dst_width,
                 dst_height,
-                resize_pixels(
-                    luma.into_raw(),
-                    source,
-                    target,
-                    fir::PixelType::U8,
-                    algorithm,
-                )?,
+                resize_pixels::<fir::pixels::U8>(luma.into_raw(), source, target, algorithm)?,
             )
             .ok_or_else(missing)?,
         ),
@@ -1039,13 +1027,7 @@ pub(crate) fn fast_resize(
             image::GrayAlphaImage::from_raw(
                 dst_width,
                 dst_height,
-                resize_pixels(
-                    luma.into_raw(),
-                    source,
-                    target,
-                    fir::PixelType::U8x2,
-                    algorithm,
-                )?,
+                resize_pixels::<fir::pixels::U8x2>(luma.into_raw(), source, target, algorithm)?,
             )
             .ok_or_else(missing)?,
         ),
@@ -1053,11 +1035,10 @@ pub(crate) fn fast_resize(
             image::RgbaImage::from_raw(
                 dst_width,
                 dst_height,
-                resize_pixels(
+                resize_pixels::<fir::pixels::U8x4>(
                     other.into_rgba8().into_raw(),
                     source,
                     target,
-                    fir::PixelType::U8x4,
                     algorithm,
                 )?,
             )
@@ -1068,27 +1049,28 @@ pub(crate) fn fast_resize(
 
 /// Alpha is premultiplied in place and undone on the smaller frame, avoiding the full source
 /// copy that `Resizer` makes with alpha enabled. Nearest neighbor skips both steps.
-fn resize_pixels(
-    pixels: Vec<u8>,
+fn resize_pixels<P: fir::PixelTrait>(
+    mut pixels: Vec<u8>,
     (src_width, src_height): (u32, u32),
     (dst_width, dst_height): (u32, u32),
-    pixel_type: fir::PixelType,
     algorithm: fir::ResizeAlg,
 ) -> CommandResult<Vec<u8>> {
-    let mut source = fir::images::Image::from_vec_u8(src_width, src_height, pixels, pixel_type)
+    let mut source = fir::images::TypedImage::<P>::from_buffer(src_width, src_height, &mut pixels)
         .context("Failed to create source image")?;
-    let blends_alpha = matches!(pixel_type, fir::PixelType::U8x2 | fir::PixelType::U8x4)
+    let blends_alpha = matches!(P::pixel_type(), fir::PixelType::U8x2 | fir::PixelType::U8x4)
         && !matches!(algorithm, fir::ResizeAlg::Nearest);
     let alpha = fir::MulDiv::default();
     if blends_alpha {
         alpha
-            .multiply_alpha_inplace(&mut source)
+            .multiply_alpha_inplace_typed(&mut source)
             .context("Failed to premultiply alpha")?;
     }
 
-    let mut target = fir::images::Image::new(dst_width, dst_height, pixel_type);
+    let mut resized = vec![0; dst_width as usize * dst_height as usize * P::size()];
+    let mut target = fir::images::TypedImage::<P>::from_buffer(dst_width, dst_height, &mut resized)
+        .context("Failed to create result image")?;
     fir::Resizer::new()
-        .resize(
+        .resize_typed(
             &source,
             &mut target,
             &fir::ResizeOptions::new()
@@ -1098,10 +1080,10 @@ fn resize_pixels(
         .context("Failed to resize")?;
     if blends_alpha {
         alpha
-            .divide_alpha_inplace(&mut target)
+            .divide_alpha_inplace_typed(&mut target)
             .context("Failed to restore alpha")?;
     }
-    Ok(target.into_vec())
+    Ok(resized)
 }
 
 fn resize_and_encode(

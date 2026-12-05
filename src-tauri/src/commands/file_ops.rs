@@ -1627,15 +1627,40 @@ fn resized(
 
     // Not via RGBA8: 16-bit channels would be cut to eight.
     let mut resized = DynamicImage::new(width, height, image.color());
-    fir::Resizer::new()
-        .resize(
-            &image,
-            &mut resized,
-            &fir::ResizeOptions::new()
-                .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3)),
-        )
-        .context("Failed to resize")?;
+    let options = fir::ResizeOptions::new()
+        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3));
+    let (source, target) = (&image, &mut resized);
+    match image.color() {
+        image::ColorType::L8 => resize_frame::<fir::pixels::U8>(source, target, &options),
+        image::ColorType::La8 => resize_frame::<fir::pixels::U8x2>(source, target, &options),
+        image::ColorType::Rgb8 => resize_frame::<fir::pixels::U8x3>(source, target, &options),
+        image::ColorType::Rgba8 => resize_frame::<fir::pixels::U8x4>(source, target, &options),
+        image::ColorType::L16 => resize_frame::<fir::pixels::U16>(source, target, &options),
+        image::ColorType::La16 => resize_frame::<fir::pixels::U16x2>(source, target, &options),
+        image::ColorType::Rgb16 => resize_frame::<fir::pixels::U16x3>(source, target, &options),
+        image::ColorType::Rgba16 => resize_frame::<fir::pixels::U16x4>(source, target, &options),
+        image::ColorType::Rgb32F => resize_frame::<fir::pixels::F32x3>(source, target, &options),
+        image::ColorType::Rgba32F => resize_frame::<fir::pixels::F32x4>(source, target, &options),
+        _ => Err(fir::ImageError::UnsupportedPixelType.into()),
+    }
+    .context("Failed to resize")?;
     Ok(resized)
+}
+
+/// Typed resize for one pixel type, so the binary holds only the types a [`DynamicImage`] can
+/// carry instead of every type of the dynamic [`fast_image_resize::Resizer::resize`].
+fn resize_frame<P: fast_image_resize::PixelTrait>(
+    image: &DynamicImage,
+    resized: &mut DynamicImage,
+    options: &fast_image_resize::ResizeOptions,
+) -> Result<(), fast_image_resize::ResizeError> {
+    use fast_image_resize::{IntoImageView, IntoImageViewMut};
+
+    let (Some(source), Some(mut target)) = (image.image_view::<P>(), resized.image_view_mut::<P>())
+    else {
+        return Err(fast_image_resize::ResizeError::PixelTypesAreDifferent);
+    };
+    fast_image_resize::Resizer::new().resize_typed(&source, &mut target, options)
 }
 
 /// Result dimensions. A zero side becomes one, and with aspect preserved the frame is fitted
