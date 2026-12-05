@@ -181,9 +181,8 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
     )
 }
 
-/// Metadata of a format [`crate::commands::image::foreign_codec_frame`] decodes, or `None` for
-/// other formats. Its frame is already upright, so every orientation tag is reset. The viewer
-/// shows a sidecar's packet, not the embedded one, so the sidecar wins.
+/// Metadata of a format [`crate::commands::image::foreign_codec_frame`] decodes, orientation
+/// reset for the upright frame. A sidecar packet is merged over the embedded one.
 fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     let (icc, embedded) = match ext {
         "jxl" => {
@@ -199,12 +198,14 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
         ),
         _ => return None,
     };
+    let xmp = match (crate::xmp::read_packet(path), embedded.xmp) {
+        (Some(sidecar), Some(embedded)) => Some(crate::xmp::merged(&sidecar, &embedded)),
+        (sidecar, embedded) => sidecar.or(embedded),
+    };
     Some(CarriedMetadata {
         icc,
         exif: embedded.exif.map(upright_exif),
-        xmp: crate::xmp::read_packet(path)
-            .or(embedded.xmp)
-            .map(without_xmp_orientation),
+        xmp: xmp.map(without_xmp_orientation),
         xmp_left_in: None,
     })
 }

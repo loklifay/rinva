@@ -2231,9 +2231,10 @@ async fn resizing_and_saving_a_jxl_keep_its_date_captions_and_profile() {
     }
 }
 
-/// The viewer reads a JPEG XL's rating from its sidecar, not from the `xml ` box.
+/// The viewer reads a JPEG XL's rating from its sidecar, not from the `xml ` box, whose other
+/// properties still describe the photo.
 #[tokio::test]
-async fn resizing_a_jxl_carries_the_rating_of_its_sidecar_over_the_embedded_packet() {
+async fn resizing_a_jxl_merges_its_sidecar_over_the_embedded_packet() {
     use rinva_lib::commands::file_ops::resize_image;
     use rinva_lib::marks;
     use rinva_lib::xmp::{self, Property, Value};
@@ -2242,9 +2243,17 @@ async fn resizing_a_jxl_carries_the_rating_of_its_sidecar_over_the_embedded_pack
         qname: "xmp:Rating",
         namespace: "http://ns.adobe.com/xap/1.0/",
     };
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
     let dir = tempfile::tempdir().expect("tempdir");
     let source = dir.path().join("photo.jxl");
-    let embedded = xmp::new_packet(&[(RATING, Some(Value::Simple("1".to_string())))]);
+    let keywords = vec!["sea".to_string(), "pier".to_string()];
+    let embedded = xmp::new_packet(&[
+        (RATING, Some(Value::Simple("1".to_string()))),
+        (SUBJECT, Some(Value::Bag(keywords.clone()))),
+    ]);
     jxl_with_metadata(&source, &[], &embedded);
     let sidecar = xmp::new_packet(&[(RATING, Some(Value::Simple("5".to_string())))]);
     std::fs::write(dir.path().join("photo.jxl.xmp"), sidecar).expect("write sidecar");
@@ -2263,6 +2272,8 @@ async fn resizing_a_jxl_carries_the_rating_of_its_sidecar_over_the_embedded_pack
     .expect("resize");
 
     assert_eq!(marks::read(&resized).rating, 5);
+    let carried = xmp::parse(&xmp::read_packet(&resized).expect("read packet"));
+    assert_eq!(carried.list(SUBJECT), keywords.as_slice());
 }
 
 #[tokio::test]

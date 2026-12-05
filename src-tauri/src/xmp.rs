@@ -748,6 +748,236 @@ pub(crate) fn without_place_names(packet: &str) -> Option<String> {
     .map(|(patched, _)| patched)
 }
 
+/// Two packets of one file as one: `primary` wins every property both hold, and the top-level
+/// properties only `secondary` has are added. `primary` comes back as is if either fails to parse.
+pub(crate) fn merged(primary: &str, secondary: &str) -> String {
+    merge(primary, secondary).unwrap_or_else(|| primary.to_string())
+}
+
+/// Copies each `rdf:Description` of `secondary` with properties to add before the closing
+/// `rdf:RDF` of `primary`, declaring the namespaces it had in scope.
+fn merge(primary: &str, secondary: &str) -> Option<String> {
+    let target = TopLevel::of(primary)?;
+    let insert_at = target.rdf_end?;
+    let mut taken: HashSet<PropertyKey> = target
+        .descriptions
+        .into_iter()
+        .flat_map(|description| description.properties)
+        .map(|property| property.key)
+        .collect();
+
+    let mut added = String::new();
+    for description in TopLevel::of(secondary)?.descriptions {
+        let (attributes, elements): (Vec<_>, Vec<_>) = description
+            .properties
+            .into_iter()
+            .filter(|property| taken.insert(property.key.clone()))
+            .partition(|property| property.attribute);
+        if attributes.is_empty() && elements.is_empty() {
+            continue;
+        }
+        added.push_str("<rdf:Description rdf:about=\"\"");
+        for declaration in description.namespaces.iter().chain(&attributes) {
+            added.push(' ');
+            added.push_str(&declaration.text);
+        }
+        if elements.is_empty() {
+            added.push_str("/>");
+            continue;
+        }
+        added.push('>');
+        for element in &elements {
+            added.push_str(&element.text);
+        }
+        added.push_str("</rdf:Description>");
+    }
+    if added.is_empty() {
+        return Some(primary.to_string());
+    }
+    Some(format!(
+        "{}{added}{}",
+        &primary[..insert_at],
+        &primary[insert_at..]
+    ))
+}
+
+/// Namespace URI and local name of a property. A name with an undeclared prefix is kept whole.
+type PropertyKey = (Option<String>, String);
+
+/// A top-level property or namespace declaration with its source text: `name="value"` for an
+/// attribute, the whole element otherwise. A declaration's key is its attribute name.
+#[derive(Clone)]
+struct Span {
+    key: PropertyKey,
+    attribute: bool,
+    text: String,
+}
+
+struct Description {
+    /// `xmlns:` declarations in scope: its own, then those of its ancestors it does not redeclare.
+    namespaces: Vec<Span>,
+    properties: Vec<Span>,
+}
+
+/// The top-level `rdf:Description` elements of a packet and where its `rdf:RDF` closes.
+struct TopLevel {
+    descriptions: Vec<Description>,
+    rdf_end: Option<usize>,
+}
+
+impl TopLevel {
+    /// `None` if the packet is not well-formed XML.
+    fn of(packet: &str) -> Option<Self> {
+        use quick_xml::events::Event;
+
+        let mut reader = quick_xml::NsReader::from_str(packet);
+        let mut found = Self {
+            descriptions: Vec::new(),
+            rdf_end: None,
+        };
+        let mut ancestors: Vec<Span> = Vec::new();
+        let mut depth = 0usize;
+        let mut rdf: Option<usize> = None;
+        let mut description: Option<Description> = None;
+        // Key and start of the property element being read, and the depth it opened at.
+        let mut property: Option<(PropertyKey, usize, usize)> = None;
+
+        loop {
+            let before = usize::try_from(reader.buffer_position()).ok()?;
+            let event = reader.read_event().ok()?;
+            let after = usize::try_from(reader.buffer_position()).ok()?;
+            // Whether the reader consumed the opening `<` with the event before or not, the tag
+            // starts at the last `<` up to `before`.
+            let start = packet.as_bytes()[..(before + 1).min(packet.len())]
+                .iter()
+                .rposition(|&byte| byte == b'<');
+            match &event {
+                Event::Eof => break,
+                Event::Start(element) | Event::Empty(element) => {
+                    let empty = matches!(event, Event::Empty(_));
+                    if !empty {
+                        depth += 1;
+                    }
+                    let level = if empty { depth + 1 } else { depth };
+                    if property.is_some() {
+                        continue;
+                    }
+                    if let Some(current) = description.as_mut() {
+                        let key =
+                            property_key(&PacketName::element(reader.resolver(), element.name()));
+                        let start = start?;
+                        if empty {
+                            current.properties.push(Span {
+                                key,
+                                attribute: false,
+                                text: packet.get(start..after)?.to_string(),
+                            });
+                        } else {
+                            property = Some((key, start, level));
+                        }
+                        continue;
+                    }
+                    let (namespaces, attributes) = attribute_spans(element, reader.resolver())?;
+                    match element.name().as_ref() {
+                        "rdf:RDF" if rdf.is_none() => {
+                            rdf = Some(level);
+                            ancestors = in_scope(namespaces, &ancestors);
+                        }
+                        "rdf:Description" if rdf.is_some_and(|rdf| rdf + 1 == level) => {
+                            let current = Description {
+                                namespaces: in_scope(namespaces, &ancestors),
+                                properties: attributes,
+                            };
+                            if empty {
+                                found.descriptions.push(current);
+                            } else {
+                                description = Some(current);
+                            }
+                        }
+                        _ if rdf.is_none() => ancestors = in_scope(namespaces, &ancestors),
+                        _ => {}
+                    }
+                }
+                Event::End(_) => {
+                    if let Some((key, opened, level)) = property.take() {
+                        if level == depth {
+                            if let Some(current) = description.as_mut() {
+                                current.properties.push(Span {
+                                    key,
+                                    attribute: false,
+                                    text: packet.get(opened..after)?.to_string(),
+                                });
+                            }
+                        } else {
+                            property = Some((key, opened, level));
+                        }
+                    } else if rdf.is_some_and(|rdf| rdf + 1 == depth)
+                        && let Some(current) = description.take()
+                    {
+                        found.descriptions.push(current);
+                    } else if rdf == Some(depth) && found.rdf_end.is_none() {
+                        found.rdf_end = Some(start?);
+                    }
+                    depth = depth.checked_sub(1)?;
+                }
+                _ => {}
+            }
+        }
+        Some(found)
+    }
+}
+
+fn property_key(name: &PacketName) -> PropertyKey {
+    match name.namespace {
+        Some(namespace) => (Some(namespace.to_string()), name.local.to_string()),
+        None => (None, name.qualified.to_string()),
+    }
+}
+
+/// `own` declarations followed by those of `outer` that `own` does not redeclare.
+fn in_scope(mut own: Vec<Span>, outer: &[Span]) -> Vec<Span> {
+    let redeclared: Vec<PropertyKey> = own.iter().map(|span| span.key.clone()).collect();
+    own.extend(
+        outer
+            .iter()
+            .filter(|span| !redeclared.contains(&span.key))
+            .cloned(),
+    );
+    own
+}
+
+/// Namespace declarations and properties written as attributes of a tag. The `rdf:` attributes
+/// and `xml:lang` describe the element, not the photo, and are left out.
+fn attribute_spans(
+    element: &quick_xml::events::BytesStart,
+    resolver: &NamespaceResolver,
+) -> Option<(Vec<Span>, Vec<Span>)> {
+    let mut namespaces = Vec::new();
+    let mut properties = Vec::new();
+    for attribute in element.attributes() {
+        let attribute = attribute.ok()?;
+        let name = attribute.key.as_ref();
+        let value: &str = &attribute.value;
+        // The value is copied still escaped, so only its quote may need to change.
+        let quote = if value.contains('"') { '\'' } else { '"' };
+        let text = format!("{name}={quote}{value}{quote}");
+        if name == "xmlns" || name.starts_with("xmlns:") {
+            namespaces.push(Span {
+                key: (None, name.to_string()),
+                attribute: true,
+                text,
+            });
+        } else if !name.starts_with("rdf:") && name != "xml:lang" {
+            properties.push(Span {
+                key: property_key(&PacketName::attribute(resolver, attribute.key)),
+                attribute: true,
+                text,
+            });
+        }
+    }
+    Some((namespaces, properties))
+}
+
 const PHOTOSHOP_NAMESPACE: &str = "http://ns.adobe.com/photoshop/1.0/";
 const IPTC_CORE_NAMESPACE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
 const IPTC_EXTENSION_NAMESPACE: &str = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
@@ -1985,6 +2215,71 @@ exif:GPSAltitude=\"430/100\"/></rdf:Bag></Iptc4xmpExt:LocationCreated>\
             }),
             Some("31,0.0N")
         );
+    }
+
+    /// A property is one by namespace and local name, so a rating under another prefix is the
+    /// same rating. Added properties keep the namespaces their packet declared.
+    #[test]
+    fn merging_keeps_primary_values_and_adds_what_only_the_secondary_has() {
+        let primary = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmp:Rating=\"5\">\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Закат</rdf:li></rdf:Alt></dc:title>\
+</rdf:Description></rdf:RDF></x:xmpmeta>";
+        let secondary = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" \
+xmlns:ps=\"http://ns.adobe.com/photoshop/1.0/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:ap=\"http://ns.adobe.com/xap/1.0/\" \
+xmlns:dc=\"http://purl.org/dc/elements/1.1/\" ap:Rating=\"1\" ap:Label='Say \"hi\"'>\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Old</rdf:li></rdf:Alt></dc:title>\
+<ps:Credit>Studio &amp; Co</ps:Credit>\
+</rdf:Description></rdf:RDF></x:xmpmeta>";
+
+        let merged = merged(primary, secondary);
+
+        assert!(!merged.contains("ap:Rating"), "{merged}");
+        assert!(!merged.contains("Old"), "{merged}");
+        let properties = parse(&merged);
+        assert_eq!(properties.text(RATING), Some("5"));
+        assert_eq!(
+            properties.text(Property {
+                qname: "ap:Label",
+                namespace: "http://ns.adobe.com/xap/1.0/",
+            }),
+            Some("Say \"hi\"")
+        );
+        let keys: Vec<PropertyKey> = TopLevel::of(&merged)
+            .expect("well-formed result")
+            .descriptions
+            .into_iter()
+            .flat_map(|description| description.properties)
+            .map(|property| property.key)
+            .collect();
+        assert!(
+            keys.contains(&(
+                Some("http://ns.adobe.com/photoshop/1.0/".to_string()),
+                "Credit".to_string()
+            )),
+            "{merged}"
+        );
+        assert_eq!(
+            properties.text(Property {
+                qname: "ps:Credit",
+                namespace: "http://ns.adobe.com/photoshop/1.0/",
+            }),
+            Some("Studio & Co")
+        );
+    }
+
+    #[test]
+    fn merging_with_a_broken_packet_keeps_the_primary() {
+        let primary = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"5\"/>\
+</rdf:RDF>";
+
+        assert_eq!(merged(primary, "<rdf:RDF><rdf:Description>"), primary);
+        assert_eq!(merged(primary, "not xml at all"), primary);
     }
 
     #[test]
