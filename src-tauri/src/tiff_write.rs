@@ -1,9 +1,5 @@
-//! TIFF pages written with the metadata a pixel rewrite carries: ICC profile, XMP packet and pixel
-//! density. Single-page writes ([`crate::pixel_source`]) and page-by-page rewrites
-//! ([`crate::frame_rewrite`]) share it, so both compress and tag pages alike.
-//!
-//! Pages are compressed with Deflate (compression tag 8, which libtiff, Photoshop and the Windows
-//! codec read), which keeps samples exact.
+//! TIFF pages with ICC profile, XMP packet and density, shared by single-page writes and
+//! page-by-page rewrites. Pages use fast Deflate with the horizontal predictor.
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::utils::Orientation;
@@ -12,7 +8,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, Write};
 use tiff::encoder::compression::DeflateLevel;
 use tiff::encoder::{Compression, Rational, TiffEncoder, colortype};
-use tiff::tags::Tag;
+use tiff::tags::{Predictor, Tag};
 
 const TAG_XMP: Tag = Tag::Unknown(700);
 /// `ResolutionUnit` when the tag is absent, per the TIFF specification.
@@ -87,7 +83,7 @@ fn encode_failed(error: tiff::TiffError) -> CommandError {
 pub(crate) fn encoder<W: Write + Seek>(writer: W) -> CommandResult<TiffEncoder<W>> {
     Ok(TiffEncoder::new(writer)
         .map_err(encode_failed)?
-        .with_compression(Compression::Deflate(DeflateLevel::Balanced)))
+        .with_compression(Compression::Deflate(DeflateLevel::Fast)))
 }
 
 /// Encodes one TIFF of a single page into `writer`.
@@ -97,54 +93,61 @@ pub(crate) fn write_single(
     writer: &mut impl Write,
 ) -> CommandResult<()> {
     let mut encoded = std::io::Cursor::new(Vec::new());
-    write_page(&mut encoder(&mut encoded)?, image, tags)?;
+    write_page(encoder(&mut encoded)?, image, tags)?;
     writer
         .write_all(encoded.get_ref())
         .context("Failed to write image")
 }
 
-/// Appends `image` as a page. Gray with alpha has no TIFF writer here and goes as RGBA of the
-/// same depth.
+/// Appends `image` as a page and returns the encoder for the next one. Gray with alpha has no
+/// TIFF writer here and goes as RGBA of the same depth.
 pub(crate) fn write_page<W: Write + Seek>(
-    encoder: &mut TiffEncoder<W>,
+    encoder: TiffEncoder<W>,
     image: &DynamicImage,
     tags: &PageTags<'_>,
-) -> CommandResult<()> {
+) -> CommandResult<TiffEncoder<W>> {
+    // The `tiff` crate has no predictor for floating-point samples.
+    let predictor = match image {
+        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => Predictor::None,
+        _ => Predictor::Horizontal,
+    };
+    let mut encoder = encoder.with_predictor(predictor);
     let size = (image.width(), image.height());
     match image {
         DynamicImage::ImageLuma8(pixels) => {
-            write_page_as::<_, colortype::Gray8>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::Gray8>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageRgb8(pixels) => {
-            write_page_as::<_, colortype::RGB8>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGB8>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageLuma16(pixels) => {
-            write_page_as::<_, colortype::Gray16>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::Gray16>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageRgb16(pixels) => {
-            write_page_as::<_, colortype::RGB16>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGB16>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageRgba16(pixels) => {
-            write_page_as::<_, colortype::RGBA16>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGBA16>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageLumaA16(_) => {
             let pixels = image.to_rgba16();
-            write_page_as::<_, colortype::RGBA16>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGBA16>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageRgb32F(pixels) => {
-            write_page_as::<_, colortype::RGB32Float>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGB32Float>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageRgba32F(pixels) => {
-            write_page_as::<_, colortype::RGBA32Float>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGBA32Float>(&mut encoder, size, pixels.as_raw(), tags)
         }
         DynamicImage::ImageRgba8(pixels) => {
-            write_page_as::<_, colortype::RGBA8>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGBA8>(&mut encoder, size, pixels.as_raw(), tags)
         }
         other => {
             let pixels = other.to_rgba8();
-            write_page_as::<_, colortype::RGBA8>(encoder, size, pixels.as_raw(), tags)
+            write_page_as::<_, colortype::RGBA8>(&mut encoder, size, pixels.as_raw(), tags)
         }
-    }
+    }?;
+    Ok(encoder)
 }
 
 fn write_page_as<W, C>(

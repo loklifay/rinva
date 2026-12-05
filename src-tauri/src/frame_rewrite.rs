@@ -1164,7 +1164,7 @@ fn rewrite_pages(
                     .resolution
                     .map(|resolution| resolution.turned(change.turn)),
             };
-            crate::tiff_write::write_page(&mut encoder, &(change.frame)(image)?, &tags)?;
+            encoder = crate::tiff_write::write_page(encoder, &(change.frame)(image)?, &tags)?;
         }
         Ok(())
     })
