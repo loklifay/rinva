@@ -773,6 +773,7 @@ fn encode_designer_image<W: Write + Seek>(
         ),
         (ImageFormat::WebP, Some(quality)) => {
             let encoded = crate::pixel_source::encode_lossy_webp(img, quality, stop)?;
+            let encoded = metadata.embed_in_webp(encoded, (img.width(), img.height()))?;
             writer
                 .write_all(&encoded)
                 .map_err(|e| CommandError::from(e).context("Failed to save image"))

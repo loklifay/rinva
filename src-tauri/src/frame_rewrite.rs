@@ -231,14 +231,15 @@ pub(crate) fn rewrite(
             )
         }
         "webp" => {
-            let (orientation, _) = crate::pixel_source::read_oriented_metadata(source);
+            let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
+            metadata.refuse_xmp_loss(edit)?;
             let webp = WebPAnimation::open(source)?;
             recompose(
                 source,
                 edit,
                 change,
                 webp.frames,
-                Recomposed::WebP(encoding.webp_quality, webp.loops),
+                Recomposed::WebP(encoding.webp_quality, webp.loops, &metadata),
                 orientation,
                 stop,
             )
@@ -819,8 +820,8 @@ enum Recomposed<'a> {
     Gif(AnimationHeader),
     /// Plays and the metadata carried into the header.
     Apng(u32, &'a CarriedMetadata),
-    /// Lossy quality (lossless when `None`) and loop count.
-    WebP(Option<u8>, u32),
+    /// Lossy quality (lossless when `None`), loop count and the metadata carried into the file.
+    WebP(Option<u8>, u32, &'a CarriedMetadata),
 }
 
 /// Frames composed as the viewer extracts them.
@@ -847,9 +848,9 @@ fn recompose(
     });
 
     let (format, mut header, metadata) = match container {
-        Recomposed::WebP(quality, loops) => {
+        Recomposed::WebP(quality, loops, metadata) => {
             let quality = quality.map(|quality| f32::from(quality.clamp(1, 100)));
-            let encoded = animated_webp(edited, quality, loops, stop)?;
+            let encoded = animated_webp(edited, quality, loops, metadata, stop)?;
             return write_image_atomic(edit, |writer| {
                 writer.write_all(&encoded).context("Failed to write WebP")
             });
@@ -900,8 +901,10 @@ pub(crate) fn animated_webp(
     frames: impl Iterator<Item = CommandResult<(RgbaImage, u32)>>,
     quality: Option<f32>,
     loops: u32,
+    metadata: &CarriedMetadata,
     stop: Option<&StopToken>,
 ) -> CommandResult<Vec<u8>> {
+    let mut size = (0, 0);
     let mut encoder: Option<webpx::AnimationEncoder> = None;
     // Timestamps are `i32` milliseconds, so an overflowing delay sum is an error.
     let mut timestamp: i32 = 0;
@@ -909,7 +912,8 @@ pub(crate) fn animated_webp(
         interrupted(stop)?;
         let (frame, delay) = frame?;
         if encoder.is_none() {
-            let (width, height) = frame.dimensions();
+            size = frame.dimensions();
+            let (width, height) = size;
             let mut created =
                 webpx::AnimationEncoder::with_options(width, height, quality.is_some(), loops)
                     .context("Failed to create WebP animation encoder")?;
@@ -930,10 +934,11 @@ pub(crate) fn animated_webp(
             .checked_add(delay)
             .ok_or("Animation is too long for WebP")?;
     }
-    encoder
+    let encoded = encoder
         .ok_or("Animation has no frames")?
         .finish(timestamp)
-        .context("Failed to finish WebP animation")
+        .context("Failed to finish WebP animation")?;
+    metadata.embed_in_webp(encoded, size)
 }
 
 /// Writes the animation `source` as another animated container (see [`converts_animation`]),
@@ -967,7 +972,7 @@ pub(crate) fn convert_animation(
             keeps_repeats: true,
         }),
         ImageFormat::Png => Recomposed::Apng(plays, &metadata),
-        ImageFormat::WebP => Recomposed::WebP(encoding.webp_quality, plays),
+        ImageFormat::WebP => Recomposed::WebP(encoding.webp_quality, plays, &metadata),
         other => return Err(unconvertible(other.extensions_str().first().unwrap_or(&""))),
     };
     let unchanged: fn(DynamicImage) -> CommandResult<DynamicImage> = Ok;

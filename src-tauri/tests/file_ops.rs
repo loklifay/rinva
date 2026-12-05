@@ -2128,6 +2128,74 @@ async fn conversion_to_jpeg_keeps_the_profile_and_the_rating() {
     assert_eq!(marks::read(&dest.to_string_lossy()), rated);
 }
 
+/// Lossy conversion and a lossless save both write the WebP with the source's profile, EXIF
+/// without the rotation the pixels took, and XMP.
+#[tokio::test]
+async fn writing_webp_keeps_the_profile_the_date_and_the_title() {
+    use rinva_lib::date_taken;
+    use rinva_lib::file_edit::FileEdit;
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const TITLE: Property = Property {
+        qname: "dc:title",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    oriented_jpeg(&source);
+    let source_text = source.to_string_lossy().to_string();
+    let taken = date_taken::parse_exif("2021:02:03 04:05:06").expect("date");
+    date_taken::write(&source_text, taken).expect("write date");
+    let packet = xmp::new_packet(&[(TITLE, Some(Value::LangAlt("Pier".to_string())))]);
+    xmp::write_packet(&FileEdit::begin(&source_text), Some(&packet)).expect("write packet");
+
+    let converted = dir.path().join("converted.webp");
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "webp".to_string(),
+            ..convert_options(&source, &converted, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+    let saved = dir.path().join("saved.webp");
+    save_image_as(
+        source_text,
+        saved.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        0,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("save as");
+
+    for result in [&converted, &saved] {
+        let result_text = result.to_string_lossy().to_string();
+        let (dimensions, icc, orientation) = decoded_facts(result);
+        assert_eq!(dimensions, (20, 40), "{result_text}");
+        assert_eq!(
+            orientation,
+            image::metadata::Orientation::NoTransforms,
+            "{result_text}"
+        );
+        assert_eq!(icc.as_deref(), Some(SAMPLE_ICC), "{result_text}");
+        assert_eq!(date_taken::read(&result_text), Some(taken), "{result_text}");
+        let embedded = webpx::get_xmp(&std::fs::read(result).expect("read result"))
+            .expect("read chunk")
+            .expect("XMP chunk");
+        let embedded = String::from_utf8(embedded).expect("UTF-8 packet");
+        assert_eq!(
+            xmp::parse(&embedded).text(TITLE),
+            Some("Pier"),
+            "{result_text}"
+        );
+    }
+}
+
 /// A 6×4 lossless JPEG XL codestream of one color, encoded by libjxl.
 const JXL_CODESTREAM: &[u8] = &[
     0xFF, 0x0A, 0x18, 0x40, 0x10, 0x09, 0x08, 0x04, 0x01, 0x00, 0x54, 0x00, 0x4B, 0x18, 0x8B, 0x15,

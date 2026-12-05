@@ -47,7 +47,9 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
     "tiff",
 ] }
-webpx = { version = "0.4", features = ["animation"] }
+# `icc` exposes the libwebp muxer that writes ICC, EXIF and XMP chunks. It adds no dependency,
+# since `libwebp-sys` compiles the muxer with the rest of libwebp.
+webpx = { version = "0.4", features = ["animation", "icc"] }
 jxl-oxide = { version = "0.12", features = ["image"] }
 fast_image_resize = { version = "6", features = ["image"] }
 # usvg comes from the `resvg::usvg` re-export so the graph has one usvg version.

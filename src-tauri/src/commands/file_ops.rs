@@ -2044,6 +2044,8 @@ pub async fn convert_image_cancellable(
                         options.quality.unwrap_or(80),
                         &stop,
                     )?;
+                    let encoded =
+                        metadata.embed_in_webp(encoded, (final_img.width(), final_img.height()))?;
                     writer.write_all(&encoded).context("Failed to write WebP")?;
                 }
                 ImageFormat::Ico => {

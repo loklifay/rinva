@@ -5,16 +5,16 @@
 //! refer to the visible frame. Container metadata is captured in the same parse and carried into
 //! the result so replacing pixels does not erase ratings, captions, capture date or color profile.
 //!
-//! | Metadata | JPEG | PNG | TIFF | other |
-//! |----------|------|-----|------|-------|
-//! | ICC | yes | yes | yes | no |
-//! | EXIF | yes | yes | no | no |
-//! | XMP | yes | yes | no | no |
+//! | Metadata | JPEG | PNG | TIFF | WebP | other |
+//! |----------|------|-----|------|------|-------|
+//! | ICC | yes | yes | yes | yes | no |
+//! | EXIF | yes | yes | no | yes | no |
+//! | XMP | yes | yes | no | yes | no |
 //!
-//! These are the output containers whose `image` crate encoders accept metadata, and the two that
-//! [`crate::xmp`] can write an XMP packet into. The carried packet is the one the viewer reads,
-//! a sidecar included, and captions found only in IPTC IIM (`APP13`) are moved into it, since no
-//! encoder writes IIM. Sources decoded by the viewer's own codecs (JXL, HEIF, AVIF) give their
+//! JPEG, PNG and TIFF get ICC and EXIF from their `image` crate encoders, JPEG and PNG get XMP
+//! from [`crate::xmp`], and WebP chunks are added by the libwebp muxer. The carried packet is the
+//! one the viewer reads, a sidecar included, and captions found only in IPTC IIM (`APP13`) are
+//! moved into it, since no encoder writes IIM. Sources decoded by the viewer's own codecs (JXL, HEIF, AVIF) give their
 //! embedded metadata through [`crate::bmff_metadata`].
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
@@ -337,6 +337,26 @@ impl CarriedMetadata {
         }
     }
 
+    /// Adds ICC, EXIF and XMP chunks to an encoded WebP, still or animated, whose canvas is
+    /// `width`×`height`.
+    pub(crate) fn embed_in_webp(
+        &self,
+        mut webp: Vec<u8>,
+        (width, height): (u32, u32),
+    ) -> CommandResult<Vec<u8>> {
+        let failed = "Failed to write WebP metadata";
+        if let Some(icc) = &self.icc {
+            webp = webpx::embed_icc(&webp, icc).context(failed)?;
+        }
+        if let Some(exif) = self.exif_for(width, height) {
+            webp = webpx::embed_exif(&webp, &exif).context(failed)?;
+        }
+        if let Some(packet) = &self.xmp {
+            webp = webpx::embed_xmp(&webp, packet.as_bytes()).context(failed)?;
+        }
+        Ok(webp)
+    }
+
     /// Encodes the frame as `format` with default encoder settings and writes it with the
     /// metadata; formats without room for metadata are written without it.
     pub(crate) fn encode(
@@ -357,9 +377,11 @@ impl CarriedMetadata {
                 image
                     .write_to(&mut encoded, format)
                     .map_err(|e| CommandError::from(e).context("Failed to save image"))?;
-                return writer
-                    .write_all(encoded.get_ref())
-                    .context("Failed to write image");
+                let mut encoded = encoded.into_inner();
+                if format == ImageFormat::WebP {
+                    encoded = self.embed_in_webp(encoded, (image.width(), image.height()))?;
+                }
+                return writer.write_all(&encoded).context("Failed to write image");
             }
         };
         self.encode_with(image, encoder, writer)

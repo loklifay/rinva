@@ -9,8 +9,10 @@ use rinva_lib::commands::file_ops::{
     ConvertOptions, ExistingDestination, convert_image_cancellable, resize_image, save_image_as,
 };
 use rinva_lib::commands::image::crop_image;
+use rinva_lib::date_taken;
 use rinva_lib::error::ErrorCode;
 use rinva_lib::utils::apply_view_transform;
+use rinva_lib::xmp::{self, Property, Value};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::BufReader;
@@ -411,6 +413,100 @@ async fn a_turned_apng_keeps_its_stored_frames_and_profile() {
         assert_eq!(turned.dispose_op, stored.dispose_op);
     }
     assert_eq!(icc_profile(&path).as_deref(), Some(PROFILE));
+}
+
+const TAKEN: &str = "2021:02:03 04:05:06";
+const TITLE: Property = Property {
+    qname: "dc:title",
+    namespace: "http://purl.org/dc/elements/1.1/",
+};
+
+/// A little-endian EXIF block whose EXIF directory holds only `DateTimeOriginal`.
+fn dated_exif() -> Vec<u8> {
+    const TYPE_ASCII: u16 = 2;
+    const TYPE_LONG: u16 = 4;
+    let mut exif = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
+    // The first directory at offset 8 points to the EXIF directory at 26.
+    exif.extend_from_slice(&1u16.to_le_bytes());
+    exif.extend_from_slice(&0x8769u16.to_le_bytes());
+    exif.extend_from_slice(&TYPE_LONG.to_le_bytes());
+    exif.extend_from_slice(&1u32.to_le_bytes());
+    exif.extend_from_slice(&26u32.to_le_bytes());
+    exif.extend_from_slice(&0u32.to_le_bytes());
+    // The EXIF directory, its date stored at offset 44.
+    exif.extend_from_slice(&1u16.to_le_bytes());
+    exif.extend_from_slice(&0x9003u16.to_le_bytes());
+    exif.extend_from_slice(&TYPE_ASCII.to_le_bytes());
+    exif.extend_from_slice(&20u32.to_le_bytes());
+    exif.extend_from_slice(&44u32.to_le_bytes());
+    exif.extend_from_slice(&0u32.to_le_bytes());
+    exif.extend_from_slice(TAKEN.as_bytes());
+    exif.push(0);
+    exif
+}
+
+/// The animation of [`write_webp`] with a profile, a capture date in EXIF and a title in XMP.
+fn write_webp_with_metadata(path: &Path) {
+    write_webp(path);
+    let packet = xmp::new_packet(&[(TITLE, Some(Value::LangAlt("Pier".to_string())))]);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes = webpx::embed_icc(&bytes, PROFILE).unwrap();
+    bytes = webpx::embed_exif(&bytes, &dated_exif()).unwrap();
+    bytes = webpx::embed_xmp(&bytes, packet.as_bytes()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The profile, the capture date and the title the WebP holds.
+fn webp_metadata(
+    path: &Path,
+) -> (
+    Option<Vec<u8>>,
+    Option<time::PrimitiveDateTime>,
+    Option<String>,
+) {
+    let bytes = std::fs::read(path).unwrap();
+    let title = webpx::get_xmp(&bytes)
+        .unwrap()
+        .map(|packet| String::from_utf8(packet).unwrap())
+        .and_then(|packet| xmp::parse(&packet).text(TITLE).map(str::to_string));
+    (
+        webpx::get_icc_profile(&bytes).unwrap(),
+        date_taken::read(&text(path)),
+        title,
+    )
+}
+
+/// A turn encodes the frames anew and carries the file's profile, EXIF and XMP over.
+#[tokio::test]
+async fn a_turned_webp_animation_keeps_its_profile_date_and_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("animation.webp");
+    write_webp_with_metadata(&path);
+    let before = webp_metadata(&path);
+
+    save_image_as(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(composed(&path)[0].0.dimensions(), (HEIGHT, WIDTH));
+    assert_eq!(
+        before,
+        (
+            Some(PROFILE.to_vec()),
+            date_taken::parse_exif(TAKEN),
+            Some("Pier".to_string())
+        )
+    );
+    assert_eq!(webp_metadata(&path), before);
 }
 
 /// The resizing `resize_image` does: Lanczos3 on premultiplied alpha.
