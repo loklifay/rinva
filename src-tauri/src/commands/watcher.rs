@@ -1,6 +1,6 @@
 use crate::error::{CommandResult, ErrorContext};
 use crate::utils::path_compare_key;
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -247,19 +247,91 @@ const DIRECTORY_EVENT: &str = "directory-changed";
 const DIRECTORY_LOST_EVENT: &str = "directory-events-lost";
 const LINKED_FILES_EVENT: &str = "designer-linked-files-changed";
 
+/// Watched directories whose watch could not be set up or has ended (the directory was removed or
+/// its network volume went away). The watcher's timer retries them every [`UNWATCHED_RETRY`].
+struct Unwatched {
+    /// Comparison keys of the directories given to the watcher. The end of any other path's
+    /// watch is not tracked: a recursive watch reports removed subfolders the same way.
+    roots: HashSet<String>,
+    directories: Mutex<Vec<PathBuf>>,
+}
+
+impl Unwatched {
+    fn new(roots: &[PathBuf]) -> Self {
+        Self {
+            roots: roots.iter().map(|root| path_compare_key(root)).collect(),
+            directories: Mutex::default(),
+        }
+    }
+
+    /// Records the watched directories whose watch `result` reports as ended and returns whether
+    /// there were any. The backend reports a removed directory as its removal and a failed read
+    /// as an error naming the directory, and stops watching it in both cases.
+    fn note_ended(&self, result: &notify::Result<Event>) -> bool {
+        let ended = match result {
+            Ok(event) if event.kind == EventKind::Remove(RemoveKind::Folder) => &event.paths,
+            Ok(_) => return false,
+            Err(error) => &error.paths,
+        };
+        let mut directories = self.directories.lock();
+        let before = directories.len();
+        for path in ended {
+            let key = path_compare_key(path);
+            if self.roots.contains(&key)
+                && !directories
+                    .iter()
+                    .any(|directory| path_compare_key(directory) == key)
+            {
+                directories.push(path.clone());
+            }
+        }
+        directories.len() > before
+    }
+
+    fn take(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.directories.lock())
+    }
+
+    fn keep(&self, directories: impl IntoIterator<Item = PathBuf>) {
+        self.directories.lock().extend(directories);
+    }
+}
+
 struct DebouncedEmitter {
     app: AppHandle,
     coalescer: Mutex<Coalescer>,
     target: Target,
+    unwatched: Unwatched,
 }
 
 impl DebouncedEmitter {
     fn new(app: AppHandle, target: Target) -> Arc<Self> {
+        let roots = match &target {
+            Target::Directory(gallery) => gallery.roots.clone(),
+            Target::LinkedFiles(files) => files.directories(),
+        };
         Arc::new(Self {
             app,
             coalescer: Mutex::new(Coalescer::default()),
             target,
+            unwatched: Unwatched::new(&roots),
         })
+    }
+
+    fn handle(self: &Arc<Self>, result: notify::Result<Event>) {
+        if self.unwatched.note_ended(&result) && matches!(self.target, Target::Directory(_)) {
+            // Image counts per stem stay cached only while a watcher sees their directory change.
+            crate::xmp::unwatch_stem_counts();
+        }
+        match result {
+            // The notification buffer overflowed, so which paths changed is unknown.
+            Ok(event) if event.need_rescan() => self.emit_lost(),
+            Ok(event) => self.add(event),
+            Err(e) => {
+                tracing::error!("Watch error: {:?}", e);
+                self.emit_lost();
+            }
+        }
     }
 
     /// Rejected paths are dropped before folding so they neither reach the output nor extend the
@@ -337,13 +409,16 @@ impl DebouncedEmitter {
         }
     }
 
-    /// Directories that could not be watched at the start and now are. Their linked files may
-    /// have changed meanwhile, so layers reread them.
-    fn emit_returned(&self, directories: &[PathBuf]) {
-        if let Target::LinkedFiles(files) = &self.target {
-            let paths = files.within(directories);
-            if !paths.is_empty() {
-                self.emit(LINKED_FILES_EVENT, &paths);
+    /// Directories that were not watched and now are. Changes made meanwhile were not seen, so
+    /// the gallery resyncs as after lost events, and layers reread the linked files in them.
+    fn emit_returned(self: &Arc<Self>, directories: &[PathBuf]) {
+        match &self.target {
+            Target::Directory(_) => self.emit_lost(),
+            Target::LinkedFiles(files) => {
+                let paths = files.within(directories);
+                if !paths.is_empty() {
+                    self.emit(LINKED_FILES_EVENT, &paths);
+                }
             }
         }
     }
@@ -355,8 +430,8 @@ impl DebouncedEmitter {
     }
 }
 
-/// How often directories of linked files that could not be watched are tried again: a removable
-/// or network drive may come back.
+/// How often directories that are not watched are tried again: a removable or network drive may
+/// come back.
 const UNWATCHED_RETRY: Duration = Duration::from_secs(5);
 
 /// Watches each directory and returns the watched ones and the failures.
@@ -376,10 +451,8 @@ fn watch_each(
     (watched, failed)
 }
 
-/// A folder that cannot be watched is logged and skipped. The gallery fails only if none can be
-/// watched. Linked files never fail: their unavailable directories are retried every
-/// [`UNWATCHED_RETRY`]. The debounce timer starts after installation so a failed `watch()` leaves
-/// no orphan task. Returns the watched folders, `None` if the start was superseded.
+/// Folders that cannot be watched, or whose watch ends, are retried every [`UNWATCHED_RETRY`].
+/// Returns the watched folders, `None` if the start was superseded.
 async fn install_watcher(
     state: &WatcherState,
     emitter: Arc<DebouncedEmitter>,
@@ -387,35 +460,28 @@ async fn install_watcher(
     mode: RecursiveMode,
 ) -> CommandResult<Option<Vec<PathBuf>>> {
     let ticket = state.begin();
+    if directories.is_empty() {
+        return Err("No directories to watch".into());
+    }
     let emitter_clone = emitter.clone();
     let is_gallery = matches!(emitter.target, Target::Directory(_));
 
     // `watch` opens the directory and can block on a network or sleeping disk.
-    let (watcher, watched, unwatched) = tokio::task::spawn_blocking(move || -> CommandResult<_> {
-        let mut watcher =
-            notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
-                // The notification buffer overflowed, so which paths changed is unknown.
-                Ok(event) if event.need_rescan() => emitter.emit_lost(),
-                Ok(event) => emitter.add(event),
-                Err(e) => {
-                    tracing::error!("Watch error: {:?}", e);
-                    emitter.emit_lost();
-                }
-            })
-            .context("Failed to create watcher")?;
+    let (watcher, watched) = tokio::task::spawn_blocking(move || -> CommandResult<_> {
+        let handler = Arc::clone(&emitter);
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+            handler.handle(result);
+        })
+        .context("Failed to create watcher")?;
 
         let (watched, failed) = watch_each(&mut watcher, directories, mode);
         for (directory, e) in &failed {
             tracing::warn!("Failed to watch {}: {e}", directory.display());
         }
-        if is_gallery && watched.is_empty() {
-            return match failed.into_iter().next_back() {
-                Some((_, e)) => Err(e).context("Failed to watch directory"),
-                None => Err("No directories to watch".into()),
-            };
-        }
-        let unwatched: Vec<PathBuf> = failed.into_iter().map(|(directory, _)| directory).collect();
-        Ok((Arc::new(Mutex::new(watcher)), watched, unwatched))
+        emitter
+            .unwatched
+            .keep(failed.into_iter().map(|(directory, _)| directory));
+        Ok((Arc::new(Mutex::new(watcher)), watched))
     })
     .await
     .context("Task failed")??;
@@ -435,28 +501,32 @@ async fn install_watcher(
         return Ok(None);
     }
     tokio::spawn(async move {
-        let mut unwatched = if is_gallery { Vec::new() } else { unwatched };
         let mut next_retry = Instant::now() + UNWATCHED_RETRY;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(TICK) => emitter_clone.emit_due(),
                 _ = cancel_clone.cancelled() => break,
             }
-            if unwatched.is_empty() || Instant::now() < next_retry {
+            if Instant::now() < next_retry {
                 continue;
             }
             next_retry = Instant::now() + UNWATCHED_RETRY;
+            let directories = emitter_clone.unwatched.take();
+            if directories.is_empty() {
+                continue;
+            }
             let Some(watcher) = retried.upgrade() else {
                 break;
             };
-            let directories = std::mem::take(&mut unwatched);
             let retry = tokio::task::spawn_blocking(move || {
                 watch_each(&mut *watcher.lock(), directories, mode)
             });
             let Ok((returned, failed)) = retry.await else {
                 break;
             };
-            unwatched = failed.into_iter().map(|(directory, _)| directory).collect();
+            emitter_clone
+                .unwatched
+                .keep(failed.into_iter().map(|(directory, _)| directory));
             if !returned.is_empty() && !cancel_clone.is_cancelled() {
                 emitter_clone.emit_returned(&returned);
             }
@@ -708,6 +778,45 @@ mod tests {
         let (returned, failed) = watch_each(&mut watcher, unwatched, RecursiveMode::NonRecursive);
         assert!(failed.is_empty());
         assert_eq!(files.within(&returned), vec![returning.join("b.png")]);
+    }
+
+    #[test]
+    fn a_removed_watched_directory_is_retried_and_watched_again_when_it_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).expect("create root");
+        let unwatched = Unwatched::new(std::slice::from_ref(&root));
+        let (sender, results) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |result| {
+            let _ = sender.send(result);
+        })
+        .expect("create watcher");
+        let next = |deadline: Instant| {
+            results
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the watcher reported nothing")
+        };
+        let (watched, _) = watch_each(&mut watcher, vec![root.clone()], RecursiveMode::Recursive);
+        assert_eq!(watched, vec![root.clone()]);
+
+        assert!(!unwatched.note_ended(&Ok(event(
+            EventKind::Remove(RemoveKind::Folder),
+            &[&root.join("sub").to_string_lossy()],
+        ))));
+        std::fs::remove_dir(&root).expect("remove root");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !unwatched.note_ended(&next(deadline)) {}
+        let retried = unwatched.take();
+        assert_eq!(retried, vec![root.clone()]);
+
+        std::fs::create_dir(&root).expect("recreate root");
+        let (returned, failed) = watch_each(&mut watcher, retried, RecursiveMode::Recursive);
+        assert!(failed.is_empty());
+        assert_eq!(returned, vec![root.clone()]);
+        let created = root.join("a.png");
+        std::fs::write(&created, b"a").expect("write a file");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !next(deadline).is_ok_and(|event| event.paths.contains(&created)) {}
     }
 
     #[test]
