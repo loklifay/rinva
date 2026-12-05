@@ -34,6 +34,7 @@
         writeResolvingConflict
     } from '#lib/services/file-transfer.svelte.js';
     import { openFromClipboard } from '#lib/services/open-image.js';
+    import { rateViewerFile } from '../gallery/gridRating';
 
     interface Props {
         onToggleSettings: (v: boolean) => void;
@@ -255,8 +256,12 @@
     }
 
     function rateCurrent(rating: number) {
-        const path = galleryStore.currentImage?.path;
-        if (path) marksStore.applyRating(path, rating);
+        rateViewerFile(
+            settingsStore.state.viewMode,
+            galleryStore.currentImage?.path,
+            rating,
+            (path, value) => void marksStore.applyRating(path, value)
+        );
     }
 
     const shortcutHandlers: ShortcutHandlers = {

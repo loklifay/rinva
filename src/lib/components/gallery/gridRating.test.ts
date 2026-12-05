@@ -20,9 +20,10 @@ vi.mock('#lib/i18n/index.js', () => ({
     }
 }));
 
-import { rateGridTargets } from './gridRating';
+import { rateGridTargets, rateViewerFile } from './gridRating';
 import { initKeyboardShortcuts } from '#lib/services/keyboard/shortcuts.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
+import type { ViewMode } from '#lib/types/settings.js';
 
 const cleanups: (() => void)[] = [];
 
@@ -31,9 +32,13 @@ afterEach(() => {
 });
 
 /** A grid element under the window-level shortcut handler, as in the app. */
-function mountGrid(targets: readonly string[]) {
+function mountGrid(targets: readonly string[], viewMode: ViewMode = 'gallery') {
     const rateViewer = vi.fn();
-    cleanups.push(initKeyboardShortcuts({ rating3: rateViewer }));
+    cleanups.push(
+        initKeyboardShortcuts({
+            rating3: () => rateViewerFile(viewMode, 'viewer.jpg', 3, rateViewer)
+        })
+    );
 
     const applyRating = vi.fn();
     const grid = document.createElement('div');
@@ -71,12 +76,21 @@ describe('rating keys in the gallery grid', () => {
         expect(event.defaultPrevented).toBe(true);
     });
 
-    it('leaves the key to the viewer when the grid has no target', () => {
+    it('rates nothing in the gallery when the grid has no target', () => {
         const { grid, rateViewer, applyRating } = mountGrid([]);
 
         pressThree(grid);
 
         expect(applyRating).not.toHaveBeenCalled();
-        expect(rateViewer).toHaveBeenCalledOnce();
+        expect(rateViewer).not.toHaveBeenCalled();
+    });
+
+    it('rates the viewer file in the viewer', () => {
+        const { grid, rateViewer, applyRating } = mountGrid([], 'viewer');
+
+        pressThree(grid);
+
+        expect(applyRating).not.toHaveBeenCalled();
+        expect(rateViewer.mock.calls).toEqual([['viewer.jpg', 3]]);
     });
 });

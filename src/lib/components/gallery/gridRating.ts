@@ -1,5 +1,5 @@
 import { matchesShortcut } from '#lib/services/keyboard/keymap.js';
-import type { ShortcutSettings } from '#lib/types/settings.js';
+import type { ShortcutSettings, ViewMode } from '#lib/types/settings.js';
 
 const RATING_ACTIONS = [
     ['rating0', 0],
@@ -15,8 +15,22 @@ function ratingOfKey(event: KeyboardEvent, shortcuts: ShortcutSettings): number 
 }
 
 /**
+ * Rates the viewer's file. The gallery hides that file, so there the key rates only grid
+ * targets, and without them it does nothing.
+ */
+export function rateViewerFile(
+    viewMode: ViewMode,
+    path: string | undefined,
+    rating: number,
+    applyRating: (path: string, rating: number) => void
+): void {
+    if (viewMode === 'gallery' || path === undefined) return;
+    applyRating(path, rating);
+}
+
+/**
  * Rates the grid targets and stops the key, because the window-level shortcut handler would
- * also rate the viewer's current file. Without targets the key is left to that handler.
+ * also see it. Without targets the key is left to that handler.
  */
 export function rateGridTargets(
     event: KeyboardEvent,
