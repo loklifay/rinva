@@ -1,6 +1,6 @@
 {
     "$schema": "https://schema.tauri.app/config/2",
-    "version": "2026.11.29",
+    "version": "2026.12.6",
 
     "productName": "Rinva",
     "identifier": "dev.loklifay.rinva",
