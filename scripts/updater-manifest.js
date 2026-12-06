@@ -71,9 +71,6 @@ const installer = basename(signatureFile, '.sig');
 if (!readdirSync(dir).includes(installer)) {
     fail(`Signature ${signatureFile} exists, but ${installer} itself is missing next to it`);
 }
-if (!installer.includes(version)) {
-    fail(`Installer ${installer} is not from version ${version}`);
-}
 
 const notesFile = option('notes-file');
 const manifest = {

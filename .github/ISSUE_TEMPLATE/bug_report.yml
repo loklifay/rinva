@@ -24,7 +24,8 @@ body:
           label: How it is installed
           options:
               - NSIS installer
-              - Portable copy (portable.txt next to rinva.exe)
+              - rinva-portable.exe
+              - Installed copy with portable.txt next to rinva.exe
               - Built from source
       validations:
           required: true

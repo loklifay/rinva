@@ -121,17 +121,24 @@ Extension*.
 ## <picture><source media="(prefers-color-scheme: dark)" srcset=".github/icons/dark/download.svg"><img src=".github/icons/light/download.svg" width="24" height="24" align="absmiddle" alt=""></picture>&nbsp;Скачать
 
 Сборки — на странице [Releases](https://github.com/loklifay/rinva/releases/latest). Нужна
-64-битная Windows 10 или 11. WebView2 установщик докачает сам, если его нет в системе.
+64-битная Windows 10 или 11.
 
-Два необязательных дополнения скачиваются отдельно. Распакуйте их рядом с `rinva.exe`:
+- [`rinva-setup.exe`](https://github.com/loklifay/rinva/releases/latest/download/rinva-setup.exe) —
+  установщик. WebView2 он докачает сам, если его нет в системе, а приложение обновляется
+  само.
+- [`rinva-portable.exe`](https://github.com/loklifay/rinva/releases/latest/download/rinva-portable.exe) —
+  программа без установки. Настройки, кэш и журнал лежат в папке `data` рядом с ней. О новой
+  версии она сообщает и открывает страницу релиза, чтобы её скачать.
+
+Два необязательных дополнения скачиваются отдельно. Распакуйте их рядом с программой:
 
 - [`rinva-onnx-plugin.zip`](https://github.com/loklifay/rinva/releases/latest/download/rinva-onnx-plugin.zip) —
   удаление фона на вашем компьютере, по возможности на видеокарте.
 - [`rinva-svg-thumbnailer.zip`](https://github.com/loklifay/rinva/releases/latest/download/rinva-svg-thumbnailer.zip) —
   миниатюры `.svg` в Проводнике, включаются в настройках.
 
-Пустой файл `portable.txt` рядом с `rinva.exe` включает портативный режим:
-настройки, кэш и журнал остаются в этой папке.
+Установленную копию тоже можно сделать портативной: пустой файл `portable.txt` рядом
+с `rinva.exe`.
 
 Сборки для Windows пока не подписаны, поэтому при первом запуске SmartScreen
 может предупредить.

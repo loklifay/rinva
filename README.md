@@ -120,17 +120,23 @@ without it, Windows needs the *Raw Image Extension*.
 ## <picture><source media="(prefers-color-scheme: dark)" srcset=".github/icons/dark/download.svg"><img src=".github/icons/light/download.svg" width="24" height="24" align="absmiddle" alt=""></picture>&nbsp;Download
 
 Builds are on the [Releases](https://github.com/loklifay/rinva/releases/latest) page. Rinva
-needs 64-bit Windows 10 or 11. The installer fetches WebView2 if the system does not have it.
+needs 64-bit Windows 10 or 11.
 
-Two optional add-ons ship as separate downloads. Unpack either next to `rinva.exe`:
+- [`rinva-setup.exe`](https://github.com/loklifay/rinva/releases/latest/download/rinva-setup.exe):
+  the installer. It fetches WebView2 if the system does not have it, and the app updates
+  itself.
+- [`rinva-portable.exe`](https://github.com/loklifay/rinva/releases/latest/download/rinva-portable.exe):
+  the program alone, no installation. Settings, caches and logs stay in a `data` folder next
+  to it. It reports new versions and opens the release page for you to download them.
+
+Two optional add-ons ship as separate downloads. Unpack either next to the program:
 
 - [`rinva-onnx-plugin.zip`](https://github.com/loklifay/rinva/releases/latest/download/rinva-onnx-plugin.zip):
   background removal on your own computer, on the GPU where possible.
 - [`rinva-svg-thumbnailer.zip`](https://github.com/loklifay/rinva/releases/latest/download/rinva-svg-thumbnailer.zip):
   `.svg` thumbnails in Explorer, switched on in Settings.
 
-An empty `portable.txt` next to `rinva.exe` turns on portable mode: settings,
-caches and logs stay in that folder.
+An installed copy turns portable too, with an empty `portable.txt` next to `rinva.exe`.
 
 Windows builds are not code-signed yet, so SmartScreen may warn on first launch.
 
