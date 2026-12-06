@@ -228,7 +228,7 @@ jobs:
           Set-Content -Path $patchPath -Value '{ "bundle": { "createUpdaterArtifacts": true } }' -Encoding utf8
           Write-Output 'Updater artifacts enabled'
 
-      - run: pnpm tauri build --config "${{ steps.signing.outputs.config }}" --config "${{ steps.updater.outputs.config }}"
+      - run: node scripts/tauri-build.js --config "${{ steps.signing.outputs.config }}" --config "${{ steps.updater.outputs.config }}"
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

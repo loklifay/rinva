@@ -22,7 +22,7 @@
         "check:colors": "node scripts/check-colors.js",
         "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
         "tauri:dev": "node scripts/sync-version.js && tauri dev",
-        "tauri:build": "node scripts/sync-version.js && tauri build",
+        "tauri:build": "node scripts/sync-version.js && node scripts/tauri-build.js",
         "sync:version": "node scripts/sync-version.js",
         "sync:version:commit": "node scripts/sync-version.js --commit",
         "sync:version:today": "node scripts/sync-version.js --today --commit",

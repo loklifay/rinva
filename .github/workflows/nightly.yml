@@ -58,7 +58,7 @@ jobs:
             src-tauri/onnx-plugin
             src-tauri/svg-thumbnailer
 
-      - run: pnpm tauri build
+      - run: node scripts/tauri-build.js
 
       - run: pnpm build:onnx
 

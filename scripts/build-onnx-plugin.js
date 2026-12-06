@@ -2,6 +2,7 @@ import { execFileSync } from 'child_process';
 import { copyFileSync, mkdirSync, rmSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { releaseEnv } from './release-rustflags.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN_DIR = join(ROOT, 'src-tauri', 'onnx-plugin');
@@ -16,6 +17,7 @@ function mb(bytes) {
 
 execFileSync('cargo', ['build', '--release'], {
     cwd: PLUGIN_DIR,
+    env: releaseEnv(),
     stdio: 'inherit'
 });
 
