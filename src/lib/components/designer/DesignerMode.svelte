@@ -1676,7 +1676,6 @@
                 const published = await finishTimelapse(id);
                 showTimelapse = false;
                 const message = timelapseDoneMessage(
-                    destination,
                     published,
                     formatFileSize(published.size, $locale ?? undefined)
                 );

@@ -384,6 +384,8 @@ export interface PublishedTimelapse {
     /** The chosen path, or the first free `name (N).ext` if the name was taken meanwhile. */
     path: string;
     size: number;
+    /** The chosen name was taken during the recording, so `path` is a numbered sibling. */
+    renamed: boolean;
 }
 
 export async function finishTimelapse(id: number): Promise<PublishedTimelapse> {

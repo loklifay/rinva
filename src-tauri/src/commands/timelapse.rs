@@ -89,6 +89,7 @@ impl Output {
                 Ok(Published {
                     path: destination.to_string_lossy().into_owned(),
                     size,
+                    renamed: false,
                 })
             }
             Err(error) if error.code() == ErrorCode::FileExists => {
@@ -97,7 +98,11 @@ impl Output {
                 let _edit = FileEdit::begin(&path);
                 publish_temp(temp, file, Durability::Synced, reserved.path())?;
                 reserved.commit();
-                Ok(Published { path, size })
+                Ok(Published {
+                    path,
+                    size,
+                    renamed: true,
+                })
             }
             Err(error) => Err(error),
         }
@@ -109,6 +114,8 @@ impl Output {
 pub struct Published {
     pub path: String,
     pub size: u64,
+    /// The chosen name was taken during the recording, so `path` is a numbered sibling.
+    pub renamed: bool,
 }
 
 fn not_recording() -> CommandError {
@@ -301,7 +308,11 @@ mod tests {
         let published = output.publish().expect("publish");
 
         assert_eq!(entries(dir.path()), ["timelapse.png"]);
-        assert_eq!(published.path, dest.to_string_lossy());
+        assert!(!published.renamed);
+        assert_eq!(
+            std::fs::canonicalize(&published.path).expect("resolve published file"),
+            std::fs::canonicalize(&dest).expect("resolve destination"),
+        );
         let written = std::fs::read(&dest).expect("read");
         assert_eq!(written.len() as u64, published.size);
         assert!(written.starts_with(b"\x89PNG"));
@@ -340,7 +351,11 @@ mod tests {
                 "{} (2).gif",
                 dest.file_stem().expect("stem").to_string_lossy()
             ));
-            assert_eq!(published.path, numbered.to_string_lossy());
+            assert!(published.renamed);
+            assert_eq!(
+                std::fs::canonicalize(&published.path).expect("resolve published file"),
+                std::fs::canonicalize(&numbered).expect("resolve numbered file"),
+            );
             let written = std::fs::read(&numbered).expect("read the recording");
             assert_eq!(written.len() as u64, published.size);
             assert!(written.starts_with(b"GIF89a"));

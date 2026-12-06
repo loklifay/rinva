@@ -143,18 +143,10 @@ describe('timelapse frames', () => {
 describe('published timelapse', () => {
     it('names the file only when the recording went to another name', () => {
         expect(
-            timelapseDoneMessage(
-                'C:\\art\\cat_timelapse.gif',
-                { path: 'c:/art/cat_timelapse.gif' },
-                '2 MB'
-            )
+            timelapseDoneMessage({ path: 'C:\\art\\cat_timelapse.gif', renamed: false }, '2 MB')
         ).toEqual({ key: 'designer.timelapse.done', values: { size: '2 MB' } });
         expect(
-            timelapseDoneMessage(
-                'C:\\art\\cat_timelapse.gif',
-                { path: 'C:\\art\\cat_timelapse (2).gif' },
-                '2 MB'
-            )
+            timelapseDoneMessage({ path: 'C:\\art\\cat_timelapse (2).gif', renamed: true }, '2 MB')
         ).toEqual({
             key: 'designer.timelapse.doneRenamed',
             values: { name: 'cat_timelapse (2).gif', size: '2 MB' }

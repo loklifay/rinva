@@ -1,4 +1,4 @@
-import { fileNameOf, samePath } from '#lib/paths.js';
+import { fileNameOf } from '#lib/paths.js';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { HistoryEntry } from '#lib/types/designer.js';
 import { changesComposite } from './history/historyOps';
@@ -108,16 +108,15 @@ export function timelapsePath(base: string, format: TimelapseFormat): string {
  * numbered name, which the message then shows.
  */
 export function timelapseDoneMessage(
-    chosen: string,
-    published: { path: string },
+    published: { path: string; renamed: boolean },
     size: string
 ): { key: string; values: Record<string, string> } {
-    return samePath(chosen, published.path)
-        ? { key: 'designer.timelapse.done', values: { size } }
-        : {
+    return published.renamed
+        ? {
               key: 'designer.timelapse.doneRenamed',
               values: { name: fileNameOf(published.path), size }
-          };
+          }
+        : { key: 'designer.timelapse.done', values: { size } };
 }
 
 export function timelapseExtension(format: TimelapseFormat): 'gif' | 'png' {
