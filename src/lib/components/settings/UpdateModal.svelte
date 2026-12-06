@@ -8,9 +8,10 @@
         type UpdateDownloadProgress
     } from '#lib/services/tauri/updateService.js';
     import { prepareAppExit } from '#lib/services/app-close.js';
+    import { openUrl } from '#lib/services/tauri/index.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { updateStore } from '#lib/stores/update.svelte.js';
-    import { APP_VERSION } from '#lib/version.js';
+    import { APP_VERSION, releasePage } from '#lib/version.js';
     import { formatFileSize } from '#lib/utils.js';
 
     interface Props {
@@ -114,6 +115,9 @@
                     values: { version: status.version, current: status.currentVersion }
                 })}
             </p>
+            {#if status.portable}
+                <p class="update-note">{$t('update.portableDesc')}</p>
+            {/if}
             {#if status.notes}
                 <span class="update-note">{$t('update.notes')}</span>
                 <pre class="update-notes">{status.notes}</pre>
@@ -131,9 +135,19 @@
             >
                 {$t('update.later')}
             </Button>
-            <Button variant="primary" icon="download" disabled={installing} onclick={install}>
-                {$t('update.install')}
-            </Button>
+            {#if status.portable}
+                <Button
+                    variant="primary"
+                    icon="externalLink"
+                    onclick={() => openUrl(releasePage(status.version))}
+                >
+                    {$t('update.openRelease')}
+                </Button>
+            {:else}
+                <Button variant="primary" icon="download" disabled={installing} onclick={install}>
+                    {$t('update.install')}
+                </Button>
+            {/if}
         {:else}
             <Button variant="secondary" icon="close" onclick={() => (open = false)}>
                 {$t('common.close')}

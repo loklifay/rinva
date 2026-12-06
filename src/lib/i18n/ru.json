@@ -819,6 +819,8 @@
         "available": "Доступна версия {version}, у вас — {current}.",
         "notes": "Что изменилось",
         "install": "Обновить",
+        "openRelease": "Открыть страницу релиза",
+        "portableDesc": "Это портативная копия: скачайте rinva-portable.exe со страницы релиза и положите на место этого файла. Настройки в папке data сохранятся.",
         "later": "Позже",
         "checkAgain": "Проверить снова",
         "downloading": "Загрузка: {downloaded} из {total}",

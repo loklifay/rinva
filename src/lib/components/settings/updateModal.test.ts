@@ -10,12 +10,25 @@ vi.hoisted(() => {
     });
 });
 
-const { prepareAppExit, flushSettings, installUpdate, listen } = vi.hoisted(() => ({
-    prepareAppExit: vi.fn(),
-    flushSettings: vi.fn(async () => {}),
-    installUpdate: vi.fn(),
-    listen: vi.fn()
-}));
+const { prepareAppExit, flushSettings, installUpdate, listen, openUrl, updateStore } = vi.hoisted(
+    () => ({
+        prepareAppExit: vi.fn(),
+        flushSettings: vi.fn(async () => {}),
+        installUpdate: vi.fn(),
+        listen: vi.fn(),
+        openUrl: vi.fn(),
+        updateStore: {
+            status: {
+                kind: 'available',
+                version: '2.0.0',
+                currentVersion: '1.0.0',
+                notes: null,
+                portable: false
+            },
+            check: vi.fn()
+        }
+    })
+);
 
 vi.mock('#lib/i18n/index.js', () => {
     const store = <T>(value: T) => ({
@@ -31,12 +44,8 @@ vi.mock('@tauri-apps/api/event', () => ({ listen }));
 vi.mock('#lib/services/app-close.js', () => ({ prepareAppExit }));
 vi.mock('#lib/stores/settings.svelte.js', () => ({ settingsStore: { flush: flushSettings } }));
 vi.mock('#lib/services/tauri/updateService.js', () => ({ installUpdate }));
-vi.mock('#lib/stores/update.svelte.js', () => ({
-    updateStore: {
-        status: { kind: 'available', version: '2.0.0', currentVersion: '1.0.0', notes: null },
-        check: vi.fn()
-    }
-}));
+vi.mock('#lib/services/tauri/index.js', () => ({ openUrl }));
+vi.mock('#lib/stores/update.svelte.js', () => ({ updateStore }));
 
 describe('installing an update', () => {
     let instance: Record<string, unknown> | undefined;
@@ -106,5 +115,39 @@ describe('installing an update', () => {
             unlisteners.forEach((unlisten) => expect(unlisten).toHaveBeenCalledTimes(1))
         );
         consoleError.mockRestore();
+    });
+});
+
+describe('an update for a portable copy', () => {
+    let instance: Record<string, unknown> | undefined;
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        updateStore.status.portable = false;
+        vi.clearAllMocks();
+    });
+
+    it('opens the release page instead of running the installer', () => {
+        updateStore.status.portable = true;
+        const target = document.createElement('div');
+        document.body.append(target);
+        instance = mount(UpdateModal, { target, props: { open: true } });
+        flushSync();
+        const labels = [...document.body.querySelectorAll('button')].map((button) =>
+            button.textContent?.trim()
+        );
+        const release = [...document.body.querySelectorAll('button')].find(
+            (button) => button.textContent?.trim() === 'update.openRelease'
+        );
+
+        release?.click();
+
+        expect(labels).not.toContain('update.install');
+        expect(openUrl).toHaveBeenCalledWith(
+            'https://github.com/loklifay/rinva/releases/tag/v2.0.0'
+        );
+        expect(installUpdate).not.toHaveBeenCalled();
     });
 });

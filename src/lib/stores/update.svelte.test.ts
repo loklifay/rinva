@@ -24,14 +24,16 @@ describe('updateStore', () => {
             status: 'available',
             version: '2026.9.1',
             currentVersion: '2026.8.23',
-            notes: '### Bug Fixes\n- fixed something'
+            notes: '### Bug Fixes\n- fixed something',
+            portable: true
         });
 
         expect(await updateStore.check()).toEqual({
             kind: 'available',
             version: '2026.9.1',
             currentVersion: '2026.8.23',
-            notes: '### Bug Fixes\n- fixed something'
+            notes: '### Bug Fixes\n- fixed something',
+            portable: true
         });
         expect(updateStore.status.kind).toBe('available');
     });

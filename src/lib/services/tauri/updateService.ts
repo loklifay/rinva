@@ -7,7 +7,14 @@ import { invoke } from '@tauri-apps/api/core';
 export type UpdateCheck =
     | { status: 'notConfigured' }
     | { status: 'upToDate' }
-    | { status: 'available'; version: string; currentVersion: string; notes: string | null };
+    | {
+          status: 'available';
+          version: string;
+          currentVersion: string;
+          notes: string | null;
+          /** A portable copy is updated from the release page, not by the installer. */
+          portable: boolean;
+      };
 
 /** Payload of the `update-download-progress` event. */
 export interface UpdateDownloadProgress {

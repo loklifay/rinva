@@ -2,7 +2,7 @@
     import { asset } from '$app/paths';
     import { t } from '#lib/i18n/index.js';
     import { Button, Icon, Modal } from '#lib/components/ui/index.js';
-    import { APP_VERSION } from '#lib/version.js';
+    import { APP_VERSION, REPOSITORY } from '#lib/version.js';
     import { openUrl } from '#lib/services/tauri/index.js';
     import { overlayStore } from '#lib/stores/overlay.svelte.js';
     import LicensesModal from './LicensesModal.svelte';
@@ -14,8 +14,6 @@
     let { open = $bindable(false) }: Props = $props();
 
     let showLicenses = $state(false);
-
-    const REPOSITORY = 'https://github.com/loklifay/rinva';
 </script>
 
 <Modal bind:open title={$t('about.title')} icon="info" compact>

@@ -819,6 +819,8 @@
         "available": "Version {version} is available, you have {current}.",
         "notes": "What changed",
         "install": "Update",
+        "openRelease": "Open the release page",
+        "portableDesc": "This is a portable copy: download rinva-portable.exe from the release page and put it in place of this file. Settings in the data folder stay.",
         "later": "Later",
         "checkAgain": "Check again",
         "downloading": "Downloading: {downloaded} of {total}",

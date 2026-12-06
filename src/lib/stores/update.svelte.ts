@@ -7,7 +7,13 @@ export type UpdateStatus =
     | { kind: 'checking' }
     | { kind: 'notConfigured' }
     | { kind: 'upToDate' }
-    | { kind: 'available'; version: string; currentVersion: string; notes: string | null }
+    | {
+          kind: 'available';
+          version: string;
+          currentVersion: string;
+          notes: string | null;
+          portable: boolean;
+      }
     | { kind: 'failed'; message: string };
 
 /**
@@ -35,7 +41,8 @@ function createUpdateStore() {
                               kind: 'available',
                               version: result.version,
                               currentVersion: result.currentVersion,
-                              notes: result.notes
+                              notes: result.notes,
+                              portable: result.portable
                           }
                         : { kind: result.status };
             } catch (e) {

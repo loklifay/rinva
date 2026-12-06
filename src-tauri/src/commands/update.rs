@@ -31,6 +31,9 @@ pub enum UpdateCheck {
         version: String,
         current_version: String,
         notes: Option<String>,
+        /// The installer would put a second copy into the profile instead of updating this one,
+        /// so a portable copy offers the release page.
+        portable: bool,
     },
 }
 
@@ -66,6 +69,7 @@ pub async fn check_for_update(
         version: update.version.clone(),
         current_version: update.current_version.clone(),
         notes: update.body.clone(),
+        portable: crate::app_dirs::is_portable(),
     };
     *pending.0.lock() = Some(Arc::new(update));
 
@@ -79,6 +83,12 @@ pub async fn install_update(
     window: tauri::Window,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> CommandResult<()> {
+    if crate::app_dirs::is_portable() {
+        return Err(CommandError::new(
+            ErrorCode::Internal,
+            "A portable copy is updated from the releases page, not by the installer",
+        ));
+    }
     let update = {
         let guard = pending.0.lock();
         guard.clone()

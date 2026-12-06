@@ -1,14 +1,15 @@
 //! Where the application keeps its state: settings, thumbnail cache, log,
 //! background-removal models and the designer draft.
 //!
-//! The marker file `portable.txt` next to the executable selects the layout. A marker is used
-//! because launching through a file association passes no command-line flags. The layout is
+//! The layout is portable when the executable's name contains `portable` (the published
+//! `rinva-portable.exe`) or the marker file `portable.txt` lies next to it (an installed copy).
+//! Neither needs a command-line flag, which a file association would not pass. The layout is
 //! resolved once per run.
 //!
 //! | Layout | Root |
 //! |--------|------|
 //! | regular | user profile (`%APPDATA%`, `%LOCALAPPDATA%`) |
-//! | portable | `data` subfolder next to `rinva.exe` |
+//! | portable | `data` subfolder next to the executable |
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -16,20 +17,26 @@ use std::sync::LazyLock;
 /// Marker file name; its contents are not read.
 const MARKER: &str = "portable.txt";
 
+/// Part of the executable's file name, in any case, that selects the portable layout.
+const PORTABLE_NAME: &str = "portable";
+
 /// Keeps state apart from the binary and the ONNX plugin libraries.
 const PORTABLE_SUBDIR: &str = "data";
 
 static PORTABLE_ROOT: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let exe = std::env::current_exe().ok()?;
-    portable_root(exe.parent()?)
+    portable_root(&exe)
 });
 
-/// Portable storage root, if the program folder holds the marker file.
-fn portable_root(exe_dir: &Path) -> Option<PathBuf> {
-    exe_dir
-        .join(MARKER)
-        .is_file()
-        .then(|| exe_dir.join(PORTABLE_SUBDIR))
+/// Portable storage root, if the executable is named portable or its folder holds the marker.
+fn portable_root(exe: &Path) -> Option<PathBuf> {
+    let exe_dir = exe.parent()?;
+    let named_portable = exe.file_stem().is_some_and(|stem| {
+        stem.to_string_lossy()
+            .to_lowercase()
+            .contains(PORTABLE_NAME)
+    });
+    (named_portable || exe_dir.join(MARKER).is_file()).then(|| exe_dir.join(PORTABLE_SUBDIR))
 }
 
 /// Whether state lives next to the executable instead of in the user profile.
@@ -165,7 +172,7 @@ mod tests {
         std::fs::write(dir.path().join(MARKER), b"").expect("write marker");
 
         assert_eq!(
-            portable_root(dir.path()),
+            portable_root(&dir.path().join("rinva.exe")),
             Some(dir.path().join(PORTABLE_SUBDIR))
         );
     }
@@ -174,7 +181,7 @@ mod tests {
     fn a_folder_without_the_marker_stays_on_the_profile() {
         let dir = tempfile::tempdir().expect("temp dir");
 
-        assert_eq!(portable_root(dir.path()), None);
+        assert_eq!(portable_root(&dir.path().join("rinva.exe")), None);
     }
 
     #[test]
@@ -182,7 +189,25 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::create_dir(dir.path().join(MARKER)).expect("create directory");
 
-        assert_eq!(portable_root(dir.path()), None);
+        assert_eq!(portable_root(&dir.path().join("rinva.exe")), None);
+    }
+
+    /// The published portable executable has no marker beside it, only its name.
+    #[test]
+    fn an_executable_named_portable_turns_the_layout_portable_without_the_marker() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        for name in [
+            "rinva-portable.exe",
+            "rinva portable (2).exe",
+            "RINVA_PORTABLE.EXE",
+        ] {
+            assert_eq!(
+                portable_root(&dir.path().join(name)),
+                Some(dir.path().join(PORTABLE_SUBDIR)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
