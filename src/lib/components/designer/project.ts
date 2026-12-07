@@ -446,11 +446,13 @@ async function documentFrom(
             throw new ProjectFormatError('malformed');
         }
     }
-    designerLibrary.adoptPatterns(adopted);
 
     const sources = new Map<string, SharedSurface>();
     const linkedReads = new Map<string, Promise<OffscreenCanvas | null>>();
-    const smartFrom = async (stored: StoredSmartObject): Promise<SmartObjectData | null> => {
+    /** Decodes the surfaces. The returned builder normalizes the filters. */
+    const smartFrom = async (
+        stored: StoredSmartObject
+    ): Promise<(() => SmartObjectData) | null> => {
         let source = sources.get(stored.source);
         if (!source) {
             const canvas = await surface(stored.source);
@@ -459,32 +461,30 @@ async function documentFrom(
             sources.set(stored.source, source);
         }
         const mask = await surface(stored.filterMask);
-        const smart: SmartObjectData = {
+        const smart = (): SmartObjectData => ({
             source,
             transform: stored.transform,
             filters: normalizeSmartFilters(stored.filters),
             filtersVisible: stored.filtersVisible,
             filterMask: mask && sharedSurface(mask),
             filterMaskEnabled: stored.filterMaskEnabled
-        };
-        if (!stored.link) return smart;
-        const candidates = [stored.link.path];
-        if (projectPath && stored.link.relativePath) {
-            candidates.unshift(resolveLinkPath(projectPath, stored.link.relativePath));
+        });
+        const { link } = stored;
+        if (!link) return smart;
+        const candidates = [link.path];
+        if (projectPath && link.relativePath) {
+            candidates.unshift(resolveLinkPath(projectPath, link.relativePath));
         }
         for (const path of candidates) {
             const read = linkedReads.get(pathKey(path)) ?? readLinkedFile(path, admitLinked);
             linkedReads.set(pathKey(path), read);
             const fresh = await read;
-            if (fresh) return linkedSmart(smart, fresh, path);
+            if (fresh) return () => linkedSmart(smart(), fresh, path);
         }
-        return {
-            ...smart,
-            link:
-                candidates.length > 1
-                    ? { path: stored.link.path, candidates }
-                    : { path: stored.link.path }
-        };
+        return () => ({
+            ...smart(),
+            link: candidates.length > 1 ? { path: link.path, candidates } : { path: link.path }
+        });
     };
 
     const sharedFrom = async (name: string | undefined): Promise<SharedSurface | null> => {
@@ -492,11 +492,14 @@ async function documentFrom(
         return canvas && sharedSurface(canvas);
     };
 
-    const layers: Layer[] = [];
+    const layerBuilders: (() => Layer)[] = [];
     for (const entry of manifest.layers) {
         const kind: LayerKind = entry.kind ?? 'raster';
         const canvas = await surface(entry.image);
-        layers.push({
+        const mask = await surface(entry.mask);
+        const smart = kind === 'smart' && entry.smart ? await smartFrom(entry.smart) : null;
+        const colorizeResult = entry.colorize ? await sharedFrom(entry.colorize.result) : null;
+        layerBuilders.push(() => ({
             id: entry.id,
             name: entry.name,
             kind,
@@ -508,7 +511,7 @@ async function documentFrom(
             lockPosition: entry.lockPosition ?? false,
             linkId: entry.linkId ?? null,
             canvas,
-            mask: await surface(entry.mask),
+            mask,
             maskEnabled: entry.maskEnabled,
             maskVisible: entry.maskVisible,
             ...normalizeMaskProperties(entry.maskDensity, entry.maskFeather),
@@ -516,14 +519,12 @@ async function documentFrom(
             adjustment: entry.adjustment ? normalizeCorrection(entry.adjustment) : null,
             text: kind === 'text' ? (entry.text ?? null) : null,
             shape: kind === 'shape' ? (entry.shape ?? null) : null,
-            smart: kind === 'smart' && entry.smart ? await smartFrom(entry.smart) : null,
+            smart: smart && smart(),
             clone: kind === 'clone' && entry.clone ? entry.clone : null,
-            colorize: entry.colorize
-                ? normalizeColorizeMask(entry.colorize, await sharedFrom(entry.colorize.result))
-                : null,
+            colorize: entry.colorize ? normalizeColorizeMask(entry.colorize, colorizeResult) : null,
             clipped: entry.clipped ?? false,
             style: normalizeLayerStyle(entry.style)
-        });
+        }));
     }
 
     const selectionCanvas = await surface(manifest.selection?.mask);
@@ -539,6 +540,11 @@ async function documentFrom(
         const mask = canvas && canvasToMask(canvas);
         if (mask) savedSelections.push({ id: crypto.randomUUID(), name: item.name, mask });
     }
+    const samplingArea = await surface(manifest.samplingArea);
+
+    // Adopted only after every decode: a tile may replace one the open document draws.
+    designerLibrary.adoptPatterns(adopted);
+    const layers = layerBuilders.map((build) => build());
 
     return {
         canvasWidth: manifest.canvasWidth,
@@ -556,7 +562,7 @@ async function documentFrom(
         assistants: normalizeAssistants(manifest.assistants),
         globalLight: normalizeGlobalLight(manifest.globalLight),
         selection,
-        samplingArea: await surface(manifest.samplingArea),
+        samplingArea,
         savedSelections,
         paths: manifest.paths ?? [],
         foregroundColor: manifest.foregroundColor ?? '#000000',

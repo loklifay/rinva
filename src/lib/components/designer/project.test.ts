@@ -46,7 +46,14 @@ import {
     setAsideRecovery
 } from './project';
 import type { ProjectManifest } from './projectFormat';
-import { DEFAULT_PATTERN, isKnownPattern, newUserPatternId, registerUserPattern } from './patterns';
+import {
+    DEFAULT_PATTERN,
+    isKnownPattern,
+    newUserPatternId,
+    registerUserPattern,
+    userPattern,
+    type UserPatternId
+} from './patterns';
 import { newSmartFilter, newSmartObject, sharedSurface } from './smartObjects';
 import { newCloneLayer } from './cloneLayers';
 import { newColorizeMask } from './colorizeMask';
@@ -586,7 +593,7 @@ describe('fill layer in a project', () => {
 describe('user patterns in a project', () => {
     /** Saves a document filled with a user pattern and returns what was written. */
     async function savedWithUserPattern(): Promise<{
-        id: string;
+        id: UserPatternId;
         manifest: ProjectManifest;
         blobs: ProjectBlob[];
     }> {
@@ -641,6 +648,19 @@ describe('user patterns in a project', () => {
             pattern: DEFAULT_PATTERN,
             scale: 100
         });
+    });
+
+    it('a project with a corrupted layer leaves the session tile under the same id', async () => {
+        const { id, manifest, blobs } = await savedWithUserPattern();
+        const known = userPattern(id);
+        vi.mocked(loadDesignerRecovery).mockResolvedValue({ manifest, blobs });
+        // The tile decodes first, then the background layer.
+        vi.mocked(createImageBitmap)
+            .mockResolvedValueOnce({ width: WIDTH, height: HEIGHT, close: () => {} } as ImageBitmap)
+            .mockRejectedValueOnce(new Error('corrupted'));
+
+        await expect(readRecovery()).rejects.toMatchObject({ reason: 'malformed' });
+        expect(userPattern(id)).toBe(known);
     });
 });
 
