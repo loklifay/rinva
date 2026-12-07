@@ -185,10 +185,36 @@ describe('dropdown list', () => {
         trigger.click();
         flushSync();
 
-        options()[0].dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+        options()[0].click();
         flushSync();
 
         expect(changes).toEqual(['system']);
         expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    });
+
+    it('releasing a secondary button over an option leaves the selection alone', () => {
+        const changes: string[] = [];
+        const trigger = render({ onchange: (next: string) => changes.push(next) });
+        trigger.click();
+        flushSync();
+
+        options()[0].dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 2 }));
+        options()[0].dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 2 }));
+        flushSync();
+
+        expect(changes).toEqual([]);
+        expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    });
+
+    it('pressing on the list keeps focus on the combobox', () => {
+        const trigger = render();
+        trigger.click();
+        flushSync();
+        trigger.focus();
+
+        const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+        options()[2].dispatchEvent(press);
+
+        expect(press.defaultPrevented).toBe(true);
     });
 });

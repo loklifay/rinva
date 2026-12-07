@@ -239,12 +239,14 @@
             class:drop-up={dropUp}
             role="listbox"
             aria-label={label}
+            onmousedown={(event) => event.preventDefault()}
         >
             {#each options as option, index (option.value)}
                 <!-- Not `separator`: an ARIA listbox owns only options and groups. -->
                 {#if option.sectionStart && index > 0}
                     <li class="select-separator" role="none"></li>
                 {/if}
+                <!-- svelte-ignore a11y_click_events_have_key_events (keys go to the combobox via aria-activedescendant) -->
                 <li
                     id={optionId(index)}
                     class="select-option"
@@ -253,7 +255,7 @@
                     role="option"
                     aria-selected={option.value === value}
                     aria-disabled={option.disabled}
-                    onpointerup={() => choose(index)}
+                    onclick={() => choose(index)}
                     onpointermove={() => {
                         if (!option.disabled) activeIndex = index;
                     }}
