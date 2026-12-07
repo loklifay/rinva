@@ -4,6 +4,7 @@
 //! as events.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -15,7 +16,32 @@ use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 
 /// The update found by the last check, so that the release shown to the user is the one installed.
 #[derive(Default)]
-pub struct PendingUpdate(Mutex<Option<Arc<Update>>>);
+pub struct PendingUpdate {
+    found: Mutex<Option<Arc<Update>>>,
+    installing: AtomicBool,
+}
+
+impl PendingUpdate {
+    /// One installation attempt at a time.
+    fn begin_install(&self) -> CommandResult<Installing<'_>> {
+        if self.installing.swap(true, Ordering::AcqRel) {
+            return Err(CommandError::new(
+                ErrorCode::Internal,
+                "An update is already being installed",
+            ));
+        }
+        Ok(Installing(&self.installing))
+    }
+}
+
+/// Ends the installation attempt on drop.
+struct Installing<'a>(&'a AtomicBool);
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Minimum gap between progress events; downloads deliver thousands of chunks.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
@@ -61,7 +87,7 @@ pub async fn check_for_update(
     let found = app.updater()?.check().await?;
 
     let Some(update) = found else {
-        *pending.0.lock() = None;
+        *pending.found.lock() = None;
         return Ok(UpdateCheck::UpToDate);
     };
 
@@ -71,17 +97,19 @@ pub async fn check_for_update(
         notes: update.body.clone(),
         portable: crate::app_dirs::is_portable(),
     };
-    *pending.0.lock() = Some(Arc::new(update));
+    *pending.found.lock() = Some(Arc::new(update));
 
     Ok(check)
 }
 
+/// Installs `version`, refusing if a later check replaced it.
 /// On Windows success never returns: the plugin exits right after launching the installer, which
 /// restarts the app (`installMode: passive`, `/P /R` for NSIS).
 #[tauri::command]
 pub async fn install_update(
     window: tauri::Window,
     pending: tauri::State<'_, PendingUpdate>,
+    version: String,
 ) -> CommandResult<()> {
     if crate::app_dirs::is_portable() {
         return Err(CommandError::new(
@@ -89,16 +117,18 @@ pub async fn install_update(
             "A portable copy is updated from the releases page, not by the installer",
         ));
     }
-    let update = {
-        let guard = pending.0.lock();
-        guard.clone()
-    }
-    .ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::Internal,
-            "install_update called before a successful check",
-        )
-    })?;
+    let _installing = pending.begin_install()?;
+    let update = pending
+        .found
+        .lock()
+        .clone()
+        .filter(|update| update.version == version)
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::UpdateOfferChanged,
+                format!("The last check no longer offers version {version}"),
+            )
+        })?;
 
     let mut downloaded: u64 = 0;
     let mut last_emit: Option<Instant> = None;
@@ -137,4 +167,24 @@ pub async fn install_update(
     .context("Task failed")??;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_installation_waits_for_the_first_to_end() {
+        let pending = PendingUpdate::default();
+
+        let first = pending.begin_install().expect("the first attempt starts");
+        assert!(
+            pending.begin_install().is_err(),
+            "a second attempt must not start while the first runs"
+        );
+        drop(first);
+        let _retry = pending
+            .begin_install()
+            .expect("a retry starts after the first attempt ends");
+    }
 }

@@ -28,9 +28,9 @@ export async function checkForUpdate(): Promise<UpdateCheck> {
 }
 
 /**
- * Downloads and runs the installer. The promise settles only on failure: on success the
- * app exits so the installer can overwrite `rinva.exe`.
+ * Downloads and runs the installer for `version`. The promise settles only on failure: on
+ * success the app exits so the installer can overwrite `rinva.exe`.
  */
-export async function installUpdate(): Promise<void> {
-    return await invoke('install_update');
+export async function installUpdate(version: string): Promise<void> {
+    return await invoke('install_update', { version });
 }

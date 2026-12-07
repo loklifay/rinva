@@ -47,7 +47,21 @@
         if (open && updateStore.status.kind === 'idle') void updateStore.check();
     });
 
+    /** Set on click, before `installing` turns on. */
+    let attempting = false;
+
     async function install() {
+        if (attempting || status.kind !== 'available') return;
+        attempting = true;
+        try {
+            await attemptInstall(status.version);
+        } finally {
+            attempting = false;
+        }
+    }
+
+    /** `version` is the release on screen at the click. */
+    async function attemptInstall(version: string) {
         // On success the installer ends the process without the usual close path.
         if (!(await prepareAppExit(() => settingsStore.flush()))) return;
         installError = null;
@@ -72,7 +86,7 @@
             );
 
             // Does not return on success: the app exits to run the installer.
-            await installUpdate();
+            await installUpdate(version);
         } catch (e) {
             console.error('Update install failed:', e);
             installError = errorText(e);

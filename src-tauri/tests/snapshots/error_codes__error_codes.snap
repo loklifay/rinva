@@ -48,6 +48,7 @@ expression: keys
   "update.manifestInvalid",
   "update.signatureInvalid",
   "update.installFailed",
+  "update.offerChanged",
   "print.failed",
   "print.marginsTooLarge",
   "clipboard.unsupported",

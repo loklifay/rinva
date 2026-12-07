@@ -93,6 +93,24 @@ describe('installing an update', () => {
         await vi.waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
     });
 
+    it('a second click while the exit is prepared starts no second attempt', async () => {
+        let finishPreparing: (ready: boolean) => void = () => {};
+        prepareAppExit.mockImplementation(
+            () => new Promise<boolean>((resolve) => (finishPreparing = resolve))
+        );
+        listen.mockResolvedValue(() => {});
+        installUpdate.mockImplementation(() => new Promise(() => {}));
+        const install = render();
+
+        install.click();
+        install.click();
+        finishPreparing(true);
+
+        await vi.waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+        expect(prepareAppExit).toHaveBeenCalledTimes(1);
+        expect(installUpdate).toHaveBeenCalledWith('2.0.0');
+    });
+
     it('a failed attempt removes its progress listeners', async () => {
         prepareAppExit.mockResolvedValue(true);
         const unlisteners: Array<ReturnType<typeof vi.fn>> = [];

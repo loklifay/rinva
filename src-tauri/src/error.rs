@@ -81,6 +81,8 @@ pub enum ErrorCode {
     UpdateSignatureInvalid,
     /// The artifact was downloaded but could not be installed.
     UpdateInstallFailed,
+    /// A check replaced the release the user confirmed before its installation started.
+    UpdateOfferChanged,
 
     PrintFailed,
     MarginsTooLarge,
@@ -146,6 +148,7 @@ impl ErrorCode {
             Self::UpdateManifestInvalid => "update.manifestInvalid",
             Self::UpdateSignatureInvalid => "update.signatureInvalid",
             Self::UpdateInstallFailed => "update.installFailed",
+            Self::UpdateOfferChanged => "update.offerChanged",
             Self::PrintFailed => "print.failed",
             Self::MarginsTooLarge => "print.marginsTooLarge",
             Self::ClipboardUnsupported => "clipboard.unsupported",
@@ -158,7 +161,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -204,6 +207,7 @@ impl ErrorCode {
         Self::UpdateManifestInvalid,
         Self::UpdateSignatureInvalid,
         Self::UpdateInstallFailed,
+        Self::UpdateOfferChanged,
         Self::PrintFailed,
         Self::MarginsTooLarge,
         Self::ClipboardUnsupported,
