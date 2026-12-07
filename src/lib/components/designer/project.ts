@@ -172,20 +172,29 @@ function collectProject(projectPath: string | null): CollectedProject {
     const encodeLayer = (name: string, layerId: string, canvas: OffscreenCanvas | null) =>
         canvas ? add(name, encodeLayerSurface(layerId, canvas)) : undefined;
 
-    const sources = new Map<string, string>();
-    const smartOf = (index: number, smart: SmartObjectData): StoredSmartObject => {
-        let source = sources.get(smart.source.id);
-        if (!source) {
-            source = `smart/${sources.size}.png`;
-            sources.set(smart.source.id, source);
-            encodeShared(source, smart.source);
-        }
+    /** Names one file per [`SharedSurface`], however many layers share it. */
+    const sharedNames = (folder: string) => {
+        const names = new Map<string, string>();
+        return (surface: SharedSurface): string => {
+            let name = names.get(surface.id);
+            if (!name) {
+                name = `${folder}/${names.size}.png`;
+                names.set(surface.id, name);
+                encodeShared(name, surface);
+            }
+            return name;
+        };
+    };
+    const sourceName = sharedNames('smart');
+    const filterMaskName = sharedNames('smart-masks');
+
+    const smartOf = (smart: SmartObjectData): StoredSmartObject => {
         return {
-            source,
+            source: sourceName(smart.source),
             transform: smart.transform,
             filters: smart.filters.map((filter) => ({ ...filter })),
             filtersVisible: smart.filtersVisible,
-            filterMask: encodeShared(`smart-masks/${index}.png`, smart.filterMask),
+            filterMask: smart.filterMask ? filterMaskName(smart.filterMask) : undefined,
             filterMaskEnabled: smart.filterMaskEnabled,
             // Preferred candidate: a missing link keeps its relative path, not a stale absolute.
             link: smart.link
@@ -237,7 +246,7 @@ function collectProject(projectPath: string | null): CollectedProject {
             adjustment: layer.adjustment ?? undefined,
             text: layer.text ?? undefined,
             shape: layer.shape ?? undefined,
-            smart: layer.smart ? smartOf(index, layer.smart) : undefined,
+            smart: layer.smart ? smartOf(layer.smart) : undefined,
             clone: layer.clone ?? undefined,
             colorize: layer.colorize ? colorizeOf(index, layer.colorize) : undefined,
             clipped: layer.clipped,
@@ -450,26 +459,41 @@ async function documentFrom(
         }
     }
 
-    const sources = new Map<string, SharedSurface>();
+    const sharedFrom = async (name: string | undefined): Promise<SharedSurface | null> => {
+        const canvas = await surface(name);
+        return canvas && sharedSurface(canvas);
+    };
+
+    /** Decodes each file once: layers that name one file share its surface. */
+    const sharedOnce = () => {
+        const decoded = new Map<string, SharedSurface | null>();
+        return async (name: string | undefined): Promise<SharedSurface | null> => {
+            if (name === undefined) return null;
+            let shared = decoded.get(name);
+            if (shared === undefined) {
+                shared = await sharedFrom(name);
+                decoded.set(name, shared);
+            }
+            return shared;
+        };
+    };
+    const sourceFrom = sharedOnce();
+    const filterMaskFrom = sharedOnce();
+
     const linkedReads = new Map<string, Promise<OffscreenCanvas | null>>();
     /** Decodes the surfaces. The returned builder normalizes the filters. */
     const smartFrom = async (
         stored: StoredSmartObject
     ): Promise<(() => SmartObjectData) | null> => {
-        let source = sources.get(stored.source);
-        if (!source) {
-            const canvas = await surface(stored.source);
-            if (!canvas) return null;
-            source = sharedSurface(canvas);
-            sources.set(stored.source, source);
-        }
-        const mask = await surface(stored.filterMask);
+        const source = await sourceFrom(stored.source);
+        if (!source) return null;
+        const filterMask = await filterMaskFrom(stored.filterMask);
         const smart = (): SmartObjectData => ({
             source,
             transform: stored.transform,
             filters: normalizeSmartFilters(stored.filters),
             filtersVisible: stored.filtersVisible,
-            filterMask: mask && sharedSurface(mask),
+            filterMask,
             filterMaskEnabled: stored.filterMaskEnabled
         });
         const { link } = stored;
@@ -488,11 +512,6 @@ async function documentFrom(
             ...smart(),
             link: candidates.length > 1 ? { path: link.path, candidates } : { path: link.path }
         });
-    };
-
-    const sharedFrom = async (name: string | undefined): Promise<SharedSurface | null> => {
-        const canvas = await surface(name);
-        return canvas && sharedSurface(canvas);
     };
 
     const layerBuilders: (() => Layer)[] = [];

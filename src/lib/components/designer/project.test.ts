@@ -1010,7 +1010,7 @@ describe('clone layers in a project', () => {
 });
 
 describe('smart objects in a project', () => {
-    // A duplicate shares its source with the original: one file, and one canvas after opening.
+    // A duplicate shares its source and filter mask with the original.
     it('reopen with the source, filters and the filter mask', async () => {
         const source = new OffscreenCanvas(WIDTH, HEIGHT);
         const transform: Affine = [0.5, 0, 0, 0.5, 2, 1];
@@ -1040,6 +1040,7 @@ describe('smart objects in a project', () => {
         const document = await readRecovery();
 
         expect(blobs.filter((blob) => blob.name.startsWith('smart/'))).toHaveLength(1);
+        expect(blobs.filter((blob) => blob.name.startsWith('smart-masks/'))).toHaveLength(1);
         const [original, copy] = document.layers.slice(1);
         expect(original).toMatchObject({
             kind: 'smart',
@@ -1055,6 +1056,40 @@ describe('smart objects in a project', () => {
         });
         expect(original.smart?.filterMask?.canvas.width).toBe(WIDTH);
         expect(copy.smart?.source).toBe(original.smart?.source);
+        expect(copy.smart?.filterMask).toBe(original.smart?.filterMask);
+    });
+
+    it('filter masks stored under a name per layer reopen as separate masks', async () => {
+        designerStore.addVectorLayer('Object', {
+            kind: 'smart',
+            smart: {
+                ...newSmartObject(new OffscreenCanvas(WIDTH, HEIGHT), [1, 0, 0, 1, 0, 0]),
+                filterMask: sharedSurface(new OffscreenCanvas(WIDTH, HEIGHT))
+            }
+        });
+        designerStore.duplicateLayer(designerStore.state.activeLayerId!, 'copy');
+        await saveRecovery();
+        const { manifest, blobs } = lastRecovery();
+        const [, original, copy] = manifest.layers;
+        const mask = blobs.find((blob) => blob.name === original.smart?.filterMask)!;
+        vi.mocked(loadDesignerRecovery).mockResolvedValue({
+            manifest: {
+                ...manifest,
+                layers: [
+                    manifest.layers[0],
+                    original,
+                    { ...copy, smart: { ...copy.smart!, filterMask: 'smart-masks/2.png' } }
+                ]
+            },
+            blobs: [...blobs, { ...mask, name: 'smart-masks/2.png' }]
+        });
+
+        const document = await readRecovery();
+
+        const [reopened, reopenedCopy] = document.layers.slice(1);
+        expect(reopened.smart?.filterMask).not.toBeNull();
+        expect(reopenedCopy.smart?.filterMask).not.toBeNull();
+        expect(reopenedCopy.smart?.filterMask).not.toBe(reopened.smart?.filterMask);
     });
 
     it('a smart object with vector parameters is rejected as corrupted', async () => {

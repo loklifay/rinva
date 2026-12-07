@@ -497,6 +497,7 @@ export function checkSurfaces(
     };
 
     const sources = new Set<string>();
+    const filterMasks = new Set<string>();
     for (const layer of manifest.layers) {
         if (layer.image !== undefined) measure(layer.image, true);
         if (layer.mask !== undefined) measure(layer.mask, true);
@@ -504,7 +505,11 @@ export function checkSurfaces(
             sources.add(layer.smart.source);
             measure(layer.smart.source, false);
         }
-        if (layer.smart?.filterMask !== undefined) measure(layer.smart.filterMask, true);
+        const filterMask = layer.smart?.filterMask;
+        if (filterMask !== undefined && !filterMasks.has(filterMask)) {
+            filterMasks.add(filterMask);
+            measure(filterMask, true);
+        }
         if (layer.colorize?.result !== undefined) measure(layer.colorize.result, true);
     }
     if (manifest.selection) measure(manifest.selection.mask, true);
