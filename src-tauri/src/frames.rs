@@ -733,11 +733,11 @@ mod tests {
 
         assert!(
             !gif_declares_transparency(&opaque.to_string_lossy()).expect("opaque"),
-            "непрозрачный GIF не объявляет прозрачного цвета"
+            "an opaque GIF declares no transparent color"
         );
         assert!(
             gif_declares_transparency(&clear.to_string_lossy()).expect("clear"),
-            "GIF с прозрачным пикселем объявляет прозрачный цвет"
+            "a GIF with a transparent pixel declares a transparent color"
         );
     }
 
@@ -745,7 +745,7 @@ mod tests {
     fn truncated_gif_reports_no_transparency() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("cut.gif");
-        std::fs::write(&path, b"GIF89a   ").expect("write");
+        std::fs::write(&path, b"GIF89a\x08\x00\x08\x00\x00").expect("write");
 
         assert!(!gif_declares_transparency(&path.to_string_lossy()).expect("truncated"));
     }
