@@ -185,8 +185,22 @@ fn create_hbitmap(thumbnail: &raster::Thumbnail) -> Result<HBITMAP> {
     Ok(hbitmap)
 }
 
+/// Holds a module lock while alive.
 #[implement(IClassFactory)]
 struct ClassFactory;
+
+impl ClassFactory {
+    fn new() -> Self {
+        module_lock();
+        Self
+    }
+}
+
+impl Drop for ClassFactory {
+    fn drop(&mut self) {
+        module_unlock();
+    }
+}
 
 impl IClassFactory_Impl for ClassFactory_Impl {
     fn CreateInstance(
@@ -240,7 +254,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
-    let factory: IClassFactory = ClassFactory.into();
+    let factory: IClassFactory = ClassFactory::new().into();
     // SAFETY: `riid` and `ppv` come from COM; `query` writes the interface into the slot.
     unsafe { factory.query(riid, ppv) }
 }
@@ -251,5 +265,24 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
         S_OK
     } else {
         S_FALSE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_class_factory_keeps_the_module_loaded() {
+        let mut slot: *mut c_void = std::ptr::null_mut();
+        // SAFETY: both GUIDs are live locals and `slot` is a valid out-pointer for the interface.
+        let status =
+            unsafe { DllGetClassObject(&CLSID_SVG_THUMBNAIL, &IClassFactory::IID, &raw mut slot) };
+        assert_eq!(status, S_OK);
+        assert_eq!(DllCanUnloadNow(), S_FALSE);
+
+        // SAFETY: `DllGetClassObject` succeeded, so `slot` owns one reference to an `IClassFactory`.
+        drop(unsafe { IClassFactory::from_raw(slot) });
+        assert_eq!(DllCanUnloadNow(), S_OK);
     }
 }
