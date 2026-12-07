@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::Emitter;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-use crate::error::{CommandError, CommandResult, ErrorCode};
+use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 
 /// The update found by the last check, so that the release shown to the user is the one installed.
 #[derive(Default)]
@@ -127,7 +127,14 @@ pub async fn install_update(
         }
     };
 
-    update.download_and_install(on_chunk, on_finish).await?;
+    let bytes = update.download(on_chunk, on_finish).await?;
+    tokio::task::spawn_blocking(move || {
+        // The plugin exits the process without `RunEvent::Exit`.
+        let _halted = crate::file_edit::halt(crate::file_edit::EXIT_WAIT);
+        update.install(bytes)
+    })
+    .await
+    .context("Task failed")??;
 
     Ok(())
 }

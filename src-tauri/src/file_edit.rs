@@ -7,7 +7,7 @@
 //!
 //! So the whole cycle runs under [`FileEdit`], and functions that publish metadata take it
 //! instead of a path. Saving pixels over a file and name operations ([`FileEditSet`]) share the
-//! same queue. Serialization applies within the process only.
+//! same queue. Serialization applies within the process only. [`halt`] stops it before exit.
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::utils::path_compare_key;
@@ -18,11 +18,60 @@ use std::path::Path;
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Keys of paths being edited right now.
-static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+#[derive(Default)]
+struct Edits {
+    /// Keys of paths being edited right now.
+    active: HashSet<String>,
+    /// Live [`EditsHalted`] values. New edits wait while any exists.
+    halts: usize,
+}
 
-/// Wakes all waiters when an edit finishes; concurrent edits are few.
-static FINISHED: Condvar = Condvar::new();
+#[derive(Default)]
+struct EditQueue {
+    edits: Mutex<Edits>,
+    /// Wakes all waiters when an edit finishes or edits resume. Concurrent edits are few.
+    finished: Condvar,
+}
+
+impl EditQueue {
+    fn take(&self, keys: &[String]) {
+        let mut edits = self.edits.lock();
+        while edits.halts > 0 || keys.iter().any(|key| edits.active.contains(key)) {
+            self.finished.wait(&mut edits);
+        }
+        edits.active.extend(keys.iter().cloned());
+    }
+
+    fn release(&self, keys: &[String]) {
+        let mut edits = self.edits.lock();
+        for key in keys {
+            edits.active.remove(key);
+        }
+        drop(edits);
+        self.finished.notify_all();
+    }
+
+    fn halt(&'static self, limit: Duration) -> EditsHalted {
+        let deadline = Instant::now() + limit;
+        let mut edits = self.edits.lock();
+        edits.halts += 1;
+        while !edits.active.is_empty() {
+            if self.finished.wait_until(&mut edits, deadline).timed_out() {
+                tracing::warn!(
+                    "{} file edits still running after {limit:?}",
+                    edits.active.len()
+                );
+                break;
+            }
+        }
+        EditsHalted {
+            queue: self,
+            resume: true,
+        }
+    }
+}
+
+static QUEUE: LazyLock<EditQueue> = LazyLock::new(EditQueue::default);
 
 /// Whether two spellings name one file, by the key [`FileEdit::targets`] compares.
 pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
@@ -59,11 +108,7 @@ impl FileEdit {
     /// the rayon pool. Not reentrant: nested steps take the held edit as a parameter.
     pub fn begin(path: &str) -> FileEdit {
         let key = edit_key(Path::new(path));
-        let mut active = ACTIVE.lock();
-        while active.contains(&key) {
-            FINISHED.wait(&mut active);
-        }
-        active.insert(key.clone());
+        QUEUE.take(std::slice::from_ref(&key));
         FileEdit {
             path: path.to_string(),
             key,
@@ -100,8 +145,7 @@ impl Drop for FileEdit {
         {
             record_own_edit(*before, after);
         }
-        ACTIVE.lock().remove(&self.key);
-        FINISHED.notify_all();
+        QUEUE.release(std::slice::from_ref(&self.key));
     }
 }
 
@@ -187,23 +231,45 @@ impl FileEditSet {
         keys.sort_unstable();
         keys.dedup();
 
-        let mut active = ACTIVE.lock();
-        while keys.iter().any(|key| active.contains(key)) {
-            FINISHED.wait(&mut active);
-        }
-        active.extend(keys.iter().cloned());
+        QUEUE.take(&keys);
         FileEditSet { keys }
     }
 }
 
 impl Drop for FileEditSet {
     fn drop(&mut self) {
-        let mut active = ACTIVE.lock();
-        for key in &self.keys {
-            active.remove(key);
+        QUEUE.release(&self.keys);
+    }
+}
+
+/// How long an exit waits for running edits.
+pub const EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Stops new edits from starting and waits up to `limit` for running ones to end.
+pub fn halt(limit: Duration) -> EditsHalted {
+    QUEUE.halt(limit)
+}
+
+/// New edits wait while this lives. Dropping it lets them start again.
+#[must_use = "dropping the value lets new edits start at once"]
+pub struct EditsHalted {
+    queue: &'static EditQueue,
+    resume: bool,
+}
+
+impl EditsHalted {
+    /// For the process exit: edits stay halted until the process ends.
+    pub fn for_good(mut self) {
+        self.resume = false;
+    }
+}
+
+impl Drop for EditsHalted {
+    fn drop(&mut self) {
+        if self.resume {
+            self.queue.edits.lock().halts -= 1;
+            self.queue.finished.notify_all();
         }
-        drop(active);
-        FINISHED.notify_all();
     }
 }
 
@@ -505,6 +571,47 @@ mod tests {
             waiting
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the set must start after the edit ends");
+        });
+    }
+
+    /// A queue of its own: halting the shared one would stall edits of tests running in parallel.
+    #[test]
+    fn a_halt_waits_for_running_edits_and_parks_new_ones() {
+        static QUEUE: LazyLock<EditQueue> = LazyLock::new(EditQueue::default);
+        let running = ["running".to_string()];
+        QUEUE.take(&running);
+
+        let (halted, halt_returned) = mpsc::channel();
+        let (started, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                halted
+                    .send(QUEUE.halt(Duration::from_secs(60)))
+                    .expect("send");
+            });
+            assert!(
+                halt_returned
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err(),
+                "the halt must not return while an edit runs"
+            );
+            QUEUE.release(&running);
+            let gate = halt_returned
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the halt must return after the running edit ends");
+
+            scope.spawn(move || {
+                QUEUE.take(&["new".to_string()]);
+                started.send(()).expect("send");
+            });
+            assert!(
+                waiting.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a new edit must not start while edits are halted"
+            );
+            drop(gate);
+            waiting
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the new edit must start once the halt is dropped");
         });
     }
 }
