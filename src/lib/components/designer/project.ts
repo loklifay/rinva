@@ -315,19 +315,21 @@ function collectProject(projectPath: string | null): CollectedProject {
     return { revision: state.revision, manifest, blobs: Promise.all(pending) };
 }
 
-/**
- * @returns the revision written. The snapshot is taken at call time. Refuses with
- * [`ProjectFormatError`] what opening would refuse, before anything is written.
- */
-export async function saveProject(path: string): Promise<number> {
-    const { revision, manifest, blobs } = collectProject(path);
-    const surfaces = await blobs;
+/** Refuses with [`ProjectFormatError`] what opening would refuse, so nothing unreadable is written. */
+async function checkOpenable(manifest: ProjectManifest, surfaces: RecoveryBlob[]): Promise<void> {
     checkSurfaces(
         // The manifest reaches the reader as JSON, so it is checked in that form.
         parseManifest(JSON.parse(JSON.stringify(manifest))),
         new Map(surfaces.map((surface) => [surface.name, surface.bytes])),
         decodedBudget(await physicalMemoryBytes())
     );
+}
+
+/** @returns the revision written. The snapshot is taken at call time. */
+export async function saveProject(path: string): Promise<number> {
+    const { revision, manifest, blobs } = collectProject(path);
+    const surfaces = await blobs;
+    await checkOpenable(manifest, surfaces);
     await saveDesignerProject(path, manifest, surfaces);
     return revision;
 }
@@ -346,8 +348,8 @@ function enqueueRecovery<T>(task: () => Promise<T>): Promise<T> {
 let storedSurfaces: ReadonlySet<string> = new Set();
 
 /**
- * Writes the autosave draft; the snapshot is taken at once and only the write is queued. Retries
- * with bytes if files from [`storedSurfaces`] are missing from the draft.
+ * Writes the autosave draft unless opening would refuse it. The snapshot is taken at once, only
+ * the write is queued. Retries with bytes if files from [`storedSurfaces`] are missing.
  */
 export function saveRecovery(): Promise<void> {
     const { manifest, blobs } = collectProject(null);
@@ -355,6 +357,7 @@ export function saveRecovery(): Promise<void> {
     blobs.catch(() => undefined);
     return enqueueRecovery(async () => {
         const surfaces = await blobs;
+        await checkOpenable(manifest, surfaces);
         const missing = await saveDesignerRecovery(manifest, surfaces, storedSurfaces);
         if (missing.length > 0) {
             const lost = new Set(missing);

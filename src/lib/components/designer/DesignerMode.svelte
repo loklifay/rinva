@@ -654,7 +654,9 @@
             logError('Autosave failed', error);
             if (!autosaveFailing) {
                 autosaveFailing = true;
-                toast.warning(`${$t('designer.recovery.autosaveFailed')}: ${errorText(error)}`);
+                toast.warning(
+                    `${$t('designer.recovery.autosaveFailed')}: ${projectErrorText(error)}`
+                );
             }
         } finally {
             autosaveBusy = false;

@@ -246,6 +246,16 @@ describe('autosave draft', () => {
         expect([...vi.mocked(saveDesignerRecovery).mock.lastCall![2]]).toEqual([]);
     });
 
+    it('a draft that opening would refuse as too large leaves the previous draft in place', async () => {
+        await saveRecovery();
+        // Half of physical memory is the budget: here one and a half layers.
+        vi.mocked(physicalMemoryBytes).mockResolvedValueOnce(WIDTH * HEIGHT * 4 * 3);
+        designerStore.addLayer('Layer 2');
+
+        await expect(saveRecovery()).rejects.toMatchObject({ reason: 'tooLarge' });
+        expect(saveDesignerRecovery).toHaveBeenCalledTimes(1);
+    });
+
     it('a repeated write sends bytes only for files that were missing from the draft', async () => {
         designerStore.addLayer('Layer 2');
         await saveRecovery();
