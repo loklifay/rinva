@@ -158,7 +158,7 @@
         });
 
         const failedToListen = (event: string) => (error: unknown) =>
-            console.error(`Failed to listen for ${event}:`, error);
+            logError(`Failed to listen for ${event}`, error);
         const openFromExplorer = async () => {
             if (!(await mayLeaveDesignerDocument())) return;
             if (await openRequestedFiles()) settingsStore.showViewerForOpenedFile();

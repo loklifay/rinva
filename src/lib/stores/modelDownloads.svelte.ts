@@ -2,6 +2,7 @@ import { listen } from '@tauri-apps/api/event';
 import { downloadModel } from '#lib/services/tauri/backgroundService.js';
 import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
 import { errorText, isCancelled } from '#lib/errors.js';
+import { logError } from '#lib/services/diagnostics.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 
 interface ActiveDownload {
@@ -32,7 +33,7 @@ function createModelDownloads() {
             () => {},
             (e: unknown) => {
                 subscription = null;
-                console.error('Failed to listen for model-download-progress:', e);
+                logError('Failed to listen for model-download-progress', e);
             }
         );
         return subscription;
