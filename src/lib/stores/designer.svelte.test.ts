@@ -352,6 +352,35 @@ describe('saving over the document file', () => {
 
         expect(designerStore.saveOver('C:/photos/cat.png')).toBe('refuse');
     });
+
+    it('a restored draft does not inherit the version of the image opened before it', () => {
+        designerStore.setFileRevision('C:/photos/cat.png', '1.2.3.4');
+
+        designerStore.installDocument(
+            {
+                canvasWidth: WIDTH,
+                canvasHeight: HEIGHT,
+                layers: designerStore.state.layers,
+                layerGroups: [],
+                activeLayerId: designerStore.state.activeLayerId,
+                layerCounter: 1,
+                guides: [],
+                assistants: [],
+                globalLight: { angle: 120, altitude: 30 },
+                selection: null,
+                samplingArea: null,
+                savedSelections: [],
+                paths: [],
+                foregroundColor: '#000000',
+                backgroundColor: '#FFFFFF',
+                sourcePath: 'C:/photos/cat.png'
+            },
+            { imagePath: 'C:/photos/cat.png', projectPath: null, saved: false }
+        );
+
+        expect(designerStore.state.imagePath).toBe('C:/photos/cat.png');
+        expect(designerStore.saveOver('C:/photos/cat.png')).toBe('refuse');
+    });
 });
 
 describe('multi-layer selection', () => {

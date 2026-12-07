@@ -979,13 +979,14 @@ function createDesignerStore() {
         },
 
         /**
-         * History is dropped because entries are diffs against their neighbors.
-         * `origin.saved` is false for a restored draft.
+         * History is dropped because entries are diffs against their neighbors. The pixels did not
+         * come from any version of `origin.imagePath`, so Save over it is asked about.
          */
         installDocument(document: ProjectDocument, origin: DocumentOrigin) {
             clearHistory();
             touch();
             savedRevision = origin.saved ? revision : null;
+            documentFile = null;
             state.imagePath = origin.imagePath;
             state.projectPath = origin.projectPath;
             state.active = true;
