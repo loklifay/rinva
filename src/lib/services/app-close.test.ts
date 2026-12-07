@@ -1,6 +1,10 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { designerStore } from '#lib/stores/designer.svelte.js';
-import { registerDraftCleanup, trackDraftWork } from '#lib/stores/designerSession.svelte.js';
+import {
+    designerSession,
+    registerDraftCleanup,
+    trackDraftWork
+} from '#lib/stores/designerSession.svelte.js';
 import { createAppClose, type AppCloseDeps } from './app-close';
 import { registerDesignerLeave } from './designer-leave';
 
@@ -46,6 +50,20 @@ describe('closing the window in resident mode', () => {
 
         expect(window.hide).toHaveBeenCalledTimes(1);
         expect(window.close).not.toHaveBeenCalled();
+    });
+
+    it('hiding keeps unsaved designer edits without asking about them', async () => {
+        designerStore.activate('', 8, 8);
+        designerStore.markUnsaved();
+        const leave = vi.fn(async () => true);
+        unregister = registerDesignerLeave(leave);
+        const { window, appClose, event } = closer({ residentTrayActive: async () => true });
+
+        await appClose.onCloseRequested(event);
+
+        expect(leave).not.toHaveBeenCalled();
+        expect(designerSession.hasUnsavedChanges).toBe(true);
+        expect(window.hide).toHaveBeenCalledTimes(1);
     });
 
     it('without a tray icon the window closes', async () => {

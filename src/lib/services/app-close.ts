@@ -23,7 +23,7 @@ export async function prepareAppExit(flushSettings: () => Promise<void>): Promis
 
 /**
  * Window close and quit. An approved close fires the event again. Resident mode hides the window
- * to keep WebView2 warm, but only while its tray icon exists.
+ * to keep WebView2 warm, but only while its tray icon exists. Hiding asks nothing.
  */
 export function createAppClose(deps: AppCloseDeps) {
     let confirmed = false;
@@ -32,11 +32,11 @@ export function createAppClose(deps: AppCloseDeps) {
         async onCloseRequested(event: { preventDefault(): void }): Promise<void> {
             if (confirmed) return;
             event.preventDefault();
-            if (!(await prepareAppExit(deps.flushSettings))) return;
             if (await deps.residentTrayActive().catch(() => false)) {
                 await deps.window.hide();
                 return;
             }
+            if (!(await prepareAppExit(deps.flushSettings))) return;
             confirmed = true;
             await deps.window.close();
         },
