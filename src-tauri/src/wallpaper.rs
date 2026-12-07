@@ -287,7 +287,12 @@ pub async fn set_wallpaper(
         let mut undo = undo.lock();
         let previous = with_com(|| -> CommandResult<PreviousWallpaper> {
             let previous = imp::snapshot()?;
-            imp::apply(&source, fit)?;
+            if let Err(error) = imp::apply(&source, fit) {
+                if imp::restore(&previous).is_err() {
+                    *undo = Some(previous);
+                }
+                return Err(error);
+            }
             Ok(previous)
         })?;
         let mut keep: Vec<&Path> = previous
