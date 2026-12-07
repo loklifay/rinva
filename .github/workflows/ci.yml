@@ -172,7 +172,6 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
-      - run: pnpm audit --prod
 
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
 
@@ -180,18 +179,25 @@ jobs:
         with:
           tool: cargo-audit
 
-      - run: cargo audit
-        working-directory: src-tauri
-
-      - run: cargo audit
-        working-directory: src-tauri/onnx-plugin
-
       - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
         with:
           tool: cargo-deny@0.22.1
 
+      - run: pnpm audit --prod
+        if: ${{ !cancelled() }}
+
+      - run: cargo audit
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri
+
+      - run: cargo audit
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri/onnx-plugin
+
       - run: cargo deny --locked check advisories
+        if: ${{ !cancelled() }}
         working-directory: src-tauri
 
       - run: cargo deny --locked --config ../deny.toml check advisories
+        if: ${{ !cancelled() }}
         working-directory: src-tauri/onnx-plugin
