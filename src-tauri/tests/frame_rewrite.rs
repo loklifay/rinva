@@ -134,6 +134,29 @@ fn write_apng(path: &Path, opaque: bool) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// A gray `IDAT` poster outside the animation, then the backdrop and a red frame.
+fn write_apng_with_poster(path: &Path) {
+    let mut bytes = Vec::new();
+    {
+        let mut info = png::Info::with_size(WIDTH, HEIGHT);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Eight;
+        let mut encoder = png::Encoder::with_info(&mut bytes, info).unwrap();
+        encoder.set_animated(2, PLAYS).unwrap();
+        encoder.set_sep_def_img(true).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for image in [
+            patch(WIDTH, HEIGHT, [128, 128, 128, 255]),
+            backdrop(),
+            patch(WIDTH, HEIGHT, [200, 30, 30, 255]),
+        ] {
+            writer.write_image_data(image.as_raw()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn write_webp(path: &Path) {
     let mut canvas = RgbaImage::new(WIDTH, HEIGHT);
     let mut encoder = webpx::AnimationEncoder::with_options(WIDTH, HEIGHT, false, PLAYS).unwrap();
@@ -820,6 +843,34 @@ async fn a_failure_on_a_late_frame_leaves_the_file_untouched() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, ["truncated.gif"]);
+}
+
+#[tokio::test]
+async fn saving_the_first_frame_of_an_apng_skips_its_poster() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("poster.png");
+    write_apng_with_poster(&path);
+    let (first, _) = composed(&path).remove(0);
+    assert_eq!(first, backdrop());
+
+    for (index, frame) in [Some(0), None].into_iter().enumerate() {
+        let copy = dir.path().join(format!("first{index}.png"));
+
+        save_image_as(
+            text(&path),
+            text(&copy),
+            ExistingDestination::Refuse,
+            0,
+            false,
+            false,
+            false,
+            frame,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(image::open(&copy).unwrap().into_rgba8(), first, "{frame:?}");
+    }
 }
 
 /// A TIFF page as the `tiff` crate stores it.

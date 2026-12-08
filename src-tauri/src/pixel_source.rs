@@ -46,8 +46,8 @@ pub(crate) struct CarriedMetadata {
     resolution: Option<Resolution>,
 }
 
-/// Reads the source. Files the `image` crate cannot parse itself (see
-/// [`try_decode_with_formats`]), RAW frames ([`raw_frame`]) and SVG come without metadata.
+/// Reads the source, an APNG as its first animation frame. Files `image` cannot parse itself,
+/// RAW frames ([`raw_frame`]) and SVG come without metadata.
 pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
     let ext = ext_of(path);
     if is_raw_format(&ext) {
@@ -63,6 +63,12 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
             metadata: foreign_codec_metadata(path, &ext).unwrap_or_default(),
         });
     }
+    if ext == "png" && has_separate_default_image(path) {
+        let (orientation, metadata) = read_oriented_metadata(path);
+        let mut image = crate::frames::extract_frame(path, 0)?;
+        image.apply_orientation(orientation);
+        return Ok(PixelSource { image, metadata });
+    }
     if let Ok(reader) = ImageReader::open(path)
         && let Ok((decoder, (orientation, metadata))) =
             decoder_with_tags(reader, decode_limits(), |decoder| carried_by(path, decoder))
@@ -75,6 +81,22 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
         image: try_decode_with_formats(path)?,
         metadata: CarriedMetadata::default(),
     })
+}
+
+/// Whether the PNG is an animation whose `IDAT` image is only a fallback, never shown.
+fn has_separate_default_image(path: &str) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let limits = png::Limits {
+        bytes: usize::try_from(crate::utils::MAX_DECODE_ALLOC).unwrap_or(usize::MAX),
+    };
+    png::Decoder::new_with_limits(std::io::BufReader::new(file), limits)
+        .read_info()
+        .is_ok_and(|reader| {
+            let info = reader.info();
+            info.animation_control().is_some() && info.frame_control().is_none()
+        })
 }
 
 /// Source metadata only, without decoding pixels, for designer output already rotated per EXIF.
