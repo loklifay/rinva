@@ -80,8 +80,19 @@
 
     let cleanupKeyboard: (() => void) | null = null;
 
-    /** What the viewer shows, taken before any wait so a later file or rotation cannot mix in. */
-    function shownView() {
+    /**
+     * The view of `path`, taken before any wait. A file still loading opens untransformed.
+     */
+    function viewOf(path: string) {
+        if (!imageStore.shows(path)) {
+            return {
+                rotation: 0,
+                flipHorizontal: false,
+                flipVertical: false,
+                inverted: false,
+                frameIndex: 0
+            };
+        }
         const { rotation, flipHorizontal, flipVertical, inverted, frameIndex } = imageStore.state;
         return { rotation, flipHorizontal, flipVertical, inverted, frameIndex };
     }
@@ -90,7 +101,7 @@
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
         const path = currentImage.path;
-        const view = shownView();
+        const view = viewOf(path);
 
         if (view.rotation === 0 && !view.flipHorizontal && !view.flipVertical && !view.inverted) {
             toast.info($t('toast.noChangesToSave'));
@@ -120,7 +131,7 @@
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
         const source = currentImage.path;
-        const view = shownView();
+        const view = viewOf(source);
 
         onDialogOpen(true);
         try {

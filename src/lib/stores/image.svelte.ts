@@ -562,6 +562,11 @@ function createImageStore() {
             return requestedPath;
         },
 
+        /** The frame of `path` is on screen and no other file is loading, so the view state is its own. */
+        shows(path: string): boolean {
+            return state.data !== null && state.path === path && requestedPath === path;
+        },
+
         /** Re-requesting the shown file resets nothing; after a failure it retries. */
         async load(path: string, opts?: { force?: boolean }) {
             const force = opts?.force ?? false;

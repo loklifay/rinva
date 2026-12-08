@@ -322,6 +322,41 @@ describe('imageStore', () => {
             });
         });
 
+        describe('the file the view state belongs to', () => {
+            beforeEach(async () => {
+                mockLoadImage.mockResolvedValueOnce(frame('asset:a'));
+                await imageStore.load('C:\\photos\\a.png');
+                mockTransformImage.mockResolvedValue(frame('rotated a'));
+                await imageStore.rotate(90);
+            });
+
+            it('while the next file loads, the rotation shown belongs to neither file', async () => {
+                const next = deferred<ReturnType<typeof frame>>();
+                mockLoadImage.mockReturnValueOnce(next.promise);
+
+                const loading = imageStore.load('C:\\photos\\b.png');
+
+                expect(imageStore.state.rotation).toBe(90);
+                expect(imageStore.shows('C:\\photos\\a.png')).toBe(false);
+                expect(imageStore.shows('C:\\photos\\b.png')).toBe(false);
+
+                next.resolve(frame('asset:b'));
+                await loading;
+
+                expect(imageStore.shows('C:\\photos\\b.png')).toBe(true);
+            });
+
+            it('a file that failed to load is not shown', async () => {
+                mockLoadImage.mockRejectedValueOnce(new Error('File not found'));
+
+                await imageStore.load('C:\\photos\\b.png');
+
+                expect(imageStore.state.path).toBe('C:\\photos\\a.png');
+                expect(imageStore.shows('C:\\photos\\a.png')).toBe(false);
+                expect(imageStore.shows('C:\\photos\\b.png')).toBe(false);
+            });
+        });
+
         describe('a frame the WebView cannot decode', () => {
             it('a cached frame removed by the backend is rebuilt once', async () => {
                 mockLoadImage

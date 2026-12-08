@@ -178,14 +178,7 @@
     function openDesignerMode() {
         const currentImage = galleryStore.currentImage;
         const shown = imageStore.state;
-        if (
-            !currentImage ||
-            !shown.data ||
-            shown.path !== currentImage.path ||
-            imageStore.requestedPath !== currentImage.path
-        ) {
-            return;
-        }
+        if (!currentImage || !shown.data || !imageStore.shows(currentImage.path)) return;
         if (actionBatchRunning()) {
             toast.info($t('batchAction.designerTaken'));
             return;
