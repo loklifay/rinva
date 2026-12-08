@@ -24,6 +24,7 @@ expression: keys
   "image.rawCodecMissing",
   "image.framesWouldBeLost",
   "image.pagesDifferInSize",
+  "image.tooManyPages",
   "exif.readFailed",
   "exif.writeFailed",
   "exif.dateTakenMissing",

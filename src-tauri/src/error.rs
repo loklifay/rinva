@@ -40,6 +40,8 @@ pub enum ErrorCode {
     FramesWouldBeLost,
     /// One crop box cannot fit every page: the pages of the file differ in size.
     PagesDifferInSize,
+    /// A rewrite of every page would stop at [`crate::frames::MAX_FRAMES`].
+    TooManyPages,
 
     ExifReadFailed,
     ExifWriteFailed,
@@ -124,6 +126,7 @@ impl ErrorCode {
             Self::RawCodecMissing => "image.rawCodecMissing",
             Self::FramesWouldBeLost => "image.framesWouldBeLost",
             Self::PagesDifferInSize => "image.pagesDifferInSize",
+            Self::TooManyPages => "image.tooManyPages",
             Self::ExifReadFailed => "exif.readFailed",
             Self::ExifWriteFailed => "exif.writeFailed",
             Self::DateTakenMissing => "exif.dateTakenMissing",
@@ -183,6 +186,7 @@ impl ErrorCode {
         Self::RawCodecMissing,
         Self::FramesWouldBeLost,
         Self::PagesDifferInSize,
+        Self::TooManyPages,
         Self::ExifReadFailed,
         Self::ExifWriteFailed,
         Self::DateTakenMissing,

@@ -1003,7 +1003,12 @@ struct Page {
     resolution: Option<Resolution>,
 }
 
+/// Every page of `source`, or an error past [`crate::frames::MAX_FRAMES`] pages.
 fn tiff_pages(source: &str) -> CommandResult<Vec<Page>> {
+    tiff_pages_within(source, crate::frames::MAX_FRAMES)
+}
+
+fn tiff_pages_within(source: &str, limit: u32) -> CommandResult<Vec<Page>> {
     let file = File::open(source).context("Failed to open TIFF")?;
     let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file))?;
     let mut pages = Vec::new();
@@ -1019,11 +1024,26 @@ fn tiff_pages(source: &str) -> CommandResult<Vec<Page>> {
             resolution: Resolution::of_tiff_page(&mut decoder)
                 .map(|resolution| resolution.turned(orientation)),
         });
-        if !decoder.more_images() || pages.len() >= crate::frames::MAX_FRAMES as usize {
+        if !decoder.more_images() {
             return Ok(pages);
+        }
+        if pages.len() >= limit as usize {
+            return Err(too_many_pages(source, limit));
         }
         decoder.next_image()?;
     }
+}
+
+fn too_many_pages(source: &str, limit: u32) -> CommandError {
+    let name = Path::new(source)
+        .file_name()
+        .map_or_else(|| source.into(), |name| name.to_string_lossy());
+    CommandError::new(
+        ErrorCode::TooManyPages,
+        format!("{source} has more than {limit} pages to rewrite"),
+    )
+    .with("name", name)
+    .with("max", limit.to_string())
 }
 
 /// The file seen with its header pointing at one page, so a decoder of the first page reads it.
@@ -1208,5 +1228,27 @@ mod tests {
         let pixels = layout.unpack(&raw, (5, 2), 2);
         assert_eq!(pixels, [0, 1, 2, 3, 1, 3, 2, 1, 0, 2]);
         assert_eq!(layout.pack(&pixels, 5), raw);
+    }
+
+    #[test]
+    fn pages_past_the_limit_fail_the_walk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pages.tiff");
+        {
+            let file = File::create(&path).expect("create tiff");
+            let mut encoder = tiff::encoder::TiffEncoder::new(file).expect("tiff encoder");
+            for _ in 0..3 {
+                encoder
+                    .write_image::<tiff::encoder::colortype::Gray8>(1, 1, &[0])
+                    .expect("write page");
+            }
+        }
+        let path = path.to_string_lossy();
+
+        let error = tiff_pages_within(&path, 2)
+            .err()
+            .expect("the third page is past the limit");
+        assert_eq!(error.code(), ErrorCode::TooManyPages);
+        assert_eq!(tiff_pages_within(&path, 3).expect("every page").len(), 3);
     }
 }
