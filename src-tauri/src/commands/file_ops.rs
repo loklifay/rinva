@@ -2021,10 +2021,7 @@ pub async fn convert_image_cancellable(
                 metadata: CarriedMetadata::default(),
             }
         } else if let Some(frame) = options.frame {
-            PixelSource {
-                image: crate::frames::extract_frame(&source_path, frame)?,
-                metadata: CarriedMetadata::default(),
-            }
+            crate::pixel_source::read_listed_frame(&source_path, frame)?
         } else {
             crate::pixel_source::read(&source_path)?
         };

@@ -243,6 +243,18 @@ pub(crate) fn read_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
     Ok(PixelSource { image, metadata })
 }
 
+/// Frame `frame` as dialogs list it ([`crate::frames::extract_frame`]). A TIFF page comes
+/// from [`read_frame`] with its tags, frames of other formats carry nothing.
+pub(crate) fn read_listed_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
+    if matches!(ext_of(path).as_str(), "tif" | "tiff") {
+        return read_frame(path, frame);
+    }
+    Ok(PixelSource {
+        image: crate::frames::extract_frame(path, frame)?,
+        metadata: CarriedMetadata::default(),
+    })
+}
+
 impl From<crate::frame_rewrite::PageMetadata> for CarriedMetadata {
     fn from(page: crate::frame_rewrite::PageMetadata) -> Self {
         let crate::frame_rewrite::PageMetadata {

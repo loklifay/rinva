@@ -2090,6 +2090,43 @@ async fn conversion_carries_the_resolution_between_formats() {
     );
 }
 
+#[tokio::test]
+async fn a_chosen_tiff_page_keeps_its_density_in_both_dialogs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fax = dir.path().join("fax.tiff");
+    write_fax_tiff(&fax);
+    let converted = dir.path().join("converted.jpg");
+    let saved = dir.path().join("saved.jpg");
+
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "jpg".to_string(),
+            frame: Some(0),
+            ..convert_options(&fax, &converted, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+    save_image_as(
+        fax.to_string_lossy().to_string(),
+        saved.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        0,
+        false,
+        false,
+        false,
+        Some(0),
+    )
+    .await
+    .expect("save as");
+
+    assert_eq!(
+        [stored_density(&converted), stored_density(&saved)],
+        ["JFIF unit 1 204x98", "JFIF unit 1 204x98"]
+    );
+}
+
 /// A quarter turn that rewrites the pixels swaps the density axes of a JPEG and a PNG.
 #[tokio::test]
 async fn turning_a_jpeg_or_a_png_swaps_its_density_axes() {
