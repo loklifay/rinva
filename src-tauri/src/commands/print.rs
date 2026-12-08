@@ -254,14 +254,15 @@ pub fn prepare_bitmap(
         image
     };
     let mut rgba = image.into_rgba8();
+    // Gray only after flattening: a gray conversion drops alpha and transparent pixels show their color.
     for pixel in rgba.pixels_mut() {
         let [red, green, blue] = crate::utils::composite_over(pixel.0, [255, 255, 255]);
-        pixel.0 = [red, green, blue, 255];
-    }
-    // Gray only after flattening: a gray conversion drops alpha and transparent pixels show their color.
-    if grayscale {
-        rgba = image::DynamicImage::ImageLuma8(image::DynamicImage::ImageRgba8(rgba).into_luma8())
-            .into_rgba8();
+        pixel.0 = if grayscale {
+            let gray = srgb_luma(red, green, blue);
+            [gray, gray, gray, 255]
+        } else {
+            [red, green, blue, 255]
+        };
     }
 
     let layout = placement.layout;
@@ -290,6 +291,12 @@ pub fn prepare_bitmap(
         height,
         bgra,
     })
+}
+
+/// Rec. 709 weights with truncation, as `image` converts RGB to `Luma8`.
+fn srgb_luma(red: u8, green: u8, blue: u8) -> u8 {
+    let weighted = 2126 * u32::from(red) + 7152 * u32::from(green) + 722 * u32::from(blue);
+    u8::try_from(weighted / 10_000).unwrap_or(u8::MAX)
 }
 
 /// File name or EXIF capture date. A missing date gives no caption; the file's modification
@@ -1552,6 +1559,32 @@ pub async fn print_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_gray_matches_the_image_crate_conversion() {
+        let steps = (0..=255u8).step_by(15);
+        let colors: Vec<[u8; 3]> = steps
+            .clone()
+            .flat_map(|red| {
+                let steps = steps.clone();
+                steps
+                    .clone()
+                    .flat_map(move |green| steps.clone().map(move |blue| [red, green, blue]))
+            })
+            .collect();
+        let row = image::RgbImage::from_fn(colors.len() as u32, 1, |x, _| {
+            image::Rgb(colors[x as usize])
+        });
+        let expected = image::DynamicImage::ImageRgb8(row).into_luma8();
+
+        for (color, gray) in colors.iter().zip(expected.pixels()) {
+            assert_eq!(
+                srgb_luma(color[0], color[1], color[2]),
+                gray.0[0],
+                "{color:?}"
+            );
+        }
+    }
 
     fn settings(copies: u32, custom_scale: f64) -> PrintLayout {
         PrintLayout {
