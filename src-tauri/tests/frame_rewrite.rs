@@ -834,8 +834,12 @@ struct TiffPage {
 
 const TAG_XMP: tiff::tags::Tag = tiff::tags::Tag::Unknown(700);
 
+const SECOND_PROFILE: &[u8] = b"the profile of the second page";
+const SECOND_XMP: &str =
+    r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description/></rdf:RDF></x:xmpmeta>"#;
+
 /// An 8-bit RGB page with a profile, XMP and the resolution of a standard fax, then a 16-bit gray
-/// page of `second` size at a resolution in centimeters with a fraction.
+/// page of `second` size with its own profile and XMP, at a resolution in centimeters.
 fn write_tiff(path: &Path, second: (u32, u32)) {
     use tiff::encoder::{Rational, colortype};
     use tiff::tags::ResolutionUnit;
@@ -857,6 +861,12 @@ fn write_tiff(path: &Path, second: (u32, u32)) {
         .collect();
     let mut page = encoder
         .new_image::<colortype::Gray16>(second.0, second.1)
+        .unwrap();
+    page.encoder()
+        .write_tag(tiff::tags::Tag::IccProfile, SECOND_PROFILE)
+        .unwrap();
+    page.encoder()
+        .write_tag(TAG_XMP, SECOND_XMP.as_bytes())
         .unwrap();
     page.x_resolution(Rational { n: 236, d: 2 });
     page.y_resolution(Rational { n: 118, d: 1 });
@@ -936,6 +946,35 @@ async fn turning_a_tiff_turns_every_page() {
     }
     assert_eq!(after[0].icc.as_deref(), Some(PROFILE));
     assert_eq!(after[0].xmp.as_deref(), Some(XMP.as_bytes()));
+}
+
+#[tokio::test]
+async fn saving_a_later_tiff_page_keeps_its_own_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pages.tiff");
+    write_tiff(&path, (4, 8));
+    let copy = dir.path().join("second.tiff");
+
+    save_image_as(
+        text(&path),
+        text(&copy),
+        ExistingDestination::Refuse,
+        0,
+        false,
+        false,
+        false,
+        Some(1),
+    )
+    .await
+    .unwrap();
+
+    let source = tiff_pages(&path).remove(1);
+    let saved = tiff_pages(&copy);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].size, source.size);
+    assert_eq!(saved[0].icc.as_deref(), Some(SECOND_PROFILE));
+    assert_eq!(saved[0].xmp.as_deref(), Some(SECOND_XMP.as_bytes()));
+    assert_eq!(saved[0].resolution, source.resolution);
 }
 
 /// Each page is fitted into the box by its own proportions and keeps its resolution, so its

@@ -1013,17 +1013,7 @@ fn tiff_pages_within(source: &str, limit: u32) -> CommandResult<Vec<Page>> {
     let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file))?;
     let mut pages = Vec::new();
     loop {
-        let directory = decoder.ifd_pointer().ok_or("TIFF page has no directory")?.0;
-        let size = decoder.dimensions()?;
-        let orientation = decoder
-            .find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation)?
-            .map_or(Orientation::IDENTITY, Orientation::from_exif);
-        pages.push(Page {
-            directory,
-            size: orientation.dimensions(size),
-            resolution: Resolution::of_tiff_page(&mut decoder)
-                .map(|resolution| resolution.turned(orientation)),
-        });
+        pages.push(page_of(&mut decoder)?);
         if !decoder.more_images() {
             return Ok(pages);
         }
@@ -1032,6 +1022,21 @@ fn tiff_pages_within(source: &str, limit: u32) -> CommandResult<Vec<Page>> {
         }
         decoder.next_image()?;
     }
+}
+
+/// The page the decoder stands at.
+fn page_of<R: Read + Seek>(decoder: &mut tiff::decoder::Decoder<R>) -> CommandResult<Page> {
+    let directory = decoder.ifd_pointer().ok_or("TIFF page has no directory")?.0;
+    let size = decoder.dimensions()?;
+    let orientation = decoder
+        .find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation)?
+        .map_or(Orientation::IDENTITY, Orientation::from_exif);
+    Ok(Page {
+        directory,
+        size: orientation.dimensions(size),
+        resolution: Resolution::of_tiff_page(decoder)
+            .map(|resolution| resolution.turned(orientation)),
+    })
 }
 
 fn too_many_pages(source: &str, limit: u32) -> CommandError {
@@ -1127,29 +1132,61 @@ impl<R: Seek> Seek for PageView<R> {
     }
 }
 
-/// A page turned by its own orientation, with the ICC profile and XMP packet it carries.
-struct PageSource {
-    image: DynamicImage,
-    icc: Option<Vec<u8>>,
-    xmp: Option<String>,
+/// The tags a TIFF page carries for itself, for the page turned by its own orientation.
+pub(crate) struct PageMetadata {
+    pub(crate) icc: Option<Vec<u8>>,
+    pub(crate) xmp: Option<String>,
+    pub(crate) resolution: Option<Resolution>,
 }
 
-fn read_page(source: &str, page: &Page) -> CommandResult<PageSource> {
+/// The decoder of a page, with the tags read before its limits are set: `set_limits` caps tag
+/// values at the page's pixel bytes, which fails the profile and XMP of a small page.
+struct OpenedPage {
+    decoder: image::codecs::tiff::TiffDecoder<BufReader<PageView<File>>>,
+    orientation: image::metadata::Orientation,
+    metadata: PageMetadata,
+}
+
+fn open_page(source: &str, page: &Page) -> CommandResult<OpenedPage> {
     let file = File::open(source).context("Failed to open TIFF")?;
     let view = PageView::new(file, page.directory)?;
     let mut decoder = image::codecs::tiff::TiffDecoder::new(BufReader::new(view))?;
-    // Tags are read first: `set_limits` caps tag values at the page's pixel bytes, which fails
-    // the profile and XMP of a small page.
     let orientation = decoder.orientation()?;
     let icc = decoder.icc_profile()?;
     let xmp = decoder
         .xmp_metadata()?
         .and_then(|packet| String::from_utf8(packet).ok())
         .map(|packet| crate::pixel_source::upright_xmp(packet, orientation));
+    Ok(OpenedPage {
+        decoder,
+        orientation,
+        metadata: PageMetadata {
+            icc,
+            xmp,
+            resolution: page.resolution,
+        },
+    })
+}
+
+/// A page turned by its own orientation, with the tags it carries.
+fn read_page(source: &str, page: &Page) -> CommandResult<(DynamicImage, PageMetadata)> {
+    let OpenedPage {
+        mut decoder,
+        orientation,
+        metadata,
+    } = open_page(source, page)?;
     decoder.set_limits(decode_limits())?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    Ok(PageSource { image, icc, xmp })
+    Ok((image, metadata))
+}
+
+/// The tags page `index` of `source` carries for itself.
+pub(crate) fn tiff_page_metadata(source: &str, index: u32) -> CommandResult<PageMetadata> {
+    let file = File::open(source).context("Failed to open TIFF")?;
+    let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file))?;
+    decoder.seek_to_image(index as usize)?;
+    Ok(open_page(source, &page_of(&mut decoder)?)?.metadata)
 }
 
 /// Each page keeps its profile, XMP and resolution. The resolution keeps its value through a
@@ -1179,11 +1216,11 @@ fn rewrite_pages(
         let mut encoder = crate::tiff_write::encoder(&mut *writer)?;
         for page in &pages {
             interrupted(stop)?;
-            let PageSource { image, icc, xmp } = read_page(source, page)?;
+            let (image, metadata) = read_page(source, page)?;
             let tags = PageTags {
-                icc: icc.as_deref(),
-                xmp: xmp.as_deref(),
-                resolution: page
+                icc: metadata.icc.as_deref(),
+                xmp: metadata.xmp.as_deref(),
+                resolution: metadata
                     .resolution
                     .map(|resolution| resolution.turned(change.turn)),
             };

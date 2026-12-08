@@ -228,16 +228,36 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     })
 }
 
-/// Frame `frame` of the file. Only frame zero carries metadata, since the EXIF of a multi-frame
-/// file describes the whole file and cannot be attributed to a single page or animation frame.
+/// Frame `frame` of the file. A later TIFF page carries its own profile, XMP and resolution,
+/// other later frames carry nothing: the EXIF of a multi-frame file describes the whole file.
 pub(crate) fn read_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
     if frame == 0 {
         return read(path);
     }
-    Ok(PixelSource {
-        image: crate::frames::extract_frame(path, frame)?,
-        metadata: CarriedMetadata::default(),
-    })
+    let image = crate::frames::extract_frame(path, frame)?;
+    let metadata = match ext_of(path).as_str() {
+        "tif" | "tiff" => crate::frame_rewrite::tiff_page_metadata(path, frame)
+            .map_or_else(|_| CarriedMetadata::default(), CarriedMetadata::from),
+        _ => CarriedMetadata::default(),
+    };
+    Ok(PixelSource { image, metadata })
+}
+
+impl From<crate::frame_rewrite::PageMetadata> for CarriedMetadata {
+    fn from(page: crate::frame_rewrite::PageMetadata) -> Self {
+        let crate::frame_rewrite::PageMetadata {
+            icc,
+            xmp,
+            resolution,
+        } = page;
+        Self {
+            icc,
+            exif: None,
+            xmp,
+            xmp_left_in: None,
+            resolution,
+        }
+    }
 }
 
 fn upright_exif(mut chunk: Vec<u8>) -> Vec<u8> {
