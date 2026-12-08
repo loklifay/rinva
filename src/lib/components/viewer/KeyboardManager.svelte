@@ -248,8 +248,11 @@
         }
     }
 
+    /** Same rule as [`handleDelete`]. */
     function handlePrint() {
-        if (!galleryStore.currentImage || !imageStore.state.data) return;
+        if (settingsStore.state.viewMode === 'gallery') return;
+        const currentImage = galleryStore.currentImage;
+        if (!currentImage || !imageStore.shows(currentImage.path)) return;
         onShowPrintDialog(true);
     }
 

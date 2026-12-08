@@ -331,6 +331,15 @@
     }
 
     /** An open layer owns the keys; the gallery closes its own layers topmost first. */
+    /** Pages follow the gallery order. */
+    function printPaths(paths: Iterable<string>) {
+        const targets = new Set(paths);
+        const ordered = galleryStore.state.images
+            .filter((image) => targets.has(image.path))
+            .map((image) => image.path);
+        if (ordered.length > 0) onBatchPrint?.(ordered);
+    }
+
     function handleKeyDown(e: KeyboardEvent) {
         const top = overlayStore.top;
         if (top) {
@@ -349,6 +358,12 @@
         if (!isKeyboardBusy(e) && resolveShortcutAction(e) === 'delete') {
             e.preventDefault();
             void deletePaths(gridRef?.keyboardTargets() ?? []);
+            return;
+        }
+
+        if (!isKeyboardBusy(e) && resolveShortcutAction(e) === 'print') {
+            e.preventDefault();
+            printPaths(gridRef?.keyboardTargets() ?? []);
             return;
         }
 
@@ -450,12 +465,7 @@
     onBatchMetadata={() => onBatchMetadata?.([...selectedImages])}
     onBatchDate={() => onBatchDate?.([...selectedImages])}
     onBatchAction={() => requestActionBatch([...selectedImages])}
-    onBatchPrint={() =>
-        onBatchPrint?.(
-            galleryStore.state.images
-                .filter((image) => selectedImages.has(image.path))
-                .map((image) => image.path)
-        )}
+    onBatchPrint={() => printPaths(selectedImages)}
 />
 
 {#if previewVisible && previewImage}

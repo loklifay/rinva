@@ -163,3 +163,45 @@ describe('deleting from the gallery with the key', () => {
         });
     });
 });
+
+describe('printing from the gallery with the key', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+    const printed = vi.fn();
+
+    beforeEach(() => {
+        printed.mockClear();
+        target = document.createElement('div');
+        document.body.append(target);
+        galleryStore.state.images = PATHS.map(entry);
+        galleryStore.state.currentIndex = 0;
+        instance = mount(GalleryView, { target, props: { onBatchPrint: printed } });
+        flushSync();
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+        galleryCache.clear();
+    });
+
+    function press(init: KeyboardEventInit) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...init }));
+        flushSync();
+    }
+
+    it('prints the selection in gallery order', () => {
+        press({ key: 'a', code: 'KeyA', ctrlKey: true });
+        press({ key: 'p', code: 'KeyP', ctrlKey: true });
+
+        expect(printed.mock.calls).toEqual([[PATHS]]);
+    });
+
+    it('opens no dialog without a selection or a focused tile', () => {
+        press({ key: 'p', code: 'KeyP', ctrlKey: true });
+
+        expect(printed).not.toHaveBeenCalled();
+    });
+});
