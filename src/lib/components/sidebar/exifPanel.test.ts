@@ -180,6 +180,38 @@ describe('EXIF editor', () => {
         expect(exifWrites).toEqual([]);
     });
 
+    it('the fields stay locked until the file has been read, so the reply cannot erase input', async () => {
+        await render();
+        holdExif = true;
+        toggle();
+
+        expect(dateTaken()?.disabled).toBe(true);
+        expect(
+            target.querySelector<HTMLButtonElement>('.exif-fields .exif-save-btn')?.disabled
+        ).toBe(true);
+
+        pendingExif.forEach((pending) => pending.resolve());
+        await settle();
+
+        expect(dateTaken()?.disabled).toBe(false);
+        expect(latitude()).toBe('10');
+    });
+
+    it('the fields stay locked while a write and its reread replace them', async () => {
+        await render();
+        toggle();
+        await settle();
+        type(target.querySelector('.exif-gps-row input'), '11');
+
+        holdExif = true;
+        await save();
+
+        expect(dateTaken()?.disabled).toBe(true);
+        pendingExif.forEach((pending) => pending.resolve());
+        await settle();
+        expect(dateTaken()?.disabled).toBe(false);
+    });
+
     it('editing coordinates does not rewrite the capture date', async () => {
         await render();
         toggle();

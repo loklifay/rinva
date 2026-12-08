@@ -55,7 +55,13 @@
     let exifEditing = $state<ExifFields>(emptyExifFields());
     /** Fields as read from the file; only values that differ from them are written. */
     let exifLoaded: ExifFields = emptyExifFields();
+    /** Fields stay locked until `exifLoaded` holds the file's values. */
+    let exifReady = $state(false);
+    /** Only the latest read fills the fields, so a reopened editor ignores the earlier reply. */
+    let exifRead = 0;
     let exifSaving = $state(false);
+    /** The fields are locked while the write and its reread replace them. */
+    const exifLocked = $derived(!exifReady || exifSaving);
 
     interface ExifFields {
         dateTaken: string;
@@ -124,6 +130,7 @@
         editorPath = null;
         showExifEditor = false;
         fullExif = null;
+        exifReady = false;
         exifEditing = emptyExifFields();
         exifLoaded = emptyExifFields();
     }
@@ -224,24 +231,27 @@
             const path = galleryStore.currentImage?.path;
             if (!path) return;
             editorPath = path;
+            exifReady = false;
+            const read = ++exifRead;
+            let fields = emptyExifFields();
+            let exif: ExifData | null = null;
             try {
-                const exif = await getExif(path);
-                if (editorPath !== path) return;
-                fullExif = exif;
-                exifLoaded = exifFieldsOf(exif);
-                exifEditing = exifFieldsOf(exif);
+                exif = await getExif(path);
+                fields = exifFieldsOf(exif);
             } catch {
-                if (editorPath !== path) return;
-                fullExif = null;
-                exifLoaded = emptyExifFields();
-                exifEditing = emptyExifFields();
+                // An unreadable file opens with empty fields.
             }
+            if (editorPath !== path || read !== exifRead) return;
+            fullExif = exif;
+            exifLoaded = fields;
+            exifEditing = { ...fields };
+            exifReady = true;
         }
     }
 
     async function saveExifData() {
         const path = editorPath;
-        if (!path) return;
+        if (!path || exifLocked) return;
 
         exifSaving = true;
         try {
@@ -602,6 +612,7 @@
                                 step="1"
                                 class="exif-input underline-field"
                                 bind:value={exifEditing.dateTaken}
+                                disabled={exifLocked}
                             />
                         </label>
                         <div class="exif-gps-header">
@@ -616,6 +627,7 @@
                                     step="any"
                                     class="exif-input underline-field"
                                     bind:value={exifEditing.latitude}
+                                    disabled={exifLocked}
                                     placeholder="48.8566"
                                 />
                             </label>
@@ -626,6 +638,7 @@
                                     step="any"
                                     class="exif-input underline-field"
                                     bind:value={exifEditing.longitude}
+                                    disabled={exifLocked}
                                     placeholder="2.3522"
                                 />
                             </label>
@@ -636,6 +649,7 @@
                                     step="any"
                                     class="exif-input underline-field"
                                     bind:value={exifEditing.altitude}
+                                    disabled={exifLocked}
                                     placeholder="0"
                                 />
                             </label>
@@ -645,7 +659,7 @@
                             icon="save"
                             class="exif-save-btn"
                             onclick={saveExifData}
-                            disabled={exifSaving}
+                            disabled={exifLocked}
                         >
                             {exifSaving ? $t('exifEditor.saving') : $t('exifEditor.save')}
                         </Button>
