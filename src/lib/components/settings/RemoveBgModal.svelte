@@ -31,7 +31,9 @@
         chooseSaveTarget,
         writeResolvingConflict
     } from '#lib/services/file-transfer.svelte.js';
-    import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+    import { listen } from '@tauri-apps/api/event';
+    import { createListeners } from '#lib/services/listeners.js';
+    import { logError } from '#lib/services/diagnostics.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText, isCancelled } from '#lib/errors.js';
     import type { BackgroundRemovalProvider, InferenceDevice } from '#lib/types/settings.js';
@@ -57,7 +59,6 @@
     let pollingAttempt = $state(0);
     let pollingMax = $state(60);
     let isPolling = $derived(processing && provider === 'carve-photos' && pollingAttempt > 0);
-    let unlistenPolling: UnlistenFn | null = null;
     let activeRequestId: number | null = null;
 
     const providerOptions = $derived([
@@ -154,51 +155,42 @@
     });
 
     $effect(() => {
-        if (open) {
-            closed = false;
-            provider = settingsStore.state.backgroundRemoval.provider;
-            localModel = {
-                localModel: settingsStore.state.backgroundRemoval.localModel,
-                customModelPath: settingsStore.state.backgroundRemoval.customModelPath
-            };
-            device = settingsStore.state.backgroundRemoval.device;
-
-            checkLocalAvailability();
-            loadDownloadedModels();
-
-            listen<{ attempt: number; maxAttempts: number; elapsedSecs: number }>(
-                'carve-polling-progress',
-                (event) => {
-                    if (closed) return;
-                    pollingAttempt = event.payload.attempt;
-                    pollingMax = event.payload.maxAttempts;
-                }
-            )
-                .then((fn) => {
-                    if (closed) {
-                        fn();
-                    } else {
-                        unlistenPolling = fn;
-                    }
-                })
-                .catch((e) => {
-                    console.error('Failed to listen for carve-polling-progress:', e);
-                });
-
-            preview = null;
-            showProcessed = false;
-            error = '';
-            pollingAttempt = 0;
-        } else {
+        if (!open) {
             closed = true;
-            unlistenPolling?.();
-            unlistenPolling = null;
+            return;
         }
+        closed = false;
+        provider = settingsStore.state.backgroundRemoval.provider;
+        localModel = {
+            localModel: settingsStore.state.backgroundRemoval.localModel,
+            customModelPath: settingsStore.state.backgroundRemoval.customModelPath
+        };
+        device = settingsStore.state.backgroundRemoval.device;
+
+        checkLocalAvailability();
+        loadDownloadedModels();
+
+        preview = null;
+        showProcessed = false;
+        error = '';
+        pollingAttempt = 0;
+
+        const listeners = createListeners();
+        void listeners.add(
+            () =>
+                listen<{ attempt: number; maxAttempts: number; elapsedSecs: number }>(
+                    'carve-polling-progress',
+                    (event) => {
+                        pollingAttempt = event.payload.attempt;
+                        pollingMax = event.payload.maxAttempts;
+                    }
+                ),
+            (failure) => logError('Failed to listen for carve-polling-progress', failure)
+        );
 
         return () => {
             closed = true;
-            unlistenPolling?.();
-            unlistenPolling = null;
+            listeners.dispose();
         };
     });
 
