@@ -254,15 +254,13 @@ pub fn prepare_bitmap(
         image
     };
     let mut rgba = image.into_rgba8();
-    // Gray only after flattening: a gray conversion drops alpha and transparent pixels show their color.
     for pixel in rgba.pixels_mut() {
         let [red, green, blue] = crate::utils::composite_over(pixel.0, [255, 255, 255]);
-        pixel.0 = if grayscale {
-            let gray = srgb_luma(red, green, blue);
-            [gray, gray, gray, 255]
-        } else {
-            [red, green, blue, 255]
-        };
+        pixel.0 = [red, green, blue, 255];
+    }
+    // Gray only after flattening: a gray conversion drops alpha and transparent pixels show their color.
+    if grayscale {
+        gray_in_bands(&mut rgba);
     }
 
     let layout = placement.layout;
@@ -293,10 +291,26 @@ pub fn prepare_bitmap(
     })
 }
 
-/// Rec. 709 weights with truncation, as `image` converts RGB to `Luma8`.
-fn srgb_luma(red: u8, green: u8, blue: u8) -> u8 {
-    let weighted = 2126 * u32::from(red) + 7152 * u32::from(green) + 722 * u32::from(blue);
-    u8::try_from(weighted / 10_000).unwrap_or(u8::MAX)
+/// Grays an opaque raster in place through `image`'s `Luma8` conversion, a band of rows at a time.
+fn gray_in_bands(rgba: &mut image::RgbaImage) {
+    const BAND_ROWS: usize = 256;
+    let width = rgba.width();
+    let color_space = rgba.color_space();
+    let row_bytes = width as usize * 4;
+    if row_bytes == 0 {
+        return;
+    }
+    for band in rgba.chunks_mut(row_bytes * BAND_ROWS) {
+        let rows = (band.len() / row_bytes) as u32;
+        let Some(mut color) = image::RgbaImage::from_raw(width, rows, band.to_vec()) else {
+            continue;
+        };
+        let _ = color.set_color_space(color_space);
+        let gray = image::DynamicImage::ImageRgba8(color).into_luma8();
+        for (pixel, &value) in band.as_chunks_mut::<4>().0.iter_mut().zip(gray.as_raw()) {
+            *pixel = [value, value, value, 255];
+        }
+    }
 }
 
 /// File name or EXIF capture date. A missing date gives no caption; the file's modification
@@ -1561,28 +1575,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn print_gray_matches_the_image_crate_conversion() {
-        let steps = (0..=255u8).step_by(15);
-        let colors: Vec<[u8; 3]> = steps
-            .clone()
-            .flat_map(|red| {
-                let steps = steps.clone();
-                steps
-                    .clone()
-                    .flat_map(move |green| steps.clone().map(move |blue| [red, green, blue]))
-            })
-            .collect();
-        let row = image::RgbImage::from_fn(colors.len() as u32, 1, |x, _| {
-            image::Rgb(colors[x as usize])
+    fn banded_gray_matches_a_whole_image_conversion() {
+        let mut rgba = image::RgbaImage::from_fn(97, 300, |x, y| {
+            let seed = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
+            let [red, green, blue, _] = seed.to_le_bytes();
+            image::Rgba([red, green, blue, 255])
         });
-        let expected = image::DynamicImage::ImageRgb8(row).into_luma8();
+        let expected = image::DynamicImage::ImageRgba8(rgba.clone()).into_luma8();
 
-        for (color, gray) in colors.iter().zip(expected.pixels()) {
-            assert_eq!(
-                srgb_luma(color[0], color[1], color[2]),
-                gray.0[0],
-                "{color:?}"
-            );
+        gray_in_bands(&mut rgba);
+
+        for (pixel, gray) in rgba.pixels().zip(expected.pixels()) {
+            let value = gray.0[0];
+            assert_eq!(pixel.0, [value, value, value, 255]);
         }
     }
 
