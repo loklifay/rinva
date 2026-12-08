@@ -58,7 +58,7 @@
             <!-- The WebView plays the animation from the file, so "play" starts from frame zero. -->
             <IconButton
                 size="sm"
-                disabled={playing}
+                disabled={playing || imageStore.transformed}
                 title={$t('frames.play')}
                 onclick={() => imageStore.play()}
             >

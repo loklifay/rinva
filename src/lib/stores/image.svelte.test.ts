@@ -841,6 +841,42 @@ describe('imageStore', () => {
             expect(imageStore.state.still).toBe(false);
             expect(imageStore.state.frameIndex).toBe(0);
         });
+
+        describe('under a rotation', () => {
+            it('the playing file is replaced by one still frame', async () => {
+                mockTransformImage.mockResolvedValue(frame('rotated frame 1'));
+
+                await imageStore.rotate(90);
+
+                expect(imageStore.state.still).toBe(true);
+                expect(imageStore.state.data).toBe('rotated frame 1');
+            });
+
+            it('"play" is refused because the backend returns one frame', async () => {
+                mockLoadImageFrame.mockResolvedValue(frame('frame 2'));
+                await imageStore.nextFrame();
+                mockTransformImage.mockResolvedValue(frame('rotated frame 2'));
+                await imageStore.rotate(90);
+                mockLoadImageFrame.mockClear();
+
+                await imageStore.play();
+
+                expect(mockLoadImageFrame).not.toHaveBeenCalled();
+                expect(mockTransformImage).toHaveBeenCalledTimes(1);
+                expect(imageStore.state.still).toBe(true);
+                expect(imageStore.state.data).toBe('rotated frame 2');
+            });
+
+            it('resetting the rotation resumes the playing file', async () => {
+                mockTransformImage.mockResolvedValue(frame('rotated frame 1'));
+                await imageStore.rotate(90);
+
+                await imageStore.resetTransforms();
+
+                expect(imageStore.state.still).toBe(false);
+                expect(imageStore.state.data).toBe('asset:clip.gif');
+            });
+        });
     });
 
     describe('clear', () => {

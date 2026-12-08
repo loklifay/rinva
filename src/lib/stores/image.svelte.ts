@@ -301,6 +301,8 @@ function createImageStore() {
      * requested again only if the transforms are reset.
      */
     let originalData: string | null = null;
+    /** Whether `originalData` is a held frame. Otherwise it is the file the WebView plays. */
+    let originalStill = false;
     /** Size before transforms; a 90/270 degree rotation swaps the sides. */
     let originalWidth = 0;
     let originalHeight = 0;
@@ -431,6 +433,7 @@ function createImageStore() {
 
             if (!isCurrent(path, load, token)) return;
 
+            state.still = true;
             state.data = result.data;
             state.width = result.width;
             state.height = result.height;
@@ -480,11 +483,12 @@ function createImageStore() {
 
             targetToken = null;
             originalData = transformed ? null : result.data;
+            originalStill = still;
             originalWidth = result.width;
             originalHeight = result.height;
             state.frameIndex = frameIndex;
             state.colorManaged = colorManaged;
-            state.still = still;
+            state.still = still || transformed;
             state.data = result.data;
             state.width = result.width;
             state.height = result.height;
@@ -616,6 +620,7 @@ function createImageStore() {
                 state.vector = result.vector ?? false;
 
                 originalData = result.data;
+                originalStill = false;
                 originalWidth = result.width;
                 originalHeight = result.height;
 
@@ -764,9 +769,15 @@ function createImageStore() {
             await showTarget();
         },
 
+        /** A transform comes from the backend as one frame and holds the animation still. */
+        get transformed(): boolean {
+            return hasViewTransform();
+        },
+
         /** Hands the file back to the WebView, which plays the animation from the start. */
         async play() {
             if (!state.path || state.frameKind !== 'animation' || !target.still) return;
+            if (hasViewTransform()) return;
 
             target = { ...target, frameIndex: 0, still: false };
             await showTarget();
@@ -804,6 +815,8 @@ function createImageStore() {
             // Invalidates a rotation whose reply is still in flight.
             transformToken++;
             cancelViewRequest();
+            target = { ...target, still: originalStill };
+            state.still = originalStill;
             state.data = originalData;
             state.width = originalWidth;
             state.height = originalHeight;
@@ -833,6 +846,7 @@ function createImageStore() {
             targetToken = null;
 
             originalData = null;
+            originalStill = false;
             originalWidth = 0;
             originalHeight = 0;
 
