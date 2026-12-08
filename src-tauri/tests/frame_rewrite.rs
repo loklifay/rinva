@@ -6,7 +6,8 @@
 
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, Rgba, RgbaImage};
 use rinva_lib::commands::file_ops::{
-    ConvertOptions, ExistingDestination, convert_image_cancellable, resize_image, save_image_as,
+    ConvertOptions, ExistingDestination, ResizeTarget, convert_image_cancellable, resize_image,
+    save_image_as,
 };
 use rinva_lib::commands::image::crop_image;
 use rinva_lib::date_taken;
@@ -571,9 +572,10 @@ async fn resizing_an_animation_resizes_every_frame() {
             text(&path),
             text(&path),
             ExistingDestination::Overwrite,
-            5,
-            5,
-            true,
+            ResizeTarget::Fit {
+                width: 5,
+                height: 5,
+            },
             None,
         )
         .await
@@ -1041,9 +1043,10 @@ async fn resizing_a_tiff_fits_every_page() {
         text(&path),
         text(&path),
         ExistingDestination::Overwrite,
-        5,
-        5,
-        true,
+        ResizeTarget::Fit {
+            width: 5,
+            height: 5,
+        },
         None,
     )
     .await

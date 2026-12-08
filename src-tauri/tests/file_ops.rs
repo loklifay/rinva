@@ -6,7 +6,7 @@
 use image::GenericImageView;
 use rinva_lib::commands::cancel::CancelSignal;
 use rinva_lib::commands::file_ops::{
-    ConvertOptions, ExistingDestination, convert_image_cancellable, save_image_as,
+    ConvertOptions, ExistingDestination, ResizeTarget, convert_image_cancellable, save_image_as,
 };
 use rinva_lib::file_edit::FileRevision;
 use std::path::Path;
@@ -578,7 +578,11 @@ async fn pixel_writes_over_heif_sequences_and_collections_are_refused() {
         )
         .await
         .expect_err("a rotation over the file must be refused");
-        let resized = resize_image(path.clone(), path.clone(), overwrite, 4, 3, true, None)
+        let fit = ResizeTarget::Fit {
+            width: 4,
+            height: 3,
+        };
+        let resized = resize_image(path.clone(), path.clone(), overwrite, fit, None)
             .await
             .expect_err("a resize over the file must be refused");
         let converted = convert_image_cancellable(
@@ -620,6 +624,61 @@ async fn save_as_writes_the_frame_the_viewer_shows() {
 }
 
 #[tokio::test]
+async fn resize_by_one_side_writes_that_side_and_the_rounded_other() {
+    use rinva_lib::commands::file_ops::resize_image;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("strip.png");
+    image::DynamicImage::ImageRgba8(image::RgbaImage::new(500, 40))
+        .save(&source)
+        .expect("write source");
+    let dest = dir.path().join("narrow.png");
+
+    resize_image(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        ResizeTarget::Width { width: 101 },
+        None,
+    )
+    .await
+    .expect("resize by width");
+
+    assert_eq!(
+        image::open(&dest).expect("decode result").dimensions(),
+        (101, 8)
+    );
+}
+
+#[test]
+fn resize_targets_give_the_sides_the_dialog_shows() {
+    let source = (500, 40);
+    let cases = [
+        (
+            ResizeTarget::Fit {
+                width: 101,
+                height: 8,
+            },
+            (100, 8),
+        ),
+        (
+            ResizeTarget::Exact {
+                width: 101,
+                height: 3,
+            },
+            (101, 3),
+        ),
+        (ResizeTarget::Width { width: 101 }, (101, 8)),
+        (ResizeTarget::Height { height: 3 }, (38, 3)),
+        (ResizeTarget::Scale { percent: 15 }, (75, 6)),
+        (ResizeTarget::Width { width: 0 }, (1, 1)),
+    ];
+    for (target, sides) in cases {
+        assert_eq!(target.sides(source), sides, "{target:?}");
+    }
+}
+
+#[tokio::test]
 async fn resize_takes_the_sides_of_the_frame_the_viewer_shows() {
     use rinva_lib::commands::file_ops::resize_image;
     use rinva_lib::utils::ShownFrame;
@@ -643,9 +702,10 @@ async fn resize_takes_the_sides_of_the_frame_the_viewer_shows() {
         source.to_string_lossy().to_string(),
         dest.to_string_lossy().to_string(),
         ExistingDestination::Refuse,
-        3,
-        4,
-        true,
+        ResizeTarget::Fit {
+            width: 3,
+            height: 4,
+        },
         Some(ShownFrame {
             rotation: 90,
             ..ShownFrame::default()
@@ -821,9 +881,10 @@ async fn saving_under_a_new_name_refuses_an_orphaned_sidecar() {
         source_text,
         dest_text,
         ExistingDestination::Refuse,
-        8,
-        8,
-        true,
+        ResizeTarget::Fit {
+            width: 8,
+            height: 8,
+        },
         None,
     )
     .await
@@ -1813,9 +1874,10 @@ async fn resizing_in_place_keeps_metadata_and_the_visible_orientation() {
         path_text.clone(),
         path_text.clone(),
         ExistingDestination::Overwrite,
-        10,
-        20,
-        true,
+        ResizeTarget::Fit {
+            width: 10,
+            height: 20,
+        },
         None,
     )
     .await
@@ -1854,9 +1916,10 @@ async fn resizing_a_small_tiff_in_place_keeps_its_profile() {
         path_text.clone(),
         path_text,
         ExistingDestination::Overwrite,
-        2,
-        2,
-        true,
+        ResizeTarget::Fit {
+            width: 2,
+            height: 2,
+        },
         None,
     )
     .await
@@ -1955,9 +2018,10 @@ async fn rewriting_a_tiff_keeps_its_resolution_along_the_turned_axes() {
         path_text.clone(),
         path_text,
         ExistingDestination::Overwrite,
-        2,
-        3,
-        true,
+        ResizeTarget::Fit {
+            width: 2,
+            height: 3,
+        },
         None,
     )
     .await
@@ -2166,9 +2230,10 @@ async fn turning_a_jpeg_or_a_png_swaps_its_density_axes() {
         jpeg_text.clone(),
         jpeg_text,
         ExistingDestination::Overwrite,
-        2,
-        3,
-        true,
+        ResizeTarget::Fit {
+            width: 2,
+            height: 3,
+        },
         Some(ShownFrame {
             rotation: 90,
             ..ShownFrame::default()
@@ -2227,9 +2292,10 @@ async fn resizing_in_place_keeps_an_extended_xmp_packet() {
         path_text.clone(),
         path_text.clone(),
         ExistingDestination::Overwrite,
-        10,
-        20,
-        true,
+        ResizeTarget::Fit {
+            width: 10,
+            height: 20,
+        },
         None,
     )
     .await
@@ -2266,9 +2332,10 @@ xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\
         path.to_string_lossy().to_string(),
         small.clone(),
         ExistingDestination::Refuse,
-        10,
-        20,
-        true,
+        ResizeTarget::Fit {
+            width: 10,
+            height: 20,
+        },
         None,
     )
     .await
@@ -2316,9 +2383,10 @@ async fn resizing_in_place_keeps_an_xmp_packet_after_the_pixels() {
         path_text.clone(),
         path_text.clone(),
         ExistingDestination::Overwrite,
-        8,
-        8,
-        true,
+        ResizeTarget::Fit {
+            width: 8,
+            height: 8,
+        },
         None,
     )
     .await
@@ -2364,9 +2432,10 @@ async fn pixel_writes_over_a_file_whose_xmp_cannot_be_carried_are_refused() {
             path_text.clone(),
             path_text.clone(),
             ExistingDestination::Overwrite,
-            8,
-            8,
-            true,
+            ResizeTarget::Fit {
+                width: 8,
+                height: 8,
+            },
             None,
         )
         .await
@@ -2386,9 +2455,10 @@ async fn pixel_writes_over_a_file_whose_xmp_cannot_be_carried_are_refused() {
             path_text,
             copy.to_string_lossy().to_string(),
             ExistingDestination::Refuse,
-            8,
-            8,
-            true,
+            ResizeTarget::Fit {
+                width: 8,
+                height: 8,
+            },
             None,
         )
         .await
@@ -2590,9 +2660,10 @@ async fn resizing_and_saving_a_jxl_keep_its_date_captions_and_profile() {
         source_text.clone(),
         resized.to_string_lossy().to_string(),
         ExistingDestination::Refuse,
-        3,
-        3,
-        true,
+        ResizeTarget::Fit {
+            width: 3,
+            height: 3,
+        },
         None,
     )
     .await
@@ -2660,9 +2731,10 @@ async fn resizing_a_jxl_merges_its_sidecar_over_the_embedded_packet() {
         source.to_string_lossy().to_string(),
         resized.clone(),
         ExistingDestination::Refuse,
-        3,
-        3,
-        true,
+        ResizeTarget::Fit {
+            width: 3,
+            height: 3,
+        },
         None,
     )
     .await
@@ -2927,19 +2999,29 @@ async fn an_oversized_resize_is_refused_with_a_message() {
     let dest = dir.path().join("out.png");
     let dest_text = dest.to_string_lossy().to_string();
 
-    for maintain_aspect in [false, true] {
+    let huge = [
+        ResizeTarget::Exact {
+            width: 100_000,
+            height: 100_000,
+        },
+        ResizeTarget::Fit {
+            width: 100_000,
+            height: 100_000,
+        },
+        ResizeTarget::Width { width: 100_000 },
+        ResizeTarget::Scale { percent: 2_000_000 },
+    ];
+    for target in huge {
         let error = resize_image(
             source_text.clone(),
             dest_text.clone(),
             ExistingDestination::Refuse,
-            100_000,
-            100_000,
-            maintain_aspect,
+            target,
             None,
         )
         .await
         .expect_err("a huge size must be refused");
-        assert_eq!(error.code(), ErrorCode::ImageTooLarge);
+        assert_eq!(error.code(), ErrorCode::ImageTooLarge, "{target:?}");
     }
     assert!(!dest.exists());
 
@@ -2947,9 +3029,10 @@ async fn an_oversized_resize_is_refused_with_a_message() {
         source_text,
         dest_text,
         ExistingDestination::Refuse,
-        100_000,
-        8,
-        true,
+        ResizeTarget::Fit {
+            width: 100_000,
+            height: 8,
+        },
         None,
     )
     .await
@@ -3004,9 +3087,10 @@ async fn resizing_keeps_the_color_type_of_every_frame() {
             path_text.clone(),
             path_text,
             ExistingDestination::Overwrite,
-            8,
-            8,
-            false,
+            ResizeTarget::Exact {
+                width: 8,
+                height: 8,
+            },
             None,
         )
         .await

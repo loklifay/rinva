@@ -5,7 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { invoke } from '@tauri-apps/api/core';
-import { copyFile, duplicateFile } from './fileService';
+import { copyFile, duplicateFile, resizedSides, type ResizeTarget } from './fileService';
 import { onOwnWrites } from '#lib/services/own-writes.js';
 
 const mockedInvoke = vi.mocked(invoke);
@@ -38,5 +38,21 @@ describe('file copying', () => {
         await duplicateFile('C:/a.jpg');
 
         expect(reported).toEqual([['C:/a (2).jpg']]);
+    });
+});
+
+/** Same cases as the backend test of `ResizeTarget::sides`. */
+describe('resized sides', () => {
+    const source = { width: 500, height: 40 };
+
+    it.each([
+        [{ kind: 'fit', width: 101, height: 8 }, [100, 8]],
+        [{ kind: 'exact', width: 101, height: 3 }, [101, 3]],
+        [{ kind: 'width', width: 101 }, [101, 8]],
+        [{ kind: 'height', height: 3 }, [38, 3]],
+        [{ kind: 'scale', percent: 15 }, [75, 6]],
+        [{ kind: 'width', width: 0 }, [1, 1]]
+    ] satisfies [ResizeTarget, [number, number]][])('%o gives %o', (target, [width, height]) => {
+        expect(resizedSides(target, source)).toEqual({ width, height });
     });
 });

@@ -278,23 +278,65 @@ export async function saveImageAs(
     reportOwnWrites([destPath]);
 }
 
-/** `width` and `height` are sides of the frame as `shown`: a quarter turn swaps the file's sides. */
+/**
+ * Resized sides, relative to the frame as shown. {@link resizedSides} gives the result.
+ */
+export type ResizeTarget =
+    | { kind: 'fit'; width: number; height: number }
+    | { kind: 'exact'; width: number; height: number }
+    | { kind: 'width'; width: number }
+    | { kind: 'height'; height: number }
+    | { kind: 'scale'; percent: number };
+
+/** The sides the backend writes for a frame of `source` sides, by the same arithmetic. */
+export function resizedSides(
+    target: ResizeTarget,
+    source: { width: number; height: number }
+): { width: number; height: number } {
+    const sourceWidth = Math.max(1, source.width);
+    const sourceHeight = Math.max(1, source.height);
+    const side = (length: number) => Math.max(1, Math.round(length));
+    switch (target.kind) {
+        case 'exact':
+            return { width: Math.max(1, target.width), height: Math.max(1, target.height) };
+        case 'fit': {
+            const scale = Math.min(
+                Math.max(1, target.width) / sourceWidth,
+                Math.max(1, target.height) / sourceHeight
+            );
+            return { width: side(sourceWidth * scale), height: side(sourceHeight * scale) };
+        }
+        case 'width':
+            return {
+                width: Math.max(1, target.width),
+                height: side((target.width * sourceHeight) / sourceWidth)
+            };
+        case 'height':
+            return {
+                width: side((target.height * sourceWidth) / sourceHeight),
+                height: Math.max(1, target.height)
+            };
+        case 'scale':
+            return {
+                width: side((sourceWidth * target.percent) / 100),
+                height: side((sourceHeight * target.percent) / 100)
+            };
+    }
+}
+
+/** A quarter turn in `shown` swaps the file's sides. */
 export async function resizeImage(
     sourcePath: string,
     destPath: string,
     existing: ExistingDestination,
-    width: number,
-    height: number,
-    maintainAspect: boolean,
+    target: ResizeTarget,
     shown: ShownFrame = {}
 ): Promise<void> {
     await invoke('resize_image', {
         sourcePath,
         destPath,
         existing,
-        width,
-        height,
-        maintainAspect,
+        target,
         shown
     });
     reportOwnWrites([destPath]);

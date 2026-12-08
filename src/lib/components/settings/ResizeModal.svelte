@@ -4,7 +4,7 @@
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { besideCurrentImage } from '#lib/services/file-actions.js';
     import { Modal, Button, Slider, StepperArrows } from '#lib/components/ui/index.js';
-    import { resizeImage } from '#lib/services/tauri/index.js';
+    import { resizeImage, resizedSides, type ResizeTarget } from '#lib/services/tauri/index.js';
     import {
         chooseSaveTarget,
         writeResolvingConflict
@@ -25,11 +25,12 @@
     const SCALE_MAX = 200;
     const SCALE_TICKS = [25, 50, 100, 150, 200] as const;
 
+    /** The last edit as the backend applies it. The fields always show its result. */
+    let intent: ResizeTarget = { kind: 'scale', percent: 100 };
     let width = $state(0);
     let height = $state(0);
     let scalePercent = $state(100);
     let maintainAspect = $state(true);
-    let aspectRatio = 1;
     let loading = $state(false);
     let error = $state('');
 
@@ -42,31 +43,33 @@
 
     $effect(() => {
         if (open && imageStore.state.width && imageStore.state.height) {
+            intent = { kind: 'scale', percent: 100 };
             width = imageStore.state.width;
             height = imageStore.state.height;
             scalePercent = 100;
-            aspectRatio = imageStore.state.width / imageStore.state.height;
         }
     });
 
+    function original() {
+        return { width: originalWidth, height: originalHeight };
+    }
+
     function setWidth(value: number) {
         width = value;
-        if (maintainAspect && width > 0) {
-            height = Math.round(width / aspectRatio);
-        }
+        intent = maintainAspect ? { kind: 'width', width } : { kind: 'exact', width, height };
+        if (maintainAspect && width > 0) height = resizedSides(intent, original()).height;
     }
 
     function setHeight(value: number) {
         height = value;
-        if (maintainAspect && height > 0) {
-            width = Math.round(height * aspectRatio);
-        }
+        intent = maintainAspect ? { kind: 'height', height } : { kind: 'exact', width, height };
+        if (maintainAspect && height > 0) width = resizedSides(intent, original()).width;
     }
 
     function setScale(value: number) {
         scalePercent = value || 100;
-        width = Math.round((originalWidth * scalePercent) / 100);
-        height = Math.round((originalHeight * scalePercent) / 100);
+        intent = { kind: 'scale', percent: scalePercent };
+        ({ width, height } = resizedSides(intent, original()));
     }
 
     /**
@@ -75,7 +78,7 @@
      */
     async function handleResize() {
         const currentImage = galleryStore.currentImage;
-        if (!currentImage || invalidSize) return;
+        if (!currentImage || invalidSize || !imageStore.shows(currentImage.path)) return;
         const view = imageStore.state;
         const order = {
             path: currentImage.path,
@@ -86,9 +89,9 @@
                 invert: view.inverted,
                 frame: view.frameIndex
             },
+            intent,
             width,
-            height,
-            maintainAspect
+            height
         };
 
         loading = true;
@@ -109,15 +112,7 @@
                     order.path,
                     destination,
                     (target, existing) =>
-                        resizeImage(
-                            order.path,
-                            target,
-                            existing,
-                            order.width,
-                            order.height,
-                            order.maintainAspect,
-                            order.shown
-                        )
+                        resizeImage(order.path, target, existing, order.intent, order.shown)
                 );
                 if (!resized) return;
                 open = false;

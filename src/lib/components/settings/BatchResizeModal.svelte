@@ -1,7 +1,7 @@
 <script lang="ts">
     import { t } from '#lib/i18n/index.js';
     import { Modal, Button } from '#lib/components/ui/index.js';
-    import { resizeImage } from '#lib/services/tauri/index.js';
+    import { resizeImage, type ResizeTarget } from '#lib/services/tauri/index.js';
     import { announceBatchSummary } from '#lib/services/batch-summary.js';
     import { confirm } from '#lib/stores/confirm.svelte.js';
     import { logError } from '#lib/services/diagnostics.js';
@@ -33,7 +33,7 @@
     async function handleResize() {
         if (invalidSize) return;
         const paths = [...selectedPaths];
-        const target = { width, height, maintainAspect };
+        const target: ResizeTarget = { kind: maintainAspect ? 'fit' : 'exact', width, height };
 
         const confirmed = await confirm({
             title: $t('dialogs.resizeOverwriteTitle'),
@@ -51,14 +51,7 @@
             for (const path of paths) {
                 if (run.cancelled) break;
                 try {
-                    await resizeImage(
-                        path,
-                        path,
-                        'overwrite',
-                        target.width,
-                        target.height,
-                        target.maintainAspect
-                    );
+                    await resizeImage(path, path, 'overwrite', target);
                     run.succeeded++;
                 } catch (e) {
                     logError(`batch resize failed for ${path}: ${errorText(e)}`);

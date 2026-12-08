@@ -1552,16 +1552,69 @@ fn save_jpeg_losslessly(
     Ok(true)
 }
 
-/// `width` and `height` are sides of the frame as `shown` (`None`: the first frame,
-/// untransformed). Over its own multi-frame source, every frame is transformed and resized.
+/// The resized sides, relative to the sides of the frame as the viewer shows it.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ResizeTarget {
+    /// Fitted into the box with the aspect ratio kept.
+    Fit {
+        width: u32,
+        height: u32,
+    },
+    Exact {
+        width: u32,
+        height: u32,
+    },
+    /// The height follows the aspect ratio.
+    Width {
+        width: u32,
+    },
+    /// The width follows the aspect ratio.
+    Height {
+        height: u32,
+    },
+    Scale {
+        percent: u32,
+    },
+}
+
+impl ResizeTarget {
+    /// Sides for a frame of `source` sides. The resize dialog mirrors this arithmetic.
+    #[must_use]
+    pub fn sides(self, source: (u32, u32)) -> (u32, u32) {
+        let (source_w, source_h) = (f64::from(source.0.max(1)), f64::from(source.1.max(1)));
+        // `as` saturates, and the limit check rejects the result.
+        let side = |length: f64| (length.round() as u32).max(1);
+        match self {
+            Self::Exact { width, height } => (width.max(1), height.max(1)),
+            Self::Fit { width, height } => {
+                let scale =
+                    (f64::from(width.max(1)) / source_w).min(f64::from(height.max(1)) / source_h);
+                (side(source_w * scale), side(source_h * scale))
+            }
+            Self::Width { width } => (width.max(1), side(f64::from(width) * source_h / source_w)),
+            Self::Height { height } => {
+                (side(f64::from(height) * source_w / source_h), height.max(1))
+            }
+            Self::Scale { percent } => {
+                let percent = f64::from(percent);
+                (
+                    side(source_w * percent / 100.0),
+                    side(source_h * percent / 100.0),
+                )
+            }
+        }
+    }
+}
+
+/// `target` is relative to the frame as `shown` (`None`: the first frame, untransformed).
+/// Over its own multi-frame source, every frame is transformed and resized.
 #[tauri::command]
 pub async fn resize_image(
     source_path: String,
     dest_path: String,
     existing: ExistingDestination,
-    width: u32,
-    height: u32,
-    maintain_aspect: bool,
+    target: ResizeTarget,
     shown: Option<crate::utils::ShownFrame>,
 ) -> CommandResult<()> {
     let shown = shown.unwrap_or_default();
@@ -1569,7 +1622,7 @@ pub async fn resize_image(
     crate::read_only::deny_write(&dest_path)?;
 
     tokio::task::spawn_blocking(move || {
-        if !maintain_aspect {
+        if let ResizeTarget::Exact { width, height } = target {
             ensure_resize_fits(width, height, 4)?;
         }
 
@@ -1578,7 +1631,7 @@ pub async fn resize_image(
             .to_string();
         let destination = ChosenDestination::claim(&dest_path, existing)?;
         if replaces_frames(&source_path, destination.edit())? {
-            let resize = |image| resized(shown.apply(image), (width, height), maintain_aspect);
+            let resize = |image| resized(shown.apply(image), target);
             let change = FrameEdit {
                 turn: shown.turn(),
                 exact: None,
@@ -1601,7 +1654,7 @@ pub async fn resize_image(
             crate::pixel_source::read_frame(&source_path, shown.frame)?;
         metadata.refuse_xmp_loss(destination.edit())?;
         let metadata = metadata.turned(shown.turn());
-        let resized = resized(shown.apply(image), (width, height), maintain_aspect)?;
+        let resized = resized(shown.apply(image), target)?;
 
         let format = get_format_from_path(&dest_path)?;
         let final_img = without_unsupported_alpha(resized, format, || Ok(WHITE))?;
@@ -1613,16 +1666,10 @@ pub async fn resize_image(
     .await?
 }
 
-/// The frame resized to `requested` per [`resize_target`].
-fn resized(
-    image: DynamicImage,
-    requested: (u32, u32),
-    maintain_aspect: bool,
-) -> CommandResult<DynamicImage> {
+fn resized(image: DynamicImage, target: ResizeTarget) -> CommandResult<DynamicImage> {
     use fast_image_resize as fir;
 
-    let (width, height) =
-        resize_target((image.width(), image.height()), requested, maintain_aspect);
+    let (width, height) = target.sides((image.width(), image.height()));
     ensure_resize_fits(width, height, u64::from(image.color().bytes_per_pixel()))?;
 
     // Not via RGBA8: 16-bit channels would be cut to eight.
@@ -1661,20 +1708,6 @@ fn resize_frame<P: fast_image_resize::PixelTrait>(
         return Err(fast_image_resize::ResizeError::PixelTypesAreDifferent);
     };
     fast_image_resize::Resizer::new().resize_typed(&source, &mut target, options)
-}
-
-/// Result dimensions. A zero side becomes one, and with aspect preserved the frame is fitted
-/// into the requested box.
-fn resize_target(source: (u32, u32), requested: (u32, u32), maintain_aspect: bool) -> (u32, u32) {
-    let (width, height) = (requested.0.max(1), requested.1.max(1));
-    if !maintain_aspect {
-        return (width, height);
-    }
-    let (source_w, source_h) = (f64::from(source.0.max(1)), f64::from(source.1.max(1)));
-    let scale = (f64::from(width) / source_w).min(f64::from(height) / source_h);
-    // `as` saturates; a side above `u32::MAX` is then rejected by the limit check.
-    let side = |length: f64| ((length * scale).round() as u32).max(1);
-    (side(source_w), side(source_h))
 }
 
 /// Applies the decode limit before allocating, since an allocation failure aborts the process.
