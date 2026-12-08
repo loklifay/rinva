@@ -164,7 +164,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 55] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
