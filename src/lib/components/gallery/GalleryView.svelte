@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onDestroy } from 'svelte';
+    import { onDestroy, untrack } from 'svelte';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
@@ -33,7 +33,7 @@
         type PropertyFilter,
         type PropertyLookups
     } from './propertyFilter';
-    import { liveSelection, type HeldSelection } from './gridSelection';
+    import { liveSelection, withoutVanished, type HeldSelection } from './gridSelection';
 
     const duplicates = overlayLayer('duplicates');
 
@@ -137,6 +137,19 @@
         liveSelection(heldSelection, galleryStore.state.directory, () => listedPaths)
     );
     let isSelectionMode = $derived(selectedImages.size > 0);
+
+    $effect(() => {
+        if (galleryStore.state.loading) return;
+        const images = galleryStore.state.images;
+        const directory = galleryStore.state.directory;
+        untrack(() => {
+            heldSelection = withoutVanished(
+                heldSelection,
+                directory,
+                () => new Set(images.map((image) => image.path))
+            );
+        });
+    });
     const deleteRun = new BatchRun();
 
     let previewVisible = $state(false);

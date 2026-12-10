@@ -83,6 +83,20 @@ export function liveSelection(
 }
 
 /**
+ * Forgets held files gone from the complete folder list, so a new file under the same name is
+ * not selected. Returns `held` when nothing is gone.
+ */
+export function withoutVanished(
+    held: HeldSelection,
+    directory: string | null,
+    folderPaths: () => ReadonlySet<string>
+): HeldSelection {
+    if (held.directory !== directory || held.paths.size === 0) return held;
+    const kept = liveSelection(held, directory, folderPaths);
+    return kept === held.paths ? held : { directory, paths: kept };
+}
+
+/**
  * Files a keyboard command applies to: the selection wins over focus. The focused tile counts
  * only while it is still listed.
  */

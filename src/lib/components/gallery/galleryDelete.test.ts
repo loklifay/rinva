@@ -108,6 +108,18 @@ describe('deleting from the gallery with the key', () => {
         expect(galleryStore.state.images).toEqual([]);
     });
 
+    it('a file that reappears under a removed name is not deleted with the selection', async () => {
+        press({ key: 'a', code: 'KeyA', ctrlKey: true });
+        galleryStore.state.images = PATHS.slice(1).map(entry);
+        flushSync();
+        galleryStore.state.images = PATHS.map(entry);
+        flushSync();
+        press({ key: 'Delete', code: 'Delete' });
+        await settle();
+
+        expect([...trashed].sort()).toEqual(PATHS.slice(1));
+    });
+
     it('deletes nothing without a selection or a focused tile', async () => {
         press({ key: 'Delete', code: 'Delete' });
         await settle();

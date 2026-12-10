@@ -3,6 +3,7 @@ import {
     commandTargets,
     liveSelection,
     resolveItemClick,
+    withoutVanished,
     type SelectionState
 } from './gridSelection';
 
@@ -183,6 +184,33 @@ describe('effective selection', () => {
         const lookup = vi.fn(listed);
 
         expect(liveSelection(held, 'A', lookup)).toBe(held.paths);
+        expect(lookup).not.toHaveBeenCalled();
+    });
+});
+
+describe('forgetting vanished files', () => {
+    const listed = () => new Set(paths);
+
+    it('a file gone from the folder is forgotten, so its name returning stays unselected', () => {
+        const held = { directory: 'A', paths: new Set(['a', 'z']) };
+
+        const pruned = withoutVanished(held, 'A', listed);
+
+        expect(pruned).toEqual({ directory: 'A', paths: new Set(['a']) });
+        expect(liveSelection(pruned, 'A', () => new Set([...paths, 'z']))).toEqual(new Set(['a']));
+    });
+
+    it('the same selection is returned when every file is still in the folder', () => {
+        const held = { directory: 'A', paths: new Set(['a', 'c']) };
+
+        expect(withoutVanished(held, 'A', listed)).toBe(held);
+    });
+
+    it('a selection of another folder is left for the folder change to discard', () => {
+        const held = { directory: 'A', paths: new Set(['z']) };
+        const lookup = vi.fn(listed);
+
+        expect(withoutVanished(held, 'B', lookup)).toBe(held);
         expect(lookup).not.toHaveBeenCalled();
     });
 });
