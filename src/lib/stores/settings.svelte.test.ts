@@ -486,6 +486,19 @@ describe('deferred settings saving', () => {
             expect(saveSettingsMock).not.toHaveBeenCalled();
         });
 
+        it('a failed import keeps the earlier edits waiting for a save', async () => {
+            importSettingsMock.mockRejectedValueOnce('Failed to parse settings');
+            settingsStore.setSlideshowInterval(3000);
+
+            await expect(settingsStore.importFrom('D:/backup.json')).rejects.toBe(
+                'Failed to parse settings'
+            );
+            await settingsStore.flush();
+
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.slideshow.interval).toBe(3000);
+        });
+
         it('the import waits for a save already in progress', async () => {
             await importedWith((settings) => (settings.slideshow.interval = 7000));
             let finishSave = () => {};

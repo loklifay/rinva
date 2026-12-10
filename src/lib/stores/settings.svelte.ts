@@ -195,6 +195,9 @@ function createSettingsStore() {
      * other. `flush()` awaits it.
      */
     let writeQueue: Promise<void> = Promise.resolve();
+    /** Raised by every local change. The file holds `savedRevision`, so they differ while unsaved. */
+    let editRevision = 0;
+    let savedRevision = 0;
 
     function syncResidentMode(enabled: boolean) {
         const labels = get(t);
@@ -257,8 +260,11 @@ function createSettingsStore() {
 
     function queueSave(): Promise<void> {
         writeQueue = writeQueue.then(async () => {
+            if (savedRevision === editRevision) return;
+            const revision = editRevision;
             try {
                 await saveSettingsApi(snapshotForSave(state));
+                savedRevision = Math.max(savedRevision, revision);
             } catch (e) {
                 logError('Failed to save settings', e);
                 toast.error(get(t)('toast.settingsSaveFailed'));
@@ -268,6 +274,7 @@ function createSettingsStore() {
     }
 
     function debouncedSave() {
+        editRevision += 1;
         if (saveTimeout) {
             clearTimeout(saveTimeout);
         }
@@ -376,16 +383,14 @@ function createSettingsStore() {
     }
 
     /**
-     * For commands that write the settings file in Rust and return the result. The pending
-     * autosave is dropped, and queued saves run after the result is adopted.
+     * For commands that write the settings file in Rust and return the result. Saves queued
+     * later run after the result is adopted. On failure the earlier edits stay pending.
      */
     function replaceFromBackend(write: () => Promise<AppSettings>): Promise<void> {
-        if (saveTimeout) {
-            clearTimeout(saveTimeout);
-            saveTimeout = null;
-        }
+        const replacedRevision = editRevision;
         const replaced = writeQueue.then(async () => {
             const settings = await write();
+            savedRevision = Math.max(savedRevision, replacedRevision);
             chosenViewMode = null;
             adopt(settings);
         });
@@ -989,12 +994,13 @@ function createSettingsStore() {
             debouncedSave();
         },
 
+        /** Also retries a write that failed earlier. */
         async flush() {
             if (saveTimeout) {
                 clearTimeout(saveTimeout);
                 saveTimeout = null;
-                queueSave();
             }
+            if (savedRevision !== editRevision) void queueSave();
             await writeQueue;
         }
     };
