@@ -153,6 +153,24 @@ describe('a batch with taken names', () => {
         expect(outcome.failed).toEqual([]);
     });
 
+    it('a stop while the occupied file goes to the trash restores it and does not retry', async () => {
+        const disk = fakeDisk(['D:\\dst\\a.jpg'], [{ action: 'replace', applyToAll: false }]);
+        let stop = false;
+        const trash = disk.deps.trash;
+        disk.deps.trash = async (target) => {
+            stop = true;
+            await trash(target);
+        };
+        disk.deps.stopped = () => stop;
+
+        const outcome = await runTransfer(steps, disk.deps);
+
+        expect(outcome.cancelled).toBe(true);
+        expect(outcome.done).toEqual([]);
+        expect(disk.restored).toEqual(['D:\\dst\\a.jpg']);
+        expect(outcome.failed).toEqual([]);
+    });
+
     it('a cancelled operation aborts the batch rather than counting as a failure', async () => {
         const disk = fakeDisk([], []);
         disk.deps.perform = async () => {

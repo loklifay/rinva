@@ -145,6 +145,10 @@ export async function runTransfer(
         };
 
         for (;;) {
+            if (deps.stopped?.()) {
+                await abandon();
+                return false;
+            }
             let occupied: string;
             try {
                 const final = await deps.perform(step.source, target);
