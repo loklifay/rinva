@@ -207,6 +207,38 @@ describe('rolling back a copy that replaced a file', () => {
         ]);
     });
 
+    it('moves each file back as the version its own step produced under a shared name', async () => {
+        answer = { action: 'replace', applyToAll: false };
+        movedSidecarFailures = [];
+        const { moveFile } = await import('#lib/services/tauri/index.js');
+        vi.mocked(moveFile).mockClear();
+        const unshared = vi.mocked(moveFile).getMockImplementation();
+        const published = new Set<string>();
+        vi.mocked(moveFile).mockImplementation(async (source: string, target: string) => {
+            if (published.has(target) && !trashed.includes(target)) {
+                throw { code: 'file.exists', params: { name: 'shared.png' }, detail: 'exists' };
+            }
+            published.add(target);
+            return { revision: `move:${source}`, sidecarFailures: [] };
+        });
+
+        try {
+            await transferFiles(
+                ['D:\\first\\shared.png', 'E:\\second\\shared.png'],
+                'C:\\album',
+                'move'
+            );
+            await successes[0].options?.action?.run();
+        } finally {
+            if (unshared) vi.mocked(moveFile).mockImplementation(unshared);
+        }
+
+        expect(vi.mocked(moveFile).mock.calls.slice(-2)).toEqual([
+            ['C:\\album\\shared.png', 'E:\\second\\shared.png', 'move:E:\\second\\shared.png'],
+            ['C:\\album\\shared.png', 'D:\\first\\shared.png', 'move:D:\\first\\shared.png']
+        ]);
+    });
+
     it('warns about a companion that was not moved aside with the copy', async () => {
         answer = { action: 'replace', applyToAll: false };
         movedSidecarFailures = [

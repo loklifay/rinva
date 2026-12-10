@@ -52,7 +52,8 @@ interface ReplacedFiles extends Pick<TransferDeps, 'trash'> {
 
 /**
  * Undoes a transfer, moving a copy that replaced a file aside before restoring the original. A
- * result changed by another program stops the undo with `file.outdated`.
+ * result changed by another program stops the undo with `file.outdated`. `revisions` is keyed by
+ * source, since two steps can publish under one target.
  */
 async function undoTransfer(
     done: readonly TransferDone[],
@@ -64,7 +65,7 @@ async function undoTransfer(
     const trashOptions = { withPreview: false, batch: sidecarWarnings };
     try {
         for (const item of [...done].reverse()) {
-            const revision = revisions.get(item.target);
+            const revision = revisions.get(item.source);
             if (mode === 'move') {
                 const moved = await moveFile(item.target, item.source, revision);
                 sidecarWarnings.add('leftBehind', moved.sidecarFailures);
@@ -123,13 +124,13 @@ export async function transferFiles(
                 if (mode === 'move') {
                     const moved = await moveFile(source, target);
                     sidecarWarnings.add('leftBehind', moved.sidecarFailures);
-                    revisions.set(target, moved.revision);
+                    revisions.set(source, moved.revision);
                     return target;
                 }
                 const copy = samePath(source, target)
                     ? await duplicateFile(source)
                     : await copyFile(source, target);
-                revisions.set(copy.path, copy.revision);
+                revisions.set(source, copy.revision);
                 return copy.path;
             },
             suggestName: suggestFreeName,
