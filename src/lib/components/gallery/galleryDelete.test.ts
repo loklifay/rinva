@@ -127,6 +127,19 @@ describe('deleting from the gallery with the key', () => {
         expect(trashed).toEqual([]);
     });
 
+    it('the grid names the tile under the keyboard as its active option', () => {
+        const grid = target.querySelector('.gallery-view');
+        expect(grid?.hasAttribute('aria-activedescendant')).toBe(false);
+
+        for (let step = 0; step < 2; step++) {
+            grid?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+            flushSync();
+        }
+
+        const active = grid?.getAttribute('aria-activedescendant') ?? '';
+        expect(document.getElementById(active)?.getAttribute('aria-label')).toBe('b.jpg');
+    });
+
     /** Grouped by name: each file is its own group and the first header is `a.jpg`. */
     describe('with a collapsed group', () => {
         beforeEach(() => {

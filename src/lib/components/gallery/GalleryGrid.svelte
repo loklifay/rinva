@@ -611,6 +611,14 @@
      */
     let focusRing = $state(false);
 
+    const uid = $props.id();
+    const tileId = (index: number) => `${uid}-tile-${index}`;
+    /** Only a rendered tile can be the listbox's active option. */
+    let activeTileId = $derived.by(() => {
+        const item = visibleItems.find((candidate) => candidate.image.path === focusedPath);
+        return item ? tileId(item.index) : undefined;
+    });
+
     function handleItemFocus(path: string) {
         focusedPath = path;
         focusRing = false;
@@ -702,6 +710,7 @@
     role="listbox"
     aria-label={$t('gallery.title')}
     aria-multiselectable={isSelectionMode}
+    aria-activedescendant={activeTileId}
     tabindex="0"
     style:--gallery-opacity={backgroundOpacity / 100}
     style:--gallery-border-radius="{actualBorderRadius()}px"
@@ -741,6 +750,7 @@
             {@const selected = selectedImages.has(item.image.path)}
             {@const marks = marksStore.of(item.image.path)}
             <button
+                id={tileId(item.index)}
                 class="gallery-item"
                 class:active={item.image.path === galleryStore.currentImage?.path}
                 class:selected
