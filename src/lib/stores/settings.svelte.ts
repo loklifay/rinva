@@ -58,6 +58,7 @@ import {
 import { takeBootSettings } from '#lib/boot.js';
 import { clampScalePercent, INTERFACE_SCALE_RANGE, MODE_SCALE_RANGE } from '#lib/interfaceScale.js';
 import { pathKey } from '#lib/paths.js';
+import { overlayChanges } from './settingsOverlay.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { setLocale, t } from '#lib/i18n/index.js';
 import { get } from 'svelte/store';
@@ -383,16 +384,22 @@ function createSettingsStore() {
     }
 
     /**
-     * For commands that write the settings file in Rust and return the result. Saves queued
-     * later run after the result is adopted. On failure the earlier edits stay pending.
+     * For commands that write the settings file in Rust and return the result. Edits made after
+     * the call are laid over the result, earlier ones stay pending on failure.
      */
     function replaceFromBackend(write: () => Promise<AppSettings>): Promise<void> {
         const replacedRevision = editRevision;
+        const before = snapshotForSave(state);
         const replaced = writeQueue.then(async () => {
             const settings = await write();
             savedRevision = Math.max(savedRevision, replacedRevision);
+            const later = editRevision === replacedRevision ? null : snapshotForSave(state);
             chosenViewMode = null;
             adopt(settings);
+            if (later && overlayChanges(before, later, state)) {
+                applyTheme(state.appearance.theme);
+                syncAppIcon(state.appearance.appIcon);
+            }
         });
         writeQueue = replaced.catch(() => {});
         return replaced;

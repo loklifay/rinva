@@ -532,6 +532,30 @@ describe('deferred settings saving', () => {
 
             const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
             expect(written.slideshow.interval).toBe(7000);
+            expect(written.gallery.scale).toBe(150);
+            expect(settingsStore.state.gallery.scale).toBe(150);
+        });
+
+        it('an edit made while the file is read is kept over the imported settings', async () => {
+            const { defaultSettings } = await import('#lib/types/index.js');
+            const imported = structuredClone(defaultSettings);
+            imported.slideshow.interval = 7000;
+            let finishRead: (settings: AppSettings) => void = () => {};
+            importSettingsMock.mockImplementationOnce(
+                () => new Promise<AppSettings>((resolve) => (finishRead = resolve))
+            );
+
+            const importing = settingsStore.importFrom('D:/backup.json');
+            await vi.advanceTimersByTimeAsync(0);
+            settingsStore.updateBehavior({ showRatings: !imported.behavior.showRatings });
+            finishRead(imported);
+            await importing;
+            await settingsStore.flush();
+
+            expect(settingsStore.state.behavior.showRatings).toBe(!imported.behavior.showRatings);
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.slideshow.interval).toBe(7000);
+            expect(written.behavior.showRatings).toBe(!imported.behavior.showRatings);
         });
 
         it('the mode of a file opened by association does not replace the imported mode', async () => {
