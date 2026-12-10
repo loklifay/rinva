@@ -345,24 +345,21 @@ function cancelIdleStreams() {
     cancelBatch(...idle);
 }
 
+/**
+ * `owner` now wants exactly `wanted` at `size` and drops its requests for other sizes. Without
+ * `owner` other sizes are kept for other consumers.
+ */
 export function reconcileWanted(size: number, wanted: ReadonlySet<string>, owner?: string) {
-    queue = queue.filter((e) => {
-        if (e.size !== size || wanted.has(e.path)) return true;
-        return !dropForOwner(entryKey(e), owner);
-    });
+    const unwanted = (entry: QueueEntry) =>
+        entry.size === size ? !wanted.has(entry.path) : owner !== undefined;
 
-    dropUnwantedInFlight(size, wanted, owner);
-    cancelIdleStreams();
-}
-
-function dropUnwantedInFlight(size: number, wanted: ReadonlySet<string>, owner?: string) {
+    queue = queue.filter((e) => !unwanted(e) || !dropForOwner(entryKey(e), owner));
     for (const stream of activeStreams.values()) {
-        if (stream.size !== size) continue;
         for (const entry of stream.pending.values()) {
-            if (wanted.has(entry.path)) continue;
-            dropForOwner(entryKey(entry), owner);
+            if (unwanted(entry)) dropForOwner(entryKey(entry), owner);
         }
     }
+    cancelIdleStreams();
 }
 
 /**

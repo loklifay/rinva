@@ -524,6 +524,33 @@ describe('cancellation and reconciling with the visible window', () => {
         expect(cancelledIds()).not.toContain(secondId);
     });
 
+    it('reconciling at a new size drops the previous size of the owner, not of other consumers', async () => {
+        const emits: OnResults[] = [];
+        stream.mockImplementation(
+            (_id, _entries, _w, _h, onResults) =>
+                new Promise<void>(() => {
+                    emits.push(onResults);
+                })
+        );
+
+        const grid = vi.fn();
+        const strip = vi.fn();
+        loader.requestThumbnails([request('s.png')], 256, grid, undefined, 'grid', 768);
+        loader.requestThumbnails([request('s.png')], 256, strip, undefined, 'strip');
+        loader.requestThumbnails([request('s.png')], 512, grid, undefined, 'grid', 1536);
+        await settle();
+        loader.reconcileWanted(512, new Set(['s.png']), 'grid');
+
+        expect(emits).toHaveLength(3);
+        emits[2]([{ ...hit('s.png'), data: 'url:512' }], true);
+        emits[0]([{ ...hit('s.png'), data: 'url:256' }], true);
+        emits[1]([{ ...hit('s.png'), data: 'url:strip' }], true);
+        await settle();
+
+        expect(grid.mock.calls.map(([delivery]) => delivery.url)).toEqual(['url:512']);
+        expect(strip).toHaveBeenCalledWith(expect.objectContaining({ url: 'url:strip' }));
+    });
+
     it('a stream that went silent is abandoned on the backend together with releasing tiles', async () => {
         vi.useFakeTimers();
         stream.mockImplementation((_id) => new Promise<void>(() => {}));
