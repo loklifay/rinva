@@ -1371,6 +1371,40 @@ describe('galleryStore', () => {
             expect(tauri.startWatching).toHaveBeenCalledWith(['D:\\a', 'D:\\b', 'C:\\'], false);
         });
 
+        it('installs the watcher before reading the entries', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            const order: string[] = [];
+            vi.mocked(tauri.startWatching).mockImplementationOnce(async () => {
+                order.push('watch');
+            });
+            vi.mocked(tauri.getDirectoryFromFile).mockResolvedValueOnce('D:\\a');
+            vi.mocked(tauri.entriesForPaths).mockImplementationOnce(async () => {
+                order.push('read');
+                return [first, second];
+            });
+
+            await galleryStore.openPaths([first.path, second.path]);
+
+            expect(order).toEqual(['watch', 'read']);
+        });
+
+        it('reconciles changes that arrived while reading the entries', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            vi.mocked(tauri.getDirectoryFromFile).mockResolvedValueOnce('D:\\a');
+            vi.mocked(tauri.entriesForPaths)
+                .mockImplementationOnce(async () => {
+                    void galleryStore.syncDirectory([second.path]);
+                    return [first, second];
+                })
+                .mockResolvedValueOnce([]);
+
+            await galleryStore.openPaths([first.path, second.path]);
+
+            await vi.waitFor(() =>
+                expect(galleryStore.state.images.map((image) => image.path)).toEqual([first.path])
+            );
+        });
+
         it('reconciles after its own write to a file from another folder', async () => {
             const tauri = await openSet();
             vi.mocked(tauri.entriesForPaths).mockClear();

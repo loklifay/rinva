@@ -91,11 +91,11 @@ let customPaths: Set<string> | null = null;
  * Unique folders of the set, with the open image's folder first. A drive root gets a
  * trailing separator because Windows treats `C:` as the drive's current directory, not its root.
  */
-function foldersOf(directory: string, entries: readonly ImageEntry[]): string[] {
+function foldersOf(directory: string, paths: readonly string[]): string[] {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local map of one call, no reactivity needed
     const folders = new Map([[pathKey(directory), directory]]);
-    for (const entry of entries) {
-        const parent = folderOf(entry.path);
+    for (const path of paths) {
+        const parent = folderOf(path);
         const folder = /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent;
         if (!folders.has(pathKey(folder))) folders.set(pathKey(folder), folder);
     }
@@ -663,15 +663,15 @@ function createGalleryStore() {
 
     /** Requests during a listing or another reconcile are queued and merged into one. */
     async function reconcile(request: SyncRequest) {
-        const directory = state.directory;
-        if (!directory) return;
-
-        if (state.source === 'archive') return;
-
         if (state.loading) {
             if (deferredFor === currentOperationId) deferredSync = mergeSync(deferredSync, request);
             return;
         }
+
+        const directory = state.directory;
+        if (!directory) return;
+
+        if (state.source === 'archive') return;
 
         if (syncInFlight) {
             queuedSync = mergeSync(queuedSync, request);
@@ -1558,6 +1558,16 @@ function createGalleryStore() {
                 const directory = await getDirectoryFromFile(filePaths[0]);
                 if (opId !== currentOperationId) return;
 
+                // As in `loadFolder`: subscribe before the snapshot and replay changes after it.
+                deferredFor = opId;
+                deferredSync = null;
+                try {
+                    await startWatching(foldersOf(directory, filePaths), false);
+                } catch (e) {
+                    logWarning('Failed to start file watcher', e);
+                }
+                if (opId !== currentOperationId) return;
+
                 const entries = await entriesForPaths(filePaths);
                 if (opId !== currentOperationId) return;
 
@@ -1582,12 +1592,9 @@ function createGalleryStore() {
                 state.currentIndex = firstIndex >= 0 ? firstIndex : 0;
 
                 void this.refreshNameRanks(opId);
-
-                startWatching(foldersOf(directory, entries), false).catch((e) => {
-                    logWarning('Failed to start file watcher', e);
-                });
             } finally {
-                if (opId === currentOperationId) state.loading = false;
+                if (customPaths === null && deferredFor === opId) deferredFor = null;
+                finishLoading(opId);
             }
         },
 
