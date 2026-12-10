@@ -1,8 +1,11 @@
 <script lang="ts">
-    import { onMount, untrack } from 'svelte';
+    import { onDestroy, onMount, untrack } from 'svelte';
     import { Button, Icon, IconButton } from '#lib/components/ui/index.js';
     import { locale, t } from '#lib/i18n/index.js';
     import { loadImage } from '#lib/services/tauri/index.js';
+    import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
+    import type { ImageData } from '#lib/types/index.js';
+    import { createFrameLoader, warmPaths } from './duplicateFrames';
     import { observeSize } from '#lib/services/observe-size.js';
     import { overlayStore } from '#lib/stores/overlay.svelte.js';
     import {
@@ -71,13 +74,6 @@
         if (!group || !image) onClose();
     });
 
-    /**
-     * Decoded frames by path. A frame is swapped only once ready: an empty flash between copies
-     * breaks flicker comparison.
-     */
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- markup does not read the cache
-    const frames = new Map<string, Promise<Frame | null>>();
-
     async function decodedSize(src: string): Promise<Size> {
         const probe = new Image();
         probe.src = src;
@@ -90,29 +86,26 @@
     }
 
     /**
-     * Dimensions come from the decoded frame: for an EXIF-rotated image the backend reports them
-     * before rotation.
+     * Decoded frames by path. A frame is swapped only once ready: a flash between copies breaks
+     * flicker comparison. Dimensions come from the decoded frame, not from the backend.
      */
+    const frames = createFrameLoader<ImageData, Frame>({
+        read: loadImage,
+        decode: async (_path, data) => {
+            const decoded = await decodedSize(data.data);
+            return {
+                src: data.data,
+                width: decoded.width || data.width,
+                height: decoded.height || data.height
+            };
+        },
+        nextId: nextBatchId,
+        cancel: cancelBatch,
+        onError: (path, e) => console.error(`Duplicate preview failed for ${path}:`, e)
+    });
+
     function requestFrame(img: DuplicateImage): Promise<Frame | null> {
-        let frame = frames.get(img.path);
-        if (!frame) {
-            frame = (async () => {
-                try {
-                    const data = await loadImage(img.path);
-                    const decoded = await decodedSize(data.data);
-                    return {
-                        src: data.data,
-                        width: decoded.width || data.width || img.width,
-                        height: decoded.height || data.height || img.height
-                    };
-                } catch (e) {
-                    console.error(`Duplicate preview failed for ${img.path}:`, e);
-                    return null;
-                }
-            })();
-            frames.set(img.path, frame);
-        }
-        return frame;
+        return frames.request(img.path, true);
     }
 
     let shown = $state<{ path: string; frame: Frame } | null>(null);
@@ -150,32 +143,32 @@
     });
 
     /**
-     * Warms the current group and the start of its neighbours, and releases the rest so browsing
-     * hundreds of groups does not hold hundreds of frames.
+     * Warms the frames next to the shown copy and releases the rest, so browsing hundreds of
+     * groups does not hold or decode hundreds of frames.
      */
     $effect(() => {
         const index = groupIndex;
         const list = groups;
+        const warm = warmPaths(list, index, imageIndex);
         untrack(() => {
-            // eslint-disable-next-line svelte/prefer-svelte-reactivity -- set lives for one pass
-            const keep = new Set<string>();
+            frames.retain(new Set(warm));
+            for (const path of warm) void frames.request(path);
+        });
+    });
+
+    $effect(() => {
+        const index = groupIndex;
+        const list = groups;
+        untrack(() => {
             const strips: string[] = [];
             for (const offset of [0, 1, -1]) {
-                const neighbour = list[index + offset];
-                if (!neighbour) continue;
-                strips.push(...neighbour.images.map((img) => img.path));
-                const warm = offset === 0 ? neighbour.images : neighbour.images.slice(0, 2);
-                for (const img of warm) {
-                    keep.add(img.path);
-                    void requestFrame(img);
-                }
-            }
-            for (const path of frames.keys()) {
-                if (!keep.has(path)) frames.delete(path);
+                strips.push(...(list[index + offset]?.images.map((img) => img.path) ?? []));
             }
             onStripShown(strips);
         });
     });
+
+    onDestroy(() => frames.dispose());
 
     $effect(() => {
         void currentGroupId;
