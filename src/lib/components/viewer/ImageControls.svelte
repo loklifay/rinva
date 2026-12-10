@@ -16,6 +16,8 @@
         collapseToFit,
         pruneSeparators,
         layout,
+        dropSlot,
+        type DropSlot,
         type ToolbarActionDef,
         type ZoneMap
     } from '#lib/toolbar/index.js';
@@ -289,25 +291,16 @@
     });
 
     let dragFrom = $state<{ zone: ToolbarZone; index: number } | null>(null);
-    let dropTo = $state<{ zone: ToolbarZone; index: number } | null>(null);
+    let dropTo = $state<DropSlot | null>(null);
 
     function handleItemDragStart(zone: ToolbarZone, index: number) {
         dragFrom = { zone, index };
     }
 
-    function handleItemDragOver(e: DragEvent, zone: ToolbarZone, index: number) {
-        if (!dragFrom) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-        const after = e.clientX - rect.left > rect.width / 2;
-        dropTo = { zone, index: after ? index + 1 : index };
-    }
-
     function handleZoneDragOver(e: DragEvent, zone: ToolbarZone) {
         if (!dragFrom) return;
         e.preventDefault();
-        if (dropTo?.zone !== zone) dropTo = { zone, index: toolbar[zone].length };
+        dropTo = dropSlot(e, zone, toolbar[zone].length, 'x');
     }
 
     function handleDrop(e: DragEvent) {
@@ -373,9 +366,8 @@
                         dropTo?.zone === zone &&
                         dropTo?.index === entry.index + 1}
                     draggable={customizing}
+                    data-drop-index={entry.index}
                     ondragstart={() => handleItemDragStart(zone, entry.index)}
-                    ondragover={(e) => handleItemDragOver(e, zone, entry.index)}
-                    ondrop={handleDrop}
                     ondragend={handleDragEnd}
                 >
                     {#if !entry.def}

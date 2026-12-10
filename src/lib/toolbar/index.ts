@@ -19,3 +19,5 @@ export { collapseToFit, pruneSeparators } from './collapse';
 export type { CollapseItem } from './collapse';
 export * as layout from './layout';
 export type { ZoneMap } from './layout';
+export { dropSlot } from './dropSlot';
+export type { DropSlot } from './dropSlot';

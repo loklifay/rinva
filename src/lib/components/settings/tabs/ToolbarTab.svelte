@@ -26,6 +26,8 @@
         zoneLabelKey,
         matchPreset,
         layout,
+        dropSlot,
+        type DropSlot,
         type ToolbarCategory,
         type ZoneMap
     } from '#lib/toolbar/index.js';
@@ -44,8 +46,8 @@
 
     let addTo = $state<ToolbarZone>('left');
 
-    let dragging = $state<{ zone: ToolbarZone; index: number } | null>(null);
-    let dropAt = $state<{ zone: ToolbarZone; index: number } | null>(null);
+    let dragging = $state<DropSlot | null>(null);
+    let dropAt = $state<DropSlot | null>(null);
     /** Drag from the catalog of available actions. */
     let draggingNew = $state<string | null>(null);
 
@@ -104,22 +106,10 @@
         commit(layout.insertItem(zoneMap, id, zone, index));
     }
 
-    function dropIndexFor(e: DragEvent, index: number): number {
-        const el = e.currentTarget as HTMLElement;
-        const rect = el.getBoundingClientRect();
-        return e.clientY - rect.top > rect.height / 2 ? index + 1 : index;
-    }
-
-    function handleRowDragOver(e: DragEvent, zone: ToolbarZone, index: number) {
-        if (!dragging && !draggingNew) return;
-        e.preventDefault();
-        dropAt = { zone, index: dropIndexFor(e, index) };
-    }
-
     function handleZoneDragOver(e: DragEvent, zone: ToolbarZone) {
         if (!dragging && !draggingNew) return;
         e.preventDefault();
-        if (dropAt?.zone !== zone) dropAt = { zone, index: toolbar[zone].length };
+        dropAt = dropSlot(e, zone, toolbar[zone].length, 'y');
     }
 
     function handleDrop(e: DragEvent) {
@@ -212,9 +202,8 @@
                                 dropAt?.index === index + 1 &&
                                 index === toolbar[zone].length - 1}
                             draggable="true"
+                            data-drop-index={index}
                             ondragstart={() => (dragging = { zone, index })}
-                            ondragover={(e) => handleRowDragOver(e, zone, index)}
-                            ondrop={handleDrop}
                             ondragend={handleDragEnd}
                         >
                             <span class="grip" aria-hidden="true">

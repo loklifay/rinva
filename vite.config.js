@@ -51,7 +51,8 @@ const DOM_TESTS = [
     'src/lib/services/focus-source.test.ts',
     'src/lib/services/keyboard/shortcuts.test.ts',
     'src/lib/stores/marks.svelte.test.ts',
-    'src/lib/stores/settings.svelte.test.ts'
+    'src/lib/stores/settings.svelte.test.ts',
+    'src/lib/toolbar/dropSlot.test.ts'
 ];
 
 export default defineConfig({
