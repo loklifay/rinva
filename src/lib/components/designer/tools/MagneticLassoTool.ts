@@ -6,6 +6,7 @@ import type {
     ToolType
 } from '#lib/types/designer.js';
 import { BaseTool, type ToolContext } from './BaseTool';
+import { strokeLassoOutline } from './lassoOutline';
 import { LazyPixels } from './lazyPixels';
 import { EdgeField, TRACE_PIECE, fasteningSpacing, type MagneticSettings } from './magneticTrace';
 
@@ -281,27 +282,7 @@ export class MagneticLassoTool extends BaseTool {
         const pixel = 1 / this.zoom;
         const tail = this.tail();
 
-        const trace = (): void => {
-            chrome.beginPath();
-            chrome.moveTo(this.points[0].x, this.points[0].y);
-            for (const point of this.points.slice(1)) chrome.lineTo(point.x, point.y);
-            for (const point of tail) chrome.lineTo(point.x, point.y);
-        };
-
-        chrome.lineCap = 'round';
-        chrome.lineJoin = 'round';
-        chrome.setLineDash([]);
-        chrome.strokeStyle = '#ffffff';
-        chrome.lineWidth = 2 * pixel;
-        trace();
-        chrome.stroke();
-
-        chrome.setLineDash([4 * pixel, 3 * pixel]);
-        chrome.strokeStyle = '#000000';
-        chrome.lineWidth = pixel;
-        trace();
-        chrome.stroke();
-        chrome.setLineDash([]);
+        strokeLassoOutline(chrome, [...this.points, ...tail], pixel);
 
         const half = (ANCHOR_SIZE / 2) * pixel;
         chrome.beginPath();

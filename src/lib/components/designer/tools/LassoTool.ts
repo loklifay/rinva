@@ -8,6 +8,7 @@ import type {
 import { icons } from '#lib/icons.js';
 import { snapToAngle } from '../pointerInput';
 import { BaseTool, type ToolContext } from './BaseTool';
+import { strokeLassoOutline } from './lassoOutline';
 
 /** Minimum spacing between freehand points, in screen pixels. */
 const FREEHAND_STEP = 2;
@@ -315,29 +316,7 @@ export class LassoTool extends BaseTool {
         const pixel = 1 / this.zoom;
         const rubber = this.rubberEnd();
 
-        const trace = (): void => {
-            chrome.beginPath();
-            chrome.moveTo(this.points[0].x, this.points[0].y);
-            for (let i = 1; i < this.points.length; i++) {
-                chrome.lineTo(this.points[i].x, this.points[i].y);
-            }
-            if (rubber) chrome.lineTo(rubber.x, rubber.y);
-        };
-
-        chrome.lineCap = 'round';
-        chrome.lineJoin = 'round';
-        chrome.setLineDash([]);
-        chrome.strokeStyle = '#ffffff';
-        chrome.lineWidth = 2 * pixel;
-        trace();
-        chrome.stroke();
-
-        chrome.setLineDash([4 * pixel, 3 * pixel]);
-        chrome.strokeStyle = '#000000';
-        chrome.lineWidth = pixel;
-        trace();
-        chrome.stroke();
-        chrome.setLineDash([]);
+        strokeLassoOutline(chrome, rubber ? [...this.points, rubber] : this.points, pixel);
 
         if (this.placingVertices || (this.pressed && !this.sketching)) {
             this.drawCloseHint(chrome, pixel);
