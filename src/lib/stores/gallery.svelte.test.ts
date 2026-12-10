@@ -869,6 +869,19 @@ describe('galleryStore', () => {
             expect(galleryStore.state.images.map((img) => img.name)).toContain('a.png');
         });
 
+        it('a single event for another spelling of a listed name makes the folder be re-read', async () => {
+            const upper = { ...sampleImages[0], path: 'C:\\test\\A.png', name: 'A.png' };
+            const tauri = await mockDisk([...sampleImages, upper]);
+            vi.mocked(tauri.listImages).mockClear();
+
+            await galleryStore.syncDirectory([upper.path]);
+
+            expect(tauri.listImages).toHaveBeenCalledTimes(1);
+            expect(galleryStore.state.images.map((img) => img.name)).toEqual(
+                expect.arrayContaining(['a.png', 'A.png'])
+            );
+        });
+
         // An event for a folder already in the list is only a changed modification time.
         it('in subfolder mode a new or removed branch makes the folder be re-read', async () => {
             const nested = { ...file('deep.png', 5, 5), path: 'C:\\test\\2026\\deep.png' };

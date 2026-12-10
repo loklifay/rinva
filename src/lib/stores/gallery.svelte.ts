@@ -27,7 +27,7 @@ import { clearThumbnailCache } from '#lib/services/thumbnail-cache.js';
 import { invalidateThumbnails } from '#lib/services/thumbnail-loader.js';
 import { matchesTypeFilter, NO_TYPE_FILTER, type TypeFilter } from '#lib/utils.js';
 import { coalesceFrame } from '#lib/frameThrottle.js';
-import { folderOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
+import { fileNameOf, folderOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
 import { captureDatesStore } from '#lib/stores/captureDates.svelte.js';
 import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
 import { imageStore } from '#lib/stores/image.svelte.js';
@@ -775,7 +775,8 @@ function createGalleryStore() {
 
     /**
      * Reconcile without a folder walk or re-sort. `false` means a full reconcile is needed
-     * (unreadable path, case-only rename, folder touched, or subtree added or removed).
+     * (unreadable path, a name spelled differently from the listed one, folder touched, or
+     * subtree added or removed).
      */
     async function syncPaths(directory: string, changedPaths: string[], opId: number) {
         const rootKey = pathKey(directory);
@@ -808,7 +809,13 @@ function createGalleryStore() {
                 take(stem);
                 for (const key of index.byStem.get(stem) ?? []) take(key);
             }
-            for (const [key, path] of reported) query.set(key, index.byKey.get(key)?.path ?? path);
+            for (const [key, path] of reported) {
+                const listedPath = index.byKey.get(key)?.path;
+                if (listedPath !== undefined && fileNameOf(listedPath) !== fileNameOf(path)) {
+                    return false;
+                }
+                query.set(key, listedPath ?? path);
+            }
         }
         if (query.size === 0) return true;
 
