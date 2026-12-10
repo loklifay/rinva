@@ -421,6 +421,19 @@ describe('deferred settings saving', () => {
         expect(saveSettingsMock).toHaveBeenCalledTimes(1);
     });
 
+    it('flush retries a failed write and reports a repeated failure', async () => {
+        saveSettingsMock.mockRejectedValueOnce('disk full').mockRejectedValueOnce('disk full');
+
+        settingsStore.setSlideshowInterval(3000);
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(await settingsStore.flush()).toBe(false);
+        expect(await settingsStore.flush()).toBe(true);
+        expect(saveSettingsMock).toHaveBeenCalledTimes(3);
+        const written = saveSettingsMock.mock.calls[2][0] as AppSettings;
+        expect(written.slideshow.interval).toBe(3000);
+    });
+
     it('a section update writes fields in place and is saved', async () => {
         const behavior = settingsStore.state.behavior;
         const loop = behavior.loopGallery;

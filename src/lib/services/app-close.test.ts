@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { confirmStore } from '#lib/stores/confirm.svelte.js';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import {
     designerSession,
@@ -26,7 +27,7 @@ function closer(overrides: Partial<AppCloseDeps> = {}) {
     const deps = {
         window,
         quit: vi.fn(async () => {}),
-        flushSettings: vi.fn(async () => {}),
+        flushSettings: vi.fn(async () => true),
         residentTrayActive: async () => false,
         acknowledgeQuit: vi.fn(async (_request: number) => {}),
         ...overrides
@@ -39,6 +40,7 @@ let unregister: (() => void) | null = null;
 afterEach(() => {
     unregister?.();
     unregister = null;
+    while (confirmStore.current) confirmStore.settle(false);
     designerStore.deactivate();
 });
 
@@ -146,6 +148,33 @@ describe('quitting from the tray', () => {
         finishCleanup();
         await quitting;
         unregisterCleanup();
+
+        expect(quit).toHaveBeenCalledTimes(1);
+    });
+
+    it('unsaved settings show the hidden window and a refusal keeps the app', async () => {
+        const { window, quit, flushSettings, appClose } = closer({
+            flushSettings: vi.fn(async () => false)
+        });
+
+        const quitting = appClose.onQuit(1);
+        await vi.waitFor(() => expect(confirmStore.current).not.toBeNull());
+        expect(confirmStore.current?.question.title).toBe('dialogs.settingsNotSavedTitle');
+        expect(window.show).toHaveBeenCalledTimes(1);
+        confirmStore.settle(false);
+        await quitting;
+
+        expect(flushSettings).toHaveBeenCalledTimes(1);
+        expect(quit).not.toHaveBeenCalled();
+    });
+
+    it('the user may quit without the unsaved settings', async () => {
+        const { quit, appClose } = closer({ flushSettings: vi.fn(async () => false) });
+
+        const quitting = appClose.onQuit(1);
+        await vi.waitFor(() => expect(confirmStore.current).not.toBeNull());
+        confirmStore.settle(true);
+        await quitting;
 
         expect(quit).toHaveBeenCalledTimes(1);
     });

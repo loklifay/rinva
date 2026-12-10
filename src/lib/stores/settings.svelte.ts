@@ -994,14 +994,19 @@ function createSettingsStore() {
             debouncedSave();
         },
 
-        /** Also retries a write that failed earlier. */
-        async flush() {
+        /**
+         * Also retries a write that failed earlier. `false` means the edits made before the call
+         * are not in the file.
+         */
+        async flush(): Promise<boolean> {
             if (saveTimeout) {
                 clearTimeout(saveTimeout);
                 saveTimeout = null;
             }
-            if (savedRevision !== editRevision) void queueSave();
+            const target = editRevision;
+            if (savedRevision !== target) void queueSave();
             await writeQueue;
+            return savedRevision >= target;
         }
     };
 }

@@ -13,7 +13,7 @@ vi.hoisted(() => {
 const { prepareAppExit, flushSettings, installUpdate, listen, openUrl, updateStore } = vi.hoisted(
     () => ({
         prepareAppExit: vi.fn(),
-        flushSettings: vi.fn(async () => {}),
+        flushSettings: vi.fn(async () => true),
         installUpdate: vi.fn(),
         listen: vi.fn(),
         openUrl: vi.fn(),

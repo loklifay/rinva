@@ -85,7 +85,7 @@ describe('closing the window with unsaved edits', () => {
         const appClose = createAppClose({
             window,
             quit: vi.fn(async () => {}),
-            flushSettings: vi.fn(async () => {}),
+            flushSettings: vi.fn(async () => true),
             residentTrayActive: async () => false,
             acknowledgeQuit: vi.fn(async () => {})
         });
