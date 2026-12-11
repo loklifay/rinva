@@ -1326,6 +1326,7 @@
             "empty": "The history has no steps to build a clip from",
             "submit": "Record…",
             "working": "Recording timelapse…",
+            "publishing": "Saving timelapse…",
             "done": "Timelapse saved: {size}",
             "doneRenamed": "The name was taken meanwhile, so the timelapse is saved as “{name}”: {size}",
             "cancelled": "Timelapse recording cancelled",

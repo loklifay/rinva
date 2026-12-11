@@ -3,7 +3,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import { installFakeCanvas } from './history/fakeCanvas';
 import { createHistoryOps, type HistoryOps } from './history/historyOps';
-import { defaultTimelapseOptions, type TimelapseOptions } from './timelapse';
+import { defaultTimelapseOptions, type TimelapseOptions, type TimelapsePhase } from './timelapse';
 import TimelapseDialog from './TimelapseDialog.svelte';
 
 vi.hoisted(() => {
@@ -76,12 +76,13 @@ describe('timelapse dialog', () => {
         document.body.innerHTML = '';
     });
 
-    function open() {
+    function open(phase: TimelapsePhase | null = null) {
         instance = mount(TimelapseDialog, {
             target,
             props: {
                 open: true,
                 options: defaultTimelapseOptions(),
+                phase,
                 onrecord: (options: TimelapseOptions) => recorded.push(options),
                 oncancel: () => {}
             }
@@ -116,5 +117,25 @@ describe('timelapse dialog', () => {
         submitButton().click();
 
         expect(recorded).toEqual([{ ...defaultTimelapseOptions(), fps: 50 }]);
+    });
+
+    function busyOverlay(): HTMLElement {
+        const overlay = document.querySelector<HTMLElement>('.modal-busy');
+        if (!overlay) throw new Error('no busy overlay');
+        return overlay;
+    }
+
+    it('offers to cancel while frames are recorded', () => {
+        open('recording');
+
+        expect(busyOverlay().textContent).toContain('designer.timelapse.working');
+        expect(busyOverlay().querySelector('button')?.textContent?.trim()).toBe('common.cancel');
+    });
+
+    it('offers no cancel once the file is being published', () => {
+        open('publishing');
+
+        expect(busyOverlay().textContent).toContain('designer.timelapse.publishing');
+        expect(busyOverlay().querySelector('button')).toBeNull();
     });
 });

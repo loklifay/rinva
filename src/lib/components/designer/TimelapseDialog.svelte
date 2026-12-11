@@ -17,15 +17,16 @@
         timelapseSize,
         timelapseSteps,
         type TimelapseFormat,
-        type TimelapseOptions
+        type TimelapseOptions,
+        type TimelapsePhase
     } from './timelapse';
 
     interface Props {
         open?: boolean;
         /** Options of the previous recording; a repeat usually uses the same ones. */
         options: TimelapseOptions;
-        /** A recording is running; the dialog stays open and shows progress. */
-        busy?: boolean;
+        /** `null` while idle, otherwise the dialog stays open and shows progress. */
+        phase?: TimelapsePhase | null;
         /** Fraction of frames recorded, from 0 to 1. */
         progress?: number;
         onrecord: (options: TimelapseOptions) => void;
@@ -35,7 +36,7 @@
     let {
         open = $bindable(false),
         options,
-        busy = false,
+        phase = null,
         progress,
         onrecord,
         oncancel
@@ -101,6 +102,11 @@
         new Intl.NumberFormat($locale ?? undefined, { maximumFractionDigits: 1 }).format(seconds)
     );
     const ready = $derived(chosen !== null && steps.length > 1);
+    const busyLabel = $derived.by(() => {
+        if (phase === 'recording') return $t('designer.timelapse.working');
+        if (phase === 'publishing') return $t('designer.timelapse.publishing');
+        return undefined;
+    });
 
     function submit() {
         if (chosen && ready) onrecord(chosen);
@@ -111,12 +117,14 @@
     bind:open
     title={$t('designer.timelapse.title')}
     icon="history"
-    {busy}
-    busyLabel={busy ? $t('designer.timelapse.working') : undefined}
+    busy={phase !== null}
+    {busyLabel}
     busyProgress={progress}
 >
     {#snippet busyAction()}
-        <Button onclick={oncancel}>{$t('common.cancel')}</Button>
+        {#if phase === 'recording'}
+            <Button onclick={oncancel}>{$t('common.cancel')}</Button>
+        {/if}
     {/snippet}
 
     <div class="timelapse-form">

@@ -7,6 +7,9 @@ export const TIMELAPSE_FORMATS = ['gif', 'apng'] as const;
 
 export type TimelapseFormat = (typeof TIMELAPSE_FORMATS)[number];
 
+/** Frames are still being recorded and can be dropped, or the file is already being published. */
+export type TimelapsePhase = 'recording' | 'publishing';
+
 export interface TimelapseOptions {
     format: TimelapseFormat;
     /** Long side in pixels; never larger than the document. */

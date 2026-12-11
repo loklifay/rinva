@@ -138,7 +138,8 @@
         timelapsePath,
         timelapseSize,
         timelapseSteps,
-        type TimelapseOptions
+        type TimelapseOptions,
+        type TimelapsePhase
     } from './timelapse';
     import { drawFitted } from './canvasCompositor';
     import { carriedMetadata, documentSavePayload, type DocumentWrite } from './documentSave';
@@ -231,6 +232,7 @@
     let showExport = $state(false);
     let showTimelapse = $state(false);
     let timelapseOptions = $state<TimelapseOptions>(defaultTimelapseOptions());
+    let timelapsePhase = $state<TimelapsePhase | null>(null);
     let timelapseProgress = $state<number | undefined>(undefined);
     let timelapseCancelled = false;
     /** Open adjustment or filter of the active layer; `null` when no dialog is open. */
@@ -1647,6 +1649,7 @@
 
         await runExclusive(async () => {
             timelapseCancelled = false;
+            timelapsePhase = 'recording';
             timelapseProgress = 0;
             try {
                 await beginTimelapse({
@@ -1675,6 +1678,8 @@
                     toast.info($t('designer.timelapse.cancelled'));
                     return;
                 }
+                timelapsePhase = 'publishing';
+                timelapseProgress = undefined;
                 const published = await finishTimelapse(id);
                 showTimelapse = false;
                 const message = timelapseDoneMessage(
@@ -1689,6 +1694,7 @@
                 );
                 toast.error(`${$t('designer.timelapse.failed')}: ${errorText(error)}`);
             } finally {
+                timelapsePhase = null;
                 timelapseProgress = undefined;
             }
         });
@@ -2538,7 +2544,7 @@
     <TimelapseDialog
         bind:open={showTimelapse}
         options={timelapseOptions}
-        busy={timelapseProgress !== undefined}
+        phase={timelapsePhase}
         progress={timelapseProgress}
         onrecord={(options) => void recordTimelapse(options)}
         oncancel={() => (timelapseCancelled = true)}
