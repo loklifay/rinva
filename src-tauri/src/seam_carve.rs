@@ -242,8 +242,8 @@ fn feature([red, green, blue, alpha]: [u8; 4]) -> [u8; 4] {
     [scale(red), scale(green), scale(blue), alpha]
 }
 
-/// The `count` lowest-energy seams, as an ascending list of seam columns for each row.
-fn find_seams(plane: &Plane, count: usize, ticker: &mut Ticker) -> Option<Vec<Vec<u32>>> {
+/// The `count` lowest-energy seams.
+fn find_seams(plane: &Plane, count: usize, ticker: &mut Ticker) -> Option<Seams> {
     let (width, height) = (plane.width, plane.height);
     let step = height.div_ceil(SEARCH_ROWS).max(1);
     let search_height = height.div_ceil(step);
@@ -296,60 +296,72 @@ fn find_seams(plane: &Plane, count: usize, ticker: &mut Ticker) -> Option<Vec<Ve
     for row in &mut by_row {
         row.sort_unstable();
     }
-    if step == 1 {
-        return Some(by_row);
+    Some(Seams {
+        by_row,
+        step,
+        width,
+        height,
+    })
+}
+
+/// Seams found on averaged rows, interpolated to a real row only while that row is rebuilt.
+struct Seams {
+    /// Ascending seam columns of each searched row.
+    by_row: Vec<Vec<u32>>,
+    /// Real rows averaged into one searched row.
+    step: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Seams {
+    fn count(&self) -> usize {
+        self.by_row.first().map_or(0, Vec::len)
     }
-    Some(spread_rows(&by_row, width, height, step))
+
+    /// Ascending seam columns of real row `y`, interpolated into `scratch` between the nearest
+    /// searched rows and spread to be strictly increasing so no two seams share a pixel.
+    fn row<'s>(&'s self, y: usize, scratch: &'s mut Vec<u32>) -> &'s [u32] {
+        if self.step == 1 {
+            return &self.by_row[y];
+        }
+        let last = self.by_row.len().saturating_sub(1);
+        let position = ((y as f32 + 0.5) / self.step as f32 - 0.5).max(0.0);
+        let lower = (position.floor() as usize).min(last);
+        let upper = (lower + 1).min(last);
+        let blend = (position - lower as f32).clamp(0.0, 1.0);
+        let (from, to) = (&self.by_row[lower], &self.by_row[upper]);
+        let count = from.len();
+        let mut next_free = 0usize;
+        scratch.clear();
+        scratch.extend(from.iter().zip(to).enumerate().map(|(index, (&a, &b))| {
+            let guess = (a as f32 + (b as f32 - a as f32) * blend).round() as usize;
+            let highest = self.width - (count - index);
+            let column = guess.clamp(next_free, highest);
+            next_free = column + 1;
+            column as u32
+        }));
+        scratch
+    }
 }
 
-/// Maps seam columns from averaged rows to real rows by interpolating the i-th column, then
-/// spreads them to be strictly increasing so no two seams share a pixel.
-fn spread_rows(by_row: &[Vec<u32>], width: usize, height: usize, step: usize) -> Vec<Vec<u32>> {
-    let last = by_row.len().saturating_sub(1);
-    (0..height)
-        .into_par_iter()
-        .map(|y| {
-            let position = ((y as f32 + 0.5) / step as f32 - 0.5).max(0.0);
-            let lower = (position.floor() as usize).min(last);
-            let upper = (lower + 1).min(last);
-            let blend = (position - lower as f32).clamp(0.0, 1.0);
-            let (from, to) = (&by_row[lower], &by_row[upper]);
-            let count = from.len();
-            let mut next_free = 0usize;
-            from.iter()
-                .zip(to)
-                .enumerate()
-                .map(|(index, (&a, &b))| {
-                    let guess = (a as f32 + (b as f32 - a as f32) * blend).round() as usize;
-                    let highest = width - (count - index);
-                    let column = guess.clamp(next_free, highest);
-                    next_free = column + 1;
-                    column as u32
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn remove_columns(plane: Plane, columns: &[Vec<u32>]) -> Plane {
-    let count = columns.first().map_or(0, Vec::len);
-    let new_width = plane.width - count;
+fn remove_columns(plane: Plane, seams: &Seams) -> Plane {
+    let new_width = plane.width - seams.count();
     Plane {
         width: new_width,
         height: plane.height,
-        pixels: rebuild_rows(&plane.pixels, plane.width, new_width, columns, skip_row),
+        pixels: rebuild_rows(&plane.pixels, plane.width, new_width, seams, skip_row),
         protect: plane
             .protect
             .as_deref()
-            .map(|mask| rebuild_rows(mask, plane.width, new_width, columns, skip_row)),
+            .map(|mask| rebuild_rows(mask, plane.width, new_width, seams, skip_row)),
     }
 }
 
 /// Inserts after each seam column its average with the right neighbour; the new pixel inherits
 /// the seam pixel's protection.
-fn duplicate_columns(plane: Plane, columns: &[Vec<u32>]) -> Plane {
-    let count = columns.first().map_or(0, Vec::len);
-    let new_width = plane.width + count;
+fn duplicate_columns(plane: Plane, seams: &Seams) -> Plane {
+    let new_width = plane.width + seams.count();
     Plane {
         width: new_width,
         height: plane.height,
@@ -357,13 +369,13 @@ fn duplicate_columns(plane: Plane, columns: &[Vec<u32>]) -> Plane {
             &plane.pixels,
             plane.width,
             new_width,
-            columns,
+            seams,
             |source, out, row| {
                 repeat_row(source, out, row, average);
             },
         ),
         protect: plane.protect.as_deref().map(|mask| {
-            rebuild_rows(mask, plane.width, new_width, columns, |source, out, row| {
+            rebuild_rows(mask, plane.width, new_width, seams, |source, out, row| {
                 repeat_row(source, out, row, |value, _| value);
             })
         }),
@@ -374,14 +386,17 @@ fn rebuild_rows<T: Copy + Default + Send + Sync>(
     values: &[T],
     width: usize,
     new_width: usize,
-    columns: &[Vec<u32>],
+    seams: &Seams,
     build: impl Fn(&[T], &mut [T], &[u32]) + Send + Sync,
 ) -> Vec<T> {
-    let mut out = vec![T::default(); new_width * columns.len()];
+    let mut out = vec![T::default(); new_width * seams.height];
     out.par_chunks_mut(new_width)
         .zip(values.par_chunks(width))
-        .zip(columns)
-        .for_each(|((out, source), row)| build(source, out, row));
+        .enumerate()
+        .for_each_init(
+            || Vec::with_capacity(seams.count()),
+            |scratch, (y, (out, source))| build(source, out, seams.row(y, scratch)),
+        );
     out
 }
 
