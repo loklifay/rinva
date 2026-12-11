@@ -690,10 +690,8 @@ fn save_designer_sync(
         stop.interrupted()?;
     }
 
-    crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
-        encode_designer_image(&img, image_format, args.quality, &metadata, stop, writer)?;
-        // The file is published after this closure returns, so a late cancel still stops it.
-        stop.map_or(Ok(()), crate::commands::cancel::StopToken::interrupted)
+    crate::commands::file_ops::write_image_atomic(destination.edit(), stop, |writer| {
+        encode_designer_image(&img, image_format, args.quality, &metadata, stop, writer)
     })?;
     let written = FileRevision::of(std::path::Path::new(destination.edit().path()))?;
     destination.commit();

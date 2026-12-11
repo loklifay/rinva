@@ -1,7 +1,8 @@
 use crate::atomic_write::{
-    Durability, TempExtension, TempFile, TempRole, create_temp_sibling, write_file_atomic,
+    Durability, TempExtension, TempFile, TempRole, create_temp_sibling, write_file_atomic_checked,
 };
 use crate::commands::batch::FileFailure;
+use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::{FileEdit, FileEditSet, FileRevision, OwnEdits};
 use crate::frame_rewrite::{
@@ -1415,14 +1416,20 @@ fn get_format_from_path(path: &str) -> CommandResult<ImageFormat> {
     output_format(&ext_of(path))
 }
 
-/// [`write_file_atomic`] under a held [`FileEdit`], which must be taken before reading the
-/// source: it may be the destination, and a metadata edit could restore old pixels.
-pub(crate) fn write_image_atomic<F>(edit: &FileEdit, encode: F) -> CommandResult<()>
+/// [`crate::atomic_write::write_file_atomic`] under a held [`FileEdit`], which must be taken before
+/// reading the source: it may be the destination, and a metadata edit could restore old pixels.
+pub(crate) fn write_image_atomic<F>(
+    edit: &FileEdit,
+    stop: Option<&StopToken>,
+    encode: F,
+) -> CommandResult<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
 {
     edit.publishing();
-    write_file_atomic(edit.path(), Durability::Synced, encode)
+    write_file_atomic_checked(edit.path(), Durability::Synced, encode, || {
+        stop.map_or(Ok(()), StopToken::interrupted)
+    })
 }
 
 /// Atomic write of an image with the source's metadata: ICC, EXIF and XMP carry over where the
@@ -1433,7 +1440,7 @@ pub(crate) fn save_image_with_metadata(
     format: ImageFormat,
     metadata: &CarriedMetadata,
 ) -> CommandResult<()> {
-    write_image_atomic(edit, |writer| metadata.encode(img, format, writer))
+    write_image_atomic(edit, None, |writer| metadata.encode(img, format, writer))
 }
 
 /// Saves `frame` (page or animation frame, zero when `None`) as the viewer shows it. Over its own
@@ -2070,7 +2077,7 @@ pub async fn convert_image_cancellable(
                 .map_err(CommandError::from)
         })?;
 
-        write_image_atomic(destination.edit(), |writer| {
+        write_image_atomic(destination.edit(), Some(&stop), |writer| {
             match target_format {
                 ImageFormat::Jpeg => metadata.encode_with(
                     &final_img,
@@ -2359,7 +2366,8 @@ pub(crate) async fn trace_to_svg_cancellable(
 
         let svg = crate::trace::trace(source, &config, &token)?;
 
-        write_image_atomic(destination.edit(), |writer| {
+        let stop = StopToken::new(token);
+        write_image_atomic(destination.edit(), Some(&stop), |writer| {
             write!(writer, "{svg}")
                 .map_err(|e| CommandError::from(e).context("Failed to write SVG"))
         })?;
@@ -2972,6 +2980,38 @@ mod tests {
             b"original bytes",
             "the destination file must stay untouched"
         );
+        assert!(tmp_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_stop_raised_during_encoding_publishes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let replaced = dir.path().join("photo.png");
+        std::fs::write(&replaced, b"original bytes").expect("write original");
+        let fresh = dir.path().join("new.png");
+
+        for dest in [&replaced, &fresh] {
+            let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = StopToken::new(token.clone());
+            let edit = FileEdit::begin(dest.to_str().expect("dest"));
+            let result = write_image_atomic(&edit, Some(&stop), |writer| {
+                writer.write_all(b"encoded").context("write")?;
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            });
+
+            assert_eq!(
+                result.expect_err("a stop must prevent publishing").code(),
+                ErrorCode::Cancelled,
+                "{}",
+                dest.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read(&replaced).expect("re-read destination"),
+            b"original bytes"
+        );
+        assert!(!fresh.exists(), "a new name must stay free");
         assert!(tmp_leftovers(dir.path()).is_empty());
     }
 

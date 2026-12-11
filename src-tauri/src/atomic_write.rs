@@ -257,6 +257,20 @@ pub(crate) fn write_file_atomic<F>(
 where
     F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
 {
+    write_file_atomic_checked(dest_path, durability, encode, || Ok(()))
+}
+
+/// [`write_file_atomic`] that asks `proceed` after the sync, right before publishing.
+pub(crate) fn write_file_atomic_checked<F, P>(
+    dest_path: impl AsRef<Path>,
+    durability: Durability,
+    encode: F,
+    proceed: P,
+) -> CommandResult<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
+    P: FnOnce() -> CommandResult<()>,
+{
     let dest = dest_path.as_ref();
     let tmp = TempFile::beside(dest, TempExtension::Service)?;
     let file = File::create(tmp.path())
@@ -273,7 +287,9 @@ where
             .context("Failed to flush output")
     })?;
 
-    publish_temp(tmp, file, durability, dest)
+    sync_temp(file, durability)?;
+    proceed()?;
+    tmp.commit(dest)
 }
 
 /// Syncs per `durability`, then renames `tmp` to `dest`. `file` is a flushed handle to `tmp`.
@@ -283,13 +299,17 @@ pub(crate) fn publish_temp(
     durability: Durability,
     dest: &Path,
 ) -> CommandResult<()> {
+    sync_temp(file, durability)?;
+    tmp.commit(dest)
+}
+
+/// Syncs per `durability` and closes `file` before the rename.
+fn sync_temp(file: File, durability: Durability) -> CommandResult<()> {
     if matches!(durability, Durability::Synced) {
         file.sync_all()
             .map_err(|e| CommandError::from(e).context("Failed to sync output"))?;
     }
-    drop(file);
-
-    tmp.commit(dest)
+    Ok(())
 }
 
 #[cfg(test)]

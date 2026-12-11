@@ -476,7 +476,7 @@ fn rewrite_gif(
     }
     let repeat = decoder.repeat();
 
-    write_image_atomic(edit, |writer| {
+    write_image_atomic(edit, stop, |writer| {
         let mut encoder =
             gif::Encoder::new(&mut *writer, gif_side(width)?, gif_side(height)?, &global)?;
         encoder.set_repeat(repeat)?;
@@ -806,7 +806,7 @@ impl StoredApng {
             Ok(())
         };
 
-        write_image_atomic(edit, |writer| {
+        write_image_atomic(edit, stop, |writer| {
             if !metadata.completes_png() {
                 return encode(writer);
             }
@@ -854,7 +854,7 @@ fn recompose(
         Recomposed::WebP(quality, loops, metadata) => {
             let quality = quality.map(|quality| f32::from(quality.clamp(1, 100)));
             let encoded = animated_webp(edited, quality, loops, metadata, stop)?;
-            return write_image_atomic(edit, |writer| {
+            return write_image_atomic(edit, stop, |writer| {
                 writer.write_all(&encoded).context("Failed to write WebP")
             });
         }
@@ -887,7 +887,7 @@ fn recompose(
         }
         encoder.finish()
     };
-    write_image_atomic(edit, |writer| match metadata {
+    write_image_atomic(edit, stop, |writer| match metadata {
         Some(metadata) if metadata.completes_png() => {
             let mut encoded = Vec::new();
             encode(&mut encoded)?;
@@ -1212,7 +1212,7 @@ fn rewrite_pages(
         .with("name", name));
     }
 
-    write_image_atomic(edit, |writer| {
+    write_image_atomic(edit, stop, |writer| {
         let mut encoder = crate::tiff_write::encoder(&mut *writer)?;
         for page in &pages {
             interrupted(stop)?;

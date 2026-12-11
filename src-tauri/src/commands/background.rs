@@ -757,11 +757,16 @@ async fn publish_result_png(
             source_revision.ensure_current(destination.edit())?;
             crate::commands::file_ops::refuse_frame_loss(&source, destination.edit())?;
             metadata.refuse_xmp_loss(destination.edit())?;
-            crate::commands::file_ops::write_image_atomic(destination.edit(), |writer| {
-                writer
-                    .write_all(&png_bytes)
-                    .map_err(|e| CommandError::from(e).context("Failed to save image"))
-            })?;
+            let stop = crate::commands::cancel::StopToken::new(cancel.token());
+            crate::commands::file_ops::write_image_atomic(
+                destination.edit(),
+                Some(&stop),
+                |writer| {
+                    writer
+                        .write_all(&png_bytes)
+                        .map_err(|e| CommandError::from(e).context("Failed to save image"))
+                },
+            )?;
             let written =
                 crate::commands::image::asset_marker(Path::new(destination.edit().path()));
             destination.commit();
