@@ -37,13 +37,17 @@ const CONTEXT: WebGLContextAttributes = {
 };
 
 /**
- * Size, limit and drawn layers of a document. While unchanged, one that did not fit in video
- * memory is not retried on the GPU, or every frame would be composited twice.
+ * Size, limit and the textures of a document: drawn layers and their active masks. While
+ * unchanged, one that did not fit in video memory is not retried on the GPU.
  */
-function memoryKey(width: number, height: number, limit: number): string {
+export function memoryKey(width: number, height: number, limit: number): string {
     const { layers, layerGroups } = designerStore.state;
-    const shown = shownLayers(layers, layerGroups);
-    return `${width}x${height}|${limit}|${shown.map((layer) => layer.id).join(',')}`;
+    const textures = shownLayers(layers, layerGroups).map((layer) => {
+        const clips = layer.mask && layer.maskEnabled ? '+mask' : '';
+        const shown = layer.mask && layer.maskVisible ? '+shown' : '';
+        return `${layer.id}${clips}${shown}`;
+    });
+    return `${width}x${height}|${limit}|${textures.join(',')}`;
 }
 
 export function createGpuPresenter(
