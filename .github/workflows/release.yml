@@ -13,7 +13,7 @@ on:
 
 jobs:
   # The button builds the release in this run from the bump commit. The tag is pushed by the
-  # `release` job after every check, so a failed run leaves no tag and can be restarted.
+  # `release` job after every check and file, so a failed run can be restarted.
   bump:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -47,8 +47,11 @@ jobs:
           TAG="v$VERSION"
 
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "::error::Tag $TAG already exists: the scheme has no second release on the same day"
-            exit 1
+            if ! git diff --quiet || [ "$(git rev-list -n 1 "$TAG")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::Tag $TAG already exists: the scheme has no second release on the same day"
+              exit 1
+            fi
+            echo "::notice::Tag $TAG already marks this commit: resuming its release"
           fi
 
           git config user.name "github-actions[bot]"
@@ -343,13 +346,6 @@ jobs:
         with:
           ref: ${{ needs.bump.outputs.sha }}
 
-      # Published only now: a tag means the commit passed CI and built.
-      - name: Push the release tag
-        if: needs.bump.outputs.tag != ''
-        run: |
-          git tag "$TAG"
-          git push origin "refs/tags/$TAG"
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -375,6 +371,21 @@ jobs:
           cd artifacts
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      # Published only now: the commit passed CI, built and has a complete set of files.
+      - name: Push the release tag
+        if: needs.bump.outputs.tag != ''
+        env:
+          SHA: ${{ needs.bump.outputs.sha }}
+        run: |
+          REMOTE=$(git ls-remote origin "refs/tags/$TAG" | cut -f1)
+          if [ -z "$REMOTE" ]; then
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          elif [ "$REMOTE" != "$SHA" ]; then
+            echo "::error::Tag $TAG points at $REMOTE, not at the release commit $SHA"
+            exit 1
+          fi
 
       # A draft is not `latest`, so installed copies do not see its manifest before publication.
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
