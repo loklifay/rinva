@@ -8,7 +8,6 @@
     import { listen } from '@tauri-apps/api/event';
     import { getCurrentWindow } from '@tauri-apps/api/window';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
-    import { imageStore } from '#lib/stores/image.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { logError } from '#lib/services/diagnostics.js';
     import { errorText } from '#lib/errors.js';
@@ -17,9 +16,9 @@
         acknowledgeQuit,
         quitApp,
         residentTrayActive,
-        showMainWindow,
-        takeOpenFiles
+        showMainWindow
     } from '#lib/services/tauri/index.js';
+    import { openBootFile, openRequestedFiles } from '#lib/services/open-requests.js';
     import { initFocusSource } from '#lib/services/focus-source.js';
     import { onOwnWrites } from '#lib/services/own-writes.js';
     import { createListeners } from '#lib/services/listeners.js';
@@ -39,39 +38,12 @@
     let initialized = $state(false);
     let initError = $state('');
 
-    /**
-     * Opens what Explorer or a second instance requested: one file in its folder, or a batch as
-     * one list, like a multi-file drop. `false` means nothing was waiting.
-     */
-    async function openRequestedFiles(): Promise<boolean> {
-        const files = await takeOpenFiles().catch(() => null);
-        if (!files || files.length === 0) return false;
-        if (files.length === 1) {
-            const [filePath] = files;
-            settingsStore.showViewerForOpenedFile();
-            void imageStore.load(filePath);
-            await galleryStore.navigateToFile(filePath, { followExplorerSort: true });
-            return true;
-        }
-        await galleryStore.openPaths(files);
-        const current = galleryStore.currentImage;
-        if (current) await imageStore.load(current.path);
-        return true;
-    }
-
     onMount(() => {
-        // The directory listing starts after the image; on an HDD they compete for the disk.
         const bootFile = takeBootFile();
         if (bootFile) {
-            imageStore
-                .load(bootFile)
-                .catch(() => {})
-                .finally(async () => {
-                    if (await openRequestedFiles()) return;
-                    galleryStore.openFile(bootFile, { followExplorerSort: true }).catch((e) => {
-                        console.error('Failed to open boot file directory:', e);
-                    });
-                });
+            openBootFile(bootFile).catch((e) => {
+                console.error('Failed to open boot file directory:', e);
+            });
         }
 
         const init = async () => {
