@@ -1,3 +1,4 @@
+use crate::commands::cancel::CancelSignal;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::models::ImageEntry;
 use crate::utils::{
@@ -210,6 +211,8 @@ mod windows_listing {
         handle: HANDLE,
         find_data: WIN32_FIND_DATAW,
         depth: ListingDepth,
+        /// Ends the enumeration early. Checked before every read, rejected names included.
+        stop: Option<CancelSignal>,
         done: bool,
         started: bool,
         /// Enumeration error other than "no more files"; it keeps a dropped USB drive or UNC
@@ -218,7 +221,11 @@ mod windows_listing {
     }
 
     impl DirectoryIterator {
-        pub fn new(directory: &str, depth: ListingDepth) -> std::result::Result<Self, String> {
+        pub fn new(
+            directory: &str,
+            depth: ListingDepth,
+            stop: Option<CancelSignal>,
+        ) -> std::result::Result<Self, String> {
             // SAFETY: the handle comes from `open_enumeration`; ownership passes to the iterator,
             // and only [`DirectoryIterator::drop`] closes it.
             let (handle, find_data) = unsafe { open_enumeration(directory)? };
@@ -226,6 +233,7 @@ mod windows_listing {
                 handle,
                 find_data,
                 depth,
+                stop,
                 done: false,
                 started: false,
                 error: None,
@@ -253,6 +261,10 @@ mod windows_listing {
             // no data race since `next` takes `&mut self`.
             unsafe {
                 loop {
+                    if self.stop.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                        self.done = true;
+                        return None;
+                    }
                     if self.started
                         && let Err(e) = FindNextFileW(self.handle, &mut self.find_data)
                     {
@@ -409,22 +421,31 @@ impl ListingDepth {
 /// Where the walk puts what it finds: a one-shot listing collects the whole list, a streaming
 /// one sends batches to a channel.
 trait ListingSink {
-    /// The walk enters the next folder. A streaming listing checks cancellation here, since a
-    /// tree without images produces no batches.
-    fn enter_folder(&mut self) -> CommandResult<()>;
+    /// Cancellation of a streaming listing. A tree without images sends no batches to stop at.
+    fn stop(&self) -> Option<&CancelSignal>;
 
     fn entry(&mut self, entry: ImageEntry) -> CommandResult<()>;
 }
 
 impl ListingSink for Vec<ImageEntry> {
-    fn enter_folder(&mut self) -> CommandResult<()> {
-        Ok(())
+    fn stop(&self) -> Option<&CancelSignal> {
+        None
     }
 
     fn entry(&mut self, entry: ImageEntry) -> CommandResult<()> {
         self.push(entry);
         Ok(())
     }
+}
+
+fn ensure_listing_wanted(stop: Option<&CancelSignal>) -> CommandResult<()> {
+    if stop.is_some_and(CancelSignal::is_cancelled) {
+        return Err(CommandError::new(
+            ErrorCode::Cancelled,
+            "Directory listing cancelled",
+        ));
+    }
+    Ok(())
 }
 
 /// Breadth-first walk. A root that cannot be listed is an error; an unreadable subfolder is
@@ -439,7 +460,7 @@ fn walk_listing(
     let mut folders = std::collections::VecDeque::from([directory.to_owned()]);
     let mut is_root = true;
     while let Some(folder) = folders.pop_front() {
-        sink.enter_folder()?;
+        ensure_listing_wanted(sink.stop())?;
         if let Err(error) = list_folder(&folder, depth, sink, &mut folders)? {
             if is_root {
                 return Err(error.into());
@@ -462,10 +483,11 @@ fn list_folder(
 ) -> CommandResult<Result<(), String>> {
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
-    let mut iter = match windows_listing::DirectoryIterator::new(folder, depth) {
-        Ok(iter) => iter,
-        Err(error) => return Ok(Err(error)),
-    };
+    let mut iter =
+        match windows_listing::DirectoryIterator::new(folder, depth, sink.stop().cloned()) {
+            Ok(iter) => iter,
+            Err(error) => return Ok(Err(error)),
+        };
     for (name, stats, attrs) in iter.by_ref() {
         if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
             subfolders.push_back(Path::new(folder).join(&name).to_string_lossy().into_owned());
@@ -473,6 +495,7 @@ fn list_folder(
             sink.entry(entry)?;
         }
     }
+    ensure_listing_wanted(sink.stop())?;
     Ok(iter.take_error().map_or(Ok(()), Err))
 }
 
@@ -490,6 +513,7 @@ fn list_folder(
     };
 
     for result in entries {
+        ensure_listing_wanted(sink.stop())?;
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => return Ok(Err(error.to_string())),
@@ -878,7 +902,7 @@ pub enum ListingEvent {
 /// cancellation check before each send.
 struct ListingSender {
     channel: tauri::ipc::Channel<ListingEvent>,
-    token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: CancelSignal,
     batch: Vec<ImageEntry>,
     batch_size: usize,
     sent: usize,
@@ -887,16 +911,8 @@ struct ListingSender {
 const PROGRESS_STEP: usize = 5000;
 
 impl ListingSender {
-    /// Enumerating a network share can take arbitrarily long, and the result matters only to
-    /// whoever still views the folder.
     fn ensure_wanted(&self) -> CommandResult<()> {
-        if self.token.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(CommandError::new(
-                ErrorCode::Cancelled,
-                "Directory listing cancelled",
-            ));
-        }
-        Ok(())
+        ensure_listing_wanted(Some(&self.stop))
     }
 
     fn push(&mut self, entry: ImageEntry) -> CommandResult<()> {
@@ -939,8 +955,8 @@ impl ListingSender {
 }
 
 impl ListingSink for ListingSender {
-    fn enter_folder(&mut self) -> CommandResult<()> {
-        self.ensure_wanted()
+    fn stop(&self) -> Option<&CancelSignal> {
+        Some(&self.stop)
     }
 
     fn entry(&mut self, entry: ImageEntry) -> CommandResult<()> {
@@ -963,7 +979,7 @@ pub async fn list_images_streaming(
     let guard = cancel.begin(request_id);
     let mut sender = ListingSender {
         channel: on_event,
-        token: guard.token(),
+        stop: guard.signal(),
         batch: Vec::with_capacity(batch_size),
         batch_size,
         sent: 0,
@@ -1242,6 +1258,7 @@ mod tests {
         let mut iter = DirectoryIterator::new(
             dir.path().to_str().expect("dir to str"),
             ListingDepth::Folder,
+            None,
         )
         .expect("open dir");
         let names: Vec<String> = iter.by_ref().map(|(name, ..)| name).collect();
@@ -1250,6 +1267,55 @@ mod tests {
         assert!(
             iter.take_error().is_none(),
             "ERROR_NO_MORE_FILES is the normal end of a directory, not an error"
+        );
+    }
+
+    /// Cancels the listing on its first entry and records every entry it receives.
+    struct CancellingSink {
+        stop: CancelSignal,
+        names: Vec<String>,
+    }
+
+    impl ListingSink for CancellingSink {
+        fn stop(&self) -> Option<&CancelSignal> {
+            Some(&self.stop)
+        }
+
+        fn entry(&mut self, entry: ImageEntry) -> CommandResult<()> {
+            self.stop.cancel();
+            self.names.push(entry.name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancelled_listing_reads_no_further_through_files_it_skips() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(dir.path().join("a.png"), b"fake").expect("write a.png");
+        for index in 0..100 {
+            std::fs::write(dir.path().join(format!("m{index:03}.txt")), b"text")
+                .expect("write a text file");
+        }
+        std::fs::write(dir.path().join("z.png"), b"fake").expect("write z.png");
+        let mut sink = CancellingSink {
+            stop: CancelSignal::new(),
+            names: Vec::new(),
+        };
+
+        let result = walk_listing(
+            dir.path().to_str().expect("dir to str"),
+            ListingDepth::Folder,
+            &mut sink,
+        );
+
+        assert_eq!(
+            result.map_err(|e| e.code()).err(),
+            Some(ErrorCode::Cancelled)
+        );
+        assert_eq!(
+            sink.names.len(),
+            1,
+            "an image after the cancellation was read"
         );
     }
 
