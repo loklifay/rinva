@@ -513,7 +513,7 @@ async fn install_watcher(
     .context("Task failed")??;
 
     let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
+    let timer_cancel = cancel.clone();
     let retried = Arc::downgrade(&watcher);
     let installed = state.install(
         ticket,
@@ -530,39 +530,66 @@ async fn install_watcher(
     if !installed {
         return Ok(None);
     }
-    tokio::spawn(async move {
-        let mut next_retry = Instant::now() + UNWATCHED_RETRY;
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(TICK) => emitter_clone.emit_due(),
-                _ = cancel_clone.cancelled() => break,
+    let flushing = Arc::clone(&emitter_clone);
+    let returning_cancel = timer_cancel.clone();
+    tokio::spawn(run_timer(
+        timer_cancel,
+        UNWATCHED_RETRY,
+        move || flushing.emit_due(),
+        {
+            let emitter = Arc::clone(&emitter_clone);
+            move || {
+                let directories = emitter.unwatched.take();
+                if directories.is_empty() {
+                    return None;
+                }
+                let watcher = retried.upgrade()?;
+                Some(tokio::task::spawn_blocking(move || {
+                    watch_each(&mut *watcher.lock(), directories, mode)
+                }))
             }
-            if Instant::now() < next_retry {
-                continue;
-            }
-            next_retry = Instant::now() + UNWATCHED_RETRY;
-            let directories = emitter_clone.unwatched.take();
-            if directories.is_empty() {
-                continue;
-            }
-            let Some(watcher) = retried.upgrade() else {
-                break;
-            };
-            let retry = tokio::task::spawn_blocking(move || {
-                watch_each(&mut *watcher.lock(), directories, mode)
-            });
-            let Ok((returned, failed)) = retry.await else {
-                break;
-            };
+        },
+        move |(returned, failed)| {
             emitter_clone
                 .unwatched
                 .keep(failed.into_iter().map(|(directory, _)| directory));
-            if !returned.is_empty() && !cancel_clone.is_cancelled() {
+            // The watcher may have been replaced while the retry ran.
+            if !returned.is_empty() && !returning_cancel.is_cancelled() {
                 emitter_clone.emit_returned(&returned);
             }
-        }
-    });
+        },
+    ));
     Ok(Some(watched))
+}
+
+/// Flushes changes every [`TICK`] and retries unwatched directories every `retry_every`, one
+/// retry at a time and off the timer: `watch` on an unreachable volume can hang.
+async fn run_timer<R: Send + 'static>(
+    cancel: CancellationToken,
+    retry_every: Duration,
+    mut flush: impl FnMut(),
+    mut start_retry: impl FnMut() -> Option<tokio::task::JoinHandle<R>>,
+    mut finish_retry: impl FnMut(R),
+) {
+    let mut next_retry = Instant::now() + retry_every;
+    let mut in_flight: Option<tokio::task::JoinHandle<R>> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(TICK) => flush(),
+            _ = cancel.cancelled() => break,
+        }
+        if let Some(retry) = in_flight.take_if(|retry| retry.is_finished()) {
+            let Ok(result) = retry.await else {
+                break;
+            };
+            finish_retry(result);
+        }
+        if in_flight.is_some() || Instant::now() < next_retry {
+            continue;
+        }
+        next_retry = Instant::now() + retry_every;
+        in_flight = start_retry();
+    }
 }
 
 /// `recursive` is for galleries with files from subfolders. Afterwards abandoned temp siblings
@@ -857,6 +884,56 @@ mod tests {
         std::fs::write(&created, b"a").expect("write a file");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !next(deadline).is_ok_and(|event| event.paths.contains(&created)) {}
+    }
+
+    /// The retry stands for `watch` on a network volume that does not answer until released.
+    #[tokio::test]
+    async fn a_hanging_retry_neither_delays_flushes_nor_starts_a_second_one() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cancel = CancellationToken::new();
+        let flushes = AtomicUsize::new(0);
+        let started = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let hang = Arc::new(Mutex::new(hang));
+        let timer = run_timer(
+            cancel.clone(),
+            Duration::ZERO,
+            || {
+                flushes.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let hang = Arc::clone(&hang);
+                Some(tokio::task::spawn_blocking(move || hang.lock().recv()))
+            },
+            |_| {
+                finished.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let driver = async {
+            let wait_for = async |counter: &AtomicUsize, count: usize| {
+                while counter.load(Ordering::SeqCst) < count {
+                    tokio::time::sleep(TICK).await;
+                }
+            };
+            wait_for(&started, 1).await;
+            let flushed = flushes.load(Ordering::SeqCst);
+            wait_for(&flushes, flushed + 5).await;
+            assert_eq!(started.load(Ordering::SeqCst), 1, "one retry at a time");
+            assert_eq!(finished.load(Ordering::SeqCst), 0);
+
+            release.send(()).expect("release the retry");
+            wait_for(&finished, 1).await;
+            cancel.cancel();
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(timer, driver)
+        })
+        .await
+        .expect("the timer stops when cancelled");
     }
 
     #[test]
