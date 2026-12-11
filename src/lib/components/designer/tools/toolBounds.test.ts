@@ -501,15 +501,36 @@ describe('liquify', () => {
     });
 });
 
-describe('tools that edit the whole frame', () => {
-    /// The magic eraser removes a color across the whole layer and transform moves it entirely, so
-    /// there is no pointer-path rectangle to compute.
-    it.each<ToolType>(['magic-eraser', 'transform'])('"%s" marks the whole frame', (type) => {
-        const target = recorder();
-        stroke(type, target);
+describe('tools that edit away from the pointer path', () => {
+    function paintLayer(target: Recorder, rect: PixelRect): void {
+        const layer = target.ctx.activeLayerCtx;
+        if (!layer) throw new Error('no layer context');
+        layer.fillStyle = '#ff0000';
+        layer.fillRect(rect.x, rect.y, rect.width, rect.height);
+    }
 
+    it('"transform" marks the whole frame', () => {
+        const target = recorder();
+        paintLayer(target, { x: 40, y: 30, width: 100, height: 80 });
+        const tool = getTool('transform');
+        if (!tool) throw new Error('no transform tool');
+        tool.onActivate(target.ctx);
+
+        stroke('transform', target);
         const rect = union(target.marks);
-        if (!rect) return;
+        tool.onDeactivate(target.ctx);
+
         expect(rect).toEqual({ x: 0, y: 0, width: WIDTH, height: HEIGHT });
+    });
+
+    it('"magic-eraser" marks the erased area outside the pointer path', () => {
+        const target = recorder();
+        const painted = { x: 200, y: 120, width: 60, height: 50 };
+        paintLayer(target, painted);
+
+        stroke('magic-eraser', target);
+
+        expect(union(target.marks)).toEqual(painted);
+        expect(target.steps).toEqual(['magicEraser']);
     });
 });
