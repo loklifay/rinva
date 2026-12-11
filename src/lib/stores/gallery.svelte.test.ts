@@ -615,13 +615,42 @@ describe('galleryStore', () => {
             const before = galleryStore.state.images;
             await mockListing(sampleImages.map((img) => ({ ...img })));
 
-            await galleryStore.resyncAfterLostEvents();
+            await galleryStore.resyncAfterLostEvents(['C:\\test']);
 
             expect(galleryStore.state.images).not.toBe(before);
             expect(galleryStore.state.images.every((image, i) => image !== before[i])).toBe(true);
             expect(galleryStore.state.images).toEqual(before);
             expect(cache.removeFromThumbnailCache).toHaveBeenCalledTimes(sampleImages.length);
             expect(marksStore.of('C:\\test\\b.jpg').rating).toBe(0);
+        });
+
+        it('trusts no entry below a folder that returned and keeps the others', async () => {
+            const { marksStore } = await import('./marks.svelte');
+            const cache = await import('#lib/services/thumbnail-cache.js');
+            const tauri = await import('#lib/services/tauri/index.js');
+            const nested = {
+                ...sampleImages[0],
+                path: 'C:\\test\\2026\\deep.png',
+                name: 'deep.png'
+            };
+            galleryStore.state.recursive = true;
+            galleryStore.state.images = [...sampleImages, nested];
+            vi.mocked(tauri.getMarks).mockResolvedValueOnce({ rating: 3, label: null });
+            await marksStore.ensure(nested.path);
+            vi.mocked(cache.removeFromThumbnailCache).mockClear();
+            const before = galleryStore.state.images;
+            await mockListing([...sampleImages, nested].map((img) => ({ ...img })));
+
+            await galleryStore.resyncAfterLostEvents(['c:/TEST/2026']);
+
+            const after = galleryStore.state.images;
+            expect(after.find((image) => image.path === nested.path)).not.toBe(nested);
+            expect(after.filter((image) => before.includes(image))).toHaveLength(
+                sampleImages.length
+            );
+            expect(cache.removeFromThumbnailCache).toHaveBeenCalledTimes(1);
+            expect(cache.removeFromThumbnailCache).toHaveBeenCalledWith(nested.path);
+            expect(marksStore.of(nested.path).rating).toBe(0);
         });
 
         it('refreshes the marks of an image whose sidecar changed and keeps its tile', async () => {

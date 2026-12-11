@@ -441,16 +441,32 @@ function revisionOf(
 interface SyncRequest {
     full: boolean;
     paths: string[];
-    /** The watcher lost events, so every file counts as changed. */
-    lost: boolean;
+    /**
+     * Watched folders whose events were lost: every file in them counts as changed.
+     */
+    lostIn: string[];
 }
 
 function mergeSync(into: SyncRequest | null, request: SyncRequest): SyncRequest {
-    if (!into) return { ...request, paths: [...request.paths] };
+    if (!into) return { ...request, paths: [...request.paths], lostIn: [...request.lostIn] };
     into.full ||= request.full;
-    into.lost ||= request.lost;
     into.paths.push(...request.paths);
+    into.lostIn.push(...request.lostIn);
     return into;
+}
+
+/** Whether a path lies directly in one of `folders`, or anywhere below one when `recursive`. */
+function inFolders(folders: readonly string[], recursive: boolean): (path: string) => boolean {
+    const keys = folders.map(pathKey);
+    const subtrees = keys.map((key) => (key.endsWith('\\') ? key : `${key}\\`));
+    return (path) => {
+        const key = pathKey(path);
+        const folder = folderOf(key);
+        return (
+            keys.includes(folder) ||
+            (recursive && subtrees.some((subtree) => key.startsWith(subtree)))
+        );
+    };
 }
 
 /** Adds the [`pathKey`] folders of the entries below `rootKey` (exclusive) to `folders`. */
@@ -683,7 +699,7 @@ function createGalleryStore() {
 
         try {
             const settled = !request.full && (await syncPaths(directory, request.paths, opId));
-            if (!settled) await syncAll(directory, request.paths, opId, request.lost);
+            if (!settled) await syncAll(directory, request.paths, opId, request.lostIn);
         } catch (e) {
             logWarning('Failed to sync directory', e);
         } finally {
@@ -718,7 +734,12 @@ function createGalleryStore() {
      * Entries of unchanged files are reused, so the same reference keeps its tile without a
      * redraw or preview request.
      */
-    async function syncAll(directory: string, changedPaths: string[], opId: number, lost = false) {
+    async function syncAll(
+        directory: string,
+        changedPaths: string[],
+        opId: number,
+        lostIn: string[]
+    ) {
         const fresh = customPaths
             ? await entriesForPaths([...customPaths])
             : await listImages(directory, state.recursive);
@@ -727,6 +748,7 @@ function createGalleryStore() {
         const previous = new Map(state.images.map((img) => [img.path, img]));
         const reported = new Set(changedPaths.map(pathKey));
         const touchesMetadata = metadataTouchedBy(changedPaths);
+        const lost = lostIn.length > 0 ? inFolders(lostIn, state.recursive) : null;
         // eslint-disable-next-line svelte/prefer-svelte-reactivity
         const changed = new Set<string>();
         // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -734,7 +756,9 @@ function createGalleryStore() {
         const merged = fresh.map((entry) => {
             const old = previous.get(entry.path);
             if (!old) return entry;
-            const revision = lost ? 'rewritten' : revisionOf(old, entry, reported, touchesMetadata);
+            const revision = lost?.(entry.path)
+                ? 'rewritten'
+                : revisionOf(old, entry, reported, touchesMetadata);
             if (revision === 'same') return old;
             if (revision === 'rewritten') changed.add(entry.path);
             else if (revision === 'relabelled') relabelled.add(entry.path);
@@ -745,7 +769,7 @@ function createGalleryStore() {
         for (const path of previous.keys()) {
             if (!freshPaths.has(path)) dropStaleCaches(path, 'removed');
         }
-        if (lost) {
+        if (lost !== null) {
             for (const path of changed) dropStalePixels(path, 'changed');
             dropAllMetadata(changed);
         } else {
@@ -1611,32 +1635,23 @@ function createGalleryStore() {
          * everything.
          */
         async syncDirectory(changedPaths: string[] = []) {
-            await reconcile({ full: changedPaths.length === 0, paths: changedPaths, lost: false });
+            await reconcile({ full: changedPaths.length === 0, paths: changedPaths, lostIn: [] });
         },
 
         /**
-         * Every file counts as changed; the backend already issued new content generations,
-         * so previews are not taken from the cache.
+         * Every file in `folders` counts as changed, its preview not taken from the cache.
          */
-        async resyncAfterLostEvents() {
-            await reconcile({ full: true, paths: [], lost: true });
+        async resyncAfterLostEvents(folders: string[]) {
+            await reconcile({ full: true, paths: [], lostIn: folders });
         },
 
         /** The watcher suppresses echoes of own writes, so affected paths are reconciled from here. */
         syncOwnWrites(paths: string[]) {
             const directory = state.directory;
             if (!directory) return;
-            const folder = pathKey(directory);
-            const subtree = folder.endsWith('\\') ? folder : `${folder}\\`;
+            const inside = inFolders([directory], state.recursive);
             const members = new Set([...(customPaths ?? [])].map(pathKey));
-            const touched = paths.filter((path) => {
-                const key = pathKey(path);
-                return (
-                    members.has(key) ||
-                    folderOf(key) === folder ||
-                    (state.recursive && key.startsWith(subtree))
-                );
-            });
+            const touched = paths.filter((path) => members.has(pathKey(path)) || inside(path));
             if (touched.length > 0) void this.syncDirectory(touched);
         },
 

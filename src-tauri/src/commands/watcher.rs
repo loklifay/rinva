@@ -192,12 +192,11 @@ struct Gallery {
 }
 
 impl Gallery {
-    /// Bumps the content epoch of every file, covering edits that change neither size nor time.
-    /// Paths are collected first so the walk does not run under the epoch table lock.
-    fn mark_all_changed(&self) {
+    /// Bumps the content epoch of every file in `roots`. Paths are collected first so the walk does
+    /// not run under the epoch table lock.
+    fn mark_changed_in(&self, roots: &[PathBuf]) {
         let depth = if self.recursive { usize::MAX } else { 1 };
-        let files: Vec<PathBuf> = self
-            .roots
+        let files: Vec<PathBuf> = roots
             .iter()
             .flat_map(|root| walkdir::WalkDir::new(root).max_depth(depth))
             .filter_map(Result::ok)
@@ -254,7 +253,7 @@ impl LinkedFiles {
 }
 
 const DIRECTORY_EVENT: &str = "directory-changed";
-/// Some gallery events were lost; which files is unknown.
+/// Some gallery events in the folders it carries were lost.
 const DIRECTORY_LOST_EVENT: &str = "directory-events-lost";
 const LINKED_FILES_EVENT: &str = "designer-linked-files-changed";
 
@@ -414,31 +413,33 @@ impl DebouncedEmitter {
 
     /// Events were lost (`ReadDirectoryChangesW` buffer overflow). Linked layers get all their
     /// files; the gallery gets [`DIRECTORY_LOST_EVENT`], as no cached record can be trusted.
-    /// Epochs are bumped on a blocking thread so the walk does not delay later events.
     fn emit_lost(self: &Arc<Self>) {
         match &self.target {
-            Target::Directory(_) => {
+            Target::Directory(gallery) => {
                 crate::xmp::forget_all_stem_counts();
-                let emitter = Arc::clone(self);
-                tauri::async_runtime::spawn_blocking(move || {
-                    if let Target::Directory(gallery) = &emitter.target {
-                        gallery.mark_all_changed();
-                    }
-                    emitter.emit(DIRECTORY_LOST_EVENT, &[]);
-                });
+                self.emit_lost_in(gallery.roots.clone());
             }
             Target::LinkedFiles(files) => self.emit(LINKED_FILES_EVENT, &files.paths),
         }
     }
 
-    /// Directories watched again. The gallery relists them and layers reread linked files,
-    /// without new content epochs that would evict the thumbnail cache.
-    fn emit_returned(&self, directories: &[PathBuf]) {
+    /// New content epochs for the files of `roots`, then [`DIRECTORY_LOST_EVENT`] with them.
+    fn emit_lost_in(self: &Arc<Self>, roots: Vec<PathBuf>) {
+        let emitter = Arc::clone(self);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Target::Directory(gallery) = &emitter.target {
+                gallery.mark_changed_in(&roots);
+                emitter.emit(DIRECTORY_LOST_EVENT, &roots);
+            }
+        });
+    }
+
+    /// Directories watched again. Layers reread linked files, the gallery treats their files as changed.
+    fn emit_returned(self: &Arc<Self>, directories: &[PathBuf]) {
         match &self.target {
             Target::Directory(_) => {
                 self.set_stem_roots_watched(directories, true);
-                // No paths: the frontend relists the folder.
-                self.emit(DIRECTORY_EVENT, &[]);
+                self.emit_lost_in(directories.to_vec());
             }
             Target::LinkedFiles(files) => {
                 let paths = files.within(directories);
@@ -790,12 +791,35 @@ mod tests {
         };
         let (top_before, nested_before) = (current(&top), current(&nested));
 
-        gallery(false).mark_all_changed();
+        gallery(false).mark_changed_in(&gallery(false).roots);
         assert_ne!(current(&top), top_before);
         assert_eq!(current(&nested), nested_before);
 
-        gallery(true).mark_all_changed();
+        gallery(true).mark_changed_in(&gallery(true).roots);
         assert_ne!(current(&nested), nested_before);
+    }
+
+    #[test]
+    fn a_returned_root_gives_new_content_epochs_only_to_its_own_files() {
+        use crate::content_epochs::current;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (present, returned) = (dir.path().join("present"), dir.path().join("returned"));
+        std::fs::create_dir(&present).expect("create present");
+        std::fs::create_dir(&returned).expect("create returned");
+        let (kept, replaced) = (present.join("kept.png"), returned.join("replaced.png"));
+        std::fs::write(&kept, b"kept").expect("write kept");
+        std::fs::write(&replaced, b"replaced").expect("write replaced");
+        let gallery = Gallery {
+            roots: vec![present, returned.clone()],
+            recursive: false,
+        };
+        let (kept_before, replaced_before) = (current(&kept), current(&replaced));
+
+        gallery.mark_changed_in(&[returned]);
+
+        assert_eq!(current(&kept), kept_before);
+        assert_ne!(current(&replaced), replaced_before);
     }
 
     #[test]

@@ -181,8 +181,8 @@
             );
             await listeners.add(
                 () =>
-                    listen('directory-events-lost', () => {
-                        void galleryStore.resyncAfterLostEvents();
+                    listen<string[]>('directory-events-lost', (event) => {
+                        void galleryStore.resyncAfterLostEvents(event.payload);
                     }),
                 failedToListen('directory-events-lost')
             );
