@@ -207,7 +207,12 @@ pub fn gc_thumb_cache() {
         Err(e) => tracing::warn!("thumb cache GC failed: {e}"),
     }
 
-    match drop_stale_epochs(&db, unix_now_secs(), MAX_STORED_EPOCHS) {
+    match drop_stale_epochs(
+        &db,
+        unix_now_secs(),
+        MAX_STORED_EPOCHS,
+        crate::content_epochs::first_of_session(),
+    ) {
         Ok(0) => {}
         Ok(dropped) => tracing::info!("thumb cache GC: dropped {dropped} content epochs"),
         Err(e) => tracing::warn!("thumb cache GC of content epochs failed: {e}"),
@@ -383,20 +388,24 @@ const EPOCH_KEY_MARGIN_SECS: u64 = 60 * 60;
 /// dropped.
 const MAX_STORED_EPOCHS: usize = 250_000;
 
-/// Drops stored content epochs no thumbnail can depend on ([`EPOCH_KEY_MARGIN_SECS`]). Returns
-/// the number dropped.
+/// Drops stored content epochs no thumbnail can depend on ([`EPOCH_KEY_MARGIN_SECS`]), except
+/// those from `session_from` on. Returns the number dropped.
 fn drop_stale_epochs(
     db: &Database,
     now_secs: u64,
     max_epochs: usize,
+    session_from: u64,
 ) -> Result<usize, redb::Error> {
     let txn = db.begin_write()?;
     let dropped = {
         let mut epochs = txn.open_table(CONTENT_EPOCHS_TABLE)?;
-        let mut stored = epochs
-            .iter()?
-            .map(|item| item.map(|(_, epoch)| crate::content_epochs::epoch_secs(epoch.value())))
-            .collect::<Result<Vec<u64>, _>>()?;
+        let mut stored = Vec::new();
+        for item in epochs.iter()? {
+            let epoch = item?.1.value();
+            if epoch < session_from {
+                stored.push(crate::content_epochs::epoch_secs(epoch));
+            }
+        }
         if stored.is_empty() {
             return Ok(0);
         }
@@ -414,7 +423,8 @@ fn drop_stale_epochs(
             .saturating_sub(EPOCH_KEY_MARGIN_SECS);
         let mut dropped = 0;
         epochs.retain(|_, epoch| {
-            let keep = crate::content_epochs::epoch_secs(epoch) >= keep_from;
+            let keep =
+                epoch >= session_from || crate::content_epochs::epoch_secs(epoch) >= keep_from;
             dropped += usize::from(!keep);
             keep
         })?;
@@ -546,8 +556,9 @@ type ThumbEntry = (u128, Arc<[u8]>);
 fn commit_batch(db: &Database, batch: &[ThumbEntry], durable: bool) -> Result<(), redb::Error> {
     let epochs = crate::content_epochs::take_unsaved();
     let committed = commit_batch_with_epochs(db, batch, &epochs, durable);
-    if committed.is_err() {
-        crate::content_epochs::keep_unsaved(epochs);
+    match committed {
+        Ok(()) => crate::content_epochs::saved(&epochs),
+        Err(_) => crate::content_epochs::keep_unsaved(epochs),
     }
     committed
 }
@@ -753,7 +764,12 @@ fn clear_database(cache: &ThumbDb, now_secs: u64) -> Result<(), redb::Error> {
         txn.delete_table(THUMBS_BY_AGE_TABLE)?;
         txn.delete_table(THUMBS_META_TABLE)?;
         txn.commit()?;
-        drop_stale_epochs(&db, now_secs, MAX_STORED_EPOCHS)?;
+        drop_stale_epochs(
+            &db,
+            now_secs,
+            MAX_STORED_EPOCHS,
+            crate::content_epochs::first_of_session(),
+        )?;
     }
     cache
         .lock_for_compaction()?
@@ -3291,7 +3307,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            drop_stale_epochs(&db, 20_000, MAX_STORED_EPOCHS).unwrap(),
+            drop_stale_epochs(&db, 20_000, MAX_STORED_EPOCHS, u64::MAX).unwrap(),
             1
         );
 
@@ -3322,7 +3338,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(drop_stale_epochs(&db, 60_000, 1).unwrap(), 2);
+        assert_eq!(drop_stale_epochs(&db, 60_000, 1, u64::MAX).unwrap(), 2);
 
         assert_eq!(
             read_content_epochs(&db, &[1, 2, 3]),
@@ -3330,6 +3346,32 @@ mod tests {
         );
         assert_eq!(stored_thumbnails(&db), vec![2]);
         assert_eq!(live_bytes(&db).unwrap(), newer.len() as u64);
+    }
+
+    #[test]
+    fn epochs_of_the_running_session_are_neither_dropped_nor_counted_against_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("thumbs.redb")).unwrap();
+        let thumbnail = pack_entry_at(5_000, 4, 4, &[1]);
+        commit_batch_with_epochs(
+            &db,
+            &[(1, thumbnail.clone().into())],
+            &[(1, 500 * SECOND), (2, 2_000 * SECOND), (3, 3_000 * SECOND)],
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            drop_stale_epochs(&db, 60_000, 1, 2_000 * SECOND).unwrap(),
+            1
+        );
+
+        assert_eq!(
+            read_content_epochs(&db, &[1, 2, 3]),
+            Some(vec![0, 2_000 * SECOND, 3_000 * SECOND])
+        );
+        assert_eq!(stored_thumbnails(&db), vec![1]);
+        assert_eq!(live_bytes(&db).unwrap(), thumbnail.len() as u64);
     }
 
     #[test]
