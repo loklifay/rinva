@@ -617,7 +617,7 @@ function createGalleryStore() {
     let currentOperationId = 0;
 
     /**
-     * Bumped by every open before its first await. An open that awaits before
+     * Bumped by every open before its first await, and by `claimOpen`. An open that awaits before
      * [`beginOperation`] gives up if a later open was requested meanwhile.
      */
     let latestOpen = 0;
@@ -1163,6 +1163,17 @@ function createGalleryStore() {
         /** Opening another folder resets the filter. */
         setTypeFilter(filter: TypeFilter) {
             state.typeFilter = filter;
+        },
+
+        /**
+         * Registers an open when the user asks for it. The caller publishes only while `isLatestOpen`.
+         */
+        claimOpen(): number {
+            return ++latestOpen;
+        },
+
+        isLatestOpen(intent: number): boolean {
+            return intent === latestOpen;
         },
 
         async openDirectory(directory: string) {

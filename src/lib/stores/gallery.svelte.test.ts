@@ -1559,6 +1559,15 @@ describe('galleryStore', () => {
             expect(stopWatching).toHaveBeenCalled();
         });
 
+        it('a paste claimed before a file open is superseded by it', async () => {
+            const paste = galleryStore.claimOpen();
+            expect(galleryStore.isLatestOpen(paste)).toBe(true);
+
+            await galleryStore.openFile('C:\\test\\b.jpg');
+
+            expect(galleryStore.isLatestOpen(paste)).toBe(false);
+        });
+
         it('opening a folder after a snapshot allows edits again', async () => {
             galleryStore.openClipboard(snapshot);
 
