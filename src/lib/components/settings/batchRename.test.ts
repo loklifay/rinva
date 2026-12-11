@@ -139,9 +139,16 @@ describe('undoing a batch rename', () => {
             old_path: 'D:\\Photos\\1.jpg',
             new_path: 'D:\\Photos\\2.jpg',
             success: true,
-            error: null
+            error: null,
+            revision: 'renamed:1'
         },
-        { old_path: 'D:\\Photos\\2.jpg', new_path: 'D:\\Photos\\1.jpg', success: true, error: null }
+        {
+            old_path: 'D:\\Photos\\2.jpg',
+            new_path: 'D:\\Photos\\1.jpg',
+            success: true,
+            error: null,
+            revision: 'renamed:2'
+        }
     ];
 
     function button(label: string): HTMLButtonElement | undefined {
@@ -163,7 +170,7 @@ describe('undoing a batch rename', () => {
         await vi.waitFor(() => expect(button('batch.undoRename')).toBeDefined());
     }
 
-    it('restores swapped names in one batch', async () => {
+    it('restores swapped names in one batch, each only as the version the rename produced', async () => {
         await renameSwapped();
         vi.mocked(batchRename).mockResolvedValueOnce(SWAPPED);
 
@@ -172,8 +179,8 @@ describe('undoing a batch rename', () => {
         await vi.waitFor(() => expect(button('batch.undoRename')).toBeUndefined());
         expect(vi.mocked(batchRename).mock.calls[1]).toEqual([
             [
-                { path: 'D:\\Photos\\2.jpg', new_name: '1.jpg' },
-                { path: 'D:\\Photos\\1.jpg', new_name: '2.jpg' }
+                { path: 'D:\\Photos\\2.jpg', new_name: '1.jpg', expected: 'renamed:1' },
+                { path: 'D:\\Photos\\1.jpg', new_name: '2.jpg', expected: 'renamed:2' }
             ]
         ]);
     });

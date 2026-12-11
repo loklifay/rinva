@@ -187,6 +187,8 @@ export async function renameFile(path: string, newName: string): Promise<string>
 export interface BatchRenameEntry {
     path: string;
     new_name: string;
+    /** The whole batch is refused unless the file is this version or one made from it in the app. */
+    expected?: FileRevision;
 }
 
 export interface BatchRenameResult {
@@ -194,6 +196,8 @@ export interface BatchRenameResult {
     new_path: string;
     success: boolean;
     error: string | null;
+    /** Version of the renamed file for undo, `null` when it failed. */
+    revision: FileRevision | null;
 }
 
 export async function batchRename(entries: BatchRenameEntry[]): Promise<BatchRenameResult[]> {

@@ -641,6 +641,9 @@ fn rename_together(moves: &[(PathBuf, PathBuf)]) -> Result<(), RenameFailure> {
 pub struct BatchRenameEntry {
     pub path: String,
     pub new_name: String,
+    /// Refuses the whole batch unless the file is this version or one made from it by this app.
+    #[serde(default)]
+    pub expected: Option<FileRevision>,
 }
 
 #[derive(serde::Serialize)]
@@ -649,6 +652,8 @@ pub struct BatchRenameResult {
     pub new_path: String,
     pub success: bool,
     pub error: Option<String>,
+    /// Version of the renamed file for undo, `None` when it failed or could not be read.
+    pub revision: Option<FileRevision>,
 }
 
 #[tauri::command]
@@ -667,6 +672,7 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
                     new_path: String::new(),
                     success: false,
                     error: Some(detail.clone()),
+                    revision: None,
                 })
                 .collect()
         };
@@ -685,6 +691,14 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
             Ok(locked) => locked,
             Err(e) => return fail_all(e),
         };
+        let current = entries
+            .iter()
+            .zip(&resolved)
+            .filter_map(|(entry, (source, _))| Some((entry.expected?, source)))
+            .try_for_each(|(expected, source)| expected.ensure_current(source, OwnEdits::Accept));
+        if let Err(e) = current {
+            return fail_all(e);
+        }
         if let Err(failure) = rename_together(&moves) {
             return fail_all(failure.into_error());
         }
@@ -694,6 +708,7 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
             .zip(resolved)
             .map(|(entry, (_, target))| BatchRenameResult {
                 old_path: entry.path.clone(),
+                revision: FileRevision::of(&target).ok(),
                 new_path: target.to_string_lossy().into_owned(),
                 success: true,
                 error: None,

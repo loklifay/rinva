@@ -1,7 +1,11 @@
 <script lang="ts">
     import { t } from '#lib/i18n/index.js';
     import { Modal, Button } from '#lib/components/ui/index.js';
-    import { batchRename, type BatchRenameEntry } from '#lib/services/tauri/index.js';
+    import {
+        batchRename,
+        type BatchRenameEntry,
+        type FileRevision
+    } from '#lib/services/tauri/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { fileNameOf, pathKey, withFileName } from '#lib/paths.js';
     import { SvelteSet } from 'svelte/reactivity';
@@ -27,7 +31,7 @@
     let startCounter = $state(1);
     let counterPadding = $state(3);
     let loading = $state(false);
-    let lastResults = $state<{ oldPath: string; newPath: string }[]>([]);
+    let lastResults = $state<{ oldPath: string; newPath: string; revision: FileRevision }[]>([]);
 
     function buildNewName(
         filePath: string,
@@ -104,11 +108,18 @@
         for (const r of results) {
             if (r.success) {
                 successCount++;
-                lastResults.push({ oldPath: r.old_path, newPath: r.new_path });
+                if (r.revision) {
+                    lastResults.push({
+                        oldPath: r.old_path,
+                        newPath: r.new_path,
+                        revision: r.revision
+                    });
+                }
             } else {
                 failCount++;
             }
         }
+        if (lastResults.length < successCount) lastResults = [];
 
         loading = false;
 
@@ -129,9 +140,10 @@
      */
     async function handleUndo() {
         if (lastResults.length === 0) return;
-        const entries: BatchRenameEntry[] = lastResults.map(({ oldPath, newPath }) => ({
+        const entries: BatchRenameEntry[] = lastResults.map(({ oldPath, newPath, revision }) => ({
             path: newPath,
-            new_name: fileNameOf(oldPath)
+            new_name: fileNameOf(oldPath),
+            expected: revision
         }));
         loading = true;
         let results;

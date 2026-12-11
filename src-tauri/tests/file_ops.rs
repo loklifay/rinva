@@ -916,10 +916,12 @@ async fn batch_rename_refuses_when_a_target_is_occupied() {
         BatchRenameEntry {
             path: first.to_string_lossy().to_string(),
             new_name: "first.png".to_string(),
+            expected: None,
         },
         BatchRenameEntry {
             path: second.to_string_lossy().to_string(),
             new_name: "second.png".to_string(),
+            expected: None,
         },
     ])
     .await
@@ -958,10 +960,12 @@ async fn batch_rename_rolls_back_files_it_already_moved_aside() {
         BatchRenameEntry {
             path: first.to_string_lossy().to_string(),
             new_name: "first.png".to_string(),
+            expected: None,
         },
         BatchRenameEntry {
             path: second.to_string_lossy().to_string(),
             new_name: "second.png".to_string(),
+            expected: None,
         },
     ])
     .await
@@ -1471,10 +1475,12 @@ async fn batch_rename_swaps_sidecars_together_with_their_images() {
         BatchRenameEntry {
             path: first.to_string_lossy().to_string(),
             new_name: "b.tif".to_string(),
+            expected: None,
         },
         BatchRenameEntry {
             path: second.to_string_lossy().to_string(),
             new_name: "a.tif".to_string(),
+            expected: None,
         },
     ])
     .await
@@ -1500,6 +1506,64 @@ async fn batch_rename_swaps_sidecars_together_with_their_images() {
         "debris was left nearby: {:?}",
         tmp_leftovers(dir.path())
     );
+}
+
+#[tokio::test]
+async fn undoing_a_batch_rename_takes_the_renamed_files_but_not_a_replacement() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("a.png");
+    let second = dir.path().join("b.png");
+    std::fs::write(&first, b"image a").expect("write first");
+    std::fs::write(&second, b"image b").expect("write second");
+    let swap = |[under_first, under_second]: [Option<_>; 2]| {
+        vec![
+            BatchRenameEntry {
+                path: first.to_string_lossy().to_string(),
+                new_name: "b.png".to_string(),
+                expected: under_first,
+            },
+            BatchRenameEntry {
+                path: second.to_string_lossy().to_string(),
+                new_name: "a.png".to_string(),
+                expected: under_second,
+            },
+        ]
+    };
+    // The file the first entry renamed now lies under the second name, and the other way round.
+    let revisions = |results: &[rinva_lib::commands::file_ops::BatchRenameResult]| {
+        [results[1].revision, results[0].revision]
+    };
+
+    let swapped = batch_rename(swap([None, None])).await.expect("swap");
+    let back = batch_rename(swap(revisions(&swapped)))
+        .await
+        .expect("swap back");
+    assert!(
+        back.iter().all(|r| r.success),
+        "the renamed files go back: {:?}",
+        back.iter().map(|r| r.error.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(std::fs::read(&first).expect("read a.png"), b"image a");
+
+    let swapped = batch_rename(swap(revisions(&back))).await.expect("swap");
+    std::fs::remove_file(&first).expect("remove the renamed file");
+    std::fs::write(&first, b"replacement").expect("put another file under its name");
+
+    let refused = batch_rename(swap(revisions(&swapped)))
+        .await
+        .expect("the command must return results, not an error as a whole");
+
+    assert!(
+        refused.iter().all(|r| !r.success),
+        "a replaced file must refuse the whole undo"
+    );
+    assert_eq!(
+        std::fs::read(&first).expect("re-read a.png"),
+        b"replacement"
+    );
+    assert_eq!(std::fs::read(&second).expect("re-read b.png"), b"image a");
 }
 
 /// A free image name does not guarantee that the rename overwrites nothing.
