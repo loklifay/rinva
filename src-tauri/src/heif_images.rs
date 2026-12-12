@@ -1,6 +1,7 @@
 //! Images of HEIF and AVIF files from box headers: items in `meta` and tracks in `moov`.
 //! Thumbnails, auxiliary planes and grid tiles are not counted.
 
+use crate::bmff::{Boxes, read_header};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use std::collections::HashSet;
 use std::fs::File;
@@ -34,7 +35,7 @@ pub(crate) fn stored_images(path: &str) -> CommandResult<StoredImages> {
     let mut frames = 0u32;
     let mut first = true;
 
-    while let Some((kind, length)) = next_top_box(&mut reader)? {
+    while let Some((kind, length)) = read_header(&mut reader) {
         if first && kind != *b"ftyp" {
             break;
         }
@@ -79,57 +80,6 @@ pub(crate) fn stored_images(path: &str) -> CommandResult<StoredImages> {
     })
 }
 
-/// Type and body length of the next top-level box, `None` length for a box that runs to the end
-/// of the file. `None` at the end of the file or at a header that does not fit.
-fn next_top_box(reader: &mut BufReader<File>) -> CommandResult<Option<([u8; 4], Option<u64>)>> {
-    let mut header = [0u8; 8];
-    if reader.read_exact(&mut header).is_err() {
-        return Ok(None);
-    }
-    let [s0, s1, s2, s3, k0, k1, k2, k3] = header;
-    let kind = [k0, k1, k2, k3];
-    let length = match u32::from_be_bytes([s0, s1, s2, s3]) {
-        0 => None,
-        1 => {
-            let mut large = [0u8; 8];
-            if reader.read_exact(&mut large).is_err() {
-                return Ok(None);
-            }
-            match u64::from_be_bytes(large).checked_sub(16) {
-                Some(length) => Some(length),
-                None => return Ok(None),
-            }
-        }
-        size => match u64::from(size).checked_sub(8) {
-            Some(length) => Some(length),
-            None => return Ok(None),
-        },
-    };
-    Ok(Some((kind, length)))
-}
-
-/// Child boxes of a payload as type and body. Stops at the first one that does not fit.
-struct Boxes<'a>(&'a [u8]);
-
-impl<'a> Iterator for Boxes<'a> {
-    type Item = ([u8; 4], &'a [u8]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (&[s0, s1, s2, s3, k0, k1, k2, k3], rest) = self.0.split_first_chunk::<8>()?;
-        let (length, rest) = match u32::from_be_bytes([s0, s1, s2, s3]) {
-            0 => (rest.len(), rest),
-            1 => {
-                let (large, rest) = be_u64(rest)?;
-                (usize::try_from(large.checked_sub(16)?).ok()?, rest)
-            }
-            size => (usize::try_from(size.checked_sub(8)?).ok()?, rest),
-        };
-        let (body, rest) = rest.split_at_checked(length)?;
-        self.0 = rest;
-        Some(([k0, k1, k2, k3], body))
-    }
-}
-
 fn child<'a>(body: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     Boxes(body)
         .find(|(found, _)| found == kind)
@@ -150,11 +100,6 @@ fn be_u16(bytes: &[u8]) -> Option<(u16, &[u8])> {
 fn be_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
     let (value, rest) = bytes.split_first_chunk::<4>()?;
     Some((u32::from_be_bytes(*value), rest))
-}
-
-fn be_u64(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let (value, rest) = bytes.split_first_chunk::<8>()?;
-    Some((u64::from_be_bytes(*value), rest))
 }
 
 /// An item id, 16 bits wide in version 0 boxes and 32 bits otherwise.

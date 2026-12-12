@@ -28,6 +28,7 @@ pub mod utils;
 pub mod xmp;
 
 mod app_icon;
+mod bmff;
 mod bmff_metadata;
 mod explorer_sort;
 mod frame_geometry;

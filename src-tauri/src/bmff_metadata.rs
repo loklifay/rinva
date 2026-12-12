@@ -1,6 +1,7 @@
 //! EXIF block and XMP packet of HEIF and AVIF (items of the `meta` box) and JPEG XL (`Exif` and
 //! `xml ` boxes), the containers the viewer decodes with its own codecs.
 
+use crate::bmff::{Boxes, read_header};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
@@ -30,9 +31,8 @@ pub(crate) fn heif(path: &str) -> Embedded {
 
 fn heif_from(reader: &mut (impl Read + Seek)) -> Option<Embedded> {
     let meta = top_level_meta(reader)?;
-    let mut boxes = Bytes(meta.get(4..)?);
     let (mut items, mut locations, mut item_data) = (Vec::new(), Vec::new(), None);
-    while let Some((kind, content)) = boxes.next_box() {
+    for (kind, content) in Boxes(meta.get(4..)?) {
         match &kind {
             b"iinf" => items = metadata_items(content).unwrap_or_default(),
             b"iloc" => locations = item_locations(content).unwrap_or_default(),
@@ -104,21 +104,10 @@ fn packet_text(bytes: Vec<u8>) -> Option<String> {
 /// Content of the top-level `meta` box.
 fn top_level_meta(reader: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
     for _ in 0..MAX_TOP_LEVEL_BOXES {
-        let mut header = [0u8; 8];
-        reader.read_exact(&mut header).ok()?;
-        let [size @ .., k0, k1, k2, k3] = header;
-        let (size, header_length) = match u32::from_be_bytes(size) {
-            1 => {
-                let mut large = [0u8; 8];
-                reader.read_exact(&mut large).ok()?;
-                (u64::from_be_bytes(large), 16)
-            }
-            // A box running to the end of the file is the last one.
-            0 => return None,
-            size => (u64::from(size), 8),
-        };
-        let length = size.checked_sub(header_length)?;
-        if &[k0, k1, k2, k3] == b"meta" {
+        // A box running to the end of the file is the last one.
+        let (kind, length) = read_header(reader)?;
+        let length = length?;
+        if &kind == b"meta" {
             if length > MAX_READ_BYTES {
                 return None;
             }
@@ -145,15 +134,12 @@ fn metadata_items(content: &[u8]) -> Option<Vec<(u32, ItemKind)>> {
     let version = bytes.u8()?;
     bytes.take(3)?;
     bytes.take(if version == 0 { 2 } else { 4 })?;
-    let mut items = Vec::new();
-    while let Some((kind, entry)) = bytes.next_box() {
-        if &kind == b"infe"
-            && let Some(item) = metadata_item(entry)
-        {
-            items.push(item);
-        }
-    }
-    Some(items)
+    Some(
+        Boxes(bytes.0)
+            .filter(|(kind, _)| kind == b"infe")
+            .filter_map(|(_, entry)| metadata_item(entry))
+            .collect(),
+    )
 }
 
 fn metadata_item(entry: &[u8]) -> Option<(u32, ItemKind)> {
@@ -314,19 +300,6 @@ impl<'a> Bytes<'a> {
         let text = self.take(end)?;
         self.take(1)?;
         Some(text)
-    }
-
-    /// The next child box as its type and content, `None` at the end or on a length that does not
-    /// fit. A zero length runs to the end of the parent.
-    fn next_box(&mut self) -> Option<([u8; 4], &'a [u8])> {
-        let size = self.u32()?;
-        let kind = *self.take(4)?.first_chunk()?;
-        let length = match size {
-            1 => usize::try_from(self.u64()?.checked_sub(16)?).ok()?,
-            0 => self.0.len(),
-            size => usize::try_from(size.checked_sub(8)?).ok()?,
-        };
-        Some((kind, self.take(length)?))
     }
 }
 
