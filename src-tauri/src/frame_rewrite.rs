@@ -193,6 +193,7 @@ pub(crate) fn rewrite(
                     plays: crate::timelapse::gif_plays(gif_repeat(source)?),
                     icc: None,
                     exif: None,
+                    compression: png::Compression::default(),
                     keeps_repeats: true,
                 };
                 recompose(
@@ -225,7 +226,7 @@ pub(crate) fn rewrite(
                 edit,
                 change,
                 composed_frames(source)?,
-                Recomposed::Apng(plays, &metadata),
+                Recomposed::Apng(plays, &metadata, encoding.png_compression),
                 orientation,
                 stop,
             )
@@ -821,8 +822,8 @@ impl StoredApng {
 /// Container of an animation encoded anew from composed frames.
 enum Recomposed<'a> {
     Gif(AnimationHeader),
-    /// Plays and the metadata carried into the header.
-    Apng(u32, &'a CarriedMetadata),
+    /// Plays, the metadata carried into the header and the compression.
+    Apng(u32, &'a CarriedMetadata, png::Compression),
     /// Lossy quality (lossless when `None`), loop count and the metadata carried into the file.
     WebP(Option<u8>, u32, &'a CarriedMetadata),
 }
@@ -859,12 +860,13 @@ fn recompose(
             });
         }
         Recomposed::Gif(header) => (TimelapseFormat::Gif, header, None),
-        Recomposed::Apng(plays, metadata) => (
+        Recomposed::Apng(plays, metadata, compression) => (
             TimelapseFormat::Apng,
             AnimationHeader {
                 plays,
                 icc: metadata.icc().map(<[u8]>::to_vec),
                 exif: None,
+                compression,
                 keeps_repeats: true,
             },
             Some(metadata),
@@ -972,9 +974,10 @@ pub(crate) fn convert_animation(
             plays,
             icc: None,
             exif: None,
+            compression: png::Compression::default(),
             keeps_repeats: true,
         }),
-        ImageFormat::Png => Recomposed::Apng(plays, &metadata),
+        ImageFormat::Png => Recomposed::Apng(plays, &metadata, encoding.png_compression),
         ImageFormat::WebP => Recomposed::WebP(encoding.webp_quality, plays, &metadata),
         other => return Err(unconvertible(other.extensions_str().first().unwrap_or(&""))),
     };

@@ -98,6 +98,11 @@ fn write_gif(path: &Path) {
 
 /// `opaque` drops alpha: such a layout has no pixel that shows nothing.
 fn write_apng(path: &Path, opaque: bool) {
+    write_apng_with(path, opaque, |_| {});
+}
+
+/// [`write_apng`] with header chunks that `describe` adds.
+fn write_apng_with(path: &Path, opaque: bool, describe: impl FnOnce(&mut png::Info<'_>)) {
     let mut bytes = Vec::new();
     {
         let mut info = png::Info::with_size(WIDTH, HEIGHT);
@@ -108,6 +113,7 @@ fn write_apng(path: &Path, opaque: bool) {
         };
         info.bit_depth = png::BitDepth::Eight;
         info.icc_profile = Some(Cow::Borrowed(PROFILE));
+        describe(&mut info);
         let mut encoder = png::Encoder::with_info(&mut bytes, info).unwrap();
         encoder.set_animated(5, PLAYS).unwrap();
         let mut writer = encoder.write_header().unwrap();
@@ -437,6 +443,39 @@ async fn a_turned_apng_keeps_its_stored_frames_and_profile() {
         assert_eq!(turned.dispose_op, stored.dispose_op);
     }
     assert_eq!(icc_profile(&path).as_deref(), Some(PROFILE));
+}
+
+#[tokio::test]
+async fn converting_an_animation_into_apng_applies_the_chosen_compression() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in animations(dir.path()) {
+        if ext(&path) == "png" {
+            continue;
+        }
+        let size = |level: u8| {
+            let copy = dir.path().join(format!("from_{}_{level}.png", ext(&path)));
+            let options = ConvertOptions {
+                dest_path: text(&copy),
+                existing: ExistingDestination::Refuse,
+                format: "png".to_string(),
+                png_compression: Some(level),
+                ..convert_over(&path, None)
+            };
+            async move {
+                convert_image_cancellable(options, Default::default())
+                    .await
+                    .unwrap();
+                std::fs::metadata(&copy).unwrap().len()
+            }
+        };
+
+        let (fast, high) = (size(0).await, size(9).await);
+
+        assert!(
+            high < fast,
+            "{path:?}: {high} bytes at the highest level, {fast} at the fastest"
+        );
+    }
 }
 
 const TAKEN: &str = "2021:02:03 04:05:06";

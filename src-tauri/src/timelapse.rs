@@ -99,6 +99,8 @@ pub struct AnimationHeader {
     pub icc: Option<Vec<u8>>,
     /// APNG only.
     pub exif: Option<Vec<u8>>,
+    /// APNG only.
+    pub compression: png::Compression,
     /// A GIF frame equal to the one before stays an empty frame of its own, as in APNG, so the
     /// frame count and delays do not change.
     pub keeps_repeats: bool,
@@ -151,6 +153,7 @@ impl<W: Write> TimelapseEncoder<W> {
                 info.exif_metadata = header.exif.map(Cow::Owned);
                 let mut encoder = png::Encoder::with_info(writer, info)?;
                 encoder.set_animated(frames, header.plays)?;
+                encoder.set_compression(header.compression);
                 encoder.validate_sequence(true);
                 Sink::Apng(encoder.write_header()?)
             }
