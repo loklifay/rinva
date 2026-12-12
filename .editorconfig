@@ -1,0 +1,24 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{rs,ts,js,svelte,css,html,json}]
+max_line_length = 100
+
+[*.{yaml,yml,md,svg}]
+indent_size = 2
+
+[*.snap]
+trim_trailing_whitespace = false
+
+[{src-tauri/vendor/**,scripts/vendored-licenses/**}]
+indent_style = unset
+indent_size = unset
+insert_final_newline = unset
+trim_trailing_whitespace = unset
