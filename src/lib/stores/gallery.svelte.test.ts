@@ -21,7 +21,8 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     getMarksBatch: vi.fn().mockResolvedValue([]),
     setMarks: vi.fn().mockResolvedValue(undefined),
     NO_MARKS: { rating: 0, label: null },
-    getCaptureDatesBatch: vi.fn().mockResolvedValue([])
+    getCaptureDatesBatch: vi.fn().mockResolvedValue([]),
+    saveSettings: vi.fn().mockResolvedValue(undefined)
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
