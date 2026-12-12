@@ -149,6 +149,7 @@ cast_ptr_alignment = "deny"
 mem_forget = "deny"
 
 [patch.crates-io]
+fast_image_resize = { path = "vendor/fast_image_resize" }
 jxl-oxide = { path = "vendor/jxl-oxide" }
 jxl-jbr = { path = "vendor/jxl-jbr" }
 little_exif = { path = "vendor/little_exif" }
