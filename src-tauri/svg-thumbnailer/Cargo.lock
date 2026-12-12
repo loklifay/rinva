@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "rinva-svg-thumb"
-version = "2026.12.6"
+version = "2026.12.12"
 dependencies = [
  "resvg",
  "windows",

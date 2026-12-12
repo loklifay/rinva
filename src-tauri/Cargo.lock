@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "rinva"
-version = "2026.12.6"
+version = "2026.12.12"
 dependencies = [
  "base64 0.23.1",
  "clipboard-win",
