@@ -25,10 +25,11 @@ function grid(cells: Uint8Array, value: (x: number, y: number) => number): Membr
     return { width: WIDTH, height: HEIGHT, cells, channels: 1, values };
 }
 
-/** Slow but reliable Gauss-Seidel from zero to full convergence. */
+/** Successive over-relaxation from zero to full convergence, independent of the cascade. */
 function reference(membrane: MembraneGrid): Float32Array {
     const { width, height, cells } = membrane;
-    const values = Float32Array.from(membrane.values);
+    const values = Float64Array.from(membrane.values);
+    const relaxation = 1.9;
     for (let sweep = 0; sweep < 100_000; sweep++) {
         let largest = 0;
         for (let y = 0; y < height; y++) {
@@ -37,25 +38,23 @@ function reference(membrane: MembraneGrid): Float32Array {
                 if (cells[i] !== CELL_UNKNOWN) continue;
                 let sum = 0;
                 let count = 0;
-                for (const [nx, ny] of [
-                    [x - 1, y],
-                    [x + 1, y],
-                    [x, y - 1],
-                    [x, y + 1]
-                ]) {
-                    if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-                    if (cells[ny * width + nx] === CELL_ABSENT) continue;
-                    sum += values[ny * width + nx];
+                const add = (neighbour: number) => {
+                    if (cells[neighbour] === CELL_ABSENT) return;
+                    sum += values[neighbour];
                     count++;
-                }
-                const next = sum / count;
-                largest = Math.max(largest, Math.abs(next - values[i]));
-                values[i] = next;
+                };
+                if (x > 0) add(i - 1);
+                if (x < width - 1) add(i + 1);
+                if (y > 0) add(i - width);
+                if (y < height - 1) add(i + width);
+                const step = sum / count - values[i];
+                largest = Math.max(largest, Math.abs(step));
+                values[i] += relaxation * step;
             }
         }
         if (largest < 1e-5) break;
     }
-    return values;
+    return Float32Array.from(values);
 }
 
 function worstDifference(a: Float32Array, b: Float32Array): number {
