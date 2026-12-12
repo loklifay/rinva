@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { glslIndentation } from '../../scripts/glsl-indentation.js';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -12,7 +13,7 @@ export default defineConfig({
     root,
     base: './',
     logLevel: 'warn',
-    plugins: [svelte({ preprocess: vitePreprocess() })],
+    plugins: [svelte({ preprocess: vitePreprocess() }), glslIndentation()],
     define: { __APP_VERSION__: JSON.stringify(version) },
     build: {
         outDir: `${repo}node_modules/.cache/rinva-gpu`,

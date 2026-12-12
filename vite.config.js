@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { glslIndentation } from './scripts/glsl-indentation.js';
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -60,7 +61,8 @@ export default defineConfig({
         sveltekit({
             preprocess: vitePreprocess(),
             adapter: adapter({ fallback: 'index.html' })
-        })
+        }),
+        glslIndentation()
     ],
 
     clearScreen: false,
