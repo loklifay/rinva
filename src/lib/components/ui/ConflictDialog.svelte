@@ -45,6 +45,7 @@
     const targetName = $derived(fileNameOf(question.target));
     /** The incoming side is unsaved pixels with no file to preview. */
     const changed = $derived(question.operation === 'saveChanged');
+    const sharedSidecar = $derived(question.sharedSidecar);
     const trimmedName = $derived(newName.trim());
     const renameAllowed = $derived(
         trimmedName.length > 0 && trimmedName.toLowerCase() !== targetName.toLowerCase()
@@ -137,9 +138,15 @@
 >
     <div class="conflict">
         <p class="conflict-message">
-            {$t(changed ? 'fileTransfer.changedMessage' : 'fileTransfer.conflictMessage', {
-                values: { name: targetName }
-            })}
+            {#if sharedSidecar !== undefined}
+                {$t('fileTransfer.sidecarSharedMessage', {
+                    values: { name: targetName, sidecar: sharedSidecar }
+                })}
+            {:else}
+                {$t(changed ? 'fileTransfer.changedMessage' : 'fileTransfer.conflictMessage', {
+                    values: { name: targetName }
+                })}
+            {/if}
         </p>
 
         <div class="sides">
@@ -167,7 +174,9 @@
             />
         </label>
 
-        <p class="replace-hint">{$t('fileTransfer.replaceHint')}</p>
+        {#if sharedSidecar === undefined}
+            <p class="replace-hint">{$t('fileTransfer.replaceHint')}</p>
+        {/if}
 
         {#if question.batch}
             <Switch
@@ -179,14 +188,16 @@
     </div>
 
     {#snippet footer()}
-        <Button
-            variant="danger-ghost"
-            class="footer-start"
-            icon="swapColors"
-            onclick={() => answer({ action: 'replace', applyToAll })}
-        >
-            {$t('fileTransfer.replace')}
-        </Button>
+        {#if sharedSidecar === undefined}
+            <Button
+                variant="danger-ghost"
+                class="footer-start"
+                icon="swapColors"
+                onclick={() => answer({ action: 'replace', applyToAll })}
+            >
+                {$t('fileTransfer.replace')}
+            </Button>
+        {/if}
         <Button icon="rename" disabled={!renameAllowed} onclick={rename}>
             {$t('fileTransfer.rename')}
         </Button>

@@ -1,4 +1,4 @@
-import { isBackendError, isCancelled, isFileExists } from '#lib/errors.js';
+import { isBackendError, isCancelled, isFileExists, isSidecarShared } from '#lib/errors.js';
 import { fileNameOf, samePath, withFileName } from '#lib/paths.js';
 import type {
     ConflictAnswer,
@@ -13,7 +13,9 @@ export interface TransferStep {
 
 export interface TransferDeps {
     operation: ConflictOperation;
-    /** The operation itself; an occupied name fails with `file.exists`. Returns the final path. */
+    /**
+     * The operation, failing with `file.exists` or `file.sidecarShared`. Returns the final path.
+     */
     perform(source: string, target: string): Promise<string>;
     suggestName(target: string): Promise<string>;
     trash(target: string): Promise<void>;
@@ -56,6 +58,25 @@ function occupiedPath(target: string, error: unknown): string {
     return name ? withFileName(target, name) : target;
 }
 
+interface Conflict {
+    /** The file in the way: the occupant of the name, or the image the sidecar would be shared with. */
+    occupied: string;
+    /** Set for `file.sidecarShared`, which "Replace" cannot resolve. */
+    sharedSidecar?: string;
+}
+
+/** `null` when the failure is not a question for the user. */
+function conflictOf(target: string, error: unknown): Conflict | null {
+    if (isFileExists(error)) return { occupied: occupiedPath(target, error) };
+    if (isSidecarShared(error)) {
+        return {
+            occupied: occupiedPath(target, error),
+            sharedSidecar: error.params.sidecar ?? ''
+        };
+    }
+    return null;
+}
+
 /**
  * Runs file operations; an occupied name is detected from the operation's own failure and
  * asked about. A failed step restores replaced files. With `concurrency` above one,
@@ -76,17 +97,21 @@ export async function runTransfer(
         index: number,
         source: string,
         target: string,
-        occupied: string
+        conflict: Conflict
     ): Promise<{ action: StandingAnswer; newName: string | null } | null> => {
         const answer = questions.then(async () => {
             if (outcome.cancelled) return null;
-            if (standing) return { action: standing, newName: null };
+            const replaceable = conflict.sharedSidecar === undefined;
+            if (standing && (replaceable || standing !== 'replace')) {
+                return { action: standing, newName: null };
+            }
             const reply = await deps.ask({
                 source,
-                target: occupied,
+                target: conflict.occupied,
                 operation: deps.operation,
                 suggestedName: await deps.suggestName(target).catch(() => fileNameOf(target)),
-                batch: index < steps.length - 1
+                batch: index < steps.length - 1,
+                ...(replaceable ? {} : { sharedSidecar: conflict.sharedSidecar })
             });
             if (reply.action === 'cancel') {
                 outcome.cancelled = true;
@@ -149,7 +174,8 @@ export async function runTransfer(
                 await abandon();
                 return false;
             }
-            let occupied: string;
+            let conflict: Conflict;
+            let failure: unknown;
             try {
                 const final = await deps.perform(step.source, target);
                 outcome.done.push({ source: step.source, target: final, replaced });
@@ -159,14 +185,17 @@ export async function runTransfer(
                     await abandon();
                     return false;
                 }
-                occupied = isFileExists(error) ? occupiedPath(target, error) : '';
-                if (!occupied || replaced.some((path) => samePath(path, occupied))) {
+                const found = conflictOf(target, error);
+                if (!found || replaced.some((path) => samePath(path, found.occupied))) {
                     await abandon(error);
                     break;
                 }
+                conflict = found;
+                failure = error;
             }
+            const { occupied } = conflict;
 
-            const answer = await resolveConflict(index, step.source, target, occupied);
+            const answer = await resolveConflict(index, step.source, target, conflict);
             if (!answer) {
                 await abandon();
                 return false;
@@ -188,6 +217,10 @@ export async function runTransfer(
                     await abandon(error);
                     break;
                 }
+            }
+            if (conflict.sharedSidecar !== undefined) {
+                await abandon(failure);
+                break;
             }
             try {
                 await deps.trash(occupied);

@@ -304,6 +304,86 @@ describe('a taken companion name', () => {
     });
 });
 
+describe('a base-name sidecar that would be shared', () => {
+    function withBaseNameSidecars(disk: ReturnType<typeof fakeDisk>) {
+        disk.deps.perform = async (_source, target) => {
+            if (disk.files.has(target)) throw EXISTS;
+            const stem = target.slice(0, target.lastIndexOf('.'));
+            const neighbor = [...disk.files].find((path) => path.startsWith(`${stem}.`));
+            if (neighbor) {
+                throw {
+                    code: 'file.sidecarShared',
+                    params: {
+                        name: neighbor.slice(neighbor.lastIndexOf('\\') + 1),
+                        sidecar: `${stem.slice(stem.lastIndexOf('\\') + 1)}.xmp`
+                    },
+                    detail: 'shared'
+                };
+            }
+            disk.files.add(target);
+            return target;
+        };
+        return disk;
+    }
+
+    const raw = { source: 'C:\\src\\IMG.nef', target: 'D:\\dst\\IMG.nef' };
+
+    it('the question names the neighbor image, and "Rename" moves the file aside', async () => {
+        const disk = withBaseNameSidecars(
+            fakeDisk(
+                ['D:\\dst\\IMG.jpg'],
+                [{ action: 'rename', newName: 'IMG-raw.nef', applyToAll: false }]
+            )
+        );
+
+        const outcome = await runTransfer([raw], disk.deps);
+
+        expect(disk.questions[0].target).toBe('D:\\dst\\IMG.jpg');
+        expect(disk.questions[0].sharedSidecar).toBe('IMG.xmp');
+        expect(disk.trashed).toEqual([]);
+        expect(outcome.done[0].target).toBe('D:\\dst\\IMG-raw.nef');
+    });
+
+    it('a standing "Replace" is not applied: the question is asked and nothing is trashed', async () => {
+        const disk = withBaseNameSidecars(
+            fakeDisk(
+                ['D:\\dst\\a.jpg', 'D:\\dst\\IMG.jpg'],
+                [
+                    { action: 'replace', applyToAll: true },
+                    { action: 'skip', applyToAll: false }
+                ]
+            )
+        );
+
+        const outcome = await runTransfer([steps[0], raw], disk.deps);
+
+        expect(disk.questions.map((question) => question.sharedSidecar)).toEqual([
+            undefined,
+            'IMG.xmp'
+        ]);
+        expect(disk.trashed).toEqual(['D:\\dst\\a.jpg']);
+        expect(disk.files.has('D:\\dst\\IMG.jpg')).toBe(true);
+        expect(outcome.skipped).toBe(1);
+    });
+
+    it('a "Replace" answer fails the step instead of trashing the neighbor', async () => {
+        const disk = withBaseNameSidecars(
+            fakeDisk(['D:\\dst\\IMG.jpg'], [{ action: 'replace', applyToAll: false }])
+        );
+
+        const outcome = await runTransfer([raw], disk.deps);
+
+        expect(disk.trashed).toEqual([]);
+        expect(outcome.failed).toEqual([
+            {
+                source: raw.source,
+                error: expect.objectContaining({ code: 'file.sidecarShared' }),
+                stranded: []
+            }
+        ]);
+    });
+});
+
 describe('parallel steps', () => {
     const many = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
         source: `C:\\src\\${name}.jpg`,

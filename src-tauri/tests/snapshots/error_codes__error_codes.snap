@@ -15,6 +15,7 @@ expression: keys
   "file.tooLarge",
   "file.changed",
   "file.outdated",
+  "file.sidecarShared",
   "image.unsupportedFormat",
   "image.decodeFailed",
   "image.encodeFailed",

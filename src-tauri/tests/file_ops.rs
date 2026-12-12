@@ -1805,6 +1805,175 @@ async fn a_base_name_sidecar_of_another_image_does_not_block_a_move() {
 }
 
 #[tokio::test]
+async fn move_takes_a_base_name_sidecar_along() {
+    use rinva_lib::commands::file_ops::move_file;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    let sidecar = source_dir.path().join("IMG_0001.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+
+    move_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("IMG_0001.nef")
+            .to_string_lossy()
+            .to_string(),
+        None,
+    )
+    .await
+    .expect("move");
+
+    assert!(dest_dir.path().join("IMG_0001.nef").exists());
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("IMG_0001.xmp")).expect("read moved sidecar"),
+        b"marks"
+    );
+    assert!(
+        !sidecar.exists(),
+        "the sidecar must not stay with the source"
+    );
+}
+
+#[tokio::test]
+async fn moving_a_base_name_sidecar_next_to_an_image_with_its_stem_is_refused() {
+    use rinva_lib::commands::file_ops::move_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    let sidecar = source_dir.path().join("IMG_0001.xmp");
+    std::fs::write(&sidecar, b"marks").expect("write sidecar");
+    std::fs::write(dest_dir.path().join("IMG_0001.jpg"), b"jpeg").expect("write neighbor");
+
+    let error = move_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("IMG_0001.nef")
+            .to_string_lossy()
+            .to_string(),
+        None,
+    )
+    .await
+    .expect_err("a sidecar that would be shared must be refused");
+
+    assert_eq!(error.code(), ErrorCode::SidecarShared);
+    assert!(source.exists(), "the source must stay in place");
+    assert_eq!(std::fs::read(&sidecar).expect("re-read sidecar"), b"marks");
+    assert!(!dest_dir.path().join("IMG_0001.nef").exists());
+    assert!(!dest_dir.path().join("IMG_0001.xmp").exists());
+    assert!(tmp_leftovers(dest_dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn copying_a_base_name_sidecar_next_to_an_image_with_its_stem_is_refused() {
+    use rinva_lib::commands::file_ops::copy_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    std::fs::write(source_dir.path().join("IMG_0001.xmp"), b"marks").expect("write sidecar");
+    std::fs::write(dest_dir.path().join("IMG_0001.jpg"), b"jpeg").expect("write neighbor");
+
+    let error = copy_file(
+        source.to_string_lossy().to_string(),
+        dest_dir
+            .path()
+            .join("IMG_0001.nef")
+            .to_string_lossy()
+            .to_string(),
+    )
+    .await
+    .expect_err("a sidecar that would be shared must be refused");
+
+    assert_eq!(error.code(), ErrorCode::SidecarShared);
+    assert!(!dest_dir.path().join("IMG_0001.nef").exists());
+    assert!(!dest_dir.path().join("IMG_0001.xmp").exists());
+    assert!(tmp_leftovers(dest_dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn batch_rename_carries_a_base_name_sidecar_onto_a_stem_its_neighbor_leaves() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let raw = dir.path().join("a.nef");
+    std::fs::write(&raw, b"raw bytes").expect("write raw");
+    std::fs::write(dir.path().join("a.xmp"), b"marks").expect("write sidecar");
+    let jpeg = dir.path().join("IMG_0001.jpg");
+    std::fs::write(&jpeg, b"jpeg").expect("write neighbor");
+    let raw_entry = || BatchRenameEntry {
+        path: raw.to_string_lossy().to_string(),
+        new_name: "IMG_0001.nef".to_string(),
+        expected: None,
+    };
+
+    let refused = batch_rename(vec![raw_entry()])
+        .await
+        .expect("the command must return results, not an error as a whole");
+    assert!(
+        refused.iter().all(|r| !r.success),
+        "a neighbor that stays must refuse the batch"
+    );
+    assert!(raw.exists(), "the source must stay in place");
+    assert!(!dir.path().join("IMG_0001.xmp").exists());
+
+    let results = batch_rename(vec![
+        raw_entry(),
+        BatchRenameEntry {
+            path: jpeg.to_string_lossy().to_string(),
+            new_name: "b.jpg".to_string(),
+            expected: None,
+        },
+    ])
+    .await
+    .expect("the command must return results, not an error as a whole");
+
+    assert!(
+        results.iter().all(|r| r.success),
+        "a neighbor leaving in the same batch must not refuse it: {:?}",
+        results.iter().map(|r| r.error.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("IMG_0001.xmp")).expect("read moved sidecar"),
+        b"marks"
+    );
+    assert!(dir.path().join("b.jpg").exists());
+}
+
+#[tokio::test]
+async fn duplicate_skips_a_number_whose_stem_another_image_has() {
+    use rinva_lib::commands::file_ops::duplicate_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("IMG_0001.nef");
+    std::fs::write(&source, b"raw bytes").expect("write source");
+    std::fs::write(dir.path().join("IMG_0001.xmp"), b"marks").expect("write sidecar");
+    std::fs::write(dir.path().join("IMG_0001 (2).jpg"), b"jpeg").expect("write neighbor");
+
+    let copy = duplicate_file(source.to_string_lossy().to_string())
+        .await
+        .expect("duplicate")
+        .path;
+
+    assert!(copy.ends_with("IMG_0001 (3).nef"), "got: {copy}");
+    assert_eq!(
+        std::fs::read(dir.path().join("IMG_0001 (3).xmp")).expect("read copied sidecar"),
+        b"marks"
+    );
+    assert!(!dir.path().join("IMG_0001 (2).nef").exists());
+    assert!(!dir.path().join("IMG_0001 (2).xmp").exists());
+}
+
+#[tokio::test]
 async fn numbered_names_skip_an_orphaned_sidecar() {
     use rinva_lib::commands::file_ops::{duplicate_file, suggest_free_name};
 

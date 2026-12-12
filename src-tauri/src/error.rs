@@ -25,6 +25,8 @@ pub enum ErrorCode {
     FileChanged,
     /// The file is no longer the version an undo or a duplicate scan saw: it was replaced or edited.
     FileOutdated,
+    /// A `<stem>.xmp` sidecar would land next to another image with that stem.
+    SidecarShared,
 
     UnsupportedFormat,
     DecodeFailed,
@@ -117,6 +119,7 @@ impl ErrorCode {
             Self::FileTooLarge => "file.tooLarge",
             Self::FileChanged => "file.changed",
             Self::FileOutdated => "file.outdated",
+            Self::SidecarShared => "file.sidecarShared",
             Self::UnsupportedFormat => "image.unsupportedFormat",
             Self::DecodeFailed => "image.decodeFailed",
             Self::EncodeFailed => "image.encodeFailed",
@@ -164,7 +167,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 56] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -177,6 +180,7 @@ impl ErrorCode {
         Self::FileTooLarge,
         Self::FileChanged,
         Self::FileOutdated,
+        Self::SidecarShared,
         Self::UnsupportedFormat,
         Self::DecodeFailed,
         Self::EncodeFailed,

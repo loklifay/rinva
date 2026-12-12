@@ -98,16 +98,32 @@ impl Drop for ReservedPath {
 
 /// The name is taken. The `name` param is substituted into the translated message.
 fn name_taken(path: &Path) -> CommandError {
-    let name = path
-        .file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned();
     CommandError::new(
         ErrorCode::FileExists,
         format!("Destination already exists: {}", path.to_string_lossy()),
     )
-    .with("name", name)
+    .with("name", file_name_param(path))
+}
+
+fn file_name_param(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `sidecar` would land next to `neighbor`, another image with its stem.
+fn sidecar_shared(neighbor: &Path, sidecar: &Path) -> CommandError {
+    CommandError::new(
+        ErrorCode::SidecarShared,
+        format!(
+            "{} would be shared with {}",
+            sidecar.to_string_lossy(),
+            neighbor.to_string_lossy()
+        ),
+    )
+    .with("name", file_name_param(neighbor))
+    .with("sidecar", file_name_param(sidecar))
 }
 
 /// Result of [`move_file`]: the moved file's version, for undoing the move, and the sidecars that
@@ -132,7 +148,8 @@ pub async fn move_file(
 
     tokio::task::spawn_blocking(move || {
         let target = resolve_output_path(&to)?;
-        let (_edit, moves) = locked_with_sidecars(&[(PathBuf::from(&from), target.clone())])?;
+        let (_edit, moves) =
+            locked_with_sidecars(&[(PathBuf::from(&from), target.clone())], Transfer::Move)?;
         if let Some(expected) = expected {
             expected.ensure_current(Path::new(&from), OwnEdits::Accept)?;
         }
@@ -291,7 +308,8 @@ pub async fn rename_file(path: String, new_name: String) -> CommandResult<String
     crate::read_only::deny_write(&path)?;
     tokio::task::spawn_blocking(move || -> CommandResult<String> {
         let new_path = validate_and_resolve_rename(Path::new(&path), &new_name)?;
-        let (_edit, moves) = locked_with_sidecars(&[(PathBuf::from(&path), new_path.clone())])?;
+        let (_edit, moves) =
+            locked_with_sidecars(&[(PathBuf::from(&path), new_path.clone())], Transfer::Move)?;
         rename_together(&moves).map_err(RenameFailure::into_error)?;
         Ok(new_path.to_string_lossy().into_owned())
     })
@@ -357,11 +375,12 @@ fn claim_targets(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Vec<(PathBuf, 
 /// until copying ends so both come from one version.
 fn claim_numbered_copy(source: &Path) -> CommandResult<NumberedCopy> {
     for candidate in numbered_siblings(source) {
-        let claimed = locked_with_sidecars(&[(source.to_path_buf(), candidate.clone())])
-            .and_then(|(edit, moves)| Ok((edit, claim_targets(moves)?)));
+        let claimed =
+            locked_with_sidecars(&[(source.to_path_buf(), candidate.clone())], Transfer::Copy)
+                .and_then(|(edit, moves)| Ok((edit, claim_targets(moves)?)));
         match claimed {
             Ok((edit, claimed)) => return Ok((candidate, claimed, edit)),
-            Err(e) if e.code() == ErrorCode::FileExists => {}
+            Err(e) if matches!(e.code(), ErrorCode::FileExists | ErrorCode::SidecarShared) => {}
             Err(e) => return Err(e),
         }
     }
@@ -391,7 +410,8 @@ pub async fn copy_file(from: String, to: String) -> CommandResult<Copied> {
     crate::archive::ensure_ready(&from).await?;
     tokio::task::spawn_blocking(move || {
         let target = resolve_output_path(&to)?;
-        let (_edit, moves) = locked_with_sidecars(&[(PathBuf::from(&from), target.clone())])?;
+        let (_edit, moves) =
+            locked_with_sidecars(&[(PathBuf::from(&from), target.clone())], Transfer::Copy)?;
         copy_into(claim_targets(moves)?)?;
         Copied::of(target)
     })
@@ -522,8 +542,12 @@ fn existing_path_key(path: &Path) -> String {
 /// in the same permutation as their images, so swaps `A → B`, `B → A` cannot clobber them.
 /// An unclaimed sidecar at the target name conflicts ([`refuse_unclaimed_sidecar`]).
 /// Call under the path lock ([`locked_with_sidecars`]).
-fn with_sidecars(moves: &[(PathBuf, PathBuf)]) -> CommandResult<Vec<(PathBuf, PathBuf)>> {
+fn with_sidecars(
+    moves: &[(PathBuf, PathBuf)],
+    transfer: Transfer,
+) -> CommandResult<Vec<(PathBuf, PathBuf)>> {
     let mut all = Vec::with_capacity(moves.len() * 2);
+    let mut carried_base_sidecars = Vec::new();
     for (source, target) in moves {
         all.push((source.clone(), target.clone()));
         let target_name = target.to_string_lossy();
@@ -535,21 +559,84 @@ fn with_sidecars(moves: &[(PathBuf, PathBuf)]) -> CommandResult<Vec<(PathBuf, Pa
             let destination = naming.path_for(&target_name);
             let unchanged = sidecar.file_name() == destination.file_name()
                 && path_compare_key(&sidecar) == path_compare_key(&destination);
-            if !unchanged {
-                all.push((sidecar, destination));
+            if unchanged {
+                continue;
             }
+            if naming == crate::xmp::SidecarNaming::BaseName {
+                carried_base_sidecars.push((target.as_path(), destination.clone()));
+            }
+            all.push((sidecar, destination));
         }
         if !has_own {
             refuse_unclaimed_sidecar(target)?;
         }
     }
+    refuse_shared_base_sidecars(moves, &carried_base_sidecars, transfer)?;
     Ok(all)
+}
+
+/// What a set leaves under its source names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    /// A rename or move: the sources are gone afterwards.
+    Move,
+    /// A copy or duplicate: the sources stay.
+    Copy,
+}
+
+/// Fails with `SidecarShared` if a carried `<stem>.xmp` would land next to another image with
+/// that stem once the whole set is in place. Sources a move takes away do not count.
+fn refuse_shared_base_sidecars(
+    moves: &[(PathBuf, PathBuf)],
+    carried: &[(&Path, PathBuf)],
+    transfer: Transfer,
+) -> CommandResult<()> {
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let leaving: std::collections::HashSet<String> = match transfer {
+        Transfer::Move => moves
+            .iter()
+            .map(|(source, _)| existing_path_key(source))
+            .collect(),
+        Transfer::Copy => std::collections::HashSet::new(),
+    };
+    for (image, sidecar) in carried {
+        let (Some(directory), Some(stem)) = (sidecar.parent(), sidecar.file_stem()) else {
+            continue;
+        };
+        let stem = stem.to_string_lossy().to_lowercase();
+        let directory_key = path_compare_key(directory);
+        let staying = crate::xmp::images_with_stem(directory, &stem)
+            .map_err(|e| CommandError::from(e).context("Failed to list the destination folder"))?
+            .into_iter()
+            .filter(|path| !leaving.contains(&existing_path_key(path)));
+        let arriving = moves
+            .iter()
+            .map(|(_, target)| target)
+            .filter(|target| {
+                target
+                    .parent()
+                    .is_some_and(|parent| path_compare_key(parent) == directory_key)
+                    && crate::xmp::image_stem(target).as_deref() == Some(stem.as_str())
+            })
+            .cloned();
+        let own = existing_path_key(image);
+        if let Some(neighbor) = staying
+            .chain(arriving)
+            .find(|path| existing_path_key(path) != own)
+        {
+            return Err(sidecar_shared(&neighbor, sidecar));
+        }
+    }
+    Ok(())
 }
 
 /// [`with_sidecars`] under a lock held while the [`FileEditSet`] lives. The lock covers every
 /// possible sidecar name, including absent ones, so the plan sees concurrently published sidecars.
 fn locked_with_sidecars(
     moves: &[(PathBuf, PathBuf)],
+    transfer: Transfer,
 ) -> CommandResult<(FileEditSet, Vec<(PathBuf, PathBuf)>)> {
     let edit = FileEditSet::begin(
         moves
@@ -557,7 +644,7 @@ fn locked_with_sidecars(
             .flat_map(|(source, target)| [source, target])
             .flat_map(|path| with_sidecar_names(path)),
     );
-    let planned = with_sidecars(moves)?;
+    let planned = with_sidecars(moves, transfer)?;
     Ok((edit, planned))
 }
 
@@ -687,7 +774,7 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
             }
         }
 
-        let (_edit, moves) = match locked_with_sidecars(&resolved) {
+        let (_edit, moves) = match locked_with_sidecars(&resolved, Transfer::Move) {
             Ok(locked) => locked,
             Err(e) => return fail_all(e),
         };
@@ -2872,8 +2959,10 @@ mod tests {
         std::fs::write(&sidecar, b"marks").expect("write sidecar");
         let dest = dest_dir.path().join("photo.png");
 
-        move_across_volumes(with_sidecars(&[(source.clone(), dest.clone())]).expect("set"))
-            .expect("move");
+        move_across_volumes(
+            with_sidecars(&[(source.clone(), dest.clone())], Transfer::Move).expect("set"),
+        )
+        .expect("move");
 
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"original bytes");
         assert_eq!(
@@ -2940,8 +3029,9 @@ mod tests {
             .open(&sidecar)
             .expect("hold sidecar");
 
-        let result =
-            move_across_volumes(with_sidecars(&[(source.clone(), dest.clone())]).expect("set"));
+        let result = move_across_volumes(
+            with_sidecars(&[(source.clone(), dest.clone())], Transfer::Move).expect("set"),
+        );
         drop(held);
 
         assert!(

@@ -12,6 +12,11 @@ export interface ConflictQuestion {
     suggestedName: string;
     /** More files of the batch follow; the "Apply to all" checkbox only matters then. */
     batch: boolean;
+    /**
+     * The incoming file's `<stem>.xmp`, set when it would be shared with `target`, an image with the
+     * same stem. Only another name helps.
+     */
+    sharedSidecar?: string;
 }
 
 export type ConflictAnswer =

@@ -461,6 +461,7 @@
             "tooLarge": "The file is too large: {sizeBytes}, limit is {maxBytes}",
             "changed": "“{name}” changed while it was being processed — run the operation again",
             "outdated": "“{name}” was replaced or edited since then and was left as is",
+            "sidecarShared": "Next to “{name}”, the sidecar “{sidecar}” would be shared and no longer read — choose another name",
             "nameEmpty": "Name cannot be empty"
         },
         "image": {
@@ -591,6 +592,7 @@
         "undoFailed": "Failed to undo the operation",
         "conflictTitle": "Name already taken",
         "conflictMessage": "The folder already has a file named “{name}”. What to do with the new one?",
+        "sidecarSharedMessage": "The folder has “{name}” with the same base name. Under this name, the sidecar “{sidecar}” with the rating and captions would be shared by both files and no longer read. Choose another name or skip the file.",
         "changedTitle": "File changed on disk",
         "changedMessage": "“{name}” was changed by another program after it was opened. Replace it with your version or save yours under a new name?",
         "changedExisting": "On disk now",

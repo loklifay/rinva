@@ -166,8 +166,22 @@ fn base_name_sidecar(path: &str) -> Option<(PathBuf, usize)> {
     Some((candidate, images.min(2)))
 }
 
+/// Images in `directory` with the lowercase `stem`. A missing directory has none.
+pub fn images_with_stem(directory: &Path, stem: &str) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(entries
+        .flatten()
+        .filter(|entry| image_entry_stem(entry).is_some_and(|other| other == stem))
+        .map(|entry| entry.path())
+        .collect())
+}
+
 /// Lowercase image stem, `None` if the name is not an image name.
-fn image_stem(name: &Path) -> Option<String> {
+pub fn image_stem(name: &Path) -> Option<String> {
     let extension = name.extension()?.to_str()?;
     if !is_supported_extension(extension) {
         return None;

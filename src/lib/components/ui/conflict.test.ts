@@ -135,6 +135,22 @@ describe('name conflict window', () => {
         expect(document.querySelector('.modal-icon')?.classList).toContain('tone-warning');
     });
 
+    it('a sidecar that would be shared offers no "Replace" and no replacement hint', () => {
+        void ask({ ...QUESTION, target: 'D:\\dst\\photo.png', sharedSidecar: 'photo.xmp' });
+
+        const buttons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>('.modal-footer button')
+        );
+        expect(buttons.map((button) => button.textContent?.trim())).toEqual([
+            'fileTransfer.rename',
+            'fileTransfer.skip'
+        ]);
+        expect(document.querySelector('.replace-hint')).toBeNull();
+        expect(document.querySelector('.conflict-message')?.textContent?.trim()).toBe(
+            'fileTransfer.sidecarSharedMessage'
+        );
+    });
+
     it('Escape aborts the batch', async () => {
         const answer = ask();
 
