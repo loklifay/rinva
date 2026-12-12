@@ -18,7 +18,7 @@
 !vite.config.js
 
 !.github/
-!.github/*.png
+!.github/*.webp
 !.github/PULL_REQUEST_TEMPLATE.md
 !.github/ISSUE_TEMPLATE/
 !.github/ISSUE_TEMPLATE/*.yml
@@ -29,6 +29,8 @@
 !.github/icons/*/*.svg
 !.github/screenshots/
 !.github/screenshots/*.webp
+!.github/readme/
+!.github/readme/*.svg
 
 !scripts/
 !scripts/*.js

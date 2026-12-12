@@ -1,25 +1,22 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/logo-white.png">
-  <img src=".github/logo-black.png" width="104" height="104" align="left" alt="Rinva">
-</picture>
+<div align="center">
 
-# Rinva
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/header-en-dark.svg"><img src=".github/readme/header-en-light.svg" width="100%" alt="Rinva. A fast photo viewer for Windows, with a layered editor built in."></picture>
 
-**A fast photo viewer for Windows, with a layered editor built in.**<br>
-No import, no library, no database: ratings, captions and edits live in the files themselves.
+<p>
+<a href="#download"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/nav-en-download-dark.svg"><img src=".github/readme/nav-en-download-light.svg" height="34" alt="Download"></picture></a>
+<a href="#what-it-does"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/nav-en-sparkles-dark.svg"><img src=".github/readme/nav-en-sparkles-light.svg" height="34" alt="Features"></picture></a>
+<a href="#formats"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/nav-en-file-image-dark.svg"><img src=".github/readme/nav-en-file-image-light.svg" height="34" alt="Formats"></picture></a>
+<a href="#privacy"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/nav-en-shield-check-dark.svg"><img src=".github/readme/nav-en-shield-check-light.svg" height="34" alt="Privacy"></picture></a>
+</p>
 
-[![Latest release](https://img.shields.io/github/v/release/loklifay/rinva?style=flat-square&labelColor=2f2f2f&include_prereleases&label=release&color=8b5cf6)](https://github.com/loklifay/rinva/releases/latest)
-[![License: EUPL-1.2](https://img.shields.io/badge/license-EUPL--1.2-f97316?style=flat-square&labelColor=2f2f2f)](LICENSE)
-![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square&labelColor=2f2f2f&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0wIDMuNCA5LjggMnY5LjVIMHptMTAuOS0xLjZMMjQgMHYxMS40SDEwLjl6TTAgMTIuNWg5LjhWMjJMMCAyMC42em0xMC45IDBIMjRWMjRsLTEzLjEtMS44eiIvPjwvc3ZnPg%3D%3D&logoColor=white)
-[![Rust](https://img.shields.io/badge/Rust-B7410E?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![Tauri](https://img.shields.io/badge/Tauri-24C8D8?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
-[![Svelte](https://img.shields.io/badge/Svelte-FF3E00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev)
-
-[**Download**](#download) · [Features](#what-it-does) · [Formats](#formats) · [Русский](README.ru.md)
-
-<br clear="left">
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/language-en-current-dark.svg"><img src=".github/readme/language-en-current-light.svg" height="34" alt="English"></picture>
+<a href="README.ru.md"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/readme/language-ru-link-dark.svg"><img src=".github/readme/language-ru-link-light.svg" height="34" alt="Русский"></picture></a>
+</p>
 
 <img src=".github/screenshots/viewer-dark.webp" width="100%" alt="Rinva viewer: a photo with its star rating, color label and the folder's filmstrip">
+
+</div>
 
 ---
 
