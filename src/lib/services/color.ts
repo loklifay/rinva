@@ -127,19 +127,23 @@ export function hsvKeepingHue(hex: string, hue: number | null): Hsv {
     return { ...fromValue, h: achromatic ? (hue ?? fromValue.h) : fromValue.h };
 }
 
-/** sRGB channel 0..1 to linear. */
-function toLinear(channel: number): number {
+/** sRGB channel fraction to linear light (IEC 61966-2-1), unclamped. */
+export function srgbToLinear(channel: number): number {
     return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
 }
 
-/** Linear channel to sRGB 0..1. */
-function toGamma(channel: number): number {
+/** Linear light to an sRGB fraction, unclamped: the power segment continues above one. */
+export function linearToSrgb(channel: number): number {
     return channel <= 0.0031308 ? channel * 12.92 : 1.055 * channel ** (1 / 2.4) - 0.055;
 }
 
 /** WCAG 2.1 relative luminance, 0..1. */
 export function relativeLuminance({ r, g, b }: Rgb): number {
-    return 0.2126 * toLinear(r / 255) + 0.7152 * toLinear(g / 255) + 0.0722 * toLinear(b / 255);
+    return (
+        0.2126 * srgbToLinear(r / 255) +
+        0.7152 * srgbToLinear(g / 255) +
+        0.0722 * srgbToLinear(b / 255)
+    );
 }
 
 /** WCAG 2.1 contrast ratio of two colors, from 1:1 to 21:1. */
@@ -185,7 +189,7 @@ function oklabToLinear(l: number, a: number, b: number): { r: number; g: number;
 
 export function hexToOklch(hex: string): Oklch {
     const { r, g, b } = hexToRgb(hex);
-    const lab = linearToOklab(toLinear(r / 255), toLinear(g / 255), toLinear(b / 255));
+    const lab = linearToOklab(srgbToLinear(r / 255), srgbToLinear(g / 255), srgbToLinear(b / 255));
     const c = Math.hypot(lab.a, lab.b);
     const h = c < 1e-6 ? 0 : (Math.atan2(lab.b, lab.a) * 180) / Math.PI;
     return { l: lab.l, c, h: (h + 360) % 360 };
@@ -220,8 +224,8 @@ export function oklchToHex({ l, c, h }: Oklch): string {
 
     const linear = at(chroma);
     return rgbToHex({
-        r: toGamma(clamp01(linear.r)) * 255,
-        g: toGamma(clamp01(linear.g)) * 255,
-        b: toGamma(clamp01(linear.b)) * 255
+        r: linearToSrgb(clamp01(linear.r)) * 255,
+        g: linearToSrgb(clamp01(linear.g)) * 255,
+        b: linearToSrgb(clamp01(linear.b)) * 255
     });
 }
