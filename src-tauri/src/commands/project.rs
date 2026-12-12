@@ -253,7 +253,7 @@ fn read_optional(path: &Path) -> CommandResult<Vec<u8>> {
 #[tauri::command]
 pub async fn save_designer_library(request: Request<'_>) -> CommandResult<()> {
     let (args, payload) = unpack_call::<SaveLibraryArgs>(&request)?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         write_project(
             SaveProjectArgs {
                 path: library_path()?.to_string_lossy().to_string(),
@@ -268,7 +268,7 @@ pub async fn save_designer_library(request: Request<'_>) -> CommandResult<()> {
 
 #[tauri::command]
 pub async fn load_designer_library() -> CommandResult<Response> {
-    let bytes = tokio::task::spawn_blocking(|| read_optional(&library_path()?)).await??;
+    let bytes = crate::blocking::spawn(|| read_optional(&library_path()?)).await??;
     Ok(Response::new(bytes))
 }
 
@@ -276,12 +276,12 @@ pub async fn load_designer_library() -> CommandResult<Response> {
 pub async fn save_designer_project(request: Request<'_>) -> CommandResult<()> {
     let (args, payload) = unpack_call::<SaveProjectArgs>(&request)?;
     crate::read_only::deny_write(&args.path)?;
-    tokio::task::spawn_blocking(move || write_project(args, payload)).await?
+    crate::blocking::spawn(move || write_project(args, payload)).await?
 }
 
 #[tauri::command]
 pub async fn load_designer_project(path: String) -> CommandResult<Response> {
-    let bytes = tokio::task::spawn_blocking(move || read_project(&path)).await??;
+    let bytes = crate::blocking::spawn(move || read_project(&path)).await??;
     Ok(Response::new(bytes))
 }
 

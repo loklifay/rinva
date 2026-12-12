@@ -146,7 +146,7 @@ pub async fn move_file(
     crate::read_only::deny_write(&from)?;
     crate::read_only::deny_write(&to)?;
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let target = resolve_output_path(&to)?;
         let (_edit, moves) =
             locked_with_sidecars(&[(PathBuf::from(&from), target.clone())], Transfer::Move)?;
@@ -306,7 +306,7 @@ fn copy_onto(source: &Path, reserved: &ReservedPath, durability: Durability) -> 
 #[tauri::command]
 pub async fn rename_file(path: String, new_name: String) -> CommandResult<String> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || -> CommandResult<String> {
+    crate::blocking::spawn(move || -> CommandResult<String> {
         let new_path = validate_and_resolve_rename(Path::new(&path), &new_name)?;
         let (_edit, moves) =
             locked_with_sidecars(&[(PathBuf::from(&path), new_path.clone())], Transfer::Move)?;
@@ -408,7 +408,7 @@ fn copy_into(claimed: Vec<(PathBuf, ReservedPath)>) -> CommandResult<()> {
 pub async fn copy_file(from: String, to: String) -> CommandResult<Copied> {
     crate::read_only::deny_write(&to)?;
     crate::archive::ensure_ready(&from).await?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let target = resolve_output_path(&to)?;
         let (_edit, moves) =
             locked_with_sidecars(&[(PathBuf::from(&from), target.clone())], Transfer::Copy)?;
@@ -421,7 +421,7 @@ pub async fn copy_file(from: String, to: String) -> CommandResult<Copied> {
 #[tauri::command]
 pub async fn duplicate_file(path: String) -> CommandResult<Copied> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let (target, claimed, _edit) = claim_numbered_copy(&resolve_output_path(&path)?)?;
         copy_into(claimed)?;
         Copied::of(target)
@@ -433,7 +433,7 @@ pub async fn duplicate_file(path: String) -> CommandResult<Copied> {
 /// sidecar are skipped.
 #[tauri::command]
 pub async fn suggest_free_name(path: String) -> CommandResult<String> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let path = PathBuf::from(&path);
         numbered_siblings(&path)
             .find(|candidate| {
@@ -749,7 +749,7 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
         crate::read_only::deny_write(&entry.path)?;
     }
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let fail_all = |error: CommandError| -> Vec<BatchRenameResult> {
             let detail = error.to_string();
             entries
@@ -809,7 +809,7 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
 /// Async so `is_dir` on a network or sleeping drive does not freeze the window.
 #[tauri::command]
 pub async fn is_directory(path: String) -> bool {
-    tokio::task::spawn_blocking(move || Path::new(&path).is_dir())
+    crate::blocking::spawn(move || Path::new(&path).is_dir())
         .await
         .unwrap_or(false)
 }
@@ -824,7 +824,7 @@ pub struct FileDates {
 #[tauri::command]
 pub async fn get_file_dates(path: String) -> CommandResult<FileDates> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let metadata = std::fs::metadata(&path).context("Failed to get file metadata")?;
         Ok(FileDates {
             created: crate::utils::signed_unix_secs(metadata.created()),
@@ -843,10 +843,8 @@ pub async fn set_file_dates(
     modified: Option<i64>,
 ) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || {
-        set_file_times_sync(&FileEdit::begin(&path), created, modified)
-    })
-    .await??;
+    crate::blocking::spawn(move || set_file_times_sync(&FileEdit::begin(&path), created, modified))
+        .await??;
 
     Ok(())
 }
@@ -917,7 +915,7 @@ pub async fn set_file_dates(
     use std::fs::FileTimes;
     use std::time::{Duration, UNIX_EPOCH};
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let Some(mtime) = modified else {
             return Ok(());
         };
@@ -1291,7 +1289,7 @@ fn write_image_to_clipboard(
 pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
     crate::archive::ensure_ready(&path).await?;
 
-    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+    crate::blocking::spawn(move || -> CommandResult<()> {
         let img = crate::commands::image::decode_oriented(&path)?;
         let file = resolve_clipboard_path(path, Some(&img))?;
         write_image_to_clipboard(&img.into_rgba8(), Some(&file)).map(drop)
@@ -1309,7 +1307,7 @@ pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandR
     };
     let png = body.clone();
 
-    tokio::task::spawn_blocking(move || -> CommandResult<Option<u32>> {
+    crate::blocking::spawn(move || -> CommandResult<Option<u32>> {
         let img = crate::utils::decode_bytes(&png).context("Failed to decode clipboard image")?;
         write_image_to_clipboard(&img.into_rgba8(), None)
     })
@@ -1329,7 +1327,7 @@ pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandR
 /// Returns the clipboard image as PNG, for pasting in the designer.
 #[tauri::command]
 pub async fn read_clipboard_image() -> CommandResult<tauri::ipc::Response> {
-    let png = tokio::task::spawn_blocking(crate::clipboard::read_png).await??;
+    let png = crate::blocking::spawn(crate::clipboard::read_png).await??;
     Ok(tauri::ipc::Response::new(png))
 }
 
@@ -1337,7 +1335,7 @@ pub async fn read_clipboard_image() -> CommandResult<tauri::ipc::Response> {
 /// viewer then opens like any file.
 #[tauri::command]
 pub async fn open_clipboard_image() -> CommandResult<crate::models::ImageEntry> {
-    tokio::task::spawn_blocking(|| crate::clipboard::save(&crate::clipboard::read_png()?)).await?
+    crate::blocking::spawn(|| crate::clipboard::save(&crate::clipboard::read_png()?)).await?
 }
 
 /// Whether the clipboard holds an image. Later changes are reported by the
@@ -1372,7 +1370,7 @@ pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
 pub async fn copy_file_to_clipboard(path: String) -> CommandResult<()> {
     crate::archive::ensure_ready(&path).await?;
 
-    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+    crate::blocking::spawn(move || -> CommandResult<()> {
         use clipboard_win::{Clipboard, Setter, formats};
 
         let path = resolve_clipboard_path(path, None)?;
@@ -1410,7 +1408,7 @@ pub fn files_to_cut(paths: &[String], with_sidecars: bool) -> CommandResult<Vec<
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
-    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+    crate::blocking::spawn(move || -> CommandResult<()> {
         use clipboard_win::{Clipboard, formats, raw};
 
         /// `DROPEFFECT_MOVE` under `CFSTR_PREFERREDDROPEFFECT`: what makes a paste a move.
@@ -1452,7 +1450,7 @@ pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
 pub async fn copy_file_to_clipboard(path: String) -> CommandResult<()> {
-    tokio::task::spawn_blocking(move || copy_file_to_clipboard_sync(path))
+    crate::blocking::spawn(move || copy_file_to_clipboard_sync(path))
         .await
         .context("Task join error")?
 }
@@ -1562,7 +1560,7 @@ pub async fn save_image_as(
     crate::archive::ensure_ready(&source_path).await?;
     crate::read_only::deny_write(&dest_path)?;
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
@@ -1730,7 +1728,7 @@ pub async fn resize_image(
     crate::archive::ensure_ready(&source_path).await?;
     crate::read_only::deny_write(&dest_path)?;
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         if let ResizeTarget::Exact { width, height } = target {
             ensure_resize_fits(width, height, 4)?;
         }
@@ -1846,7 +1844,7 @@ pub async fn open_url(app: tauri::AppHandle, url: String) -> CommandResult<()> {
         ));
     }
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         app.opener()
             .open_url(url, None::<&str>)
             .context("Failed to open URL")
@@ -1859,7 +1857,7 @@ pub async fn open_url(app: tauri::AppHandle, url: String) -> CommandResult<()> {
 pub async fn open_with_default(app: tauri::AppHandle, path: String) -> CommandResult<()> {
     use tauri_plugin_opener::OpenerExt;
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let path = ensure_openable(&path)?;
         app.opener()
             .open_path(path, None::<&str>)
@@ -1873,7 +1871,7 @@ pub async fn open_with_default(app: tauri::AppHandle, path: String) -> CommandRe
 /// MTA (`windows_thumbnail`) and must not hold a dialog.
 #[tauri::command]
 pub async fn open_with_chooser(window: tauri::WebviewWindow, path: String) -> CommandResult<()> {
-    let path = tokio::task::spawn_blocking(move || {
+    let path = crate::blocking::spawn(move || {
         let path = ensure_openable(&path)?;
         if Path::new(&path).is_dir() {
             return Err(CommandError::new(
@@ -1969,7 +1967,7 @@ pub async fn open_in_explorer(path: String) -> CommandResult<()> {
     #[cfg(target_os = "windows")]
     {
         use std::process::Command;
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::spawn(move || {
             Command::new("explorer")
                 .arg("/select,")
                 .arg(&path)
@@ -2022,7 +2020,7 @@ pub enum ExistingDestination {
 /// free. Taken right after the dialog closes and passed back as [`ExistingDestination::Replace`].
 #[tauri::command]
 pub async fn destination_revision(path: String) -> CommandResult<Option<FileRevision>> {
-    tokio::task::spawn_blocking(move || FileRevision::of_existing(&resolve_output_path(&path)?))
+    crate::blocking::spawn(move || FileRevision::of_existing(&resolve_output_path(&path)?))
         .await
         .context("Task failed")?
 }
@@ -2091,7 +2089,7 @@ pub async fn convert_image_cancellable(
     let source_path = options.source_path.clone();
     let format = options.format.to_lowercase();
 
-    tokio::task::spawn_blocking(move || -> CommandResult<Converted> {
+    crate::blocking::spawn(move || -> CommandResult<Converted> {
         stop.interrupted()?;
         let target_format = output_format(&format)?;
 
@@ -2315,7 +2313,7 @@ impl ChosenDestination {
 #[tauri::command]
 pub async fn get_frame_info(path: String) -> CommandResult<crate::frames::FrameInfo> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || crate::frames::frame_info(&path))
+    crate::blocking::spawn(move || crate::frames::frame_info(&path))
         .await
         .context("Task failed")?
 }
@@ -2333,7 +2331,7 @@ pub struct ConvertSource {
 #[tauri::command]
 pub async fn get_convert_source(path: String) -> CommandResult<ConvertSource> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         Ok(ConvertSource {
             frames: crate::frames::frame_info(&path)?,
             has_alpha: crate::frame_geometry::may_have_alpha(&path),
@@ -2377,7 +2375,7 @@ pub async fn frame_preview_cancellable(
     use std::io::Cursor;
 
     let stop = crate::commands::cancel::StopToken::new(token);
-    tokio::task::spawn_blocking(move || -> CommandResult<FramePreview> {
+    crate::blocking::spawn(move || -> CommandResult<FramePreview> {
         let frame = crate::frames::extract_frame_within(&path, frame_index, max_size, Some(&stop))?;
         let transparent = match frame.as_rgba8() {
             Some(pixels) => pixels.pixels().any(|pixel| pixel[3] < u8::MAX),
@@ -2430,7 +2428,7 @@ pub(crate) async fn trace_to_svg_cancellable(
     use crate::trace::{ColorMode, Hierarchical, TraceConfig};
     use visioncortex::ColorImage;
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let safe_dest = resolve_output_path(&options.dest_path)?;
         let destination = ChosenDestination::claim(&safe_dest.to_string_lossy(), options.existing)?;
 
@@ -2483,7 +2481,7 @@ pub(crate) async fn trace_to_svg_cancellable(
 #[tauri::command]
 pub async fn get_svg_info(path: String) -> CommandResult<(u32, u32)> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let size = crate::utils::read_svg_tree(&path)?.size();
         Ok::<_, CommandError>((size.width() as u32, size.height() as u32))
     })

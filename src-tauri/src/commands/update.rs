@@ -158,7 +158,7 @@ pub async fn install_update(
     };
 
     let bytes = update.download(on_chunk, on_finish).await?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         // The plugin exits the process without `RunEvent::Exit`.
         let _halted = crate::file_edit::halt(crate::file_edit::EXIT_WAIT);
         update.install(bytes)

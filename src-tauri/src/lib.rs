@@ -29,6 +29,7 @@ pub mod utils;
 pub mod xmp;
 
 mod app_icon;
+mod blocking;
 mod bmff;
 mod bmff_metadata;
 mod explorer_sort;
@@ -306,7 +307,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async {
                 tokio::time::sleep(commands::thumbnail::GC_STARTUP_DELAY).await;
                 loop {
-                    let _ = tokio::task::spawn_blocking(|| {
+                    let _ = crate::blocking::spawn(|| {
                         commands::thumbnail::gc_thumb_cache();
                         commands::image::sweep_idle_caches();
                         archive::gc();
@@ -320,7 +321,7 @@ pub fn run() {
             if let Some(path) = boot_file {
                 let task_path = path.clone();
                 let handle = tauri::async_runtime::spawn(async move {
-                    match tokio::task::spawn_blocking(move || {
+                    match crate::blocking::spawn(move || {
                         commands::image::load_image_sync(&task_path)
                     })
                     .await

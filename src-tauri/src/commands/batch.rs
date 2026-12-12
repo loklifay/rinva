@@ -21,7 +21,7 @@ where
 {
     let guard = cancel.begin(request_id);
     let cancelled = guard.token();
-    tokio::task::spawn_blocking(move || read_ordered_blocking(&paths, &cancelled, read))
+    crate::blocking::spawn(move || read_ordered_blocking(&paths, &cancelled, read))
         .await
         .context("Task failed")
 }
@@ -76,7 +76,7 @@ where
 {
     let guard = cancel.begin(request_id);
     let cancelled = guard.token();
-    tokio::task::spawn_blocking(move || for_each_file(&paths, &cancelled, work))
+    crate::blocking::spawn(move || for_each_file(&paths, &cancelled, work))
         .await
         .context("Task failed")
 }

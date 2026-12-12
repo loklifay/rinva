@@ -242,7 +242,7 @@ pub async fn log_frontend(level: FrontendLevel, message: String) {
 #[tauri::command]
 pub async fn get_logs_dir() -> CommandResult<String> {
     let dir = logs_dir().ok_or("Failed to resolve the log directory")?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         std::fs::create_dir_all(&dir).context("Failed to create the log directory")?;
         Ok::<String, CommandError>(dir.to_string_lossy().to_string())
     })

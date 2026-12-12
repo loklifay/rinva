@@ -494,7 +494,7 @@ async fn install_watcher(
     let is_gallery = matches!(emitter.target, Target::Directory(_));
 
     // `watch` opens the directory and can block on a network or sleeping disk.
-    let (watcher, watched) = tokio::task::spawn_blocking(move || -> CommandResult<_> {
+    let (watcher, watched) = crate::blocking::spawn(move || -> CommandResult<_> {
         let handler = Arc::clone(&emitter);
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
             handler.handle(result);
@@ -545,7 +545,7 @@ async fn install_watcher(
                     return None;
                 }
                 let watcher = retried.upgrade()?;
-                Some(tokio::task::spawn_blocking(move || {
+                Some(crate::blocking::spawn(move || {
                     watch_each(&mut *watcher.lock(), directories, mode)
                 }))
             }
@@ -616,7 +616,7 @@ pub async fn start_watching(
         }),
     );
     if let Some(watched) = install_watcher(&watcher_state, emitter, directories, mode).await? {
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::spawn(move || {
             for directory in &watched {
                 crate::atomic_write::sweep_abandoned_temp_siblings(directory);
             }
@@ -930,7 +930,7 @@ mod tests {
             || {
                 started.fetch_add(1, Ordering::SeqCst);
                 let hang = Arc::clone(&hang);
-                Some(tokio::task::spawn_blocking(move || hang.lock().recv()))
+                Some(crate::blocking::spawn(move || hang.lock().recv()))
             },
             |_| {
                 finished.fetch_add(1, Ordering::SeqCst);

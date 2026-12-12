@@ -67,7 +67,7 @@ pub async fn content_aware_scale_layer(
     let guard = cancel.begin(args.request_id);
     let cancelled = guard.token();
 
-    let pixels = tokio::task::spawn_blocking(move || {
+    let pixels = crate::blocking::spawn(move || {
         let (image, protect) = split_scale_payload(data, &args)?;
         let report = fill_progress(&app, args.request_id, &cancelled);
         let options = ScaleOptions {

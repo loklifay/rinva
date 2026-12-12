@@ -608,7 +608,7 @@ pub async fn ensure_ready_cancellable(
     // The watch lives in the blocking task: a caller that stops awaiting may cancel only later.
     let watch = stop.map(wake_queues_on_cancel);
     let (path, stop) = (path.to_string(), stop.cloned());
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let _watch = watch;
         ensure_ready_as(&path, Urgency::Shown, stop.as_ref())
     })

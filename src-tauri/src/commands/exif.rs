@@ -198,7 +198,7 @@ fn raw_profile_exif(payload: &[u8], compressed: bool) -> Option<Vec<u8>> {
 #[tauri::command]
 pub async fn get_exif(path: String) -> CommandResult<ExifData> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || read(&path)).await?
+    crate::blocking::spawn(move || read(&path)).await?
 }
 
 /// Unparsed date taken: `DateTimeOriginal`, falling back to `DateTime`.
@@ -309,7 +309,7 @@ fn remove_gps_tags<'a>(metadata: &mut Metadata, tags: impl IntoIterator<Item = &
 #[tauri::command]
 pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || -> CommandResult<()> {
+    crate::blocking::spawn(move || -> CommandResult<()> {
         use little_exif::rational::uR64;
 
         let edit = FileEdit::begin(&path);
@@ -394,7 +394,7 @@ pub async fn preview_date_taken(
     change: crate::date_taken::DateChange,
 ) -> CommandResult<crate::date_taken::DatePreview> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || crate::date_taken::preview(&path, &change))
+    crate::blocking::spawn(move || crate::date_taken::preview(&path, &change))
         .await
         .context("Task failed")
 }
@@ -584,7 +584,7 @@ pub(crate) fn write_orientation(
 #[tauri::command]
 pub async fn get_basic_exif(path: String) -> CommandResult<BasicExifInfo> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || -> CommandResult<BasicExifInfo> {
+    crate::blocking::spawn(move || -> CommandResult<BasicExifInfo> {
         let file = File::open(&path).context("Failed to open file")?;
         let exif = exif_of(file).ok();
 

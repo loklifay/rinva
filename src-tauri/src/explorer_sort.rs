@@ -14,7 +14,7 @@ pub struct ExplorerSort {
 
 #[tauri::command]
 pub async fn get_explorer_sort(directory: String) -> Option<ExplorerSort> {
-    tokio::task::spawn_blocking(move || detect(&directory))
+    crate::blocking::spawn(move || detect(&directory))
         .await
         .unwrap_or_else(|e| {
             tracing::error!("Explorer sort detection task failed: {e}");
@@ -26,7 +26,7 @@ pub async fn get_explorer_sort(directory: String) -> Option<ExplorerSort> {
 /// of `names[i]`.
 #[tauri::command]
 pub async fn get_natural_name_order(names: Vec<String>) -> Vec<u32> {
-    tokio::task::spawn_blocking(move || natural_name_order(&names))
+    crate::blocking::spawn(move || natural_name_order(&names))
         .await
         .unwrap_or_else(|e| {
             tracing::error!("Natural name order task failed: {e}");

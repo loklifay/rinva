@@ -187,7 +187,7 @@ pub fn open_thumb_db_at(path: &std::path::Path) -> Option<Database> {
 /// Whether the disk thumbnail cache works; settings show its absence as degradation.
 #[tauri::command]
 pub async fn is_thumb_cache_available() -> bool {
-    tokio::task::spawn_blocking(|| THUMB_DB.is_some())
+    crate::blocking::spawn(|| THUMB_DB.is_some())
         .await
         .unwrap_or(false)
 }
@@ -782,7 +782,7 @@ fn clear_database(cache: &ThumbDb, now_secs: u64) -> Result<(), redb::Error> {
 /// a disk cache.
 #[tauri::command]
 pub async fn clear_thumb_cache() -> CommandResult<Option<u64>> {
-    tokio::task::spawn_blocking(clear_thumb_cache_sync)
+    crate::blocking::spawn(clear_thumb_cache_sync)
         .await
         .context("Task failed")?
 }
@@ -1486,7 +1486,7 @@ pub async fn probe_image_dimensions(
     // The guard lives for the whole command; the frontend cancels through its registry entry.
     let guard = cancel.begin(request_id);
     let cancelled = guard.token();
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let pool = probe_pool(entries.first().map(|entry| entry.path.as_str()));
         run_in_pool(pool, move || {
             let keys = cache_keys(&entries, 0, 0);
@@ -1656,7 +1656,7 @@ async fn generate_miss(
     height: u32,
     unfinished: UnfinishedFile,
 ) -> MissResult {
-    let (turn, miss, step) = tokio::task::spawn_blocking(move || {
+    let (turn, miss, step) = crate::blocking::spawn(move || {
         let step = first_miss_step(&miss, width, height, &turn, unfinished);
         drop(slot);
         (turn, miss, step)
@@ -1679,7 +1679,7 @@ async fn generate_miss(
         .acquire_owned()
         .await
         .context("Semaphore acquire failed")?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let outcome = if turn.abandoned() {
             None
         } else {
@@ -1753,7 +1753,7 @@ async fn resolve_miss(
         MissTurn::Wait(ticket) => {
             let turn = ticket.take().await;
             let key = miss.key;
-            let hit = tokio::task::spawn_blocking(move || thumb_cache_get(key))
+            let hit = crate::blocking::spawn(move || thumb_cache_get(key))
                 .await
                 .context("Task failed")?;
             if let Some(hit) = hit {
@@ -1812,10 +1812,9 @@ async fn stream_batch(
     let guard = cancel.begin(request_id);
     let mut sender = ChunkSender::new(on_thumbnails);
 
-    let (hits, mut misses) =
-        tokio::task::spawn_blocking(move || read_cached(entries, width, height))
-            .await
-            .context("Task failed")?;
+    let (hits, mut misses) = crate::blocking::spawn(move || read_cached(entries, width, height))
+        .await
+        .context("Task failed")?;
 
     for hit in hits {
         sender.push(hit)?;
@@ -1906,7 +1905,7 @@ async fn warm_batch(
     ensure_thumbnail_size(width, height)?;
 
     let guard = cancel.begin(request_id);
-    let mut misses = tokio::task::spawn_blocking(move || read_missing(entries, width, height))
+    let mut misses = crate::blocking::spawn(move || read_missing(entries, width, height))
         .await
         .context("Task failed")?;
 
@@ -2022,7 +2021,7 @@ async fn generate_single(
         .await
         .context("Semaphore acquire failed")?;
 
-    let (slot, miss, hit) = tokio::task::spawn_blocking(move || {
+    let (slot, miss, hit) = crate::blocking::spawn(move || {
         let key = thumb_cache_key(&path, None, width, height);
         let hit = thumb_cache_get(key).map(cached_outcome);
         (slot, ThumbMiss { path, key }, hit)

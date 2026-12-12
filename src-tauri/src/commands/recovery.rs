@@ -406,29 +406,29 @@ fn recovery_draft() -> CommandResult<RecoveryDraft> {
 /// [`RecoveryDraft::offered_at`].
 #[tauri::command]
 pub async fn designer_recovery_saved_at() -> CommandResult<Option<u64>> {
-    tokio::task::spawn_blocking(|| recovery_draft()?.offered_at()).await?
+    crate::blocking::spawn(|| recovery_draft()?.offered_at()).await?
 }
 
 /// [`RecoveryDraft::set_aside`].
 #[tauri::command]
 pub async fn set_aside_designer_recovery() -> CommandResult<bool> {
-    tokio::task::spawn_blocking(|| recovery_draft()?.set_aside()).await?
+    crate::blocking::spawn(|| recovery_draft()?.set_aside()).await?
 }
 
 /// Returns the surfaces whose bytes must be sent ([`RecoveryDraft::save`]).
 #[tauri::command]
 pub async fn save_designer_recovery(request: Request<'_>) -> CommandResult<Vec<String>> {
     let (args, payload) = unpack_call::<SaveDraftArgs>(&request)?;
-    tokio::task::spawn_blocking(move || recovery_draft()?.save(args, &payload)).await?
+    crate::blocking::spawn(move || recovery_draft()?.save(args, &payload)).await?
 }
 
 #[tauri::command]
 pub async fn load_designer_recovery() -> CommandResult<Response> {
-    let bytes = tokio::task::spawn_blocking(|| recovery_draft()?.load()).await??;
+    let bytes = crate::blocking::spawn(|| recovery_draft()?.load()).await??;
     Ok(Response::new(bytes))
 }
 
 #[tauri::command]
 pub async fn clear_designer_recovery() -> CommandResult<()> {
-    tokio::task::spawn_blocking(|| recovery_draft()?.clear()).await?
+    crate::blocking::spawn(|| recovery_draft()?.clear()).await?
 }

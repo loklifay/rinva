@@ -495,7 +495,7 @@ pub struct ColorProfileInfo {
 #[tauri::command]
 pub async fn get_color_profile(path: String) -> CommandResult<Option<ColorProfileInfo>> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let ext = ext_of(&path);
         if ext == "svg" {
             return None;
@@ -808,11 +808,9 @@ async fn load_shown_image(
         }
         let ticket = DecodeTicket::viewer(Some(stop.clone()));
         let path = path.clone();
-        tokio::task::spawn_blocking(move || {
-            load_image_with(&path, 0, ProfilePolicy::Apply, &ticket)
-        })
-        .await
-        .context("Task join error")?
+        crate::blocking::spawn(move || load_image_with(&path, 0, ProfilePolicy::Apply, &ticket))
+            .await
+            .context("Task join error")?
     };
     let until_cancelled = async {
         tokio::select! {
@@ -879,7 +877,7 @@ pub async fn load_image_frame_cancellable(
     crate::archive::ensure_ready_cancellable(&path, stop.as_ref()).await?;
     let policy = ProfilePolicy::from_flag(apply_profile);
     let ticket = DecodeTicket::viewer(stop);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let route = match still {
             Some(true) => Some(FrameRoute::still(&path, frame_index)?),
             _ => None,
@@ -1333,11 +1331,9 @@ pub async fn transform_image_cancellable(
     let frame = frame.unwrap_or(0);
     let policy = ProfilePolicy::from_flag(apply_profile);
     let ticket = DecodeTicket::viewer(stop);
-    tokio::task::spawn_blocking(move || {
-        transform_image_sync(&path, transform, frame, policy, &ticket)
-    })
-    .await
-    .context("Task join error")?
+    crate::blocking::spawn(move || transform_image_sync(&path, transform, frame, policy, &ticket))
+        .await
+        .context("Task join error")?
 }
 
 fn transform_image_sync(
@@ -1394,7 +1390,7 @@ pub async fn get_pixel_color(
 
     let frame = frame.unwrap_or(0);
     let ticket = DecodeTicket::viewer(stop);
-    tokio::task::spawn_blocking(move || get_pixel_color_sync(&path, x, y, frame, &ticket))
+    crate::blocking::spawn(move || get_pixel_color_sync(&path, x, y, frame, &ticket))
         .await
         .context("Task join error")?
 }
@@ -1603,7 +1599,7 @@ pub async fn load_images_batch(
         }
         let step = {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || prefetch_step(&path))
+            crate::blocking::spawn(move || prefetch_step(&path))
                 .await
                 .context("Task failed")?
         };
@@ -1688,7 +1684,7 @@ pub async fn crop_image(
     }
 
     let frame = frame.unwrap_or(0);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         if let Some(ref dp) = dest_path {
             crate::utils::resolve_output_path(dp)?;
         }

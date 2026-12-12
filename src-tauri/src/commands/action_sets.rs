@@ -16,14 +16,14 @@ pub const MAX_ACTIONS_FILE_BYTES: u64 = 8 * 1024 * 1024;
 #[tauri::command]
 pub async fn save_actions_file(path: String, contents: Value) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || save_actions_file_at(&path, &contents))
+    crate::blocking::spawn(move || save_actions_file_at(&path, &contents))
         .await
         .context("Task error")?
 }
 
 #[tauri::command]
 pub async fn load_actions_file(path: String) -> CommandResult<Value> {
-    tokio::task::spawn_blocking(move || load_actions_file_at(Path::new(&path)))
+    crate::blocking::spawn(move || load_actions_file_at(Path::new(&path)))
         .await
         .context("Task error")?
 }

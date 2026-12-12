@@ -13,7 +13,7 @@ use tokio::time::timeout;
 /// Whether the volume is an HDD. Async: spinning up a sleeping drive takes seconds.
 #[tauri::command]
 pub async fn volume_has_seek_penalty(path: String) -> bool {
-    tokio::task::spawn_blocking(move || has_seek_penalty(&path))
+    crate::blocking::spawn(move || has_seek_penalty(&path))
         .await
         .unwrap_or(false)
 }
@@ -556,7 +556,7 @@ fn list_folder(
 /// `recursive` selects [`ListingDepth::Subtree`].
 #[tauri::command]
 pub async fn list_images(directory: String, recursive: bool) -> CommandResult<Vec<ImageEntry>> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let mut images = Vec::new();
         walk_listing(&directory, ListingDepth::of(recursive), &mut images)?;
         images.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name));
@@ -569,7 +569,7 @@ pub async fn list_images(directory: String, recursive: bool) -> CommandResult<Ve
 /// inaccessible paths are simply absent from the result.
 #[tauri::command]
 pub async fn entries_for_paths(paths: Vec<String>) -> CommandResult<Vec<ImageEntry>> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         paths
             .into_iter()
             .filter_map(|path| entry_for_path(&path))
@@ -624,11 +624,9 @@ pub async fn probe_listing_paths(
     recursive: bool,
     paths: Vec<String>,
 ) -> CommandResult<ListingProbe> {
-    tokio::task::spawn_blocking(move || {
-        probe_listing(&directory, ListingDepth::of(recursive), paths)
-    })
-    .await
-    .context("Task failed")
+    crate::blocking::spawn(move || probe_listing(&directory, ListingDepth::of(recursive), paths))
+        .await
+        .context("Task failed")
 }
 
 fn probe_listing(directory: &str, depth: ListingDepth, paths: Vec<String>) -> ListingProbe {
@@ -781,7 +779,7 @@ pub fn get_supported_extensions() -> Vec<String> {
 /// cached; an unknown extension maps to an empty string.
 #[tauri::command]
 pub async fn get_type_names(extensions: Vec<String>) -> Vec<String> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         extensions
             .iter()
             .map(|extension| cached_type_name(extension))
@@ -871,7 +869,7 @@ pub async fn check_directory_accessible(directory: String, timeout_ms: u64) -> C
 
     let result = timeout(
         Duration::from_millis(timeout_ms.clamp(1, MAX_ACCESS_CHECK_MS)),
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::spawn(move || {
             let is_archive = crate::archive::is_archive_path(&path);
             let path = Path::new(&path);
             path.exists() && (path.is_dir() || (is_archive && path.is_file()))
@@ -985,7 +983,7 @@ pub async fn list_images_streaming(
         sent: 0,
     };
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         walk_listing(&directory, ListingDepth::of(recursive), &mut sender)?;
         sender.finish()
     })

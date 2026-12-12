@@ -264,7 +264,7 @@ fn raw_pixels(data: &[u8], width: u32, height: u32) -> CommandResult<lineart::Pi
 #[tauri::command]
 pub async fn fill_region(request: Request<'_>) -> CommandResult<Response> {
     let (args, data): (FillRegionArgs, Vec<u8>) = unpack_call(&request)?;
-    let reply = tokio::task::spawn_blocking(move || {
+    let reply = crate::blocking::spawn(move || {
         let FillRegionArgs {
             width,
             height,
@@ -337,7 +337,7 @@ pub async fn colorize_lineart(request: Request<'_>) -> CommandResult<Response> {
         unpack_call_checked(&request, |args: &ColorizeArgs| {
             colorize_area_allowed(args.width, args.height)
         })?;
-    let reply = tokio::task::spawn_blocking(move || {
+    let reply = crate::blocking::spawn(move || {
         let ColorizeArgs { width, height, gap } = args;
         let half = data.len() / 2;
         let (lineart_bytes, hint_bytes) = data.split_at(half);
@@ -383,7 +383,7 @@ pub async fn content_aware_fill(
     let guard = cancel.begin(args.request_id);
     let cancelled = guard.token();
 
-    let png = tokio::task::spawn_blocking(move || {
+    let png = crate::blocking::spawn(move || {
         let images = split_fill_payload(&data, args.image_len, args.mask_len, args.region_len)?;
 
         let img = decode_bytes(images.image).context("Failed to load image")?;
@@ -451,7 +451,7 @@ pub async fn remove_object(
     let guard = cancel.begin(args.request_id);
     let cancelled = guard.token();
 
-    let png = tokio::task::spawn_blocking(move || {
+    let png = crate::blocking::spawn(move || {
         let images = split_fill_payload(
             &data,
             args.image_len,
@@ -597,7 +597,7 @@ pub async fn content_aware_move(
     let guard = cancel.begin(args.request_id);
     let cancelled = guard.token();
 
-    let png = tokio::task::spawn_blocking(move || {
+    let png = crate::blocking::spawn(move || {
         let images = split_fill_payload(&data, args.image_len, None, None)?;
         let img = decode_bytes(images.image).context("Failed to load image")?;
         let (width, height) = (img.width(), img.height());
@@ -659,7 +659,7 @@ pub async fn save_designer_image(
     crate::read_only::deny_write(&args.path)?;
     args.metadata().prepare().await?;
 
-    tokio::task::spawn_blocking(move || save_designer_sync(&data, &args, stop.as_ref()))
+    crate::blocking::spawn(move || save_designer_sync(&data, &args, stop.as_ref()))
         .await
         .context("Task error")?
 }
@@ -843,7 +843,7 @@ pub async fn measure_designer_image(
         None
     };
     args.metadata().prepare().await?;
-    let (image, length) = tokio::task::spawn_blocking(move || {
+    let (image, length) = crate::blocking::spawn(move || {
         let image = match reused {
             Some(image) => image,
             None => Arc::new(decode_measure_source(&data)?),

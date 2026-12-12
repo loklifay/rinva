@@ -9,7 +9,7 @@ pub async fn get_marks(path: String) -> CommandResult<Marks> {
     if crate::archive::is_archive_entry(&path) {
         return Ok(Marks::default());
     }
-    tokio::task::spawn_blocking(move || read(&path))
+    crate::blocking::spawn(move || read(&path))
         .await
         .context("Task failed")
 }
@@ -17,7 +17,7 @@ pub async fn get_marks(path: String) -> CommandResult<Marks> {
 #[tauri::command]
 pub async fn set_marks(path: String, marks: Marks) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || write(&path, &marks))
+    crate::blocking::spawn(move || write(&path, &marks))
         .await
         .context("Task failed")?
 }

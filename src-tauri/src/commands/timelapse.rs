@@ -171,7 +171,7 @@ pub async fn begin_timelapse(
         frames,
     } = start;
     crate::read_only::deny_write(&path)?;
-    let output = tokio::task::spawn_blocking(move || {
+    let output = crate::blocking::spawn(move || {
         Output::open(&path, existing, format, width, height, frames)
     })
     .await
@@ -182,7 +182,7 @@ pub async fn begin_timelapse(
     });
     let replaced = state.0.lock().replace(recording);
     if let Some(replaced) = replaced {
-        tokio::task::spawn_blocking(move || drop(replaced))
+        crate::blocking::spawn(move || drop(replaced))
             .await
             .context("Task error")?;
     }
@@ -204,7 +204,7 @@ pub async fn add_timelapse_frame(
 ) -> CommandResult<()> {
     let (args, rgba): (FrameArgs, Vec<u8>) = unpack_call(&request)?;
     let recording = state.current(args.id)?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         recording
             .output
             .lock()
@@ -223,7 +223,7 @@ pub async fn finish_timelapse(
     id: u64,
 ) -> CommandResult<Published> {
     let recording = state.take(id).ok_or_else(not_recording)?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let output = recording.output.lock().take().ok_or_else(not_recording)?;
         output.publish()
     })
@@ -239,7 +239,7 @@ pub async fn abort_timelapse(
     let Some(recording) = state.take(id) else {
         return Ok(());
     };
-    tokio::task::spawn_blocking(move || drop(recording.output.lock().take()))
+    crate::blocking::spawn(move || drop(recording.output.lock().take()))
         .await
         .context("Task error")
 }

@@ -1106,7 +1106,7 @@ mod unix {
 
 #[tauri::command]
 pub async fn get_printers() -> CommandResult<Vec<PrinterInfo>> {
-    tokio::task::spawn_blocking(|| {
+    crate::blocking::spawn(|| {
         #[cfg(target_os = "windows")]
         {
             win::enumerate_printers()
@@ -1545,7 +1545,7 @@ pub async fn preview_print_page(
     for item in plan.items(&items) {
         crate::archive::ensure_ready(&item.path).await?;
     }
-    tokio::task::spawn_blocking(move || plan.lay_out(&items, &layout)).await?
+    crate::blocking::spawn(move || plan.lay_out(&items, &layout)).await?
 }
 
 /// GDI lays out the sheet the driver confirms, `lp` gets pre-rendered sheets ([`sheets_pdf`]).
@@ -1557,7 +1557,7 @@ pub async fn print_images(
     paper_width: f64,
     paper_height: f64,
 ) -> CommandResult<Option<PaperSize>> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         #[cfg(target_os = "windows")]
         {
             win::print_images(&items, &settings, (paper_width, paper_height))

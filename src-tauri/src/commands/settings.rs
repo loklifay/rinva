@@ -106,7 +106,7 @@ fn preserve_copy(backup: &std::path::Path, content: &[u8]) {
 
 #[tauri::command]
 pub async fn load_settings() -> CommandResult<AppSettings> {
-    tokio::task::spawn_blocking(load_settings_sync)
+    crate::blocking::spawn(load_settings_sync)
         .await
         .context("Task failed")
 }
@@ -127,7 +127,7 @@ pub async fn write_settings_at(
     path: std::path::PathBuf,
     settings: AppSettings,
 ) -> CommandResult<()> {
-    tokio::task::spawn_blocking(move || write_settings_file(&path, &settings)).await?
+    crate::blocking::spawn(move || write_settings_file(&path, &settings)).await?
 }
 
 fn write_settings_file(path: &std::path::Path, settings: &AppSettings) -> CommandResult<()> {
@@ -170,7 +170,7 @@ pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 /// Takes the frontend's settings: the file on disk may still lack its pending autosave.
 #[tauri::command]
 pub async fn export_settings(dest_path: String, settings: AppSettings) -> CommandResult<()> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         export_settings_at(&crate::utils::resolve_output_path(&dest_path)?, &settings)
     })
     .await?
@@ -197,7 +197,7 @@ fn settings_too_large(size: u64) -> CommandError {
 
 #[tauri::command]
 pub async fn import_settings(source_path: String) -> CommandResult<AppSettings> {
-    let content = tokio::task::spawn_blocking(move || -> CommandResult<String> {
+    let content = crate::blocking::spawn(move || -> CommandResult<String> {
         let source = crate::utils::resolve_output_path(&source_path)?;
         let size = fs::metadata(&source)
             .context("Failed to read settings file")?

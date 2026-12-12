@@ -62,7 +62,7 @@ fn next_poll_delay(current: u64) -> u64 {
 
 /// Encoding a full-size frame as PNG takes seconds, so it runs off the Tokio workers.
 async fn encode_png(img: DynamicImage) -> CommandResult<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let mut buffer = Cursor::new(Vec::new());
         img.write_to(&mut buffer, ImageFormat::Png)
             .map_err(|e| CommandError::from(format!("Failed to encode image: {}", e)))?;
@@ -74,7 +74,7 @@ async fn encode_png(img: DynamicImage) -> CommandResult<Vec<u8>> {
 
 /// Decoding the provider's response is as slow as encoding, so it also runs off the workers.
 async fn decode_rgba(bytes: Vec<u8>) -> CommandResult<image::RgbaImage> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         crate::utils::decode_bytes(&bytes)
             .map(DynamicImage::into_rgba8)
             .map_err(|e| CommandError::from(format!("Failed to decode result: {}", e)))
@@ -253,7 +253,7 @@ fn models_directory() -> CommandResult<PathBuf> {
 }
 
 async fn ensure_models_directory() -> CommandResult<PathBuf> {
-    tokio::task::spawn_blocking(|| {
+    crate::blocking::spawn(|| {
         let dir = models_directory()?;
         std::fs::create_dir_all(&dir).context("Failed to create models directory")?;
         Ok(dir)
@@ -366,7 +366,7 @@ async fn run_local_model(
 
     let use_gpu = matches!(device, InferenceDevice::Auto | InferenceDevice::Gpu);
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let model_path = get_model_path(
             &model_type,
             custom_model_path.as_deref(),
@@ -410,7 +410,7 @@ async fn provider_api_key(provider: BackgroundRemovalProvider) -> CommandResult<
     let cipher = stored
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(missing)?;
-    let key = tokio::task::spawn_blocking(move || crate::commands::crypto::decrypt_secret(cipher))
+    let key = crate::blocking::spawn(move || crate::commands::crypto::decrypt_secret(cipher))
         .await
         .context("Task failed")??;
 
@@ -734,7 +734,7 @@ async fn publish_result_png(
     output: Option<ResultOutput>,
     cancel: CancelSignal,
 ) -> CommandResult<String> {
-    tokio::task::spawn_blocking(move || -> CommandResult<String> {
+    crate::blocking::spawn(move || -> CommandResult<String> {
         let mut png_bytes = Vec::new();
         metadata
             .encode(
@@ -827,7 +827,7 @@ pub async fn remove_background_with(
     let writes_result = output.is_some();
     let early_destination = output.as_ref().map(|(path, _)| path.clone());
     let source_path = path.clone();
-    let (source, revision) = tokio::task::spawn_blocking(move || {
+    let (source, revision) = crate::blocking::spawn(move || {
         if let Some(destination) = early_destination {
             let destination = crate::utils::resolve_output_path(&destination)?;
             crate::commands::file_ops::refuse_unclaimed_sidecar(&destination)?;
@@ -891,7 +891,7 @@ pub async fn preview_remove_background(
         .clamp(MIN_PREVIEW_SIZE, crate::utils::MAX_IMAGE_DIMENSIONS);
 
     let token = cancel.token();
-    let preview_img = tokio::task::spawn_blocking(move || -> CommandResult<DynamicImage> {
+    let preview_img = crate::blocking::spawn(move || -> CommandResult<DynamicImage> {
         let img = preview_frame(&path, max_size)?;
         if token.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CommandError::new(
@@ -970,7 +970,7 @@ fn space_to_grow(total_size: u64, partial_len: u64) -> u64 {
 /// An unknown free space lets the download start: the write fails on its own if it does not fit.
 async fn ensure_free_space(dir: &Path, required: u64) -> CommandResult<()> {
     let dir = dir.to_path_buf();
-    let available = tokio::task::spawn_blocking(move || fs2::available_space(&dir))
+    let available = crate::blocking::spawn(move || fs2::available_space(&dir))
         .await
         .context("Task failed")?;
     if let Ok(available) = available
@@ -1023,7 +1023,7 @@ impl Drop for ModelDownloadGuard<'_> {
 
 /// SHA-256 of the already downloaded part, from which a resumed download continues the hash.
 async fn digest_of_partial(path: PathBuf) -> CommandResult<Sha256> {
-    tokio::task::spawn_blocking(move || -> CommandResult<Sha256> {
+    crate::blocking::spawn(move || -> CommandResult<Sha256> {
         let mut file = std::fs::File::open(&path)?;
         let mut hasher = digest_io::IoWrapper(Sha256::new());
         std::io::copy(&mut file, &mut hasher)?;
@@ -1268,7 +1268,7 @@ pub async fn download_model(
 
 #[tauri::command]
 pub async fn list_available_models() -> CommandResult<Vec<ModelInfo>> {
-    tokio::task::spawn_blocking(list_available_models_sync)
+    crate::blocking::spawn(list_available_models_sync)
         .await
         .context("Task failed")?
 }
@@ -1294,7 +1294,7 @@ fn catalog_models_in(models_dir: &Path) -> Vec<ModelInfo> {
 
 #[tauri::command]
 pub async fn list_downloaded_models() -> CommandResult<Vec<ModelInfo>> {
-    tokio::task::spawn_blocking(|| downloaded_models_in(&models_directory()?))
+    crate::blocking::spawn(|| downloaded_models_in(&models_directory()?))
         .await
         .context("Task failed")?
 }
@@ -1343,7 +1343,7 @@ fn downloaded_models_in(models_dir: &Path) -> CommandResult<Vec<ModelInfo>> {
 
 #[tauri::command]
 pub async fn delete_model(model_path: String) -> CommandResult<()> {
-    tokio::task::spawn_blocking(move || delete_model_sync(&model_path))
+    crate::blocking::spawn(move || delete_model_sync(&model_path))
         .await
         .context("Task failed")?
 }

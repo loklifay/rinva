@@ -281,7 +281,7 @@ pub async fn set_wallpaper(
     crate::archive::ensure_ready(&path).await?;
 
     let undo = Arc::clone(&state.0);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let copies = copies_dir()?;
         let source = prepare_source(&path, &copies)?;
         let mut undo = undo.lock();
@@ -311,7 +311,7 @@ pub async fn set_wallpaper(
 #[tauri::command]
 pub async fn restore_wallpaper(state: tauri::State<'_, WallpaperState>) -> CommandResult<()> {
     let undo = Arc::clone(&state.0);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         restore_with(&undo, |previous| with_com(|| imp::restore(previous)))
     })
     .await?

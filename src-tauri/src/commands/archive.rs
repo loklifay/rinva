@@ -7,7 +7,7 @@ use crate::models::ImageEntry;
 /// first access, so the returned paths do not exist on disk yet.
 #[tauri::command]
 pub async fn list_archive_images(path: String) -> CommandResult<Vec<ImageEntry>> {
-    tokio::task::spawn_blocking(move || crate::archive::open(&path))
+    crate::blocking::spawn(move || crate::archive::open(&path))
         .await
         .context("Task failed")?
 }

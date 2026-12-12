@@ -83,7 +83,7 @@ pub async fn delete_with_restore_info(
 
     let path_clone = path.clone();
 
-    let (name, size, started_at, trashed) = tokio::task::spawn_blocking(move || {
+    let (name, size, started_at, trashed) = crate::blocking::spawn(move || {
         let path_obj = Path::new(&path_clone);
         let name = path_obj
             .file_name()
@@ -313,7 +313,7 @@ pub async fn restore_from_trash(
     let recorded = recorded_deletion(&state, &deletion);
     let wanted = deletion.clone();
 
-    let sidecar_failures = tokio::task::spawn_blocking(move || {
+    let sidecar_failures = crate::blocking::spawn(move || {
         let items = trash::os_limited::list().context("Failed to list trash")?;
 
         let item = deletion_in_trash(&items, &wanted).ok_or_else(|| {

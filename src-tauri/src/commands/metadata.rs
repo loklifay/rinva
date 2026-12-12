@@ -8,7 +8,7 @@ use crate::metadata::{Metadata, MetadataPatch, read, update};
 #[tauri::command]
 pub async fn get_metadata(path: String) -> CommandResult<Metadata> {
     crate::archive::ensure_ready(&path).await?;
-    tokio::task::spawn_blocking(move || read(&path))
+    crate::blocking::spawn(move || read(&path))
         .await
         .context("Task failed")
 }
@@ -18,7 +18,7 @@ pub async fn get_metadata(path: String) -> CommandResult<Metadata> {
 #[tauri::command]
 pub async fn set_metadata(path: String, patch: MetadataPatch) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    tokio::task::spawn_blocking(move || update(&path, &patch))
+    crate::blocking::spawn(move || update(&path, &patch))
         .await
         .context("Task failed")?
 }

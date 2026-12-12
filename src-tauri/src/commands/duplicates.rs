@@ -246,7 +246,7 @@ pub async fn scan_duplicates(
     let guard = cancel.begin(request_id);
     let token = guard.token();
 
-    tokio::task::spawn_blocking(move || scan_duplicates_sync(&app, &token, &request))
+    crate::blocking::spawn(move || scan_duplicates_sync(&app, &token, &request))
         .await
         .context("Task failed")?
 }
@@ -1123,7 +1123,7 @@ pub async fn delete_duplicates(
         crate::read_only::deny_write(&copy.path)?;
     }
 
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::spawn(move || {
         let mut outcome = DeleteDuplicatesOutcome::default();
 
         for DuplicateCopy { path, revision } in copies {
