@@ -1163,7 +1163,6 @@ pub(crate) fn viewer_frame(path: &str, frame: u32) -> CommandResult<DynamicImage
 pub(crate) fn foreign_codec_frame(path: &str, ext: &str) -> Option<CommandResult<DynamicImage>> {
     match ext {
         "svg" => Some(svg_frame(path)),
-        "jxl" => Some(jxl_frame(path)),
         #[cfg(target_os = "windows")]
         "heic" | "heif" | "avif" => Some(wic_frame(path, ext)),
         _ => None,
@@ -1183,8 +1182,25 @@ pub(crate) fn jxl_frame(path: &str) -> CommandResult<DynamicImage> {
 /// first frame is.
 pub(crate) fn jxl_keyframe(path: &str, index: u32) -> CommandResult<DynamicImage> {
     let file = std::fs::File::open(path).context("Failed to open JXL file")?;
+    DynamicImage::from_decoder(jxl_decoder(file, index)?).context("Failed to convert JXL to image")
+}
+
+/// [`jxl_frame`] of the stream and the decoder, which can still read the container's metadata.
+pub(crate) fn jxl_frame_and_decoder<R: std::io::Read>(
+    reader: R,
+) -> CommandResult<(DynamicImage, jxl_oxide::integration::JxlDecoder<R>)> {
+    let mut decoder = jxl_decoder(reader, 0)?;
+    let image = DynamicImage::from_decoder(RenderedInPlace(&mut decoder))
+        .context("Failed to convert JXL to image")?;
+    Ok((image, decoder))
+}
+
+fn jxl_decoder<R: std::io::Read>(
+    reader: R,
+    index: u32,
+) -> CommandResult<jxl_oxide::integration::JxlDecoder<R>> {
     let mut decoder =
-        jxl_oxide::integration::JxlDecoder::new(file).context("Failed to decode JXL")?;
+        jxl_oxide::integration::JxlDecoder::new(reader).context("Failed to decode JXL")?;
     // Without limits an allocation failure on a huge frame aborts the whole process.
     decoder
         .set_limits(crate::utils::decode_limits())
@@ -1194,8 +1210,32 @@ pub(crate) fn jxl_keyframe(path: &str, index: u32) -> CommandResult<DynamicImage
             .select_keyframe(index as usize)
             .context("Failed to read JXL frame")?;
     }
+    Ok(decoder)
+}
 
-    DynamicImage::from_decoder(decoder).context("Failed to convert JXL to image")
+/// Renders through [`image::ImageDecoderRect`], which leaves the decoder to its owner.
+struct RenderedInPlace<'a, R>(&'a mut jxl_oxide::integration::JxlDecoder<R>);
+
+impl<R: std::io::Read> ImageDecoder for RenderedInPlace<'_, R> {
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn color_type(&self) -> image::ColorType {
+        self.0.color_type()
+    }
+
+    fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
+        use image::ImageDecoderRect;
+
+        let (width, height) = self.0.dimensions();
+        let row_pitch = buf.len() / usize::try_from(height.max(1)).unwrap_or(usize::MAX);
+        self.0.read_rect(0, 0, width, height, buf, row_pitch)
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+        (*self).read_image(buf)
+    }
 }
 
 /// The WebView renders AVIF itself: the `image` crate is built without the `avif` feature. The

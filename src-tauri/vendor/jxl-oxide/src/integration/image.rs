@@ -209,6 +209,37 @@ impl<R: Read> JxlDecoder<R> {
         Ok(())
     }
 
+    /// Returns the underlying image, which holds the stream read so far.
+    pub fn image(&self) -> &JxlImage {
+        &self.image
+    }
+
+    /// Reads the stream until the first Exif and XML boxes are known, so that
+    /// [`JxlImage::aux_boxes`] reports them as [`JxlImage::read`] would. Reading stops early once
+    /// both are found or known to be absent. The keyframe already selected is not affected.
+    pub fn load_aux_boxes(&mut self) -> ImageResult<()> {
+        let resolved = |image: &JxlImage| {
+            let aux_boxes = image.aux_boxes();
+            // A malformed Exif box is still a box that has been read to the end.
+            let exif_done = aux_boxes.first_exif().map_or(true, |exif| !exif.is_decoding());
+            exif_done && !aux_boxes.first_xml().is_decoding()
+        };
+        let map_err = |e| {
+            ImageError::Decoding(DecodingError::new(
+                ImageFormatHint::PathExtension("jxl".into()),
+                e,
+            ))
+        };
+
+        self.load_until_condition(|image| Ok(image.is_loading_done() || resolved(image)))
+            .map_err(map_err)?;
+        // Same as `JxlImage::read`: the stream ended, so boxes not seen are absent.
+        if !resolved(&self.image) {
+            self.image.finalize().map_err(map_err)?;
+        }
+        Ok(())
+    }
+
     fn load_until_exif(&mut self) -> crate::Result<()> {
         self.load_until_condition(|image| Ok(!image.aux_boxes().first_exif()?.is_decoding()))
     }

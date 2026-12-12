@@ -56,6 +56,10 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
             metadata: CarriedMetadata::default(),
         });
     }
+    if ext == "jxl" {
+        let file = std::fs::File::open(path).context("Failed to open JXL file")?;
+        return read_jxl(path, file);
+    }
     if let Some(image) = crate::commands::image::foreign_codec_frame(path, &ext) {
         let image = image?;
         return Ok(PixelSource {
@@ -214,16 +218,31 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
     )
 }
 
-/// Metadata of a format [`crate::commands::image::foreign_codec_frame`] decodes, orientation
-/// reset for the upright frame. A sidecar packet is merged over the embedded one.
+/// The JPEG XL at `path` from `reader`, frame and metadata in one pass.
+fn read_jxl(path: &str, reader: impl std::io::Read) -> CommandResult<PixelSource> {
+    let (image, mut decoder) = crate::commands::image::jxl_frame_and_decoder(reader)?;
+    let metadata = match decoder.load_aux_boxes() {
+        Ok(()) => {
+            let (icc, embedded) = jxl_metadata(decoder.image());
+            carried_foreign(path, icc, embedded)
+        }
+        Err(_) => CarriedMetadata::default(),
+    };
+    Ok(PixelSource { image, metadata })
+}
+
+/// The profile and boxes of a JPEG XL read as far as its metadata.
+fn jxl_metadata(image: &jxl_oxide::JxlImage) -> (Option<Vec<u8>>, crate::bmff_metadata::Embedded) {
+    // `jxl_frame` converts CMYK to sRGB, which needs no profile.
+    let icc = (!image.pixel_format().has_black()).then(|| image.rendered_icc());
+    (icc, crate::bmff_metadata::jxl(image))
+}
+
+/// Metadata of a JPEG XL or of a format [`crate::commands::image::foreign_codec_frame`] decodes,
+/// orientation reset for the upright frame. A sidecar packet is merged over the embedded one.
 fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     let (icc, embedded) = match ext {
-        "jxl" => {
-            let image = jxl_oxide::JxlImage::builder().open(path).ok()?;
-            // `jxl_frame` converts CMYK to sRGB, which needs no profile.
-            let icc = (!image.pixel_format().has_black()).then(|| image.rendered_icc());
-            (icc, crate::bmff_metadata::jxl(&image))
-        }
+        "jxl" => jxl_metadata(&jxl_oxide::JxlImage::builder().open(path).ok()?),
         #[cfg(target_os = "windows")]
         "heic" | "heif" | "avif" => (
             crate::windows_wic::color_profile(path),
@@ -231,6 +250,14 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
         ),
         _ => return None,
     };
+    Some(carried_foreign(path, icc, embedded))
+}
+
+fn carried_foreign(
+    path: &str,
+    icc: Option<Vec<u8>>,
+    embedded: crate::bmff_metadata::Embedded,
+) -> CarriedMetadata {
     let crate::bmff_metadata::Embedded { exif, xmp } = embedded;
     // EXIF fields follow the stored axes, which its orientation tag turns.
     let resolution = exif.clone().and_then(|mut chunk| {
@@ -241,14 +268,14 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
                 .turned(turn.into()),
         )
     });
-    Some(CarriedMetadata {
+    CarriedMetadata {
         icc,
         exif: exif.map(upright_exif),
         // The packet the viewer shows: the sidecar merged over the embedded one.
         xmp: crate::xmp::with_sidecar(path, xmp).map(without_xmp_orientation),
         xmp_left_in: None,
         resolution,
-    })
+    }
 }
 
 /// Frame `frame` of the file. A later TIFF page carries its own profile, XMP and resolution,
@@ -1233,5 +1260,54 @@ mod tests {
         let captions = crate::metadata::read(&result);
         assert_eq!(captions.title, "Sunset");
         assert_eq!(captions.city, "");
+    }
+
+    /// A lossless 6×4 JPEG XL animation of three frames, red, green and blue, as a bare
+    /// codestream encoded by libjxl.
+    const JXL_ANIMATION: &[u8] = &[
+        0xFF, 0x0A, 0x18, 0x40, 0x41, 0x13, 0x00, 0x88, 0x09, 0x08, 0x00, 0x01, 0x00, 0x54, 0x00,
+        0x4B, 0x18, 0x8B, 0x15, 0xC2, 0x49, 0x42, 0xE5, 0x01, 0xC4, 0x08, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x30, 0x1F, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x54, 0x00, 0x4B, 0x18, 0x8B,
+        0x15, 0xC2, 0x49, 0x42, 0xE5, 0x01, 0x9C, 0x08, 0x00, 0x00, 0x30, 0x1F, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x08, 0x00, 0x05, 0x00, 0x54, 0x00, 0x4B, 0x18, 0x8B, 0x15, 0xC2, 0x49,
+        0x43, 0x59, 0x9E, 0x08, 0x00, 0x00, 0x30, 0x04, 0x00, 0x00, 0x38, 0x24, 0x00, 0x00, 0x00,
+    ];
+
+    /// Gives a few bytes a call and counts them, so a test sees how far a decoder read.
+    struct CountingReader<'a> {
+        bytes: &'a [u8],
+        read: &'a std::cell::Cell<usize>,
+    }
+
+    impl std::io::Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = buf.len().min(self.bytes.len()).min(4);
+            let (given, rest) = self.bytes.split_at(count);
+            buf[..count].copy_from_slice(given);
+            self.bytes = rest;
+            self.read.set(self.read.get() + count);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_jxl_is_read_once_and_no_further_than_its_metadata() {
+        let read = std::cell::Cell::new(0);
+        let reader = CountingReader {
+            bytes: JXL_ANIMATION,
+            read: &read,
+        };
+
+        let source = read_jxl("animation.jxl", reader).expect("read source");
+
+        let frame = source.image.to_rgb8();
+        assert_eq!(frame.dimensions(), (6, 4));
+        assert_eq!(frame.get_pixel(5, 3).0, [200, 10, 10]);
+        assert!(
+            read.get() < JXL_ANIMATION.len(),
+            "read {} of {} bytes",
+            read.get(),
+            JXL_ANIMATION.len()
+        );
     }
 }
