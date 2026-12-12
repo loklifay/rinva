@@ -445,6 +445,93 @@ async fn a_turned_apng_keeps_its_stored_frames_and_profile() {
     assert_eq!(icc_profile(&path).as_deref(), Some(PROFILE));
 }
 
+/// 300 by 150 dots per inch, in pixels per meter.
+const DENSITY: png::PixelDimensions = png::PixelDimensions {
+    xppu: 11811,
+    yppu: 5906,
+    unit: png::Unit::Meter,
+};
+
+/// Chunks before the first `IDAT` as type and payload.
+fn chunks_before_pixels(path: &Path) -> Vec<([u8; 4], Vec<u8>)> {
+    let bytes = std::fs::read(path).unwrap();
+    let mut chunks = Vec::new();
+    let mut at = 8;
+    while let Some(&[l0, l1, l2, l3, k0, k1, k2, k3]) = bytes.get(at..at + 8) {
+        let kind = [k0, k1, k2, k3];
+        if &kind == b"IDAT" {
+            break;
+        }
+        let end = at + 8 + u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+        chunks.push((kind, bytes[at + 8..end].to_vec()));
+        at = end + 4;
+    }
+    chunks
+}
+
+#[tokio::test]
+async fn a_rewritten_apng_keeps_its_density_and_xmp_before_the_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let packet = xmp::new_packet(&[(TITLE, Some(Value::LangAlt("Pier".to_string())))]);
+    let turned = dir.path().join("turned.png");
+    let resized = dir.path().join("resized.png");
+    for path in [&turned, &resized] {
+        write_apng_with(path, false, |info| {
+            info.pixel_dims = Some(DENSITY);
+            info.utf8_text.push(png::text_metadata::ITXtChunk::new(
+                "XML:com.adobe.xmp",
+                packet.clone(),
+            ));
+        });
+    }
+
+    save_image_as(
+        text(&turned),
+        text(&turned),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    resize_image(
+        text(&resized),
+        text(&resized),
+        ExistingDestination::Overwrite,
+        ResizeTarget::Fit {
+            width: 5,
+            height: 5,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut stored_packet = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    stored_packet.extend_from_slice(packet.as_bytes());
+    for (path, (x, y)) in [
+        (&turned, (DENSITY.yppu, DENSITY.xppu)),
+        (&resized, (DENSITY.xppu, DENSITY.yppu)),
+    ] {
+        let mut density = [x.to_be_bytes(), y.to_be_bytes()].concat();
+        density.push(1);
+        let chunks = chunks_before_pixels(path);
+        assert!(chunks.contains(&(*b"pHYs", density)), "{path:?}: density");
+        assert!(
+            chunks.contains(&(*b"iTXt", stored_packet.clone())),
+            "{path:?}: XMP packet"
+        );
+        assert_eq!(
+            xmp::read_packet(&text(path)),
+            Some(packet.clone()),
+            "{path:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn converting_an_animation_into_apng_applies_the_chosen_compression() {
     let dir = tempfile::tempdir().unwrap();

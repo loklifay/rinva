@@ -409,6 +409,11 @@ pub(crate) fn embed_packet(
     }
 }
 
+/// The `iTXt` chunk [`embed_packet`] stores in a PNG, `None` for an empty packet.
+pub(crate) fn png_text_chunk(packet: &str) -> Option<::png::text_metadata::ITXtChunk> {
+    (!packet.is_empty()).then(|| ::png::text_metadata::ITXtChunk::new(png::KEYWORD_NAME, packet))
+}
+
 /// Rewrites a container with a new packet (`None` removes it), streaming the source. `length` is
 /// the full source length, letting PNG spot a truncated chunk before copying it.
 type Rewrite = fn(&mut dyn BufRead, u64, Option<&str>, &mut dyn Write) -> CommandResult<()>;
@@ -1808,6 +1813,8 @@ mod jpeg {
 mod png {
     use super::*;
 
+    pub(super) const KEYWORD_NAME: &str = "XML:com.adobe.xmp";
+    /// [`KEYWORD_NAME`] with its NUL separator.
     const KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
     /// Compression flag, compression method, language and translated keyword: four zeros, so the
     /// packet text is uncompressed and has no language.

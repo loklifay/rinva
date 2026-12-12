@@ -172,23 +172,33 @@ impl Resolution {
         }
     }
 
-    /// A `pHYs` chunk, length and CRC included. A density without a unit keeps only the aspect.
-    pub(crate) fn png_chunk(self) -> Vec<u8> {
+    /// The `pHYs` fields. A density without a unit keeps only the aspect.
+    pub(crate) fn png_dimensions(self) -> png::PixelDimensions {
         // Pixels per meter: an inch is 0.0254 m, a centimeter 0.01 m.
         let (scale, divisor, unit) = match self.unit {
-            UNIT_INCH => (5000, 127, 1),
-            UNIT_CENTIMETER => (100, 1, 1),
-            _ => (1, 1, 0),
+            UNIT_INCH => (5000, 127, png::Unit::Meter),
+            UNIT_CENTIMETER => (100, 1, png::Unit::Meter),
+            _ => (1, 1, png::Unit::Unspecified),
         };
         let per_meter = |(numerator, denominator): (u32, u32)| {
             let denominator = u64::from(denominator) * divisor;
             let value = (u64::from(numerator) * scale + denominator / 2) / denominator;
             u32::try_from(value.max(1)).unwrap_or(u32::MAX)
         };
+        png::PixelDimensions {
+            xppu: per_meter(self.x),
+            yppu: per_meter(self.y),
+            unit,
+        }
+    }
+
+    /// A `pHYs` chunk of [`Self::png_dimensions`], length and CRC included.
+    pub(crate) fn png_chunk(self) -> Vec<u8> {
+        let dimensions = self.png_dimensions();
         let mut payload = Vec::with_capacity(9);
-        payload.extend_from_slice(&per_meter(self.x).to_be_bytes());
-        payload.extend_from_slice(&per_meter(self.y).to_be_bytes());
-        payload.push(unit);
+        payload.extend_from_slice(&dimensions.xppu.to_be_bytes());
+        payload.extend_from_slice(&dimensions.yppu.to_be_bytes());
+        payload.push(dimensions.unit as u8);
 
         let mut chunk = Vec::with_capacity(21);
         chunk.extend_from_slice(&9u32.to_be_bytes());

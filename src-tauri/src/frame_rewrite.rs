@@ -193,6 +193,8 @@ pub(crate) fn rewrite(
                     plays: crate::timelapse::gif_plays(gif_repeat(source)?),
                     icc: None,
                     exif: None,
+                    density: None,
+                    xmp: None,
                     compression: png::Compression::default(),
                     keeps_repeats: true,
                 };
@@ -732,9 +734,8 @@ impl StoredApng {
         info.source_gamma = source.source_gamma;
         info.source_chromaticities = source.source_chromaticities;
         info.srgb = source.srgb;
-        info.icc_profile = metadata.icc().map(|icc| Cow::Owned(icc.to_vec()));
-        info.exif_metadata = metadata.exif_for(width, height).map(Cow::Owned);
         let blank = layout.blank_pixel(info.trns.as_deref());
+        let header = metadata.apng_header(self.plays, encoding.png_compression, (width, height));
 
         let buffer_size = self
             .reader
@@ -744,11 +745,9 @@ impl StoredApng {
         let mut buffer = vec![0; buffer_size];
         let stored_frames = self.frames + u32::from(self.separate_default);
 
-        let encode = |sink: &mut dyn Write| -> CommandResult<()> {
-            let mut encoder = png::Encoder::with_info(sink, info)?;
-            encoder.set_animated(self.frames, self.plays)?;
+        write_image_atomic(edit, stop, |sink| {
+            let mut encoder = header.apng_encoder(sink, info, self.frames)?;
             encoder.set_sep_def_img(self.separate_default)?;
-            encoder.set_compression(encoding.png_compression);
             let mut writer = encoder.write_header()?;
 
             for index in 0..stored_frames {
@@ -805,16 +804,6 @@ impl StoredApng {
             }
             writer.finish()?;
             Ok(())
-        };
-
-        write_image_atomic(edit, stop, |writer| {
-            if !metadata.completes_png() {
-                return encode(writer);
-            }
-            let mut encoded = Vec::new();
-            encode(&mut encoded)?;
-            let bytes = metadata.finish_png(encoded)?;
-            writer.write_all(&bytes).context("Failed to write image")
         })
     }
 }
@@ -851,35 +840,26 @@ fn recompose(
         Ok(((change.frame)(image)?.into_rgba8(), delay))
     });
 
-    let (format, mut header, metadata) = match container {
+    let (first, first_delay) = edited.next().ok_or("The file has no animation frames")??;
+    let (width, height) = first.dimensions();
+    let (format, header) = match container {
         Recomposed::WebP(quality, loops, metadata) => {
             let quality = quality.map(|quality| f32::from(quality.clamp(1, 100)));
-            let encoded = animated_webp(edited, quality, loops, metadata, stop)?;
+            let frames = std::iter::once(Ok((first, first_delay))).chain(edited);
+            let encoded = animated_webp(frames, quality, loops, metadata, stop)?;
             return write_image_atomic(edit, stop, |writer| {
                 writer.write_all(&encoded).context("Failed to write WebP")
             });
         }
-        Recomposed::Gif(header) => (TimelapseFormat::Gif, header, None),
+        Recomposed::Gif(header) => (TimelapseFormat::Gif, header),
         Recomposed::Apng(plays, metadata, compression) => (
             TimelapseFormat::Apng,
-            AnimationHeader {
-                plays,
-                icc: metadata.icc().map(<[u8]>::to_vec),
-                exif: None,
-                compression,
-                keeps_repeats: true,
-            },
-            Some(metadata),
+            metadata.apng_header(plays, compression, (width, height)),
         ),
     };
     let frame_count = crate::frames::frame_info(source)?.frame_count;
-    let (first, first_delay) = edited.next().ok_or("The file has no animation frames")??;
-    let (width, height) = first.dimensions();
-    if let Some(metadata) = metadata {
-        header.exif = metadata.exif_for(width, height);
-    }
 
-    let encode = |sink: &mut dyn Write| -> CommandResult<()> {
+    write_image_atomic(edit, stop, |sink| {
         let mut encoder =
             TimelapseEncoder::with_header(sink, format, width, height, frame_count, header)?;
         encoder.push(first.as_raw(), first_delay)?;
@@ -888,15 +868,6 @@ fn recompose(
             encoder.push(frame.as_raw(), delay)?;
         }
         encoder.finish()
-    };
-    write_image_atomic(edit, stop, |writer| match metadata {
-        Some(metadata) if metadata.completes_png() => {
-            let mut encoded = Vec::new();
-            encode(&mut encoded)?;
-            let bytes = metadata.finish_png(encoded)?;
-            writer.write_all(&bytes).context("Failed to write image")
-        }
-        _ => encode(writer),
     })
 }
 
@@ -974,6 +945,8 @@ pub(crate) fn convert_animation(
             plays,
             icc: None,
             exif: None,
+            density: None,
+            xmp: None,
             compression: png::Compression::default(),
             keeps_repeats: true,
         }),

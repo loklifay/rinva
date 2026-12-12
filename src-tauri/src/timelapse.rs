@@ -99,11 +99,35 @@ pub struct AnimationHeader {
     pub icc: Option<Vec<u8>>,
     /// APNG only.
     pub exif: Option<Vec<u8>>,
+    /// APNG only: the `pHYs` chunk.
+    pub density: Option<png::PixelDimensions>,
+    /// APNG only: an `iTXt` chunk before the first frame.
+    pub xmp: Option<String>,
     /// APNG only.
     pub compression: png::Compression,
     /// A GIF frame equal to the one before stays an empty frame of its own, as in APNG, so the
     /// frame count and delays do not change.
     pub keeps_repeats: bool,
+}
+
+impl AnimationHeader {
+    /// APNG encoder of `frames` frames for `info`, which receives the header's metadata.
+    pub(crate) fn apng_encoder<W: Write>(
+        self,
+        writer: W,
+        mut info: png::Info<'static>,
+        frames: u32,
+    ) -> CommandResult<png::Encoder<'static, W>> {
+        info.icc_profile = self.icc.map(Cow::Owned);
+        info.exif_metadata = self.exif.map(Cow::Owned);
+        info.pixel_dims = self.density;
+        info.utf8_text
+            .extend(self.xmp.as_deref().and_then(crate::xmp::png_text_chunk));
+        let mut encoder = png::Encoder::with_info(writer, info)?;
+        encoder.set_animated(frames, self.plays)?;
+        encoder.set_compression(self.compression);
+        Ok(encoder)
+    }
 }
 
 impl<W: Write> TimelapseEncoder<W> {
@@ -138,6 +162,7 @@ impl<W: Write> TimelapseEncoder<W> {
             return Err("Timelapse frame has no pixels".into());
         }
         ensure_max_dimensions(width, height)?;
+        let keeps_repeats = header.keeps_repeats;
         let sink = match format {
             TimelapseFormat::Gif => {
                 let side = |value: u32| u16::try_from(value).map_err(|_| "GIF side exceeds 65535");
@@ -149,11 +174,7 @@ impl<W: Write> TimelapseEncoder<W> {
                 let mut info = png::Info::with_size(width, height);
                 info.color_type = png::ColorType::Rgba;
                 info.bit_depth = png::BitDepth::Eight;
-                info.icc_profile = header.icc.map(Cow::Owned);
-                info.exif_metadata = header.exif.map(Cow::Owned);
-                let mut encoder = png::Encoder::with_info(writer, info)?;
-                encoder.set_animated(frames, header.plays)?;
-                encoder.set_compression(header.compression);
+                let mut encoder = header.apng_encoder(writer, info, frames)?;
                 encoder.validate_sequence(true);
                 Sink::Apng(encoder.write_header()?)
             }
@@ -164,7 +185,7 @@ impl<W: Write> TimelapseEncoder<W> {
             sink,
             shown: None,
             pending: None,
-            keeps_repeats: header.keeps_repeats,
+            keeps_repeats,
         })
     }
 

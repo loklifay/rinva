@@ -428,10 +428,6 @@ impl CarriedMetadata {
         }
     }
 
-    pub(crate) fn icc(&self) -> Option<&[u8]> {
-        self.icc.as_deref()
-    }
-
     /// The EXIF block with the pixel dimensions of a `width`×`height` frame and the carried
     /// resolution.
     pub(crate) fn exif_for(&self, width: u32, height: u32) -> Option<Vec<u8>> {
@@ -450,7 +446,25 @@ impl CarriedMetadata {
         Some(exif)
     }
 
-    /// Whether an encoded PNG needs [`Self::finish_png`].
+    /// Header of an APNG with `width`×`height` frames that carries this metadata.
+    pub(crate) fn apng_header(
+        &self,
+        plays: u32,
+        compression: png::Compression,
+        (width, height): (u32, u32),
+    ) -> crate::timelapse::AnimationHeader {
+        crate::timelapse::AnimationHeader {
+            plays,
+            icc: self.icc.clone(),
+            exif: self.exif_for(width, height),
+            density: self.resolution.map(Resolution::png_dimensions),
+            xmp: self.xmp.clone(),
+            compression,
+            keeps_repeats: true,
+        }
+    }
+
+    /// Whether a PNG from the `image` encoder needs [`Self::finish_png`].
     pub(crate) fn completes_png(&self) -> bool {
         self.xmp.is_some() || self.resolution.is_some()
     }
