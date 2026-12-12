@@ -28,9 +28,9 @@ fn sniff_data_uri_mime(data: &[u8]) -> Option<&'static str> {
 pub(crate) fn href_resolver() -> usvg::ImageHrefResolver<'static> {
     let default_resolver = usvg::ImageHrefResolver::default_data_resolver();
     usvg::ImageHrefResolver {
-        resolve_data: Box::new(move |mime, data, options| {
+        resolve_data: Box::new(move |mime, data, options, resolvers| {
             let mime = sniff_data_uri_mime(&data).unwrap_or(mime);
-            default_resolver(mime, data, options)
+            default_resolver(mime, data, options, resolvers)
         }),
         ..usvg::ImageHrefResolver::default()
     }

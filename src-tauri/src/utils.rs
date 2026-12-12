@@ -331,7 +331,7 @@ pub fn read_svg_limited(path: &str) -> CommandResult<String> {
 
 pub fn read_svg_tree(path: &str) -> CommandResult<resvg::usvg::Tree> {
     let svg_data = read_svg_limited(path)?;
-    resvg::usvg::Tree::from_str(&svg_data, &svg_options()).context("Failed to parse SVG")
+    parse_svg(svg_data.as_bytes()).context("Failed to parse SVG")
 }
 
 /// Renders `tree` onto a `width`×`height` canvas; the caller chooses the fit geometry.
@@ -404,7 +404,7 @@ mod embedded_raster;
 #[path = "../svg-thumbnailer/src/svg_settings.rs"]
 mod svg_settings;
 
-pub use svg_settings::{MAX_SVG_SIZE, options as svg_options};
+pub use svg_settings::{MAX_SVG_SIZE, parse as parse_svg};
 
 /// Detects reserved Windows device names in the stem. Win32 matches them with any extension
 /// (`NUL.txt`) and counts `¹`, `²`, `³` in `COM#` and `LPT#` as digits.
@@ -1423,13 +1423,16 @@ extensions covered: {seen:?}
     }
 
     #[test]
-    fn svg_options_carry_the_font_database_and_the_sniffing_resolver() {
+    fn svg_parsing_uses_the_system_fonts_and_the_sniffing_resolver() {
         use std::io::Cursor;
         use std::sync::Arc;
 
-        let options = svg_options();
+        let tree = parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text x="0" y="16" font-family="Segoe UI, Arial, sans-serif" font-size="16">A</text></svg>"#,
+        )
+        .expect("parse the SVG");
         assert!(
-            !options.fontdb.is_empty(),
+            tree.root().has_children(),
             "without system fonts usvg drops the text"
         );
 
@@ -1439,10 +1442,11 @@ extensions covered: {seen:?}
             .expect("encode the JPEG");
 
         // The MIME type lies; the format must be recognized from the bytes.
-        let resolved = (options.image_href_resolver.resolve_data)(
+        let resolved = (svg_settings::resolvers().image_href.resolve_data)(
             "image/png",
             Arc::new(jpeg),
             &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
         );
 
         assert!(

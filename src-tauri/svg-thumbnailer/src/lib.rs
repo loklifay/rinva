@@ -11,9 +11,9 @@ mod embedded_raster;
 mod raster;
 mod svg_settings;
 
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, E_UNEXPECTED, S_FALSE,
@@ -31,7 +31,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::Shell::{
     IThumbnailProvider, IThumbnailProvider_Impl, WTS_ALPHATYPE, WTSAT_ARGB,
 };
-use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement};
+use windows::core::{
+    AgileReference, BOOL, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement,
+};
 
 /// Must not change: existing registry keys on user machines refer to it.
 pub const CLSID_SVG_THUMBNAIL: GUID = GUID::from_u128(0x10871f66_63cf_43e3_a90e_c51d31925724);
@@ -49,14 +51,15 @@ fn module_unlock() {
 
 #[implement(IInitializeWithStream, IThumbnailProvider)]
 struct SvgThumbnailProvider {
-    stream: RefCell<Option<IStream>>,
+    /// The object is agile: `GetThumbnail` may run in another apartment than `Initialize`.
+    stream: Mutex<Option<AgileReference<IStream>>>,
 }
 
 impl SvgThumbnailProvider {
     fn new() -> Self {
         module_lock();
         Self {
-            stream: RefCell::new(None),
+            stream: Mutex::new(None),
         }
     }
 }
@@ -69,8 +72,8 @@ impl Drop for SvgThumbnailProvider {
 
 impl IInitializeWithStream_Impl for SvgThumbnailProvider_Impl {
     fn Initialize(&self, pstream: Ref<IStream>, _grfmode: u32) -> Result<()> {
-        let stream = pstream.ok()?.clone();
-        *self.stream.borrow_mut() = Some(stream);
+        let stream = AgileReference::new(pstream.ok()?)?;
+        *self.stream.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream);
         Ok(())
     }
 }
@@ -88,9 +91,11 @@ impl IThumbnailProvider_Impl for SvgThumbnailProvider_Impl {
 
         let stream = self
             .stream
-            .borrow()
-            .clone()
-            .ok_or_else(|| windows::core::Error::from(E_UNEXPECTED))?;
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(E_UNEXPECTED))?
+            .resolve()?;
 
         let svg = read_stream(&stream)?;
         let thumbnail =

@@ -1,9 +1,8 @@
 //! SVG rasterization into thumbnail pixels.
 
 use resvg::tiny_skia;
-use resvg::usvg;
 
-use crate::svg_settings::{MAX_SVG_SIZE, options};
+use crate::svg_settings::{MAX_SVG_SIZE, parse};
 
 /// Premultiplied BGRA, the GDI ARGB bitmap format (`WTSAT_ARGB`).
 pub struct Thumbnail {
@@ -19,7 +18,7 @@ pub fn render(svg: &[u8], max_side: u32) -> Option<Thumbnail> {
         return None;
     }
 
-    let tree = usvg::Tree::from_data(svg, &options()).ok()?;
+    let tree = parse(svg).ok()?;
 
     let size = tree.size();
     let longest = size.width().max(size.height());

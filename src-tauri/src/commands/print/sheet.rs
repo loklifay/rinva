@@ -139,7 +139,7 @@ fn draw_caption(sheet: &mut tiny_skia::Pixmap, rect: Rect, text: &str, font_px: 
         x = f64::from(width) / 2.0,
         text = escape_xml(text),
     );
-    match resvg::usvg::Tree::from_str(&svg, &crate::utils::svg_options()) {
+    match crate::utils::parse_svg(svg.as_bytes()) {
         Ok(tree) => resvg::render(&tree, tiny_skia::Transform::identity(), &mut band.as_mut()),
         Err(error) => {
             tracing::warn!("print sheet caption not drawn: {error}");
