@@ -25,18 +25,16 @@ struct Burst {
     files: Vec<String>,
     /// Incremented on every addition; only the most recently scheduled timer fires.
     generation: u64,
-    /// First file of a forwarded burst, offered at once without waiting for the window.
-    first: Option<String>,
-    /// Finished burst of several files. It replaces [`Burst::first`].
-    ready: Option<Vec<String>>,
+    /// The latest request the frontend has not taken: the first file of a burst or its finished list.
+    pending: Option<Vec<String>>,
 }
 
 impl Burst {
     /// Returns whether the files start a burst, so the first one is offered at once.
     fn forward(&mut self, files: Vec<String>) -> bool {
         let starts_burst = self.files.is_empty();
-        if starts_burst {
-            self.first = files.first().cloned();
+        if starts_burst && let Some(first) = files.first() {
+            self.pending = Some(vec![first.clone()]);
         }
         for file in files {
             if !contains(&self.files, &file) {
@@ -56,16 +54,13 @@ impl Burst {
         let files = std::mem::take(&mut self.files);
         let several = files.len() > 1;
         if several {
-            self.first = None;
-            self.ready = Some(files);
+            self.pending = Some(files);
         }
         several
     }
 
     fn take(&mut self) -> Option<Vec<String>> {
-        self.ready
-            .take()
-            .or_else(|| self.first.take().map(|file| vec![file]))
+        self.pending.take()
     }
 }
 
@@ -248,6 +243,37 @@ mod tests {
         assert_eq!(
             burst.take(),
             Some(vec!["C:/p/a.png".to_string(), "C:/p/b.png".to_string()])
+        );
+        assert_eq!(burst.take(), None);
+    }
+
+    #[test]
+    fn a_later_burst_replaces_a_list_the_frontend_has_not_taken() {
+        let mut burst = Burst::default();
+        burst.forward(vec!["C:/p/a.png".to_string()]);
+        burst.forward(vec!["C:/p/b.png".to_string()]);
+        assert!(burst.finish(burst.generation));
+
+        assert!(burst.forward(vec!["C:/p/c.png".to_string()]));
+        assert!(!burst.finish(burst.generation));
+
+        assert_eq!(burst.take(), Some(vec!["C:/p/c.png".to_string()]));
+        assert_eq!(burst.take(), None);
+    }
+
+    #[test]
+    fn a_later_list_replaces_a_list_the_frontend_has_not_taken() {
+        let mut burst = Burst::default();
+        burst.forward(vec!["C:/p/a.png".to_string(), "C:/p/b.png".to_string()]);
+        assert!(burst.finish(burst.generation));
+
+        burst.forward(vec!["C:/p/c.png".to_string()]);
+        burst.forward(vec!["C:/p/d.png".to_string()]);
+        assert!(burst.finish(burst.generation));
+
+        assert_eq!(
+            burst.take(),
+            Some(vec!["C:/p/c.png".to_string(), "C:/p/d.png".to_string()])
         );
         assert_eq!(burst.take(), None);
     }

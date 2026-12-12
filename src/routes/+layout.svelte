@@ -142,7 +142,7 @@
                 () => listen('open-files', openFromExplorer),
                 failedToListen('open-files')
             );
-            if (!bootFile) void openFromExplorer();
+            void openFromExplorer();
 
             await listeners.add(
                 () =>
