@@ -32,7 +32,6 @@
     --shadow-hairline: inset 0 0.5px 0 rgba(255, 255, 255, 0.04);
 
     --danger: #dc2626;
-    --danger-hover: #b91c1c;
     /* Fill under white text; --danger is also a text color, and the dark theme splits the roles. */
     --danger-surface: #dc2626;
     --danger-surface-hover: #b91c1c;
@@ -173,7 +172,6 @@
     --shadow-xl: 0 20px 60px rgba(0, 0, 0, 0.6);
 
     --danger: #ef4444;
-    --danger-hover: #dc2626;
     /* Not lightened with --danger: white on #ef4444 is only 3.76:1. */
     --danger-surface: #dc2626;
     --danger-surface-hover: #b91c1c;
@@ -268,7 +266,6 @@
     --z-sidebar: 10003;
     --z-sort-menu: 10004;
     --z-viewer-tool: 10010;
-    --z-context-menu: 10100;
     --z-gallery-preview: 10200;
     --z-compare: 50000;
     --z-modal: 100000;
