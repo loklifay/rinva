@@ -231,8 +231,9 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
         ),
         _ => return None,
     };
+    let crate::bmff_metadata::Embedded { exif, xmp } = embedded;
     // EXIF fields follow the stored axes, which its orientation tag turns.
-    let resolution = embedded.exif.clone().and_then(|mut chunk| {
+    let resolution = exif.clone().and_then(|mut chunk| {
         let turn = Orientation::from_exif_chunk(&chunk).unwrap_or(Orientation::NoTransforms);
         Some(
             ExifBlock::new(&mut chunk)?
@@ -242,9 +243,9 @@ fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     });
     Some(CarriedMetadata {
         icc,
-        exif: embedded.exif.map(upright_exif),
+        exif: exif.map(upright_exif),
         // The packet the viewer shows: the sidecar merged over the embedded one.
-        xmp: crate::xmp::read_packet(path).map(without_xmp_orientation),
+        xmp: crate::xmp::with_sidecar(path, xmp).map(without_xmp_orientation),
         xmp_left_in: None,
         resolution,
     })

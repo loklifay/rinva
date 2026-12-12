@@ -41,7 +41,13 @@ pub(crate) fn read_packet_from(path: &str, source: &Path) -> Option<String> {
     if let Some(packet) = read_embedded(&source) {
         return Some(packet);
     }
-    match (read_sidecar(path), read_left_in_place(&source)) {
+    with_sidecar(path, read_left_in_place(&source))
+}
+
+/// [`read_packet`] of a WebP, TIFF, HEIF, AVIF or JPEG XL whose packet `left_in_place` the caller
+/// has already read from the container.
+pub(crate) fn with_sidecar(path: &str, left_in_place: Option<String>) -> Option<String> {
+    match (read_sidecar(path), left_in_place) {
         (Some(sidecar), Some(embedded)) => Some(merged(&sidecar, &embedded)),
         (sidecar, embedded) => sidecar.or(embedded),
     }
