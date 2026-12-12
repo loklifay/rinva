@@ -21,6 +21,7 @@ pub mod models;
 pub mod raw_preview;
 pub mod read_only;
 pub mod seam_carve;
+pub mod single_instance;
 pub mod straighten;
 pub mod timelapse;
 pub mod trace;
@@ -92,15 +93,20 @@ fn window_state_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init();
+    // Held until exit so the profile stays owned.
+    let mut instance = match app_dirs::data_local_dir() {
+        Some(root) => match single_instance::claim(&root, &single_instance::Request::current()) {
+            single_instance::Launch::Primary(instance) => instance,
+            single_instance::Launch::Forwarded => return,
+        },
+        None => single_instance::Instance::unguarded(),
+    };
+    let forwarded = instance.take_requests();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(window_state_plugin())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            let files = open_requests::image_arguments(&args, std::path::Path::new(&cwd));
-            open_requests::forward(app, files);
-        }))
         .on_menu_event(resident::on_menu_event)
         .on_tray_icon_event(resident::on_tray_icon_event)
         .invoke_handler(tauri::generate_handler![
@@ -270,7 +276,7 @@ pub fn run() {
         .manage(app_icon::AppIconState::default())
         .manage(keep_awake::KeepAwakeState::default())
         .manage(wallpaper::WallpaperState::default())
-        .setup(|app| {
+        .setup(move |app| {
             // Debug and past the single-instance check, so a normal launch creates no log file.
             tracing::debug!("application storage: {}", app_dirs::describe());
             let boot_files = open_requests::image_arguments(
@@ -290,6 +296,9 @@ pub fn run() {
 
             startup::create_main_window(app, boot_file.as_deref(), &settings)?;
             open_requests::seed(app.handle(), boot_files);
+            if let Some(forwarded) = forwarded {
+                open_requests::receive(app.handle().clone(), forwarded);
+            }
             app_icon::init(app.handle(), settings.appearance.app_icon);
             clipboard::watch(app.handle().clone());
 

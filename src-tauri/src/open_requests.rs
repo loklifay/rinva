@@ -1,13 +1,14 @@
 //! Files requested to open from outside: Explorer association, command line, second instance.
 //!
 //! Explorer opens a multi-file selection as one process per file, and all but the first forward
-//! their path to the first through single-instance. Paths are therefore collected over a short
+//! their path to the first through [`crate::single_instance`]. Paths are therefore collected over a short
 //! window and opened as one list. Explorer passes all paths in one call only to a COM handler, and
 //! the verb's `MultiSelectModel` has no effect for an unregistered portable copy; the collection
 //! window works in every launch model.
 
 use parking_lot::Mutex;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -121,6 +122,24 @@ pub fn forward(app: &AppHandle, files: Vec<String>) {
         crate::handle_file_open(app);
     }
     schedule_flush(app, generation);
+}
+
+/// Forwards the launches of later processes for the life of the application.
+pub fn receive(app: AppHandle, requests: mpsc::Receiver<crate::single_instance::Request>) {
+    let spawned = std::thread::Builder::new()
+        .name("open-requests".into())
+        .spawn(move || {
+            for request in requests {
+                let files = image_arguments(&request.args, Path::new(&request.cwd));
+                let handle = app.clone();
+                if let Err(error) = app.run_on_main_thread(move || forward(&handle, files)) {
+                    tracing::warn!("failed to open forwarded files: {error}");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!("failed to start receiving forwarded files: {error}");
+    }
 }
 
 fn contains(files: &[String], file: &str) -> bool {

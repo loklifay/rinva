@@ -24,7 +24,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-window-state = "2"
 
 # Default features are off: they pull rustls with ring (own crypto instead of schannel) and
@@ -169,6 +168,10 @@ windows = { version = "0.62", features = [
     # thumbnail decode benchmark.
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
 ] }
 
 
