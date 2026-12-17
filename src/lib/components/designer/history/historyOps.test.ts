@@ -1144,6 +1144,32 @@ describe('guides', () => {
     });
 });
 
+describe('content-aware fill sampling area', () => {
+    it.each([
+        ['a flip', { flipX: true }],
+        ['a half turn', { quarterTurns: 2 }]
+    ])('%s of the document unsets it, and undo brings it back', (_name, transform) => {
+        const area = designerStore.ensureSamplingArea();
+
+        documentOps().transformDocument(transform);
+        expect(designerStore.getSamplingArea()).toBeNull();
+
+        undo();
+        expect(designerStore.getSamplingArea()).toBe(area);
+    });
+
+    it('an area marked after a flip does not outlive undoing it', () => {
+        documentOps().transformDocument({ flipX: true });
+        const area = designerStore.ensureSamplingArea();
+
+        undo();
+        expect(designerStore.getSamplingArea()).toBeNull();
+
+        redo();
+        expect(designerStore.getSamplingArea()).toBe(area);
+    });
+});
+
 function snapshot(name: string): HistorySnapshot {
     const taken = ops.captureSnapshot(name);
     designerStore.addHistorySnapshot(taken);

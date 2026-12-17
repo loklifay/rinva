@@ -91,6 +91,7 @@ function currentProject(width: number, height: number): ProjectSnapshot {
         activeLayerId: state.activeLayerId || '',
         canvasWidth: width,
         canvasHeight: height,
+        geometryId: state.geometryId,
         paths: state.paths,
         layerGroups: state.layerGroups.map((group) => ({ ...group })),
         guides: state.guides.map((guide) => ({ ...guide })),

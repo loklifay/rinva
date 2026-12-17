@@ -150,6 +150,8 @@ function createDesignerStore() {
     let entryRevisions = new WeakMap<HistoryEntry, number>();
     /** Version of the document's file when it was opened or last saved, `null` if it was absent. */
     let documentFile: { path: string; revision: FileRevision | null } | null = null;
+    /** Document geometry the sampling area was marked in. */
+    let samplingGeometryId = '';
 
     /**
      * Called by every setter of state that a history entry describes; an edit not yet
@@ -219,6 +221,7 @@ function createDesignerStore() {
 
         canvasWidth: 0,
         canvasHeight: 0,
+        geometryId: '',
         zoom: 1,
         panX: 0,
         panY: 0,
@@ -589,10 +592,10 @@ function createDesignerStore() {
             state.quickMask = on;
         },
 
-        /** A region sized for a different canvas counts as unset. */
+        /** A region marked before the document was resized, rotated or flipped counts as unset. */
         getSamplingArea(): OffscreenCanvas | null {
             const area = state.samplingArea;
-            if (!area) return null;
+            if (!area || samplingGeometryId !== state.geometryId) return null;
             if (area.width !== state.canvasWidth || area.height !== state.canvasHeight) {
                 return null;
             }
@@ -604,6 +607,7 @@ function createDesignerStore() {
             if (existing) return existing;
             const area = new OffscreenCanvas(state.canvasWidth, state.canvasHeight);
             state.samplingArea = area;
+            samplingGeometryId = state.geometryId;
             return area;
         },
 
@@ -992,6 +996,8 @@ function createDesignerStore() {
             state.selection = document.selection;
             state.quickMask = false;
             state.samplingArea = document.samplingArea;
+            state.geometryId = crypto.randomUUID();
+            samplingGeometryId = state.geometryId;
             state.savedSelections = document.savedSelections;
             state.channelVisibility = ALL_CHANNELS_VISIBLE;
             state.paths = document.paths;
@@ -1458,6 +1464,7 @@ function createDesignerStore() {
             });
             state.canvasWidth = width;
             state.canvasHeight = height;
+            state.geometryId = crypto.randomUUID();
             touch();
         },
 
@@ -1493,6 +1500,7 @@ function createDesignerStore() {
             );
             state.canvasWidth = width;
             state.canvasHeight = height;
+            state.geometryId = crypto.randomUUID();
             touch();
         },
 
@@ -1553,6 +1561,7 @@ function createDesignerStore() {
             state.layers = ordered;
             state.canvasWidth = project.canvasWidth;
             state.canvasHeight = project.canvasHeight;
+            state.geometryId = project.geometryId;
             state.paths = project.paths ?? [];
             if (!state.paths.some((path) => path.id === state.activePathId)) {
                 state.activePathId = state.paths[0]?.id ?? null;

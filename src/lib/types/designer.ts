@@ -750,6 +750,8 @@ export interface ProjectSnapshot {
     activeLayerId: string;
     canvasWidth: number;
     canvasHeight: number;
+    /** See `DesignerState.geometryId`. */
+    geometryId: string;
     paths: VectorPath[];
     /** `collapsed` is panel view state and is not restored on transition. */
     layerGroups: LayerGroup[];
@@ -1060,6 +1062,8 @@ export interface DesignerState {
 
     canvasWidth: number;
     canvasHeight: number;
+    /** New after every resize, rotation and flip of the document. History restores it. */
+    geometryId: string;
     zoom: number;
     panX: number;
     panY: number;
