@@ -27,7 +27,10 @@ import { designerStore } from '#lib/stores/designer.svelte.js';
 import { confirmStore } from '#lib/stores/confirm.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { getDefaultToolOptions, type Layer, type SelectionData } from '#lib/types/designer.js';
-import { installFakeCanvas } from './history/fakeCanvas';
+import { installFakeCanvas, withContextLimit } from './history/fakeCanvas';
+import { CanvasContextError } from './canvas2d';
+import { newSmartObject, sharedSurface } from './smartObjects';
+import { translation } from './vectorLayers';
 import { createDesignerClipboard } from './clipboard.svelte';
 import { createDocumentOps, type DocumentOps } from './documentOps';
 import {
@@ -435,6 +438,96 @@ describe('color inversion within a selection', () => {
         expect(red).toBeGreaterThan(120);
         expect(red).toBeLessThan(135);
     });
+
+    it.each([0, 1, 2])(
+        'without a 2D context after %i canvases the layer keeps its pixels and no step is written',
+        (contexts) => {
+            const context = designerStore.getActiveLayer()?.canvas?.getContext('2d');
+            if (!context) throw new Error('the background has no canvas');
+            context.fillStyle = '#ffffff';
+            context.fillRect(0, 0, WIDTH, HEIGHT);
+            designerStore.setSelection(selectionFromMask(createMask(WIDTH, HEIGHT, 128), true));
+
+            expect(() => withContextLimit(contexts, () => ops.invertColors())).toThrow(
+                CanvasContextError
+            );
+
+            expect([...context.getImageData(5, 5, 1, 1).data]).toEqual([255, 255, 255, 255]);
+            expect(steps).toEqual(['discard']);
+        }
+    );
+});
+
+describe('document transform without a 2D context', () => {
+    /** A raster with a mask, then a smart object with a filter mask. */
+    function layeredDocument(): void {
+        const background = designerStore.state.layers[0];
+        const context = background.canvas?.getContext('2d');
+        if (!context) throw new Error('the background has no canvas');
+        context.fillStyle = '#ff0000';
+        context.fillRect(0, 0, WIDTH, HEIGHT);
+        designerStore.addLayerMask(background.id);
+        const mask = new OffscreenCanvas(WIDTH, HEIGHT);
+        mask.getContext('2d');
+        designerStore.addVectorLayer('smart', {
+            kind: 'smart',
+            smart: {
+                ...newSmartObject(new OffscreenCanvas(4, 4), translation(0, 0)),
+                filterMask: sharedSurface(mask)
+            }
+        });
+        designerStore.setSelection(selectionFromMask(createMask(WIDTH, HEIGHT, 255), true));
+    }
+
+    it.each([0, 1, 2, 3, 4])(
+        'after %i canvases the layers, size, selection and revision stay as they were',
+        (contexts) => {
+            layeredDocument();
+            const { layers, selection, revision } = designerStore.state;
+
+            expect(() =>
+                withContextLimit(contexts, () =>
+                    ops.resampleDocument({ width: 100, height: 50, smooth: true })
+                )
+            ).toThrow(CanvasContextError);
+
+            expect(designerStore.state.layers).toBe(layers);
+            expect(designerStore.state.selection).toBe(selection);
+            expect(designerStore.state.revision).toBe(revision);
+            expect([width, height]).toEqual([WIDTH, HEIGHT]);
+            expect(designerStore.state.canvasWidth).toBe(WIDTH);
+            expect(steps).toEqual([]);
+        }
+    );
+});
+
+describe('locked layer and the selection commands', () => {
+    it.each(['deleteSelection', 'cutSelection', 'layerViaCut'] as const)(
+        '%s changes neither pixels, nor history, nor the clipboard',
+        async (command) => {
+            const layer = designerStore.state.layers[0];
+            const context = layer.canvas?.getContext('2d');
+            if (!context) throw new Error('the background has no canvas');
+            context.fillStyle = '#ffffff';
+            context.fillRect(0, 0, WIDTH, HEIGHT);
+            const earlier = new OffscreenCanvas(2, 2);
+            clipboard.copy(earlier, { x: 0, y: 0, width: 2, height: 2 });
+            designerStore.setLayerLocked(layer.id, true);
+            designerStore.setSelection({
+                type: 'rectangle',
+                bounds: { x: 0, y: 0, width: 50, height: HEIGHT },
+                feather: 0,
+                antiAlias: true
+            });
+
+            ops[command]();
+
+            expect(context.getImageData(10, 10, 1, 1).data[3]).toBe(255);
+            expect(designerStore.state.layers).toHaveLength(1);
+            expect(steps).toEqual([]);
+            expect((await clipboard.current())?.canvas).toBe(earlier);
+        }
+    );
 });
 
 describe('new layer from a selection', () => {
@@ -457,6 +550,41 @@ describe('new layer from a selection', () => {
         expect(copy?.getImageData(10, 10, 1, 1).data[3]).toBe(255);
         expect(copy?.getImageData(100, 10, 1, 1).data[3]).toBe(0);
         expect(designerStore.state.selection).toBeNull();
+    });
+
+    it('a cut allocates only the selection size and moves the pixels', () => {
+        const background = designerStore.getActiveLayer()?.canvas?.getContext('2d');
+        if (!background) throw new Error('the background has no canvas');
+        background.fillStyle = '#ffffff';
+        background.fillRect(0, 0, WIDTH, HEIGHT);
+        designerStore.setSelection({
+            type: 'rectangle',
+            bounds: { x: 20, y: 30, width: 8, height: 6 },
+            feather: 0,
+            antiAlias: true
+        });
+        const sizes: string[] = [];
+        const Canvas = globalThis.OffscreenCanvas;
+        vi.stubGlobal(
+            'OffscreenCanvas',
+            class extends Canvas {
+                constructor(canvasWidth: number, canvasHeight: number) {
+                    super(canvasWidth, canvasHeight);
+                    sizes.push(`${canvasWidth}x${canvasHeight}`);
+                }
+            }
+        );
+
+        ops.layerViaCut();
+        vi.unstubAllGlobals();
+
+        // The full-size canvas is the new layer itself.
+        expect(sizes).toEqual(['8x6', `${WIDTH}x${HEIGHT}`]);
+        const cut = designerStore.getActiveLayer()?.canvas?.getContext('2d');
+        expect(cut?.getImageData(21, 31, 1, 1).data[3]).toBe(255);
+        expect(cut?.getImageData(19, 31, 1, 1).data[3]).toBe(0);
+        expect(background.getImageData(21, 31, 1, 1).data[3]).toBe(0);
+        expect(background.getImageData(19, 31, 1, 1).data[3]).toBe(255);
     });
 
     it('without a selection there is nothing to cut: the layer and document do not change', () => {

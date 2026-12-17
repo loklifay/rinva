@@ -31,6 +31,7 @@ import {
     type Correction
 } from './corrections';
 import { grownRect, intersectRect } from './pixelRect';
+import { context2d } from './canvas2d';
 import { compositeLayers, createCompositePool } from './canvasCompositor';
 import {
     analysisView,
@@ -86,6 +87,7 @@ import { duplicateLayer, ensureRasterLayer } from './layerOps.svelte';
 import {
     affineDraw,
     applyAffine,
+    hasLayerPixels,
     isVectorLayer,
     layerPixels,
     multiplyAffine,
@@ -264,7 +266,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         const pixels = layerPixels(layer, width, height);
         if (!pixels) return main;
         const placed = new OffscreenCanvas(width, height);
-        placed.getContext('2d')?.drawImage(pixels.image, pixels.x, pixels.y);
+        context2d(placed).drawImage(pixels.image, pixels.x, pixels.y);
         return placed;
     }
 
@@ -272,20 +274,36 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         return designerStore.getActiveLayer()?.canvas?.getContext('2d') ?? null;
     }
 
+    /** Whether the active layer is fully locked, which is reported to the user. */
+    function refusesPixelEdit(): boolean {
+        if (!designerStore.getActiveLayer()?.locked) return false;
+        toast.error(get(t)('designer.fill.layerLocked'));
+        return true;
+    }
+
     /**
-     * Edits the active layer's pixels. A vector layer first asks to rasterize and is edited only
-     * if allowed; a raster layer is edited synchronously.
+     * A vector layer first asks to rasterize and is edited only if allowed, a raster layer is
+     * edited synchronously. An edit that throws leaves no open step.
      */
     function editActiveLayer(edit: (context: LayerContext) => void): void {
+        if (refusesPixelEdit()) return;
+        const run = () => {
+            const context = activeLayerCtx();
+            if (!context) return;
+            try {
+                edit(context);
+            } catch (error) {
+                deps.discardStep();
+                throw error;
+            }
+        };
         const layer = designerStore.getActiveLayer();
         if (!layer || !isVectorLayer(layer)) {
-            const context = activeLayerCtx();
-            if (context) edit(context);
+            run();
             return;
         }
         void ensureRasterLayer(layer, deps.saveHistory).then((rasterized) => {
-            const context = rasterized ? activeLayerCtx() : null;
-            if (context) edit(context);
+            if (rasterized) run();
         });
     }
 
@@ -374,19 +392,34 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         return newLayer;
     }
 
-    /** Carries the selection to the new document size by the same drawing as layers. */
-    function remapSelection(
-        oldWidth: number,
-        oldHeight: number,
+    /**
+     * Layers and selection are drawn before the document changes, so a failure leaves it as it was.
+     */
+    function rebuildDocument(
         newWidth: number,
         newHeight: number,
-        draw: (target: OffscreenCanvasRenderingContext2D, source: OffscreenCanvas) => void
+        draw: (target: OffscreenCanvasRenderingContext2D, source: OffscreenCanvas) => void,
+        rebuildLayers: () => void
     ): void {
+        const { width, height } = deps.docSize();
         const sel = selection();
-        if (!sel) return;
-        designerStore.setSelection(
-            transformSelectionRaster(sel, oldWidth, oldHeight, newWidth, newHeight, draw)
+        const moved =
+            sel && transformSelectionRaster(sel, width, height, newWidth, newHeight, draw);
+        rebuildLayers();
+        deps.resizeDoc(newWidth, newHeight);
+        if (sel) designerStore.setSelection(moved);
+    }
+
+    function transformDocumentBy(
+        matrix: Affine,
+        newWidth: number,
+        newHeight: number,
+        smooth = true
+    ): void {
+        rebuildDocument(newWidth, newHeight, affineDraw(matrix, smooth), () =>
+            designerStore.transformLayers(newWidth, newHeight, matrix, smooth)
         );
+        remapVectors((point) => applyAffine(matrix, point));
     }
 
     /** Carries pen paths and drawing helpers along with the pixels; paths keep their IDs. */
@@ -399,10 +432,6 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         designerStore.setAssistants(
             assistants.map((assistant) => ({ ...assistant, points: assistant.points.map(map) }))
         );
-    }
-
-    function remapVectorsAffine(matrix: Affine): void {
-        remapVectors((point) => applyAffine(matrix, point));
     }
 
     /** Carries guides; a `null` from the mapping removes the guide. */
@@ -435,10 +464,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             multiplyAffine([cos, sin, -sin, cos, 0, 0], translation(-center.x, -center.y))
         );
 
-        designerStore.transformLayers(width, height, matrix);
-        deps.resizeDoc(width, height);
-        remapSelection(oldWidth, oldHeight, width, height, affineDraw(matrix));
-        remapVectorsAffine(matrix);
+        transformDocumentBy(matrix, width, height);
         designerStore.setGuides([]);
 
         deps.composite();
@@ -459,22 +485,24 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             1,
             Math.round(Math.max(distance(topLeft, bottomLeft), distance(topRight, bottomRight)))
         );
-        const { width: oldWidth, height: oldHeight } = deps.docSize();
 
         const draw = (target: OffscreenCanvasRenderingContext2D, source: OffscreenCanvas) => {
-            const pixels = source
-                .getContext('2d', { willReadFrequently: true })
-                ?.getImageData(0, 0, source.width, source.height);
-            const warped = pixels && warpQuadToRect(pixels, quad, width, height);
+            const pixels = context2d(source, { willReadFrequently: true }).getImageData(
+                0,
+                0,
+                source.width,
+                source.height
+            );
+            const warped = warpQuadToRect(pixels, quad, width, height);
             if (!warped) return;
             const image = target.createImageData(width, height);
             image.data.set(warped);
             target.putImageData(image, 0, 0);
         };
 
-        designerStore.warpLayers(width, height, draw, renderedLayerCanvas);
-        deps.resizeDoc(width, height);
-        remapSelection(oldWidth, oldHeight, width, height, draw);
+        rebuildDocument(width, height, draw, () =>
+            designerStore.warpLayers(width, height, draw, renderedLayerCanvas)
+        );
         const homography = squareToQuad(quad);
         if (homography) {
             remapVectors((point) => {
@@ -669,7 +697,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             const area = rect ?? { x: 0, y: 0, width, height };
             if (!main || area.width <= 0 || area.height <= 0) return null;
             const copy = new OffscreenCanvas(area.width, area.height);
-            copy.getContext('2d')?.drawImage(main, -area.x, -area.y);
+            context2d(copy).drawImage(main, -area.x, -area.y);
             return copy;
         },
 
@@ -751,6 +779,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         },
 
         cutSelection(): void {
+            if (refusesPixelEdit()) return;
             ops.copySelection();
             ops.deleteSelection();
         },
@@ -770,18 +799,20 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         },
 
         layerViaCut(): void {
-            if (!selection() || !selectionContent()) return;
+            const { width, height } = deps.docSize();
+            const area = selectionBounds(selection(), width, height);
+            if (!selection() || !hasLayerPixels(designerStore.getActiveLayer())) return;
+            if (area.width <= 0 || area.height <= 0) return;
             editActiveLayer((sourceCtx) => {
                 const content = selectionContent();
                 const source = designerStore.getActiveLayer();
                 if (!content || !source) return;
 
-                const { width, height } = deps.docSize();
-                deps.markDirty(selectionBounds(selection(), width, height));
-                clearSelectionArea(sourceCtx);
-
+                deps.markDirty(area);
+                // The new layer may be refused, so the source is erased after it.
                 const newLayer = placeOnNewLayer(content);
                 if (!newLayer) return;
+                clearSelectionArea(sourceCtx);
                 designerStore.consumeSelection();
                 deps.composite();
                 deps.saveHistory('cutToLayer', { layerIds: [source.id, newLayer.id] });
@@ -807,11 +838,9 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                 if (!sel) {
                     layerCtx.putImageData(imgData, area.x, area.y);
                 } else {
-                    const patch = new OffscreenCanvas(width, height);
-                    const patchCtx = patch.getContext('2d');
-                    if (!patchCtx) return;
-                    patchCtx.putImageData(imgData, area.x, area.y);
-                    replaceThroughSelection(layerCtx, patch, sel, width, height);
+                    const patch = new OffscreenCanvas(area.width, area.height);
+                    context2d(patch).putImageData(imgData, 0, 0);
+                    replaceThroughSelection(layerCtx, patch, sel, width, height, area);
                 }
 
                 deps.composite();
@@ -854,10 +883,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                 )
             );
 
-            designerStore.transformLayers(newWidth, newHeight, matrix);
-            deps.resizeDoc(newWidth, newHeight);
-            remapSelection(oldWidth, oldHeight, newWidth, newHeight, affineDraw(matrix));
-            remapVectorsAffine(matrix);
+            transformDocumentBy(matrix, newWidth, newHeight);
 
             const mapPoint = (x: number, y: number) => applyAffine(matrix, { x, y });
             remapGuides((guide) => {
@@ -892,11 +918,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             const height = Math.min(Math.round(rect.height), oldHeight - y);
             if (width < 1 || height < 1) return;
 
-            const matrix = translation(-x, -y);
-            designerStore.transformLayers(width, height, matrix);
-            deps.resizeDoc(width, height);
-            remapSelection(oldWidth, oldHeight, width, height, affineDraw(matrix));
-            remapVectorsAffine(matrix);
+            transformDocumentBy(translation(-x, -y), width, height);
             remapGuides((guide) => {
                 const vertical = guide.orientation === 'vertical';
                 const position = guide.position - (vertical ? x : y);
@@ -964,10 +986,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                 )
             );
 
-            designerStore.transformLayers(newWidth, newHeight, matrix, smooth);
-            deps.resizeDoc(newWidth, newHeight);
-            remapSelection(oldWidth, oldHeight, newWidth, newHeight, affineDraw(matrix, smooth));
-            remapVectorsAffine(matrix);
+            transformDocumentBy(matrix, newWidth, newHeight, smooth);
             // Guides are never tilted.
             designerStore.setGuides([]);
 
@@ -986,10 +1005,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             if (newWidth === oldWidth && newHeight === oldHeight) return;
 
             const matrix: Affine = [newWidth / oldWidth, 0, 0, newHeight / oldHeight, 0, 0];
-            designerStore.transformLayers(newWidth, newHeight, matrix, smooth);
-            deps.resizeDoc(newWidth, newHeight);
-            remapSelection(oldWidth, oldHeight, newWidth, newHeight, affineDraw(matrix, smooth));
-            remapVectorsAffine(matrix);
+            transformDocumentBy(matrix, newWidth, newHeight, smooth);
             remapGuides((guide) => ({
                 ...guide,
                 position:
@@ -1014,11 +1030,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
 
             const offsetX = Math.round(((newWidth - oldWidth) * anchorX) / 2);
             const offsetY = Math.round(((newHeight - oldHeight) * anchorY) / 2);
-            const matrix = translation(offsetX, offsetY);
-            designerStore.transformLayers(newWidth, newHeight, matrix);
-            deps.resizeDoc(newWidth, newHeight);
-            remapSelection(oldWidth, oldHeight, newWidth, newHeight, affineDraw(matrix));
-            remapVectorsAffine(matrix);
+            transformDocumentBy(translation(offsetX, offsetY), newWidth, newHeight);
             remapGuides((guide) => {
                 const vertical = guide.orientation === 'vertical';
                 const position = guide.position + (vertical ? offsetX : offsetY);
@@ -1421,8 +1433,8 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                     const { width, height } = deps.docSize();
                     const pixels = activeLayerPixels();
                     const copy = new OffscreenCanvas(width, height);
-                    const context = copy.getContext('2d', { willReadFrequently: true });
-                    if (!pixels || !context) return;
+                    const context = context2d(copy, { willReadFrequently: true });
+                    if (!pixels) return;
                     context.drawImage(pixels.image, pixels.x, pixels.y);
                     if (decontaminate !== null) {
                         const image = context.getImageData(0, 0, width, height);
@@ -1595,15 +1607,21 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                 context.putImageData(pixels, area.x, area.y);
             } else {
                 const buffer = new OffscreenCanvas(pixels.width, pixels.height);
-                buffer.getContext('2d')?.putImageData(pixels, 0, 0);
-                replaceThroughSelection(
-                    context,
-                    buffer,
-                    sel,
-                    documentSize.width,
-                    documentSize.height,
-                    area
-                );
+                try {
+                    context2d(buffer).putImageData(pixels, 0, 0);
+                    replaceThroughSelection(
+                        context,
+                        buffer,
+                        sel,
+                        documentSize.width,
+                        documentSize.height,
+                        area
+                    );
+                } catch (error) {
+                    deps.discardStep();
+                    deps.composite();
+                    throw error;
+                }
             }
             deps.composite();
             deps.saveHistory(isFilter(value) ? 'filter' : 'adjustments', {
