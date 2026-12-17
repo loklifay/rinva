@@ -275,27 +275,19 @@
         );
     }
 
+    /** Same rule as [`handleDelete`]. */
+    function browse(move: () => void) {
+        if (settingsStore.state.viewMode === 'gallery') return;
+        move();
+        const currentImage = galleryStore.currentImage;
+        if (currentImage) imageStore.load(currentImage.path);
+    }
+
     const shortcutHandlers: ShortcutHandlers = {
-        next: () => {
-            galleryStore.next(settingsStore.state.behavior.loopGallery);
-            const currentImage = galleryStore.currentImage;
-            if (currentImage) imageStore.load(currentImage.path);
-        },
-        prev: () => {
-            galleryStore.prev(settingsStore.state.behavior.loopGallery);
-            const currentImage = galleryStore.currentImage;
-            if (currentImage) imageStore.load(currentImage.path);
-        },
-        first: () => {
-            galleryStore.goToFirst();
-            const currentImage = galleryStore.currentImage;
-            if (currentImage) imageStore.load(currentImage.path);
-        },
-        last: () => {
-            galleryStore.goToLast();
-            const currentImage = galleryStore.currentImage;
-            if (currentImage) imageStore.load(currentImage.path);
-        },
+        next: () => browse(() => galleryStore.next(settingsStore.state.behavior.loopGallery)),
+        prev: () => browse(() => galleryStore.prev(settingsStore.state.behavior.loopGallery)),
+        first: () => browse(() => galleryStore.goToFirst()),
+        last: () => browse(() => galleryStore.goToLast()),
         rating0: () => rateCurrent(0),
         rating1: () => rateCurrent(1),
         rating2: () => rateCurrent(2),

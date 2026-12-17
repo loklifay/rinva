@@ -1,6 +1,6 @@
 <script lang="ts">
     import { Icon, SearchBar } from '#lib/components/ui/index.js';
-    import { onDestroy, untrack } from 'svelte';
+    import { onDestroy, onMount, untrack } from 'svelte';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { marksStore } from '#lib/stores/marks.svelte.js';
@@ -24,7 +24,7 @@
     import { createFolderSweep } from './folderSweep';
     import { BOX_RATIO, createThumbnailScheduler, type SchedulerItem } from './thumbnailScheduler';
     import { commandTargets, resolveItemClick } from './gridSelection';
-    import { isFocusKey, nextFocus, scrollToShow } from './gridKeyboard';
+    import { isFocusKey, nextFocus, scrollToShow, type FocusKey } from './gridKeyboard';
     import { rateGridTargets } from './gridRating';
     import { anchoredScrollTop, createDimensionFlush } from './gridViewport';
     import { coalesceFrame } from '#lib/frameThrottle.js';
@@ -624,6 +624,21 @@
         focusRing = false;
     }
 
+    /** The first arrow press lands on the current file. */
+    function focusAfter(key: FocusKey): number | null {
+        if (focusedIndex < 0 && key !== 'Home' && key !== 'End') {
+            const current = shown.paths.indexOf(galleryStore.currentImage?.path ?? '');
+            if (current >= 0) return current;
+        }
+        return nextFocus(key, focusedIndex, shown.paths.length, columns);
+    }
+
+    /** A field being typed in keeps its focus. */
+    onMount(() => {
+        if (document.activeElement instanceof HTMLInputElement) return;
+        containerRef?.focus({ preventScroll: true });
+    });
+
     function handleGridKeyDown(e: KeyboardEvent) {
         if (filteredImages.length === 0) return;
         if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -632,7 +647,8 @@
 
         if (isFocusKey(key)) {
             e.preventDefault();
-            const next = nextFocus(key, focusedIndex, shown.paths.length, columns);
+            e.stopPropagation();
+            const next = focusAfter(key);
             if (next === null) return;
             focusedPath = shown.paths[next];
             focusRing = true;
@@ -664,11 +680,11 @@
             (key === 'Enter' || key === ' ') &&
             !(e.target instanceof Element && e.target.closest('.group-header'))
         ) {
+            if (focusedIndex < 0) return;
             e.preventDefault();
-            if (focusedIndex >= 0) {
-                openImageInViewer(shown.paths[focusedIndex]);
-                onClose?.();
-            }
+            e.stopPropagation();
+            openImageInViewer(shown.paths[focusedIndex]);
+            onClose?.();
         }
     }
 

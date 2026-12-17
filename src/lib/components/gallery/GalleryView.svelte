@@ -123,14 +123,13 @@
     });
 
     let heldSelection = $state.raw<HeldSelection>({ directory: null, paths: new Set() });
-    /** Tiles of a collapsed group are hidden, so batch commands and keys must skip them. */
+    /** Batch commands and keys must skip files hidden by a filter, the search or a collapsed group. */
     let listedPaths = $derived.by(() => {
         const collapsed = galleryStore.collapsedGroups;
-        const images = galleryStore.state.images;
         const shown =
             collapsed.size === 0
-                ? images
-                : images.filter((image) => !collapsed.has(galleryStore.groupKey(image)));
+                ? filteredImages
+                : filteredImages.filter((image) => !collapsed.has(galleryStore.groupKey(image)));
         return new Set(shown.map((image) => image.path));
     });
     let selectedImages = $derived(

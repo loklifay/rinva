@@ -140,6 +140,37 @@ describe('deleting from the gallery with the key', () => {
         expect(document.getElementById(active)?.getAttribute('aria-label')).toBe('b.jpg');
     });
 
+    it('a file hidden by the type filter is not deleted with the selection', async () => {
+        galleryStore.state.images = [...PATHS, 'C:/photos/d.png'].map(entry);
+        flushSync();
+        press({ key: 'a', code: 'KeyA', ctrlKey: true });
+        galleryStore.setTypeFilter({ mode: 'include', types: new Set(['png']) });
+        flushSync();
+        press({ key: 'Delete', code: 'Delete' });
+        await settle();
+        galleryStore.setTypeFilter({ mode: 'exclude', types: new Set() });
+
+        expect(trashed).toEqual(['C:/photos/d.png']);
+    });
+
+    it('the grid has the focus at once, starts at the current file and keeps its arrow keys', () => {
+        const outside = vi.fn();
+        const grid = target.querySelector('.gallery-view');
+        expect(document.activeElement).toBe(grid);
+
+        galleryStore.state.currentIndex = 1;
+        flushSync();
+        window.addEventListener('keydown', outside);
+        grid?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        window.removeEventListener('keydown', outside);
+        flushSync();
+
+        expect(target.querySelector('.gallery-item.focused')?.getAttribute('aria-label')).toBe(
+            'b.jpg'
+        );
+        expect(outside).not.toHaveBeenCalled();
+    });
+
     /** Grouped by name: each file is its own group and the first header is `a.jpg`. */
     describe('with a collapsed group', () => {
         beforeEach(() => {
