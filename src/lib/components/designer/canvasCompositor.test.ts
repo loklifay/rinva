@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
     getDefaultToolOptions,
     type BlendIfChannel,
@@ -14,7 +14,9 @@ import { designerStore } from '#lib/stores/designer.svelte.js';
 import { DEFAULT_LAYER_STYLE, withEffect } from './layerStyleFormat';
 import { styleReadsPixels } from './layerStyles';
 import { newShape } from './vectorOptions';
-import { installFakeCanvas } from './history/fakeCanvas';
+import { FakeCanvas, installFakeCanvas, withContextLimit } from './history/fakeCanvas';
+import { CanvasContextError } from './canvas2d';
+import { releaseScratchBuffers } from './scratchBuffers';
 import { applyAdjustment } from './adjustments';
 import { defaultFilter, type Filter } from './filters';
 import { mergeLayerDown, rasterizeLayer } from './layerOps.svelte';
@@ -30,6 +32,7 @@ import {
     createCompositePool,
     documentSource,
     getCompositeDataUrl,
+    getCompositePng,
     type CompositeDamage,
     type CompositePool,
     type CompositeSource
@@ -113,6 +116,57 @@ function singleLayerDocument(rect: PixelRect): string {
     fill(base, '#ff0000', rect);
     return base;
 }
+
+describe('flattened document for a file', () => {
+    beforeEach(() => {
+        vi.spyOn(document, 'createElement').mockImplementation(() => {
+            const canvas = new FakeCanvas(SIZE, SIZE);
+            return Object.assign(canvas, {
+                toBlob: (done: BlobCallback) => done(new Blob([new Uint8Array(canvas.data)]))
+            }) as unknown as HTMLCanvasElement;
+        });
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    function filePixels(size?: { width: number; height: number }): Promise<Uint8Array> {
+        const main = new FakeCanvas(SIZE, SIZE) as unknown as HTMLCanvasElement;
+        return getCompositePng(main, SIZE, SIZE, size);
+    }
+
+    it('does not depend on mask-only display', async () => {
+        const base = singleLayerDocument({ x: 8, y: 8, width: 16, height: 16 });
+        designerStore.addLayerMask(base);
+        const before = await filePixels();
+
+        designerStore.toggleMaskVisible(base);
+
+        expect(await filePixels()).toEqual(before);
+    });
+
+    it.each([
+        ['the output canvas', 0],
+        ['the flatten buffer', 1],
+        ['the clipped layer', 2]
+    ])('is refused without a 2D context for %s', async (_name, contexts) => {
+        const base = singleLayerDocument({ x: 8, y: 8, width: 16, height: 16 });
+        designerStore.addLayerMask(base);
+        releaseScratchBuffers();
+
+        const file = withContextLimit(contexts, () => filePixels());
+
+        await expect(file).rejects.toThrow(CanvasContextError);
+    });
+
+    it('is refused without a 2D context for the scaled copy', async () => {
+        singleLayerDocument({ x: 8, y: 8, width: 16, height: 16 });
+        await filePixels();
+
+        const file = withContextLimit(1, () => filePixels({ width: 16, height: 16 }));
+
+        await expect(file).rejects.toThrow(CanvasContextError);
+    });
+});
 
 describe('layer stroke', () => {
     it('a translucent stroke does not darken where silhouette copies overlap', () => {

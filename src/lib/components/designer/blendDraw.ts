@@ -1,5 +1,6 @@
 import { blendModeToComposite } from './blendCatalog';
 import type { BlendMode, PixelRect } from '#lib/types/designer.js';
+import { context2d } from './canvas2d';
 import { blendPixels, dissolvePixels, isCustomBlend, type DocumentOrigin } from './customBlend';
 import { drawPlaced, type PlacedPixels } from './placedPixels';
 import { registerScratch } from './scratchBuffers';
@@ -8,18 +9,14 @@ import { registerScratch } from './scratchBuffers';
 let blendScratch: OffscreenCanvasRenderingContext2D | null = null;
 registerScratch(() => (blendScratch = null));
 
-function blendSource(
-    content: PlacedPixels,
-    area: PixelRect
-): OffscreenCanvasRenderingContext2D | null {
+function blendSource(content: PlacedPixels, area: PixelRect): OffscreenCanvasRenderingContext2D {
     let ctx = blendScratch;
     if (!ctx || ctx.canvas.width !== area.width || ctx.canvas.height !== area.height) {
-        ctx = new OffscreenCanvas(area.width, area.height).getContext('2d', {
+        ctx = context2d(new OffscreenCanvas(area.width, area.height), {
             willReadFrequently: true
         });
         blendScratch = ctx;
     }
-    if (!ctx) return null;
     ctx.clearRect(0, 0, area.width, area.height);
     ctx.drawImage(content.image, content.x - area.x, content.y - area.y);
     return ctx;
@@ -39,7 +36,6 @@ export function drawBlended(
 ): void {
     if (isCustomBlend(mode)) {
         const source = blendSource(content, area);
-        if (!source) return;
         const below = target.getImageData(area.x, area.y, area.width, area.height);
         const above = source.getImageData(0, 0, area.width, area.height);
         if (mode === 'dissolve') {

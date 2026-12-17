@@ -24,6 +24,7 @@ import type {
     SharedSurface,
     SmartObjectData
 } from '#lib/types/designer.js';
+import { CanvasContextError } from './canvas2d';
 import { layerPixelRevision } from './pixelRevisions';
 import { normalizeSmartFilters, sharedSurface, type StoredSmartObject } from './smartObjects';
 import {
@@ -443,7 +444,8 @@ async function documentFrom(
         if (!bytes) return null;
         try {
             return await pngToCanvas(bytes);
-        } catch {
+        } catch (error) {
+            if (error instanceof CanvasContextError) throw error;
             throw new ProjectFormatError('malformed');
         }
     };

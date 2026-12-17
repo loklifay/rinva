@@ -1,5 +1,6 @@
 import type { ColorizeMask, Layer, PixelRect } from '#lib/types/designer.js';
 import { hexToRgb } from '#lib/utils.js';
+import { context2d } from './canvas2d';
 
 /** Matches the backend's gap-closing limit. */
 export const COLORIZE_GAP_MAX = 32;
@@ -23,8 +24,7 @@ function visibleResult(mask: ColorizeMask): OffscreenCanvas | null {
     if (!result || !mask.transparent) return result;
     const { width, height } = result;
     const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return result;
+    const ctx = context2d(canvas, { willReadFrequently: true });
     ctx.drawImage(result, 0, 0);
     const image = ctx.getImageData(0, 0, width, height);
     const { r, g, b } = hexToRgb(mask.transparent);
@@ -61,8 +61,7 @@ export function colorizedPixels<T extends CanvasImageSource>(
         shown.set(layer.canvas, entry);
         rect = { x: 0, y: 0, width, height };
     }
-    const ctx = entry.canvas.getContext('2d');
-    if (!ctx) return hints;
+    const ctx = context2d(entry.canvas);
     ctx.save();
     ctx.beginPath();
     ctx.rect(rect.x, rect.y, rect.width, rect.height);
@@ -79,7 +78,7 @@ export function bakedColorize(mask: ColorizeMask): OffscreenCanvas | null {
     const visible = visibleResult(mask);
     if (!visible || visible !== mask.result?.canvas) return visible;
     const copy = new OffscreenCanvas(visible.width, visible.height);
-    copy.getContext('2d')?.drawImage(visible, 0, 0);
+    context2d(copy).drawImage(visible, 0, 0);
     return copy;
 }
 

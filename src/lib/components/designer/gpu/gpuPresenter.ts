@@ -1,4 +1,5 @@
 import { designerStore } from '#lib/stores/designer.svelte.js';
+import { CanvasContextError } from '../canvas2d';
 import type { CompositeDamage } from '../canvasCompositor';
 import { shownLayers } from '../layerMerge';
 import { GpuCompositor } from './gpuCompositor';
@@ -154,7 +155,7 @@ export function createGpuPresenter(
             } catch (error) {
                 if (error instanceof GpuMemoryError) {
                     overflow = key;
-                } else {
+                } else if (!(error instanceof CanvasContextError)) {
                     console.error('GPU compositing failed, falling back to the CPU', error);
                     failed = true;
                 }

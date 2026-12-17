@@ -2,18 +2,21 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { addMessages, init } from 'svelte-i18n';
 import en from '#lib/i18n/en.json';
 import { designerStore } from '#lib/stores/designer.svelte.js';
-import { installFakeCanvas } from './history/fakeCanvas';
+import { CanvasContextError } from './canvas2d';
+import { installFakeCanvas, withContextLimit } from './history/fakeCanvas';
 import { DEFAULT_LAYER_STYLE, withEffect } from './layerStyleFormat';
 import {
     beginAdjustmentLayer,
     clearLayerStyle,
     copiedStyle,
     copyLayerStyle,
+    flattenImage,
     mergeSelectedBlocker,
     mergeSelectedLayers,
     mergeVisibleLayers,
     pasteLayerStyle,
-    stampVisibleLayers
+    stampVisibleLayers,
+    type HistoryPush
 } from './layerOps.svelte';
 
 installFakeCanvas();
@@ -192,6 +195,24 @@ describe('merging layers', () => {
         expect(pixel(background, 1)).toEqual([0, 0, 0, 0]);
         expect(pixel(background, 2)).toEqual([0, 0, 255, 255]);
         expect(history).toHaveBeenCalledWith('layerMerge', { layerIds: [background] });
+    });
+
+    it.each([
+        ['flatten', (history: HistoryPush) => flattenImage(history)],
+        ['merge visible', (history: HistoryPush) => mergeVisibleLayers(history)],
+        ['merge selected', (history: HistoryPush) => mergeSelectedLayers(history)]
+    ])('%s without a 2D context leaves the document unchanged', (_name, merge) => {
+        const { red, blue } = documentWithStripes();
+        designerStore.setActiveLayer(red);
+        designerStore.toggleLayerSelection(blue);
+        const before = designerStore.state.layers;
+        const history = vi.fn();
+
+        expect(() => withContextLimit(0, () => merge(history))).toThrow(CanvasContextError);
+
+        expect(designerStore.state.layers).toBe(before);
+        expect(pixel(red, 0)).toEqual([255, 0, 0, 255]);
+        expect(history).not.toHaveBeenCalled();
     });
 
     it('stamp visible puts the visible content on a new layer above the active one', () => {

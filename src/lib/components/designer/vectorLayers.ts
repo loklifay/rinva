@@ -8,6 +8,7 @@ import type {
     SmartObjectData,
     TextLayerData
 } from '#lib/types/designer.js';
+import { context2d } from './canvas2d';
 import { atOrigin, drawPlaced, type PlacedPixels } from './placedPixels';
 import { colorizedPixels } from './colorizeMask';
 
@@ -487,8 +488,7 @@ export function documentTransformedVector(layer: Layer, matrix: Affine): VectorP
 /** A smart object rasterizes without smart filters; `smartFilters.ts` rasterizes with them. */
 export function rasterizeVector(layer: Layer, width: number, height: number): OffscreenCanvas {
     const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d');
-    if (ctx) drawVector(ctx, layer);
+    drawVector(context2d(canvas), layer);
     return canvas;
 }
 
@@ -702,8 +702,7 @@ function vectorRaster(
     const visible = vectorRasterRect(layer, width, height);
     const rect = visible ?? EMPTY_RECT;
     const canvas = rasterCanvas(cached, rect);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    const ctx = context2d(canvas);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (visible) {
         ctx.save();

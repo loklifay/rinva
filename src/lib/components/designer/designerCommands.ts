@@ -25,14 +25,14 @@ export type DesignerCommands = DesignerMenuActions & DesignerKeyCommands;
 
 /**
  * A command that does nothing while a long operation holds the document, so Undo or paste cannot
- * alter a document whose snapshot is being written. Entry point for all mode commands.
+ * alter a document whose snapshot is being written. A synchronous throw becomes a rejection.
  */
 export function whenIdle<A extends unknown[]>(
     command: (...args: A) => unknown
 ): (...args: A) => void {
     return (...args) => {
         if (designerStore.state.isProcessing) return;
-        void command(...args);
+        void (async () => command(...args))();
     };
 }
 

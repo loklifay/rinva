@@ -1,5 +1,6 @@
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { Layer, SmartFilter, SmartObjectData } from '#lib/types/designer.js';
+import { context2d } from './canvas2d';
 import { compositeLayerSubset } from './canvasCompositor';
 import type { Correction } from './corrections';
 import type { HistoryPush } from './layerOps.svelte';
@@ -220,8 +221,7 @@ function filterMaskCanvas(
 ): OffscreenCanvas {
     const { canvasWidth: width, canvasHeight: height } = designerStore.state;
     const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d');
-    if (ctx) paint(ctx);
+    paint(context2d(canvas));
     return canvas;
 }
 

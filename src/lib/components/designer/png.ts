@@ -1,4 +1,5 @@
 import type { PngBytes } from '#lib/types/designer.js';
+import { context2d } from './canvas2d';
 
 /** PNG encoding of canvases, header size reading and decoding with explicit bitmap ownership. */
 
@@ -41,7 +42,7 @@ export async function withPngBitmap<T>(
 export function pngToCanvas(bytes: PngBytes): Promise<OffscreenCanvas> {
     return withPngBitmap(bytes, (bitmap) => {
         const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-        canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
+        context2d(canvas).drawImage(bitmap, 0, 0);
         return canvas;
     });
 }

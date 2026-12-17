@@ -38,6 +38,7 @@
         selectionFromMask
     } from './selection';
     import { QUICK_MASK_ID, paintQuickMaskFilm } from './quickMask';
+    import { CanvasContextError } from './canvas2d';
     import {
         compositeLayersToMain,
         getCompositeBlobUrl,
@@ -261,9 +262,10 @@
         if (compositeRafId !== null) return;
         compositeRafId = requestAnimationFrame(() => {
             compositeRafId = null;
-            if (screenPreview.active()) {
-                if (!screenPreview.render()) scheduleComposite();
-            } else composePending();
+            drawScreen(() => {
+                if (!screenPreview.active()) composePending();
+                else if (!screenPreview.render()) scheduleComposite();
+            });
             paintWrapTiles();
             const waiters = thumbnailWaiters;
             thumbnailWaiters = [];
@@ -289,7 +291,8 @@
         const view = analysisView(mainCanvas.width, mainCanvas.height, HISTOGRAM_SAMPLE_SIDE);
         const fromGpu = gpu?.thumbnail(view.outWidth, view.outHeight);
         if (fromGpu) return fromGpu;
-        syncMain();
+        drawScreen(syncMain);
+        if (mainBehind.full) return null;
         const thumbnail = new OffscreenCanvas(view.outWidth, view.outHeight);
         const ctx = thumbnail.getContext('2d');
         if (!ctx) return null;
@@ -320,9 +323,25 @@
         }
         gpuShown = false;
         const behind = mainBehind;
+        updateMain(behind.full || !damage ? undefined : mergeDamage(behind.damage, damage));
+    }
+
+    /** If it throws, the canvas stays marked as fully out of date. */
+    function updateMain(damage: CompositeDamage | undefined): void {
+        if (!mainCtx || !mainCanvas) return;
+        mainBehind = { full: true, damage: null };
+        compositeLayersToMain(mainCtx, mainCanvas, damage);
         mainBehind = { full: false, damage: null };
-        const merged = behind.full || !damage ? undefined : mergeDamage(behind.damage, damage);
-        compositeLayersToMain(mainCtx, mainCanvas, merged);
+    }
+
+    /** The screen keeps its last frame without a canvas context. Exports report it instead. */
+    function drawScreen(draw: () => void): void {
+        try {
+            draw();
+        } catch (error) {
+            if (!(error instanceof CanvasContextError)) throw error;
+            logError('Designer frame skipped', error);
+        }
     }
 
     function mergeDamage(into: CompositeDamage | null, damage: CompositeDamage): CompositeDamage {
@@ -338,21 +357,16 @@
      * eyedropper, magic wand and other all-layer samplers read it.
      */
     function syncMain(): void {
-        if (!mainCtx || !mainCanvas || screenPreview.active()) return;
+        if (screenPreview.active()) return;
         const behind = mainBehind;
         if (!behind.full && !behind.damage) return;
-        mainBehind = { full: false, damage: null };
-        compositeLayersToMain(
-            mainCtx,
-            mainCanvas,
-            behind.full ? undefined : (behind.damage ?? undefined)
-        );
+        updateMain(behind.full ? undefined : (behind.damage ?? undefined));
     }
 
     /** Full rebuild without waiting for a frame; it absorbs pending work. */
     function compositeNow(): void {
         pendingFull = true;
-        composePending();
+        drawScreen(composePending);
         paintWrapTiles();
     }
 

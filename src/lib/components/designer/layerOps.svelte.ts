@@ -99,7 +99,6 @@ export function mergeLayerDown(layerId: string, history: HistoryPush): boolean {
         const { layers, canvasWidth, canvasHeight } = designerStore.state;
         const index = layers.findIndex((layer) => layer.id === layerId);
         const merged = mergeDownPixels(layers[index - 1], layers[index], canvasWidth, canvasHeight);
-        if (!merged) return false;
         const lower = layers[index - 1].id;
         designerStore.mergeLayerDown(layerId, merged);
         history('layerMerge', { layerIds: [lower] });
@@ -113,9 +112,7 @@ export function flattenImage(history: HistoryPush): void {
         const { layers, layerGroups, canvasWidth, canvasHeight } = designerStore.state;
         const target = layers[0];
         if (!target) return;
-        const merged =
-            mergedLayersPixels(layers, layerGroups, canvasWidth, canvasHeight) ??
-            new OffscreenCanvas(canvasWidth, canvasHeight);
+        const merged = mergedLayersPixels(layers, layerGroups, canvasWidth, canvasHeight);
         designerStore.mergeLayers(
             target.id,
             layers.map((layer) => layer.id),
@@ -138,7 +135,7 @@ export function mergeSelectedLayers(history: HistoryPush): void {
     const flat = selected.map((layer) => ({ ...layer, groupId: null }));
     const merged = mergedLayersPixels(flat, [], canvasWidth, canvasHeight);
     const target = selected.at(-1);
-    if (!merged || !target) return;
+    if (!target) return;
     designerStore.mergeLayers(
         target.id,
         selected.map((layer) => layer.id),
@@ -167,7 +164,7 @@ export function mergeVisibleLayers(history: HistoryPush): boolean {
         const { canvasWidth, canvasHeight, layerGroups } = designerStore.state;
         const merged = mergedLayersPixels(shown, layerGroups, canvasWidth, canvasHeight);
         const target = shown[0];
-        if (!merged || !target) return false;
+        if (!target) return false;
         designerStore.mergeLayers(
             target.id,
             shown.map((layer) => layer.id),
@@ -186,7 +183,6 @@ export function stampVisibleLayers(history: HistoryPush): boolean {
         const shown = documentShownLayers();
         if (shown.length === 0) return false;
         const merged = mergedLayersPixels(shown, layerGroups, canvasWidth, canvasHeight);
-        if (!merged) return false;
         designerStore.addLayer(get(t)('layers.stampName'));
         const layerId = designerStore.state.activeLayerId;
         if (!layerId) return false;

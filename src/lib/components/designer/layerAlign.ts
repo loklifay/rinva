@@ -1,6 +1,7 @@
 import type { IconName } from '#lib/icons.js';
 import type { Layer, PixelRect, Point, SelectionData } from '#lib/types/designer.js';
 import { designerStore } from '#lib/stores/designer.svelte.js';
+import { context2d } from './canvas2d';
 import { layerBounds } from './layerBounds';
 import { unionRect } from './pixelRect';
 import { bumpLayerPixels } from './pixelRevisions';
@@ -156,7 +157,7 @@ function shiftLayer(layer: Layer, shift: Point): boolean {
     const canvas = layer.kind === 'raster' ? layer.canvas : null;
     if (!canvas) return false;
     const moved = new OffscreenCanvas(canvas.width, canvas.height);
-    moved.getContext('2d')?.drawImage(canvas, shift.x, shift.y);
+    context2d(moved).drawImage(canvas, shift.x, shift.y);
     designerStore.replaceLayerCanvas(layer.id, moved);
     bumpLayerPixels(layer.id);
     return true;

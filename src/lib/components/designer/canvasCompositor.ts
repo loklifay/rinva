@@ -9,6 +9,7 @@ import type {
     PngBytes
 } from '#lib/types/designer.js';
 import { drawBlended } from './blendDraw';
+import { context2d } from './canvas2d';
 import { isCustomBlend } from './customBlend';
 import { applyCorrection, compositeReach, placeCorrection } from './corrections';
 import {
@@ -205,7 +206,7 @@ interface Render {
  * Slot buffer cleared and, in a partial rebuild, clipped to the rebuild area. `restore` drops
  * a clip left from an earlier rebuild.
  */
-function buffer(render: Render, depth: number): OffscreenCanvasRenderingContext2D | null {
+function buffer(render: Render, depth: number): OffscreenCanvasRenderingContext2D {
     return pooled(render, render.pool.canvases, depth);
 }
 
@@ -222,15 +223,14 @@ function pooled(
     canvases: OffscreenCanvas[],
     index: number,
     rect: PixelRect = render.area
-): OffscreenCanvasRenderingContext2D | null {
+): OffscreenCanvasRenderingContext2D {
     const { pool, w, h } = render;
     let canvas = canvases[index];
     if (!canvas || canvas.width !== w || canvas.height !== h) {
         canvas = new OffscreenCanvas(w, h);
         canvases[index] = canvas;
     }
-    const ctx = canvas.getContext('2d', { willReadFrequently: pool.readback });
-    if (!ctx) return null;
+    const ctx = context2d(canvas, { willReadFrequently: pool.readback });
     ctx.restore();
     ctx.save();
     ctx.globalAlpha = 1;
@@ -298,8 +298,8 @@ function layerMask(render: Render, layer: Layer): CanvasImageSource | null {
             render.pool.masks.get(layer.id),
             key
         );
-        if (refined) render.pool.masks.set(layer.id, refined);
-        mask = refined?.canvas ?? raw;
+        render.pool.masks.set(layer.id, refined);
+        mask = refined.canvas;
     }
     render.masks.set(layer.id, mask);
     return mask;
@@ -369,7 +369,7 @@ function maskedLayer(
     layer: Layer,
     pixels: PlacedPixels,
     slot: number
-): { content: PlacedPixels; style: LayerStyle | null } | null {
+): { content: PlacedPixels; style: LayerStyle | null } {
     const { w, h, source } = render;
     const shown = layer.maskVisible ? source.mask(layer, render.area) : null;
     const mask = shown ? null : layerMask(render, layer);
@@ -378,7 +378,6 @@ function maskedLayer(
 
     if (role === 'shown' && shown) {
         const ctx = buffer(render, slot + SLOT.prepared);
-        if (!ctx) return null;
         ctx.fillStyle = '#000000';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(shown, 0, 0);
@@ -387,7 +386,6 @@ function maskedLayer(
 
     if (role !== 'clips' || !mask) return { content: pixels, style };
     const ctx = buffer(render, slot + SLOT.prepared);
-    if (!ctx) return null;
     drawPlaced(ctx, pixels);
     keepInside(ctx, mask);
     return { content: atOrigin(ctx.canvas), style };
@@ -407,7 +405,6 @@ function applyAdjustmentLayer(
     if (!layer.adjustment) return;
     const { area, source } = render;
     const ctx = buffer(render, slot + SLOT.prepared);
-    if (!ctx) return;
 
     const pixels = base.getImageData(area.x, area.y, area.width, area.height);
     if (render.inspect?.layerId === layer.id) render.inspect.onInput(pixels);
@@ -463,9 +460,8 @@ function clipShape(
     layer: Layer,
     pixels: PlacedPixels,
     slot: number
-): CanvasImageSource | null {
+): CanvasImageSource {
     const ctx = buffer(render, slot + SLOT.clipShape);
-    if (!ctx) return null;
     drawPlaced(ctx, pixels);
     const mask = layerMask(render, layer);
     if (mask) keepInside(ctx, mask);
@@ -484,9 +480,8 @@ function drawLayerInto(
     slot: number
 ): void {
     const pixels = layerContent(render, layer, slot);
-    const prepared = pixels && maskedLayer(render, layer, pixels, slot);
-    if (!prepared) return;
-    const { content, style } = prepared;
+    if (!pixels) return;
+    const { content, style } = maskedLayer(render, layer, pixels, slot);
     const blend = { mode: layer.blendMode, opacity: layer.opacity };
 
     if (!style) {
@@ -495,7 +490,6 @@ function drawLayerInto(
             return;
         }
         const ctx = buffer(render, slot + SLOT.clipped);
-        if (!ctx) return;
         drawPlaced(ctx, content);
         keepInside(ctx, shape);
         drawWith(render, into, atOrigin(ctx.canvas), layer.opacity, layer.blendMode);
@@ -507,7 +501,6 @@ function drawLayerInto(
         return;
     }
     const patch = buffer(render, slot + SLOT.clipped);
-    if (!patch) return;
     patch.drawImage(into.canvas, 0, 0);
     placeStyledLayer(patch, content, style, styleFrame(render), styleScratch(render), blend);
     placeCorrection(into, patch, [shape], 1, 'source-over', () =>
@@ -531,16 +524,13 @@ function compositeClipRun(
         return;
     }
     const pixels = layerContent(render, base, slot);
-    const prepared = pixels && maskedLayer(render, base, pixels, slot);
-    if (!pixels || !prepared) return;
-    const { content, style } = prepared;
+    if (!pixels) return;
+    const { content, style } = maskedLayer(render, base, pixels, slot);
 
     const run = buffer(render, slot + SLOT.clipRun);
-    if (!run) return;
     if (style) drawStyledBody(run, content, style, styleFrame(render), styleScratch(render));
     else drawPlaced(run, content);
     const shape = clipShape(render, base, pixels, slot);
-    if (!shape) return;
     for (const layer of clipped) {
         if (layer.kind === 'adjustment') applyAdjustmentLayer(render, run, layer, shape, slot);
         else drawLayerInto(render, run, layer, shape, slot);
@@ -602,7 +592,6 @@ function compositeGroup(
     const inner = slot + SLOTS_PER_LEVEL;
     if (placement === 'isolated' && group.blendMode !== 'pass-through') {
         const groupCtx = buffer(render, slot + SLOT.group);
-        if (!groupCtx) return;
         compositeUnitList(render, groupCtx, units, inner);
         drawWith(render, target, atOrigin(groupCtx.canvas), group.opacity, group.blendMode);
         return;
@@ -614,7 +603,6 @@ function compositeGroup(
 
     const before = buffer(render, slot + SLOT.group);
     const after = buffer(render, slot + SLOT.clipRun);
-    if (!before || !after) return;
     before.drawImage(target.canvas, 0, 0);
     compositeUnitList(render, target, units, inner);
     after.drawImage(target.canvas, 0, 0);
@@ -646,7 +634,8 @@ function compositeUnitList(
  * use it. It works in buffers because adjustment layers must read the accumulated result.
  *
  * With `damage` only the damaged area plus style reach is rebuilt. Anything but a pixel change
- * in one layer (visibility, modes, styles, order) needs a full rebuild.
+ * in one layer (visibility, modes, styles, order) needs a full rebuild. A refused canvas context
+ * throws before `ctx` is touched.
  */
 export function compositeLayers(
     ctx: Target2D,
@@ -662,6 +651,8 @@ export function compositeLayers(
          * Its pixels change without revision bumps, so it and layers above keep no checkpoints.
          */
         editing?: string;
+        /** `false` ignores mask-only display. */
+        maskView?: boolean;
     } = {}
 ): void {
     if (w === 0 || h === 0) {
@@ -712,9 +703,9 @@ export function compositeLayers(
         }
     }
     const root = buffer(render, 0);
-    if (!root) return;
 
-    compositeRoot(render, root, compositeUnits(renderTree(state.layers, state.layerGroups)), {
+    const layers = options.maskView === false ? withoutMaskView(state.layers) : state.layers;
+    compositeRoot(render, root, compositeUnits(renderTree(layers, state.layerGroups)), {
         damage,
         out,
         editing: options.editing ?? null
@@ -834,7 +825,10 @@ function compositeRoot(
     );
 }
 
-/** Copies the flatten into a checkpoint; `out` limits it to that rectangle. */
+/**
+ * `out` limits the copy to that rectangle. Without a context there is no checkpoint, and the
+ * flatten itself stays valid.
+ */
 function storeCheckpoint(
     render: Render,
     root: OffscreenCanvasRenderingContext2D,
@@ -861,12 +855,7 @@ function storeCheckpoint(
  * Pixels of the lower layer after Merge Down. Both layers go through the document flatten path;
  * the lower layer is drawn without its own opacity and mode, which stay on the merged layer.
  */
-export function mergeDownPixels(
-    lower: Layer,
-    upper: Layer,
-    w: number,
-    h: number
-): OffscreenCanvas | null {
+export function mergeDownPixels(lower: Layer, upper: Layer, w: number, h: number): OffscreenCanvas {
     const base: Layer = {
         ...lower,
         visible: true,
@@ -886,25 +875,26 @@ export function mergeDownPixels(
 }
 
 /**
- * Pixels of `layers` flattened into one, for Merge Selected, Merge Visible and Stamp. Same path
- * as [`mergeDownPixels`]; hidden layers and groups are excluded. Mask-only display is ignored.
+ * Pixels of `layers` flattened into one, for Merge Selected, Merge Visible and Stamp. Same path as
+ * [`mergeDownPixels`], without hidden layers and groups.
  */
 export function mergedLayersPixels(
     layers: Layer[],
     groups: LayerGroup[],
     w: number,
     h: number
-): OffscreenCanvas | null {
-    const shown = layers.map((layer) =>
-        layer.maskVisible ? { ...layer, maskVisible: false } : layer
-    );
-    return mergedItems(renderTree(shown, groups), w, h);
+): OffscreenCanvas {
+    return mergedItems(renderTree(withoutMaskView(layers), groups), w, h);
 }
 
-function mergedItems(items: RenderItem[], w: number, h: number): OffscreenCanvas | null {
+/** Layers as a file or a merge sees them: mask-only display is a screen mode. */
+function withoutMaskView(layers: readonly Layer[]): Layer[] {
+    return layers.map((layer) => (layer.maskVisible ? { ...layer, maskVisible: false } : layer));
+}
+
+function mergedItems(items: RenderItem[], w: number, h: number): OffscreenCanvas {
     const canvas = new OffscreenCanvas(w, h);
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return null;
+    const ctx = context2d(canvas, { willReadFrequently: true });
     const render: Render = {
         pool: createCompositePool(),
         source: documentSource,
@@ -928,10 +918,10 @@ export function compositeLayerSubset(
     layers: readonly Layer[],
     w: number,
     h: number
-): OffscreenCanvas | null {
-    const items: RenderItem[] = layers.map((layer) => ({
+): OffscreenCanvas {
+    const items: RenderItem[] = withoutMaskView(layers).map((layer) => ({
         kind: 'layer',
-        layer: { ...layer, groupId: null, maskVisible: false }
+        layer: { ...layer, groupId: null }
     }));
     return mergedItems(items, w, h);
 }
@@ -955,9 +945,7 @@ export function snapshotComposite(
 ): OffscreenCanvas | null {
     if (!mainCtx || width === 0 || height === 0) return null;
     const snapshot = new OffscreenCanvas(width, height);
-    const snapshotCtx = snapshot.getContext('2d');
-    if (!snapshotCtx) return null;
-    snapshotCtx.drawImage(mainCtx.canvas, 0, 0);
+    context2d(snapshot).drawImage(mainCtx.canvas, 0, 0);
     return snapshot;
 }
 
@@ -978,11 +966,10 @@ function buildComposite(
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = canvasWidth;
     tempCanvas.height = canvasHeight;
-    const tempCtx = tempCanvas.getContext('2d');
-    if (!tempCtx) return null;
+    const tempCtx = context2d(tempCanvas);
 
     if (fromLayers) {
-        compositeLayers(tempCtx, canvasWidth, canvasHeight);
+        compositeLayers(tempCtx, canvasWidth, canvasHeight, { maskView: false });
     } else {
         tempCtx.drawImage(mainCanvas, 0, 0);
     }
@@ -995,8 +982,7 @@ function resampled(source: HTMLCanvasElement, width: number, height: number): HT
     const target = document.createElement('canvas');
     target.width = width;
     target.height = height;
-    const ctx = target.getContext('2d');
-    if (!ctx) return source;
+    const ctx = context2d(target);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(source, 0, 0, width, height);

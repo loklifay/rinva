@@ -1,4 +1,5 @@
 import type { Layer, PixelRect } from '#lib/types/designer.js';
+import { context2d } from './canvas2d';
 import { registerScratch } from './scratchBuffers';
 
 /** Mask density and feather; they never touch mask pixels and apply to a copy at compositing. */
@@ -138,15 +139,14 @@ export interface RefinedMask {
 let readBuffer: OffscreenCanvas | null = null;
 registerScratch(() => (readBuffer = null));
 
-function readCoverage(raw: CanvasImageSource, region: PixelRect): Uint8Array | null {
+function readCoverage(raw: CanvasImageSource, region: PixelRect): Uint8Array {
     if (!readBuffer || readBuffer.width < region.width || readBuffer.height < region.height) {
         readBuffer = new OffscreenCanvas(
             Math.max(region.width, readBuffer?.width ?? 0),
             Math.max(region.height, readBuffer?.height ?? 0)
         );
     }
-    const ctx = readBuffer.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return null;
+    const ctx = context2d(readBuffer, { willReadFrequently: true });
     ctx.clearRect(0, 0, region.width, region.height);
     ctx.drawImage(raw, -region.x, -region.y);
     const pixels = ctx.getImageData(0, 0, region.width, region.height).data;
@@ -168,7 +168,7 @@ export function refineLayerMask(
     scale: number,
     entry: RefinedMask | undefined,
     key: string | null
-): RefinedMask | null {
+): RefinedMask {
     let target = entry;
     if (!target || target.canvas.width !== width || target.canvas.height !== height) {
         target = { canvas: new OffscreenCanvas(width, height), key: null };
@@ -187,8 +187,7 @@ export function refineLayerMask(
     }
 
     const coverage = readCoverage(raw, region);
-    const ctx = target.canvas.getContext('2d');
-    if (!coverage || !ctx) return null;
+    const ctx = context2d(target.canvas);
     const refined = refineCoverage(
         coverage,
         region.width,
@@ -218,7 +217,5 @@ export function effectiveLayerMask(
     if (!layer.mask) return null;
     if (!refinesMask(layer)) return layer.mask;
     const full = { x: 0, y: 0, width, height };
-    return (
-        refineLayerMask(layer.mask, layer, full, width, height, 1, undefined, '')?.canvas ?? null
-    );
+    return refineLayerMask(layer.mask, layer, full, width, height, 1, undefined, '').canvas;
 }
