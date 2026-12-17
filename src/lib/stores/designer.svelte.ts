@@ -385,23 +385,23 @@ function createDesignerStore() {
         state.historyMemoryBytes = pixelBytes + detached;
     }
 
-    /** Snapshots are never evicted, but their buffers count toward the budget and push entries out. */
+    /**
+     * Snapshots are never evicted, but their buffers count toward the budget and push entries out.
+     * The current entry always stays: the entries around it are differences from the document.
+     */
     function enforceHistoryLimits(): void {
         refreshHistoryMemory();
         const historyLimit = Math.max(
             HISTORY_MIN_ENTRIES,
             settingsStore.state.designer.historyLimit
         );
-        if (state.history.length > historyLimit) {
-            dropOldest(state.history.length - historyLimit);
-        }
-
         const memoryBudget = settingsStore.state.designer.historyMemoryLimitMb * 1024 * 1024;
         while (
-            state.historyMemoryBytes > memoryBudget &&
-            state.history.length > HISTORY_MIN_ENTRIES
+            state.history.length > historyLimit ||
+            (state.historyMemoryBytes > memoryBudget && state.history.length > HISTORY_MIN_ENTRIES)
         ) {
-            dropOldest(1);
+            if (state.historyIndex > 0) dropOldest();
+            else dropNewest();
         }
         forgetLostSource();
     }
@@ -415,15 +415,11 @@ function createDesignerStore() {
     }
 
     /** The new first entry also loses its pixels: there is nothing to undo to, and they never reach the canvas. */
-    function dropOldest(count: number): void {
-        for (const dropped of state.history.slice(0, count)) releaseEntry(dropped);
-        const [first, ...rest] = state.history.slice(count);
-        state.historyIndex = Math.max(0, state.historyIndex - count);
-        if (!first) {
-            state.history = [];
-            refreshHistoryMemory();
-            return;
-        }
+    function dropOldest(): void {
+        const [dropped, first, ...rest] = state.history;
+        if (!dropped || !first) return;
+        releaseEntry(dropped);
+        state.historyIndex -= 1;
         releaseEntry(first);
         const stripped: HistoryEntry = {
             ...first,
@@ -438,6 +434,15 @@ function createDesignerStore() {
         const at = entryRevisions.get(first);
         if (at !== undefined) entryRevisions.set(stripped, at);
         state.history = [stripped, ...rest];
+        refreshHistoryMemory();
+    }
+
+    /** Gives up the farthest redo step. */
+    function dropNewest(): void {
+        const dropped = state.history.at(-1);
+        if (!dropped) return;
+        releaseEntry(dropped);
+        state.history = state.history.slice(0, -1);
         refreshHistoryMemory();
     }
 

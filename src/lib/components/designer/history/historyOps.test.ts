@@ -1223,6 +1223,32 @@ describe('history snapshots', () => {
             settingsStore.state.designer.historyMemoryLimitMb = budget;
         }
     });
+
+    it('a snapshot taken after an undo drops the farthest redo steps, and redo still matches the pixels', () => {
+        const fills = [10, 20, 30, 40, 50, 60, 70];
+        for (const value of fills) {
+            paint({ x: 0, y: 0, width: WIDTH, height: HEIGHT }, value);
+            ops.saveHistoryState('fill');
+        }
+        for (let step = 0; step < 6; step++) undo();
+        const budget = settingsStore.state.designer.historyMemoryLimitMb;
+        settingsStore.state.designer.historyMemoryLimitMb = 1;
+        try {
+            snapshot('Early');
+        } finally {
+            settingsStore.state.designer.historyMemoryLimitMb = budget;
+        }
+
+        expect(designerStore.state.history).toHaveLength(5);
+        expect(designerStore.state.historyIndex).toBe(0);
+        expect(pixelAt(5, 5)).toBe(10);
+        redo();
+        expect(pixelAt(5, 5)).toBe(20);
+        redo();
+        expect(pixelAt(5, 5)).toBe(30);
+        undo();
+        expect(pixelAt(5, 5)).toBe(20);
+    });
 });
 
 describe('history brush source', () => {
