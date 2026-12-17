@@ -566,16 +566,16 @@ function createGalleryStore() {
 
     /**
      * The entry that takes the place of a vanished one at `index`: the nearest browsable entry
-     * forward, then backward. Without any, the clamped index.
+     * in the browsing direction, then in the opposite one. Without any, the clamped index.
      */
     function successorAt(index: number): number {
         const images = state.images;
-        for (let forward = index; forward < images.length; forward += 1) {
-            if (passesFilter(images[forward])) return forward;
-        }
-        for (let backward = Math.min(index, images.length) - 1; backward >= 0; backward -= 1) {
-            if (passesFilter(images[backward])) return backward;
-        }
+        const forward = images.findIndex((image, i) => i >= index && passesFilter(image));
+        const backward = images.findLastIndex((image, i) => i < index && passesFilter(image));
+        const [preferred, fallback] =
+            browsingStep === 1 ? [forward, backward] : [backward, forward];
+        if (preferred >= 0) return preferred;
+        if (fallback >= 0) return fallback;
         return Math.min(index, Math.max(0, images.length - 1));
     }
 
@@ -624,16 +624,21 @@ function createGalleryStore() {
 
     function beginOperation(): number {
         state.pendingPath = null;
+        browsingStep = 1;
         return ++currentOperationId;
     }
 
     /** Counts user moves, so a listing can tell a move from the position it started at. */
     let userMoves = 0;
 
+    /** Direction of the last `next` or `prev`. Any other move or open resets it to forward. */
+    let browsingStep: 1 | -1 = 1;
+
     /** A user choice overrides a file still waiting for its entry. */
-    function choose(index: number) {
+    function choose(index: number, step: 1 | -1 = 1) {
         state.pendingPath = null;
         state.currentIndex = index;
+        browsingStep = step;
         userMoves += 1;
     }
 
@@ -714,7 +719,7 @@ function createGalleryStore() {
         return opId !== currentOperationId || state.directory !== directory;
     }
 
-    /** The index follows the file, not the position; a vanished file is replaced by the next one. */
+    /** The index follows the file, not the position. A vanished file gives way to its successor. */
     function publish(nextImages: ImageEntry[], hasNewFiles: boolean, opId: number) {
         const previousIndex = state.currentIndex;
         const currentPath = state.images[previousIndex]?.path ?? null;
@@ -1385,7 +1390,7 @@ function createGalleryStore() {
 
         prev(loop: boolean = true) {
             const index = seek(state.currentIndex, -1, loop);
-            if (index !== null) choose(index);
+            if (index !== null) choose(index, -1);
         },
 
         goTo(index: number) {

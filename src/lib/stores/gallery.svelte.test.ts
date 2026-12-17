@@ -372,6 +372,70 @@ describe('galleryStore', () => {
             expect(galleryStore.state.currentIndex).toBe(3);
         });
 
+        describe('the browsing direction picks the replacement', () => {
+            it('a series of deletions after prev() keeps moving back', () => {
+                galleryStore.state.currentIndex = 4;
+                galleryStore.prev();
+
+                galleryStore.removeImage('C:\\test\\d.webp');
+                expect(galleryStore.currentImage?.name).toBe('c.gif');
+
+                galleryStore.removeImage('C:\\test\\c.gif');
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+
+            it('next() after prev() turns it forward again', () => {
+                galleryStore.state.currentIndex = 2;
+                galleryStore.prev();
+                galleryStore.next();
+
+                galleryStore.removeImage('C:\\test\\c.gif');
+
+                expect(galleryStore.currentImage?.name).toBe('d.webp');
+            });
+
+            it('a jump to a file resets it to forward', () => {
+                galleryStore.state.currentIndex = 4;
+                galleryStore.prev();
+                galleryStore.goToPath('C:\\test\\c.gif');
+
+                galleryStore.removeImage('C:\\test\\c.gif');
+
+                expect(galleryStore.currentImage?.name).toBe('d.webp');
+            });
+
+            it('opening another folder resets it to forward', async () => {
+                galleryStore.state.currentIndex = 4;
+                galleryStore.prev();
+                await galleryStore.openDirectory('C:\\test');
+                galleryStore.state.images = [...sampleImages];
+                galleryStore.state.currentIndex = 2;
+
+                galleryStore.removeImage('C:\\test\\c.gif');
+
+                expect(galleryStore.currentImage?.name).toBe('d.webp');
+            });
+
+            it('at the start after prev() the next image is shown', () => {
+                galleryStore.state.currentIndex = 1;
+                galleryStore.prev();
+
+                galleryStore.removeImage('C:\\test\\a.png');
+
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+
+            it('a file deleted outside the app follows it too', async () => {
+                galleryStore.state.currentIndex = 3;
+                galleryStore.prev();
+                await mockDisk(sampleImages.filter((image) => image.name !== 'c.gif'));
+
+                await galleryStore.syncDirectory();
+
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+        });
+
         describe('an archive next to the removed image is skipped', () => {
             const archive = {
                 ...sampleImages[0],
