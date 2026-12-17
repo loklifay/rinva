@@ -1144,6 +1144,32 @@ describe('guides', () => {
     });
 });
 
+describe('mask of a layer without its own pixels', () => {
+    it('a stroke on it is undone and redone', () => {
+        designerStore.addAdjustmentLayer({ kind: 'invert' }, 'Invert');
+        const id = designerStore.state.activeLayerId!;
+        designerStore.addLayerMask(id);
+        ops.saveHistoryState('layerAdd', { layerIds: [] });
+        designerStore.setLayerName(id, 'Renamed');
+        ops.saveHistoryState('layerRename', { layerIds: [] });
+        const coverage = () => {
+            const mask = designerStore.getActiveLayer()?.mask?.getContext('2d');
+            return mask?.getImageData(5, 5, 1, 1).data[3];
+        };
+
+        ops.markDirty({ x: 0, y: 0, width: 10, height: 10 }, 'mask');
+        designerStore.getActiveLayer()?.mask?.getContext('2d')?.clearRect(0, 0, 10, 10);
+        ops.saveHistoryState('maskPaint');
+        expect(coverage()).toBe(0);
+
+        undo();
+        expect(coverage()).toBe(255);
+
+        redo();
+        expect(coverage()).toBe(0);
+    });
+});
+
 describe('content-aware fill sampling area', () => {
     it.each([
         ['a flip', { flipX: true }],

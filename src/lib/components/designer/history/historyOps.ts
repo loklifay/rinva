@@ -292,12 +292,15 @@ export function createHistoryOps(deps: HistoryOpsDeps): HistoryOps {
         addRect(dirty[surface], rect, tileGrid(width, height));
     }
 
-    /** Pixels before the step: the mirror for the active layer, else the pre-edit canvas. */
+    /**
+     * Pixels before the step: the mirror for the active layer, else the pre-edit canvas. A layer
+     * without its own pixels has only a mask in the mirror.
+     */
     function beforeOf(layer: Layer): {
         image: OffscreenCanvas | null;
         mask: OffscreenCanvas | null;
     } | null {
-        if (layer.id === mirrorLayerId && mirrorImage) {
+        if (layer.id === mirrorLayerId && (mirrorImage || mirrorMask)) {
             return { image: mirrorImage, mask: mirrorMask };
         }
         const shot = preEdit.get(layer.id);
