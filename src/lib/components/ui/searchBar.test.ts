@@ -56,6 +56,16 @@ describe('search bar', () => {
         expect(input.getAttribute('aria-label')).toBe('Search photos');
     });
 
+    it('Enter steps through the matches', () => {
+        const onStep = vi.fn();
+        const input = render({ value: 'cat', onStep });
+
+        press(input, { key: 'Enter' });
+        press(input, { key: 'Enter', shiftKey: true });
+
+        expect(onStep.mock.calls).toEqual([[1], [-1]]);
+    });
+
     it('typed text reaches the owner', () => {
         const onInput = vi.fn();
         const input = render({ onInput });

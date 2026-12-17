@@ -17,7 +17,7 @@
     import { uiScale } from '#lib/stores/uiScale.svelte.js';
     import { interfaceZoom } from '#lib/interfaceScale.js';
     import { clipboardStore } from '#lib/stores/clipboard.svelte.js';
-    import { openFromClipboard } from '#lib/services/open-image.js';
+    import { openFromClipboard, openImage } from '#lib/services/open-image.js';
     import { contextMenuStore, type ContextMenuEntry } from '#lib/stores/contextMenu.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { actionBatchRunning } from '#lib/services/action-batch.svelte.js';
@@ -35,6 +35,7 @@
     import type GalleryViewComponent from '#lib/components/gallery/GalleryView.svelte';
     import ImageCanvas from '#lib/components/viewer/ImageCanvas.svelte';
     import ImageControls from '#lib/components/viewer/ImageControls.svelte';
+    import { searchMatchAfter } from '#lib/components/viewer/searchMatch.js';
     import FrameBar from '#lib/components/viewer/FrameBar.svelte';
     import MarksBar from '#lib/components/viewer/MarksBar.svelte';
     import NavigationOverlay from '#lib/components/viewer/NavigationOverlay.svelte';
@@ -170,8 +171,22 @@
         searchQuery = '';
     }
 
+    /** Enter after a changed query opens the first match, not the one after the current file. */
+    let searchStepped = false;
+
     function handleSearchInput(value: string) {
         searchQuery = value;
+        searchStepped = false;
+    }
+
+    function openSearchMatch(step: 1 | -1) {
+        if (!searchQuery) return;
+        const paths = filteredImages.map((image) => image.path);
+        const current = paths.indexOf(galleryStore.currentImage?.path ?? '');
+        const target = searchMatchAfter(current, paths.length, step, searchStepped);
+        if (target === null) return;
+        searchStepped = true;
+        openImage(paths[target]);
     }
 
     /** Opens only on the frame of the selected file. A frame still loading may belong to another. */
@@ -1025,6 +1040,7 @@
                         bind:this={searchBarRef}
                         value={searchQuery}
                         onInput={handleSearchInput}
+                        onStep={openSearchMatch}
                         onClose={closeSearch}
                         placeholder={$t('search.placeholder')}
                     />
@@ -1043,6 +1059,7 @@
                 bind:this={searchBarRef}
                 value={searchQuery}
                 onInput={handleSearchInput}
+                onStep={openSearchMatch}
                 onClose={closeSearch}
                 placeholder={$t('search.placeholder')}
             />

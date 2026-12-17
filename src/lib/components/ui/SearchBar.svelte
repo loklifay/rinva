@@ -8,9 +8,11 @@
         placeholder?: string;
         onInput?: (value: string) => void;
         onClose?: () => void;
+        /** Enter asks for the next match, Shift+Enter for the previous one. */
+        onStep?: (step: 1 | -1) => void;
     }
 
-    let { value = '', placeholder, onInput, onClose }: Props = $props();
+    let { value = '', placeholder, onInput, onClose, onStep }: Props = $props();
     let inputRef: HTMLInputElement | undefined = $state();
 
     function handleInput(e: Event) {
@@ -24,6 +26,13 @@
             e.preventDefault();
             e.stopPropagation();
             onClose?.();
+            return;
+        }
+
+        if (e.key === 'Enter' && onStep && !e.isComposing) {
+            e.preventDefault();
+            e.stopPropagation();
+            onStep(e.shiftKey ? -1 : 1);
             return;
         }
 
