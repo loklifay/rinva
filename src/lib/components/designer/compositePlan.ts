@@ -1,5 +1,12 @@
 import { blendModeToComposite } from './blendCatalog';
-import type { BlendMode, Layer, LayerGroup, LayerStyle, PixelRect } from '#lib/types/designer.js';
+import type {
+    BlendMode,
+    GlobalLight,
+    Layer,
+    LayerGroup,
+    LayerStyle,
+    PixelRect
+} from '#lib/types/designer.js';
 import { hasStyle } from './layerStyles';
 import { maskDensity, maskFeather } from './maskProperties';
 import { smartFiltersSuspended } from './smartObjects';
@@ -169,6 +176,23 @@ export function layerPrint(layer: Layer): string {
         idOf(layer.colorize),
         Number(smartFiltersSuspended(layer.id))
     ].join(':');
+}
+
+/** Print of everything but pixels that the flatten of the whole document depends on. */
+export function documentPrint(
+    layers: readonly Layer[],
+    groups: readonly LayerGroup[],
+    light: GlobalLight
+): string {
+    return [
+        idOf(light),
+        ...layers.map((layer) => `${layerPrint(layer)}:${layer.groupId}`),
+        ...groups.map((group) =>
+            [group.id, Number(group.visible), group.opacity, group.blendMode, group.parentId].join(
+                ':'
+            )
+        )
+    ].join('|');
 }
 
 /** Print of a unit; pushes the layers whose pixel revisions it reads onto `layers`. */

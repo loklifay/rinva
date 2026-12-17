@@ -54,6 +54,7 @@ function sourcePrint(source: Layer): string {
         idOf(source.text),
         idOf(source.shape),
         idOf(source.smart),
+        idOf(source.colorize),
         Number(smartFiltersSuspended(source.id))
     ].join(':');
 }

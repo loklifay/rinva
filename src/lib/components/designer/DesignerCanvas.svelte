@@ -59,6 +59,7 @@
     import { createHistoryOps } from './history/historyOps';
     import { bumpAllLayerPixels, bumpLayerPixels } from './pixelRevisions';
     import { withCloneDamage } from './cloneLayers';
+    import { documentPrint } from './compositePlan';
     import { createPointerInput, wheelGesture } from './pointerInput';
     import { createDocumentOps } from './documentOps';
     import {
@@ -1926,52 +1927,16 @@
             scheduleComposite();
         });
     });
-    /** Layer and group fields the flatten depends on, in stack order. */
-    function compositingFields(): unknown[] {
-        return [
-            ...designerStore.state.layers.flatMap((l) => [
-                l.id,
-                l.visible,
-                l.opacity,
-                l.blendMode,
-                l.maskEnabled,
-                l.maskVisible,
-                l.maskDensity,
-                l.maskFeather,
-                l.clipped,
-                l.groupId,
-                l.style,
-                l.adjustment,
-                l.text,
-                l.shape,
-                l.smart,
-                l.clone,
-                l.canvas,
-                l.mask
-            ]),
-            '|',
-            designerStore.state.globalLight,
-            ...designerStore.state.layerGroups.flatMap((g) => [
-                g.id,
-                g.visible,
-                g.opacity,
-                g.blendMode,
-                g.parentId
-            ])
-        ];
-    }
 
-    let sceneFields: unknown[] = [];
+    let scenePrint = '';
 
-    // History navigation also triggers this effect and flattens what it touched itself, so
-    // fields are compared with the previous run to avoid an extra full rebuild.
+    // History navigation triggers this effect too, after flattening what it touched itself.
     $effect(() => {
-        const fields = compositingFields();
-        const changed =
-            fields.length !== sceneFields.length ||
-            fields.some((value, index) => value !== sceneFields[index]);
-        sceneFields = fields;
-        if (changed && fields.length > 1) untrack(() => scheduleComposite());
+        const { layers, layerGroups, globalLight } = designerStore.state;
+        const print = documentPrint(layers, layerGroups, globalLight);
+        if (print === scenePrint) return;
+        scenePrint = print;
+        untrack(() => scheduleComposite());
     });
 
     // The frame and nodes also change outside the tool: options bar, paths panel, undo.

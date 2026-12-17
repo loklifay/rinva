@@ -4,7 +4,9 @@ import type { Layer } from '#lib/types/designer.js';
 import { installFakeCanvas } from './history/fakeCanvas';
 import { contentRevision, newCloneLayer, withCloneDamage } from './cloneLayers';
 import { bumpLayerPixels } from './pixelRevisions';
+import { newColorizeMask } from './colorizeMask';
 import { convertToSmartObject } from './smartObjectOps';
+import { sharedSurface } from './smartObjects';
 import { layerPixels, translation } from './vectorLayers';
 
 installFakeCanvas();
@@ -72,6 +74,22 @@ describe('clone layer', () => {
         bumpLayerPixels(sourceId);
 
         expect(contentRevision(cloneId)).not.toBe(before);
+    });
+
+    it('shows a new colorize result of its source', () => {
+        designerStore.setLayerColorize(sourceId, newColorizeMask());
+        const before = pixelsOf(layerOf(cloneId));
+        const result = new OffscreenCanvas(SIZE, SIZE);
+        noise(result, 5);
+
+        designerStore.setLayerColorize(sourceId, {
+            ...newColorizeMask(),
+            showHints: false,
+            result: sharedSurface(result)
+        });
+
+        expect(pixelsOf(layerOf(cloneId))).not.toEqual(before);
+        expect(pixelsOf(layerOf(cloneId))).toEqual(pixelsOf(layerOf(sourceId), 12, 6));
     });
 
     it('a clone of a clone points to the original source with the same matrix', () => {

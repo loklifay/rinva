@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import type { Layer, LayerGroup, PixelRect } from '#lib/types/designer.js';
+import { newColorizeMask } from './colorizeMask';
 import {
     compositeUnits,
     compositeWithCheckpoints,
     correctionPlacement,
+    documentPrint,
     isVisibleAdjustment,
     maskRole,
     renderTree,
@@ -56,6 +58,32 @@ function shape(items: RenderItem[]): string {
         )
         .join(',');
 }
+
+describe('document print', () => {
+    const LIGHT = { angle: 120, altitude: 30 };
+
+    it('changes when only the colorize result changes', () => {
+        const hints = { ...layer('hints'), colorize: newColorizeMask() };
+        const before = documentPrint([hints], [], LIGHT);
+
+        const updated = {
+            ...hints,
+            colorize: { ...hints.colorize, colors: ['#ff0000'] }
+        };
+
+        expect(documentPrint([hints], [], LIGHT)).toBe(before);
+        expect(documentPrint([updated], [], LIGHT)).not.toBe(before);
+    });
+
+    it('does not depend on names, locks and collapsed groups', () => {
+        const before = documentPrint([layer('a', 'g')], [group('g')], LIGHT);
+
+        const renamed = { ...layer('a', 'g'), name: 'Renamed', locked: true };
+        const collapsed = { ...group('g'), collapsed: true };
+
+        expect(documentPrint([renamed], [collapsed], LIGHT)).toBe(before);
+    });
+});
 
 describe('flatten tree', () => {
     it('layers without groups follow the document order', () => {
