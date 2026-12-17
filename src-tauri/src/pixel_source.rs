@@ -181,7 +181,11 @@ fn developed_dimensions(_path: &str) -> Option<(u32, u32)> {
 fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, CarriedMetadata) {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
-    let exif = decoder.exif_metadata().ok().flatten();
+    // The decoder sees only `eXIf`, and the viewer ignores an orientation stored elsewhere.
+    let exif = decoder.exif_metadata().ok().flatten().or_else(|| {
+        let block = crate::commands::exif::png_exif_block(path)?;
+        crate::bmff_metadata::tiff_block(&block, 0)
+    });
     let carried = crate::xmp::packet_to_carry(path);
     let xmp = carried
         .packet
@@ -242,7 +246,7 @@ fn jxl_metadata(image: &jxl_oxide::JxlImage) -> (Option<Vec<u8>>, crate::bmff_me
 /// orientation reset for the upright frame. A sidecar packet is merged over the embedded one.
 fn foreign_codec_metadata(path: &str, ext: &str) -> Option<CarriedMetadata> {
     let (icc, embedded) = match ext {
-        "jxl" => jxl_metadata(&jxl_oxide::JxlImage::builder().open(path).ok()?),
+        "jxl" => jxl_metadata(crate::bmff_metadata::jxl_with_boxes(path)?.image()),
         #[cfg(target_os = "windows")]
         "heic" | "heif" | "avif" => (
             crate::windows_wic::color_profile(path),
@@ -794,9 +798,13 @@ impl<'a> ExifBlock<'a> {
     /// Offset of the `tag` entry in the directory at offset `ifd`.
     fn entry(&self, ifd: usize, tag: u16) -> Option<usize> {
         let count = usize::from(self.u16_at(ifd)?);
+        self.entries(ifd, tag, count).next()
+    }
+
+    fn entries(&self, ifd: usize, tag: u16, count: usize) -> impl Iterator<Item = usize> + '_ {
         (0..count)
-            .map(|index| ifd + 2 + index * ENTRY_SIZE)
-            .find(|&entry| self.u16_at(entry) == Some(tag))
+            .map(move |index| ifd + 2 + index * ENTRY_SIZE)
+            .filter(move |&entry| self.u16_at(entry) == Some(tag))
     }
 
     /// Unlinks the thumbnail directory and zeroes it and the thumbnail bytes. Returns the length
@@ -946,15 +954,20 @@ impl<'a> ExifBlock<'a> {
         Some(())
     }
 
-    /// Unlinks the GPS directory and zeroes it and its values, as the block is not rebuilt.
-    /// `None` if the block does not parse and may still hold coordinates.
+    /// Unlinks the GPS directory and zeroes it and its values. `None` if the block does not parse
+    /// or points to several GPS directories, so it may still hold coordinates.
     fn drop_gps(&mut self) -> Option<()> {
         let ifd = self.first_ifd()?;
         let count = usize::from(self.u16_at(ifd)?);
         let entries_end = ifd.checked_add(2 + count * ENTRY_SIZE)?;
         self.u32_at(entries_end)?;
-        let Some(pointer) = self.entry(ifd, TAG_GPS_IFD) else {
-            return Some(());
+        let pointer = {
+            let mut pointers = self.entries(ifd, TAG_GPS_IFD, count);
+            match (pointers.next(), pointers.next()) {
+                (None, _) => return Some(()),
+                (Some(pointer), None) => pointer,
+                (Some(_), Some(_)) => return None,
+            }
         };
         self.erase_directory(usize::try_from(self.u32_at(pointer + 8)?).ok()?)?;
         let tail_end = entries_end + 4;
@@ -1130,6 +1143,36 @@ mod tests {
         let exif_ifd = block.entry(8, TAG_EXIF_IFD).expect("exif entry");
         assert_eq!(block.u32_at(exif_ifd + 8), Some(92));
         assert_eq!(block.u32_at(8 + 2 + 2 * ENTRY_SIZE), Some(110));
+    }
+
+    /// Readers may follow either pointer, and only one directory could be erased for certain.
+    #[test]
+    fn a_block_with_two_gps_directories_is_not_exported_without_gps() {
+        let mut exif = exif_with_gps();
+        let third_entry = TIFF_HEADER_SIZE + 2 + 2 * ENTRY_SIZE;
+        ExifBlock::new(&mut exif)
+            .expect("block")
+            .put_u16(third_entry, TAG_GPS_IFD)
+            .expect("second pointer");
+        let metadata = CarriedMetadata {
+            exif: Some(exif),
+            ..CarriedMetadata::default()
+        };
+
+        let mut exported = Vec::new();
+        metadata
+            .without_gps()
+            .encode(
+                &DynamicImage::new_rgb8(8, 8),
+                ImageFormat::Jpeg,
+                &mut exported,
+            )
+            .expect("encode");
+
+        assert!(
+            !exported.windows(6).any(|window| window == b"Exif\0\0"),
+            "neither set of coordinates may reach the file"
+        );
     }
 
     #[test]

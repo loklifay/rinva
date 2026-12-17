@@ -2494,6 +2494,137 @@ async fn turning_a_jpeg_or_a_png_swaps_its_density_axes() {
     );
 }
 
+/// Pixels twice as dense across as down, without a unit: only the aspect is known.
+#[tokio::test]
+async fn a_pixel_aspect_without_a_unit_survives_a_png_and_a_jpeg() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("fax.png");
+    {
+        let file = std::fs::File::create(&source).expect("create png");
+        let mut encoder = png::Encoder::new(file, 6, 4);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: 2,
+            yppu: 1,
+            unit: png::Unit::Unspecified,
+        }));
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&[90; 6 * 4 * 3]).expect("png data");
+    }
+    let jpeg = dir.path().join("fax.jpg");
+    let back = dir.path().join("back.png");
+
+    for (from, to, format) in [(&source, &jpeg, "jpg"), (&jpeg, &back, "png")] {
+        convert_image_cancellable(
+            ConvertOptions {
+                format: format.to_string(),
+                ..convert_options(from, to, ExistingDestination::Refuse)
+            },
+            Default::default(),
+        )
+        .await
+        .expect("convert");
+    }
+
+    assert_eq!(
+        [stored_density(&jpeg), stored_density(&back)],
+        ["JFIF unit 0 2x1", "pHYs Unspecified 2x1"]
+    );
+}
+
+/// The JFIF header of an encoder that knows no density says 1:1 without a unit.
+#[tokio::test]
+async fn a_square_jfif_placeholder_leaves_the_density_to_exif() {
+    use little_exif::exif_tag::ExifTag;
+    use little_exif::rational::uR64;
+
+    let fraction = |nominator| {
+        vec![uR64 {
+            nominator,
+            denominator: 1,
+        }]
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("scan.jpg");
+    image::RgbImage::from_pixel(6, 4, image::Rgb([90, 60, 30]))
+        .save(&source)
+        .expect("write sample");
+    let mut tags = little_exif::metadata::Metadata::new();
+    tags.set_tag(ExifTag::XResolution(fraction(300)));
+    tags.set_tag(ExifTag::YResolution(fraction(150)));
+    tags.set_tag(ExifTag::ResolutionUnit(vec![2]));
+    tags.write_to_file(&source).expect("write exif");
+    assert_eq!(stored_density(&source), "JFIF unit 0 1x1");
+    let converted = dir.path().join("converted.jpg");
+
+    convert_image_cancellable(
+        ConvertOptions {
+            format: "jpg".to_string(),
+            ..convert_options(&source, &converted, ExistingDestination::Refuse)
+        },
+        Default::default(),
+    )
+    .await
+    .expect("convert");
+
+    assert_eq!(stored_density(&converted), "JFIF unit 1 300x150");
+}
+
+/// The application stores EXIF of a PNG in a text chunk the decoder does not report. Its
+/// orientation turns nothing in the viewer, so it must not turn the result either.
+#[tokio::test]
+async fn resizing_a_png_keeps_the_date_and_coordinates_the_application_wrote() {
+    use little_exif::exif_tag::ExifTag;
+    use rinva_lib::commands::exif::{read_sync, set_exif};
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::models::{ExifWriteData, FieldEdit, GpsCoords};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    image::RgbImage::from_pixel(6, 4, image::Rgb([90, 60, 30]))
+        .save(&source)
+        .expect("write sample");
+    let mut tags = little_exif::metadata::Metadata::new();
+    tags.set_tag(ExifTag::Orientation(vec![6]));
+    tags.write_to_file(&source).expect("write exif");
+    let path = source.to_string_lossy().to_string();
+    set_exif(
+        path.clone(),
+        ExifWriteData {
+            date_taken: FieldEdit::Set("2024:01:15 10:30:00".to_string()),
+            gps: FieldEdit::Set(GpsCoords {
+                latitude: 10.0,
+                longitude: 20.0,
+                altitude: None,
+            }),
+        },
+    )
+    .await
+    .expect("write exif");
+
+    resize_image(
+        path.clone(),
+        path.clone(),
+        ExistingDestination::Overwrite,
+        ResizeTarget::Fit {
+            width: 3,
+            height: 3,
+        },
+        None,
+    )
+    .await
+    .expect("resize");
+
+    let (dimensions, _, orientation) = decoded_facts(&source);
+    assert_eq!(dimensions, (3, 2));
+    assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
+    let exif = read_sync(&path).expect("exif");
+    assert_eq!(exif.date_taken.as_deref(), Some("2024:01:15 10:30:00"));
+    let gps = exif.gps.expect("coordinates");
+    assert!((gps.latitude - 10.0).abs() < 1e-6);
+    assert!((gps.longitude - 20.0).abs() < 1e-6);
+}
+
 /// An XMP packet larger than a JPEG segment is stored as main and extended parts; the decoder
 /// returns only the main one.
 #[tokio::test]
@@ -3027,6 +3158,55 @@ async fn a_jxl_shows_its_embedded_packet_under_the_sidecar() {
     assert_eq!(metadata::read(&path).keywords, Vec::<String>::new());
     assert_eq!(marks::read(&path), rated(4));
     assert_eq!(std::fs::read(&source).expect("read source"), bytes);
+}
+
+/// Boxes may follow the codestream further away than the decoder reads ahead.
+#[tokio::test]
+async fn a_jxl_with_its_boxes_after_the_frame_shows_and_carries_them() {
+    use little_exif::exif_tag::ExifTag;
+    use rinva_lib::commands::file_ops::resize_image;
+    use rinva_lib::xmp::{self, Property, Value};
+    use rinva_lib::{date_taken, marks};
+
+    const RATING: Property = Property {
+        qname: "xmp:Rating",
+        namespace: "http://ns.adobe.com/xap/1.0/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jxl");
+    let mut tags = little_exif::metadata::Metadata::new();
+    tags.set_tag(ExifTag::DateTimeOriginal("2021:02:03 04:05:06".to_string()));
+    let mut exif_box = 0u32.to_be_bytes().to_vec();
+    exif_box.extend(tags.encode().expect("encode exif"));
+    let packet = xmp::new_packet(&[(RATING, Some(Value::Simple("4".to_string())))]);
+    let mut file = jxl_box(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]);
+    file.extend(jxl_box(b"ftyp", b"jxl \0\0\0\0jxl "));
+    file.extend(jxl_box(b"jxlc", JXL_CODESTREAM));
+    file.extend(jxl_box(b"free", &[0; 20_000]));
+    file.extend(jxl_box(b"xml ", packet.as_bytes()));
+    file.extend(jxl_box(b"Exif", &exif_box));
+    std::fs::write(&source, file).expect("write jxl");
+    let resized = dir.path().join("resized.jpg").to_string_lossy().to_string();
+
+    resize_image(
+        source.to_string_lossy().to_string(),
+        resized.clone(),
+        ExistingDestination::Refuse,
+        ResizeTarget::Fit {
+            width: 3,
+            height: 3,
+        },
+        None,
+    )
+    .await
+    .expect("resize");
+
+    assert_eq!(marks::read(&source.to_string_lossy()).rating, 4);
+    assert_eq!(marks::read(&resized).rating, 4);
+    assert_eq!(
+        date_taken::read(&resized),
+        date_taken::parse_exif("2021:02:03 04:05:06")
+    );
 }
 
 /// A JPEG XL keeps its density only in EXIF. A TIFF made from it gets the same values.

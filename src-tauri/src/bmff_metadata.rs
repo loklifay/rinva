@@ -64,10 +64,17 @@ fn heif_from(reader: &mut (impl Read + Seek)) -> Option<Embedded> {
 
 /// [`jxl`] of the file at `path`, nothing if `jxl-oxide` cannot open it.
 pub(crate) fn jxl_file(path: &str) -> Embedded {
-    jxl_oxide::JxlImage::builder()
-        .open(path)
-        .map(|image| jxl(&image))
+    jxl_with_boxes(path)
+        .map(|decoder| jxl(decoder.image()))
         .unwrap_or_default()
+}
+
+/// Decoder of the JPEG XL at `path` read as far as its EXIF and XMP boxes, which may follow the
+/// last frame.
+pub(crate) fn jxl_with_boxes(path: &str) -> Option<jxl_oxide::integration::JxlDecoder<File>> {
+    let mut decoder = jxl_oxide::integration::JxlDecoder::new(File::open(path).ok()?).ok()?;
+    decoder.load_aux_boxes().ok()?;
+    Some(decoder)
 }
 
 /// EXIF and XMP boxes of a JPEG XL container already read by `jxl-oxide`. A bare codestream has
@@ -87,9 +94,9 @@ pub(crate) fn jxl(image: &jxl_oxide::JxlImage) -> Embedded {
     Embedded { exif, xmp }
 }
 
-/// The TIFF block of an EXIF item or box, which starts `offset` bytes into `payload`. Some writers
-/// keep the `Exif\0\0` marker of a JPEG segment before it and count the offset from the marker.
-fn tiff_block(payload: &[u8], offset: u32) -> Option<Vec<u8>> {
+/// The TIFF block of an EXIF item, box or chunk, which starts `offset` bytes into `payload`. Some
+/// writers keep the `Exif\0\0` marker of a JPEG segment before it and count the offset from there.
+pub(crate) fn tiff_block(payload: &[u8], offset: u32) -> Option<Vec<u8>> {
     let block = payload.get(usize::try_from(offset).ok()?..)?;
     let block = block.strip_prefix(b"Exif\0\0").unwrap_or(block);
     matches!(block.get(..4)?, [0x49, 0x49, 42, 0] | [0x4D, 0x4D, 0, 42]).then(|| block.to_vec())

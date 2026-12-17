@@ -214,9 +214,9 @@ impl<R: Read> JxlDecoder<R> {
         &self.image
     }
 
-    /// Reads the stream until the first Exif and XML boxes are known, so that
-    /// [`JxlImage::aux_boxes`] reports them as [`JxlImage::read`] would. Reading stops early once
-    /// both are found or known to be absent. The keyframe already selected is not affected.
+    /// Reads the stream until the first Exif and XML boxes are known, past the last frame if
+    /// needed, unlike [`JxlImage::read`]. Reading stops early once both are found or known to be
+    /// absent. The keyframe already selected is not affected.
     pub fn load_aux_boxes(&mut self) -> ImageResult<()> {
         let resolved = |image: &JxlImage| {
             let aux_boxes = image.aux_boxes();
@@ -231,8 +231,12 @@ impl<R: Read> JxlDecoder<R> {
             ))
         };
 
-        self.load_until_condition(|image| Ok(image.is_loading_done() || resolved(image)))
-            .map_err(map_err)?;
+        if let Err(e) = self.load_until_condition(|image| Ok(resolved(image))) {
+            // Data after the last frame may be anything; the boxes before it are still valid.
+            if !self.image.is_loading_done() {
+                return Err(map_err(e));
+            }
+        }
         // Same as `JxlImage::read`: the stream ended, so boxes not seen are absent.
         if !resolved(&self.image) {
             self.image.finalize().map_err(map_err)?;
