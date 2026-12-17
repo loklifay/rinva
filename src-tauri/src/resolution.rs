@@ -93,8 +93,8 @@ impl Resolution {
         Self::of_tiff_page(&mut tiff::decoder::Decoder::new(BufReader::new(file)).ok()?)
     }
 
-    /// Density in the JFIF header of the JPEG at `path`. A JFIF header without a unit is the
-    /// common 1:1 placeholder and gives `None`, so the EXIF fields can answer.
+    /// Density in the JFIF header of the JPEG at `path`. The common 1:1 placeholder without a unit
+    /// gives `None`, so the EXIF fields can answer.
     pub(crate) fn of_jfif(path: &str) -> Option<Self> {
         let mut reader = crate::jpeg_segments::open(path)?;
         while let Some((marker, length)) = crate::jpeg_segments::next_segment(&mut reader) {
@@ -115,7 +115,7 @@ impl Resolution {
             let unit = match unit {
                 1 => UNIT_INCH,
                 2 => UNIT_CENTIMETER,
-                _ => return None,
+                _ => UNIT_NONE,
             };
             return Self::new((x, 1), (y, 1), unit);
         }
