@@ -380,14 +380,18 @@
     }
 
     /**
-     * Quick mask coverage that tools paint into. Rebuilt from the selection only when the
-     * selection changed outside a stroke: by undo, a menu command or a selection tool.
+     * Quick mask coverage that tools paint into. Rebuilt from the selection only when it changed
+     * outside a stroke. Leaving the mode or the document frees it.
      */
     let quickMaskSurface: OffscreenCanvas | null = null;
     let quickMaskSource: { selection: SelectionData | null } | null = null;
 
     function quickMaskContext(): OffscreenCanvasRenderingContext2D | null {
-        if (!designerStore.state.quickMask || canvasWidth === 0 || canvasHeight === 0) return null;
+        if (!designerStore.state.quickMask || canvasWidth === 0 || canvasHeight === 0) {
+            quickMaskSurface = null;
+            quickMaskSource = null;
+            return null;
+        }
         const selection = designerStore.state.selection;
         if (
             !quickMaskSurface ||
