@@ -104,15 +104,18 @@ pub(crate) fn is_own_temp_sibling(path: &Path) -> bool {
     })
 }
 
-/// Pid parsed from a [`TempRole::Scratch`] name `.<stem>.rinva_tmp<pid>_d<seq>[.ext]`; `None` for
-/// any other name.
+/// Pid parsed from a [`TempRole::Scratch`] name `.<stem>.rinva_tmp<pid>_d<seq>[.ext]` with at most
+/// one extension, that of an image. `None` for any other name, which belongs to the user.
 fn scratch_owner(name: &str) -> Option<u32> {
     let (_, tail) = name.strip_prefix('.')?.rsplit_once(TEMP_MARKER)?;
     let (pid, tail) = tail.split_once('_')?;
-    let seq = tail.strip_prefix(SCRATCH_TAG)?;
-    let seq = seq.split_once('.').map_or(seq, |(seq, _)| seq);
+    let tail = tail.strip_prefix(SCRATCH_TAG)?;
+    let (seq, extension) = tail
+        .split_once('.')
+        .map_or((tail, None), |(seq, extension)| (seq, Some(extension)));
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    if is_number(pid) && is_number(seq) {
+    if is_number(pid) && is_number(seq) && extension.is_none_or(crate::utils::is_supported_extension)
+    {
         pid.parse().ok()
     } else {
         None

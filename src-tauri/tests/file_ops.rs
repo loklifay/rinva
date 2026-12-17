@@ -2023,6 +2023,8 @@ fn only_abandoned_scratch_temp_siblings_are_swept() {
         format!(".photo.png.rinva_tmp{dead}_5"),
         format!(".photo.png.rinva_tmp{alive}_d6"),
         format!(".photo.png.rinva_tmp{dead}_d7"),
+        format!(".photo.rinva_tmp{dead}_d8.jpg.backup.png"),
+        format!(".photo.png.rinva_tmp{dead}_d9.bak"),
     ];
     for name in abandoned.iter().chain(&kept) {
         std::fs::write(dir.path().join(name), b"bytes").expect("write leftover");
