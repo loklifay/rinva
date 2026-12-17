@@ -4,6 +4,7 @@ import { hexToRgb } from '#lib/utils.js';
 import { paintModeToComposite } from '../blendModes';
 import type { StrokeComposite } from '../strokeComposite';
 import { brushTip, isBrushTipId, stampTip } from '../brushTips';
+import { registerScratch } from '../scratchBuffers';
 import { BaseTool, stampDab, type DabShape, type ToolContext } from './BaseTool';
 import type { Dab } from './dabWalker';
 import {
@@ -386,6 +387,7 @@ export class BrushTool extends BaseTool {
 }
 
 const pencilTips = new Map<string, OffscreenCanvas>();
+registerScratch(() => pencilTips.clear());
 
 /** Number of pencil dabs kept ready; pen pressure yields a new one per size. */
 const PENCIL_TIP_CACHE = 64;
