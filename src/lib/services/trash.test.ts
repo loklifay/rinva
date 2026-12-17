@@ -18,9 +18,13 @@ vi.mock('#lib/services/tauri/index.js', () => ({
 }));
 
 vi.mock('#lib/services/thumbnail-cache.js', () => ({ discardThumbUrl: vi.fn() }));
-const syncDirectory = vi.fn();
+const syncOwnWrites = vi.fn();
+const returnToRestored = vi.fn();
 vi.mock('#lib/stores/gallery.svelte.js', () => ({
-    galleryStore: { syncDirectory: () => syncDirectory() }
+    galleryStore: {
+        syncOwnWrites: (paths: string[]) => syncOwnWrites(paths),
+        returnToRestored: (paths: string[]) => returnToRestored(paths)
+    }
 }));
 vi.mock('#lib/stores/settings.svelte.js', () => ({ settingsStore: {} }));
 
@@ -58,7 +62,8 @@ describe('restoring a batch from the trash', () => {
         restored.length = 0;
         warnings.length = 0;
         errors.length = 0;
-        syncDirectory.mockClear();
+        syncOwnWrites.mockClear();
+        returnToRestored.mockClear();
     });
 
     it('companions that did not come back with their images produce one warning per batch', async () => {
@@ -75,7 +80,8 @@ describe('restoring a batch from the trash', () => {
         await undoBatchDeletion(deletionsOf('a', 'b', 'c'));
 
         expect(restored).toEqual(['C:\\photos\\b.jpg', 'C:\\photos\\c.jpg']);
-        expect(syncDirectory).toHaveBeenCalledTimes(1);
+        expect(syncOwnWrites.mock.calls).toEqual([[['C:\\photos\\b.jpg', 'C:\\photos\\c.jpg']]]);
+        expect(returnToRestored.mock.calls).toEqual(syncOwnWrites.mock.calls);
         expect(errors.map(({ message }) => message)).toEqual([
             'Failed to restore 1 file: “a.jpg” already exists'
         ]);

@@ -11,6 +11,7 @@
     import { historyStore } from '#lib/stores/history.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { trashStore } from '#lib/stores/trash.svelte.js';
+    import { restoreLastDeletion } from '#lib/services/trash.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText } from '#lib/errors.js';
     import { initKeyboardShortcuts, type ShortcutHandlers } from '#lib/services/keyboard/index.js';
@@ -237,11 +238,7 @@
         }
 
         try {
-            const restoredItem = await trashStore.restoreLast();
-            if (restoredItem) {
-                toast.success($t('trash.restored'));
-                await galleryStore.syncDirectory();
-            }
+            if (await restoreLastDeletion()) toast.success($t('trash.restored'));
         } catch (e) {
             toast.error($t('trash.restoreFailed'));
             console.error('Restore failed:', e);

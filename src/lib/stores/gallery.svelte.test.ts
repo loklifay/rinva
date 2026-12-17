@@ -473,6 +473,71 @@ describe('galleryStore', () => {
             });
         });
 
+        describe('a restored image', () => {
+            async function restore(...names: string[]) {
+                const listed = [...galleryStore.state.images.map((image) => image.name), ...names];
+                await mockDisk(sampleImages.filter((image) => listed.includes(image.name)));
+                const paths = names.map((name) => `C:\\test\\${name}`);
+                await galleryStore.syncOwnWrites(paths);
+                galleryStore.returnToRestored(paths);
+            }
+
+            it('is shown again and keeps the browsing direction', async () => {
+                galleryStore.state.currentIndex = 3;
+                galleryStore.prev();
+                galleryStore.removeImage('C:\\test\\c.gif');
+
+                await restore('c.gif');
+                expect(galleryStore.currentImage?.name).toBe('c.gif');
+
+                galleryStore.removeImage('C:\\test\\c.gif');
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+
+            it('does not pull the viewer from a file opened since', async () => {
+                galleryStore.state.currentIndex = 2;
+                galleryStore.removeImage('C:\\test\\c.gif');
+                galleryStore.goToFirst();
+
+                await restore('c.gif');
+
+                expect(galleryStore.state.images).toHaveLength(5);
+                expect(galleryStore.currentImage?.name).toBe('a.png');
+            });
+
+            it('from a series is shown whichever deletion is undone first', async () => {
+                galleryStore.state.currentIndex = 1;
+                galleryStore.removeImage('C:\\test\\b.jpg');
+                galleryStore.removeImage('C:\\test\\c.gif');
+
+                await restore('b.jpg');
+
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+
+            it('of a batch that is shown is the one open before it', async () => {
+                galleryStore.state.currentIndex = 1;
+                galleryStore.removeImage('C:\\test\\b.jpg');
+                galleryStore.removeImage('C:\\test\\c.gif');
+
+                await restore('b.jpg', 'c.gif');
+
+                expect(galleryStore.currentImage?.name).toBe('b.jpg');
+            });
+
+            it('is awaited while another reconcile runs', async () => {
+                galleryStore.state.currentIndex = 2;
+                galleryStore.removeImage('C:\\test\\c.gif');
+                await mockDisk(galleryStore.state.images);
+                void galleryStore.syncDirectory();
+                await mockDisk(sampleImages);
+
+                await galleryStore.syncOwnWrites(['C:\\test\\c.gif']);
+
+                expect(galleryStore.state.images.map((image) => image.name)).toContain('c.gif');
+            });
+        });
+
         it('no-op for non-existent path', () => {
             galleryStore.removeImage('C:\\nonexistent.png');
             expect(galleryStore.state.images.length).toBe(5);

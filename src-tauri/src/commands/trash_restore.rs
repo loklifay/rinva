@@ -276,6 +276,27 @@ fn restore_companion(companion: TrashItem) -> Option<FileFailure> {
     })
 }
 
+/// Recycle bin entries among which `deletion` and its sidecars are looked up: those of its own
+/// seconds, or the whole bin when the deletion is not among them.
+fn bin_entries(deletion: &DeletionRef) -> Result<Vec<TrashItem>, trash::Error> {
+    #[cfg(windows)]
+    {
+        let started_at = i64::try_from(deletion.started_at).unwrap_or(i64::MAX);
+        let latest = i64::try_from(deletion.deleted_at)
+            .unwrap_or(i64::MAX)
+            .saturating_add(COMPANION_WINDOW_SECS);
+        let original = Path::new(&deletion.original_path);
+        match crate::recycle_bin::deleted_within(original, started_at..=latest) {
+            Ok(items) if deletion_in_trash(&items, deletion).is_some() => return Ok(items),
+            Ok(_) => {}
+            Err(error) => tracing::debug!("recycle bin records not read: {error}"),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = deletion;
+    trash::os_limited::list()
+}
+
 #[tauri::command]
 pub fn get_deleted_items(state: tauri::State<'_, DeletedItemsState>) -> Vec<DeletedImageInfo> {
     state
@@ -314,7 +335,7 @@ pub async fn restore_from_trash(
     let wanted = deletion.clone();
 
     let sidecar_failures = crate::blocking::spawn(move || {
-        let items = trash::os_limited::list().context("Failed to list trash")?;
+        let items = bin_entries(&wanted).context("Failed to list trash")?;
 
         let item = deletion_in_trash(&items, &wanted).ok_or_else(|| {
             CommandError::new(
@@ -636,6 +657,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             [sidecar.to_string_lossy()]
         );
+    }
+
+    #[test]
+    #[ignore = "uses the real recycle bin"]
+    fn a_fresh_deletion_is_found_without_listing_the_whole_bin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path().canonicalize().expect("canonicalize");
+        let image = dir.join("photo.png");
+        std::fs::write(&image, b"pixels").expect("write image");
+        let plain = image
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let started_at = unix_now();
+        trash_image(&plain, None).expect("trash");
+        let own = deletion(&plain, started_at, unix_now());
+
+        let seconds = i64::try_from(own.started_at).expect("start")
+            ..=i64::try_from(own.deleted_at).expect("end");
+        let recent =
+            crate::recycle_bin::deleted_within(Path::new(&plain), seconds).expect("records");
+        let found = deletion_in_trash(&recent, &own).expect("own entry").clone();
+        let listed = trash::os_limited::list().expect("list");
+        assert_eq!(deletion_in_trash(&listed, &own), Some(&found));
+
+        trash::os_limited::restore_all([found]).expect("restore");
+        assert_eq!(std::fs::read(&image).expect("read"), b"pixels");
     }
 
     /// Thumbnails and scaled decoding run on Tokio blocking threads in the MTA, and deletes land

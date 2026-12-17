@@ -68,11 +68,32 @@ async function restoreEach(
                 error ??= e;
             }
         }
-        if (failed.length < deletions.length) await galleryStore.syncDirectory();
+        await showRestored(deletions.filter((deletion) => !failed.includes(deletion)));
     } finally {
         sidecarWarnings.show();
     }
     return { failed, error };
+}
+
+/** Only the restored files are checked, since rereading a large folder delays their return. */
+async function showRestored(deletions: readonly DeletionRef[]): Promise<void> {
+    if (deletions.length === 0) return;
+    const paths = deletions.map(({ originalPath }) => originalPath);
+    await galleryStore.syncOwnWrites(paths);
+    galleryStore.returnToRestored(paths);
+}
+
+/** Returns `false` when the deletion history is empty. */
+export async function restoreLastDeletion(): Promise<boolean> {
+    const item = await trashStore.restoreLast();
+    if (!item) return false;
+    await showRestored([item]);
+    return true;
+}
+
+export async function restoreDeletion(deletion: DeletionRef): Promise<void> {
+    await trashStore.restoreItem(deletion);
+    await showRestored([deletion]);
 }
 
 /**

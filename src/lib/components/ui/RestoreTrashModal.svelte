@@ -3,7 +3,7 @@
     import Icon from './Icon.svelte';
     import Modal from './Modal.svelte';
     import { trashStore, type DeletedImageInfo } from '#lib/stores/trash.svelte.js';
-    import { galleryStore } from '#lib/stores/gallery.svelte.js';
+    import { restoreDeletion } from '#lib/services/trash.js';
     import { locale, t } from '#lib/i18n/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { errorText } from '#lib/errors.js';
@@ -18,10 +18,8 @@
 
     async function handleRestore(item: DeletedImageInfo) {
         try {
-            await trashStore.restoreItem(item);
+            await restoreDeletion(item);
             toast.success($t('trash.restored'));
-
-            await galleryStore.syncDirectory();
             onRestore?.(item);
 
             if (!trashStore.hasItems) {

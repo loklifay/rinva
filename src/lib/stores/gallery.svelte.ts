@@ -625,7 +625,22 @@ function createGalleryStore() {
     function beginOperation(): number {
         state.pendingPath = null;
         browsingStep = 1;
+        replacements.clear();
         return ++currentOperationId;
+    }
+
+    /**
+     * Vanished current files by path key, with the file shown in their place (`null` if none was
+     * left). The shown file never has an entry, so a chain of them ends.
+     */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by store operations
+    const replacements = new Map<string, string | null>();
+
+    function replaceCurrent(vanished: string, index: number) {
+        state.currentIndex = successorAt(index);
+        const shown = state.images[state.currentIndex]?.path ?? null;
+        if (shown !== null) replacements.delete(pathKey(shown));
+        replacements.set(pathKey(vanished), shown);
     }
 
     /** Counts user moves, so a listing can tell a move from the position it started at. */
@@ -649,6 +664,8 @@ function createGalleryStore() {
 
     let syncInFlight = false;
     let queuedSync: SyncRequest | null = null;
+    /** Settles after the running reconcile and everything queued behind it. */
+    let syncRun: Promise<void> = Promise.resolve();
 
     let listingIndex: ListingIndex | null = null;
 
@@ -682,8 +699,11 @@ function createGalleryStore() {
         if (deferred) void reconcile(deferred);
     }
 
-    /** Requests during a listing or another reconcile are queued and merged into one. */
-    async function reconcile(request: SyncRequest) {
+    /**
+     * Requests during a listing or another reconcile are queued and merged into one. Resolves once
+     * the request is applied, except during a listing, which applies it when it ends.
+     */
+    async function reconcile(request: SyncRequest): Promise<void> {
         if (state.loading) {
             if (deferredFor === currentOperationId) deferredSync = mergeSync(deferredSync, request);
             return;
@@ -696,9 +716,14 @@ function createGalleryStore() {
 
         if (syncInFlight) {
             queuedSync = mergeSync(queuedSync, request);
-            return;
+            return syncRun;
         }
 
+        syncRun = runSync(directory, request);
+        return syncRun;
+    }
+
+    async function runSync(directory: string, request: SyncRequest) {
         const opId = currentOperationId;
         syncInFlight = true;
 
@@ -711,7 +736,7 @@ function createGalleryStore() {
             syncInFlight = false;
             const next = queuedSync;
             queuedSync = null;
-            if (next) void reconcile(next);
+            if (next) await reconcile(next);
         }
     }
 
@@ -730,7 +755,9 @@ function createGalleryStore() {
         const nextIndex = currentPath
             ? nextImages.findIndex((img) => img.path === currentPath)
             : -1;
-        state.currentIndex = nextIndex >= 0 ? nextIndex : successorAt(previousIndex);
+        if (nextIndex >= 0) state.currentIndex = nextIndex;
+        else if (currentPath) replaceCurrent(currentPath, previousIndex);
+        else state.currentIndex = successorAt(previousIndex);
 
         if (hasNewFiles) void store.refreshNameRanks(opId);
     }
@@ -1662,13 +1689,33 @@ function createGalleryStore() {
         },
 
         /** The watcher suppresses echoes of own writes, so affected paths are reconciled from here. */
-        syncOwnWrites(paths: string[]) {
+        async syncOwnWrites(paths: string[]) {
             const directory = state.directory;
             if (!directory) return;
             const inside = inFolders([directory], state.recursive);
             const members = new Set([...(customPaths ?? [])].map(pathKey));
             const touched = paths.filter((path) => members.has(pathKey(path)) || inside(path));
-            if (touched.length > 0) void this.syncDirectory(touched);
+            if (touched.length > 0) await this.syncDirectory(touched);
+        },
+
+        /**
+         * Shows a restored file again if the file that replaced it is still the current one. The
+         * browsing direction is kept.
+         */
+        returnToRestored(paths: readonly string[]) {
+            if (state.pendingPath !== null) return;
+            for (const path of paths.toReversed()) {
+                let shown = replacements.get(pathKey(path));
+                if (shown === undefined) continue;
+                while (shown !== null && replacements.has(pathKey(shown))) {
+                    shown = replacements.get(pathKey(shown)) ?? null;
+                }
+                const index = indexOfPath(state.images, path);
+                if (index < 0) continue;
+                replacements.delete(pathKey(path));
+                if (shown !== null && shown !== this.currentImage?.path) continue;
+                choose(index, browsingStep);
+            }
         },
 
         removeImage(path: string) {
@@ -1679,7 +1726,7 @@ function createGalleryStore() {
                 state.totalCount = state.images.length;
 
                 if (index < state.currentIndex) state.currentIndex -= 1;
-                else if (index === state.currentIndex) state.currentIndex = successorAt(index);
+                else if (index === state.currentIndex) replaceCurrent(path, index);
             }
         },
 

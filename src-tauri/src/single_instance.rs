@@ -165,6 +165,9 @@ fn normalized_root(root: &Path) -> String {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::current_user_sid;
+
+#[cfg(windows)]
 mod platform {
     use super::{Instance, Launch, MAX_MESSAGE_BYTES, Request, key_for};
     use std::fs::File;
@@ -460,7 +463,7 @@ mod platform {
         }
     }
 
-    fn current_user_sid() -> std::io::Result<String> {
+    pub fn current_user_sid() -> std::io::Result<String> {
         let mut token = HANDLE::default();
         // SAFETY: the pseudo handle of the current process needs no closing. The token handle
         // goes straight to `Owned`, which closes it once.

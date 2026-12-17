@@ -116,7 +116,7 @@
         window.addEventListener('error', onUncaughtError);
 
         const listeners = createListeners();
-        const stopOwnWrites = onOwnWrites((paths) => galleryStore.syncOwnWrites(paths));
+        const stopOwnWrites = onOwnWrites((paths) => void galleryStore.syncOwnWrites(paths));
         const appClose = createAppClose({
             window: {
                 hide: () => getCurrentWindow().hide(),

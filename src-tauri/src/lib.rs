@@ -58,6 +58,8 @@ mod window_native;
 #[cfg(windows)]
 mod filetime;
 #[cfg(windows)]
+mod recycle_bin;
+#[cfg(windows)]
 mod windows_thumbnail;
 #[cfg(windows)]
 mod windows_wic;
