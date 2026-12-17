@@ -2,7 +2,7 @@
 
 use crate::commands::batch::read_ordered;
 use crate::error::{CommandResult, ErrorContext};
-use crate::marks::{Marks, read, write};
+use crate::marks::{MarkEdit, Marks, read, update};
 
 #[tauri::command]
 pub async fn get_marks(path: String) -> CommandResult<Marks> {
@@ -15,9 +15,9 @@ pub async fn get_marks(path: String) -> CommandResult<Marks> {
 }
 
 #[tauri::command]
-pub async fn set_marks(path: String, marks: Marks) -> CommandResult<()> {
+pub async fn set_mark(path: String, change: MarkEdit) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
-    crate::blocking::spawn(move || write(&path, &marks))
+    crate::blocking::spawn(move || update(&path, &change))
         .await
         .context("Task failed")?
 }

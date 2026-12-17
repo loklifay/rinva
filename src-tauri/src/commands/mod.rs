@@ -59,7 +59,7 @@ pub use image::{
     crop_image, get_color_profile, get_pixel_color, load_image, load_image_frame,
     load_images_batch, release_pixel_sampling, transform_image,
 };
-pub use marks::{get_marks, get_marks_batch, set_marks};
+pub use marks::{get_marks, get_marks_batch, set_mark};
 pub use metadata::{get_metadata, get_metadata_batch, set_metadata, update_metadata};
 pub use print::{get_printers, preview_print_page, print_images};
 pub use project::{

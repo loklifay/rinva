@@ -4,7 +4,7 @@ import { flushSync } from 'svelte';
 vi.mock('#lib/services/tauri/index.js', () => ({
     getMarks: vi.fn().mockResolvedValue({ rating: 0, label: null }),
     getMarksBatch: vi.fn().mockResolvedValue([]),
-    setMarks: vi.fn().mockResolvedValue(undefined),
+    setMark: vi.fn().mockResolvedValue(undefined),
     NO_MARKS: { rating: 0, label: null }
 }));
 
@@ -29,7 +29,7 @@ vi.mock('#lib/i18n/index.js', () => ({
 // Static import: `vi.resetModules()` would load a second Svelte runtime, and the test's
 // `$effect` would silently miss store writes.
 import { marksStore } from './marks.svelte';
-import { getMarks, getMarksBatch, setMarks, type Marks } from '#lib/services/tauri/index.js';
+import { getMarks, getMarksBatch, setMark, type Marks } from '#lib/services/tauri/index.js';
 import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
 
 /** An IPC reply the test settles manually. */
@@ -52,7 +52,7 @@ describe('marksStore', () => {
         );
         marksStore.reset();
         vi.mocked(getMarksBatch).mockReset().mockResolvedValue([]);
-        vi.mocked(setMarks).mockReset().mockResolvedValue(undefined);
+        vi.mocked(setMark).mockReset().mockResolvedValue(undefined);
     });
 
     describe('rating change counter', () => {
@@ -230,27 +230,51 @@ describe('marksStore', () => {
 
             await marksStore.applyRating(unread, 4);
 
-            expect(setMarks).toHaveBeenCalledWith(unread, { rating: 4, label: 'Red' });
+            expect(setMark).toHaveBeenCalledWith(unread, { rating: 4 });
+            expect(marksStore.of(unread)).toEqual({ rating: 4, label: 'Red' });
+        });
+
+        it('a label is written without the rating', async () => {
+            await marksStore.applyRating(path, 3);
+
+            await marksStore.setLabel(path, 'Blue');
+
+            expect(setMark).toHaveBeenLastCalledWith(path, { label: 'Blue' });
+            expect(marksStore.of(path)).toEqual({ rating: 3, label: 'Blue' });
+        });
+
+        it('a written label does not keep the rating of a failed edit', async () => {
+            const before = marksStore.of(path);
+            vi.mocked(setMark).mockRejectedValueOnce(new Error('disk busy'));
+
+            const rating = marksStore.applyRating(path, before.rating + 1);
+            const label = marksStore.setLabel(path, 'Green');
+            await Promise.all([rating, label]);
+
+            expect(marksStore.of(path)).toEqual({ rating: before.rating, label: 'Green' });
         });
 
         it('sends writes for one file in turn', async () => {
             const first = pending<void>();
-            vi.mocked(setMarks).mockReturnValueOnce(first.promise);
+            vi.mocked(setMark).mockReturnValueOnce(first.promise);
 
             const writing = marksStore.applyRating(path, 3);
             const next = marksStore.applyRating(path, 5);
             await Promise.resolve();
 
-            expect(setMarks).toHaveBeenCalledTimes(1);
+            expect(setMark).toHaveBeenCalledTimes(1);
             first.resolve();
             await Promise.all([writing, next]);
 
-            expect(vi.mocked(setMarks).mock.calls.map(([, marks]) => marks.rating)).toEqual([3, 5]);
+            expect(vi.mocked(setMark).mock.calls).toEqual([
+                [path, { rating: 3 }],
+                [path, { rating: 5 }]
+            ]);
         });
 
         it('a late failure does not roll back a newer edit', async () => {
             const first = pending<void>();
-            vi.mocked(setMarks).mockReturnValueOnce(first.promise);
+            vi.mocked(setMark).mockReturnValueOnce(first.promise);
 
             const writing = marksStore.applyRating(path, 3);
             const next = marksStore.applyRating(path, 5);
@@ -262,7 +286,7 @@ describe('marksStore', () => {
 
         it('a failure of the last edit restores the last written value', async () => {
             await marksStore.applyRating(path, 3);
-            vi.mocked(setMarks).mockRejectedValueOnce(new Error('disk busy'));
+            vi.mocked(setMark).mockRejectedValueOnce(new Error('disk busy'));
 
             await marksStore.applyRating(path, 5);
 

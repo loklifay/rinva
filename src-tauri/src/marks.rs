@@ -39,28 +39,36 @@ pub struct Marks {
     pub label: Option<String>,
 }
 
-impl Marks {
-    /// Restricts frontend input to values that can be written to a file.
-    fn sanitized(&self) -> Marks {
-        Marks {
-            rating: self.rating.min(MAX_RATING),
-            label: self
-                .label
-                .as_deref()
-                .and_then(|value| LABELS.iter().find(|known| **known == value))
-                .map(|known| (*known).to_string()),
-        }
-    }
+/// Change of one mark. The other stays as the file stores it: a rating it shows rounded or not at
+/// all must not be rewritten along with a label.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkEdit {
+    /// Zero removes the rating.
+    Rating(u8),
+    /// `None` removes the label, as does a value outside [`LABELS`].
+    Label(Option<String>),
+}
 
-    /// Property values to write; `None` removes the property from the packet.
-    fn edits(&self) -> [(Property, Option<Value>); 2] {
-        [
-            (
-                RATING,
-                (self.rating > 0).then(|| Value::Simple(self.rating.to_string())),
+impl MarkEdit {
+    /// `None` removes the property from the packet.
+    fn property(&self) -> (Property, Option<Value>) {
+        match self {
+            Self::Rating(rating) => {
+                let rating = (*rating).min(MAX_RATING);
+                (
+                    RATING,
+                    (rating > 0).then(|| Value::Simple(rating.to_string())),
+                )
+            }
+            Self::Label(label) => (
+                LABEL,
+                label
+                    .as_deref()
+                    .filter(|value| LABELS.contains(value))
+                    .map(|value| Value::Simple(value.to_string())),
             ),
-            (LABEL, self.label.clone().map(Value::Simple)),
-        ]
+        }
     }
 }
 
@@ -79,17 +87,35 @@ fn from_properties(properties: &xmp::Properties) -> Marks {
     }
 }
 
-/// Writes the rating and label. Empty marks remove the entry. A JPEG whose Explorer rating
-/// differs gets it in the same publish.
+/// Sets both marks. Empty marks remove the entry.
 pub fn write(path: &str, marks: &Marks) -> CommandResult<()> {
-    let marks = marks.sanitized();
+    write_edits(
+        path,
+        &[
+            MarkEdit::Rating(marks.rating),
+            MarkEdit::Label(marks.label.clone()),
+        ],
+    )
+}
+
+pub fn update(path: &str, change: &MarkEdit) -> CommandResult<()> {
+    write_edits(path, std::slice::from_ref(change))
+}
+
+/// A JPEG whose Explorer rating differs from an edited rating gets it in the same publish.
+fn write_edits(path: &str, changes: &[MarkEdit]) -> CommandResult<()> {
     let edit = FileEdit::begin(path);
-    let edits = marks.edits();
+    let edits: Vec<_> = changes.iter().map(MarkEdit::property).collect();
+    let rating = changes.iter().find_map(|change| match change {
+        MarkEdit::Rating(rating) => Some((*rating).min(MAX_RATING)),
+        MarkEdit::Label(_) => None,
+    });
     if matches!(ext_of(path).as_str(), "jpg" | "jpeg")
-        && let Some(mut metadata) = exif_needing_mirror(path, marks.rating)
+        && let Some(rating) = rating
+        && let Some(mut metadata) = exif_needing_mirror(path, rating)
     {
         match crate::commands::exif::write_metadata_with_xmp(&mut metadata, &edit, |_| {
-            edits.to_vec()
+            edits.clone()
         }) {
             Ok(()) => return Ok(()),
             // Nothing was published, so the marks still go to XMP, only Explorer's column lags.
@@ -173,6 +199,13 @@ mod tests {
             rating,
             label: label.map(str::to_string),
         }
+    }
+
+    fn property_edits(marks: &Marks) -> [(Property, Option<Value>); 2] {
+        [
+            MarkEdit::Rating(marks.rating).property(),
+            MarkEdit::Label(marks.label.clone()).property(),
+        ]
     }
 
     fn sample(dir: &Path, name: &str) -> String {
@@ -429,7 +462,7 @@ dc:creator=\"Автор\"><xmp:Label>Red</xmp:Label></rdf:Description>\
 </rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
 
         let (patched, other_content) =
-            xmp::patch(existing, &marks(5, Some("Blue")).edits()).expect("patch");
+            xmp::patch(existing, &property_edits(&marks(5, Some("Blue")))).expect("patch");
         assert!(other_content, "a foreign author is content, not skeleton");
 
         assert!(patched.contains("dc:creator=\"Автор\""));
@@ -455,7 +488,80 @@ xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
 
     #[test]
     fn unknown_values_are_dropped() {
-        assert_eq!(marks(9, Some("Chartreuse")).sanitized(), marks(5, None));
+        assert_eq!(
+            property_edits(&marks(9, Some("Chartreuse"))),
+            [
+                (RATING, Some(Value::Simple("5".to_string()))),
+                (LABEL, None)
+            ]
+        );
+    }
+
+    /// A rating Explorer stored, which XMP does not hold, and a half star from a catalog.
+    #[test]
+    fn a_label_leaves_the_stored_rating_as_it_is() {
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::ifd::ExifTagGroup;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = sample(dir.path(), "photo.jpg");
+        let mut exif = little_exif::metadata::Metadata::new();
+        for (tag, value) in EXPLORER_RATING_TAGS.into_iter().zip([4, 75]) {
+            exif.set_tag(ExifTag::UnknownINT16U(
+                vec![value],
+                tag,
+                ExifTagGroup::GENERIC,
+            ));
+        }
+        exif.write_to_file(Path::new(&path)).expect("write exif");
+        let label = MarkEdit::Label(Some("Red".to_string()));
+
+        update(&path, &label).expect("write label");
+
+        assert_eq!(read(&path).label.as_deref(), Some("Red"));
+        assert!(
+            exif_needing_mirror(&path, 4).is_none(),
+            "Explorer's rating must stay"
+        );
+
+        xmp::update(
+            &FileEdit::begin(&path),
+            &[(RATING, Some(Value::Simple("4.5".to_string())))],
+        )
+        .expect("write a fractional rating");
+        update(&path, &label).expect("write label");
+
+        let packet = xmp::parse(&xmp::read_packet(&path).expect("packet"));
+        assert_eq!(packet.text(RATING), Some("4.5"));
+    }
+
+    #[test]
+    fn a_rating_leaves_the_label_as_it_is() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = sample(dir.path(), "photo.jpg");
+        write(&path, &marks(2, Some("Red"))).expect("write marks");
+
+        update(&path, &MarkEdit::Rating(4)).expect("write rating");
+
+        assert_eq!(read(&path), marks(4, Some("Red")));
+        assert!(exif_needing_mirror(&path, 4).is_none());
+    }
+
+    #[test]
+    fn mark_edits_arrive_as_one_named_field() {
+        for (json, edit) in [
+            (r#"{"rating":3}"#, MarkEdit::Rating(3)),
+            (
+                r#"{"label":"Red"}"#,
+                MarkEdit::Label(Some("Red".to_string())),
+            ),
+            (r#"{"label":null}"#, MarkEdit::Label(None)),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<MarkEdit>(json).expect("deserialize"),
+                edit
+            );
+        }
     }
 
     #[test]

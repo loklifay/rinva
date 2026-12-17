@@ -17,8 +17,11 @@ export async function getMarks(path: string): Promise<Marks> {
     return await invoke<Marks>('get_marks', { path });
 }
 
-export async function setMarks(path: string, marks: Marks): Promise<void> {
-    return await invoke('set_marks', { path, marks });
+/** Change of one mark. The file keeps the other as it stores it. */
+export type MarkEdit = Pick<Marks, 'rating'> | Pick<Marks, 'label'>;
+
+export async function setMark(path: string, change: MarkEdit): Promise<void> {
+    return await invoke('set_mark', { path, change });
 }
 
 /** Marks of a batch of files, in the order of the given paths. */

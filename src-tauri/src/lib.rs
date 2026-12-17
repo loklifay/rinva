@@ -117,7 +117,7 @@ pub fn run() {
             load_image_frame,
             get_marks,
             get_marks_batch,
-            set_marks,
+            set_mark,
             get_metadata,
             get_metadata_batch,
             set_metadata,

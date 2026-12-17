@@ -19,7 +19,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     checkDirectoryAccessible: vi.fn().mockResolvedValue(true),
     getMarks: vi.fn().mockResolvedValue({ rating: 0, label: null }),
     getMarksBatch: vi.fn().mockResolvedValue([]),
-    setMarks: vi.fn().mockResolvedValue(undefined),
+    setMark: vi.fn().mockResolvedValue(undefined),
     NO_MARKS: { rating: 0, label: null },
     getCaptureDatesBatch: vi.fn().mockResolvedValue([]),
     saveSettings: vi.fn().mockResolvedValue(undefined)

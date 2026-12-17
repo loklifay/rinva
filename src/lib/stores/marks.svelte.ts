@@ -7,8 +7,9 @@ import { coalesceFrame } from '#lib/frameThrottle.js';
 import {
     getMarks,
     getMarksBatch,
-    setMarks,
+    setMark,
     NO_MARKS,
+    type MarkEdit,
     type MarkLabel,
     type Marks
 } from '#lib/services/tauri/index.js';
@@ -62,13 +63,13 @@ function createMarksStore() {
     let loadGeneration = 0;
 
     /**
-     * Per-file write queue: last edit number, last accepted value and chain tail. Survives
-     * a reset.
+     * Per-file write queue: last edit number, the marks the accepted edits add up to, whether an
+     * edit failed, and chain tail. Survives a reset.
      */
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal queue, not read by markup
     const writes = new Map<
         string,
-        { latest: number; written: Marks | undefined; tail: Promise<void> }
+        { latest: number; written: Marks | undefined; failed: boolean; tail: Promise<void> }
     >();
 
     /** Edit clock: a read does not overwrite an edit made after it started. */
@@ -160,36 +161,35 @@ function createMarksStore() {
         },
 
         /**
-         * Updates the in-memory value at once; only a failure of the latest edit reverts it
-         * to the last written value. Writes per file run strictly in order.
+         * Updates the in-memory value at once and writes only the changed mark. After a failure
+         * the last edit in the queue restores what was written. Writes per file run in order.
          */
-        apply(path: string, marks: Marks): Promise<void> {
+        apply(path: string, change: MarkEdit): Promise<void> {
             const queue = writes.get(path) ?? {
                 latest: 0,
                 written: entries.get(path),
+                failed: false,
                 tail: Promise.resolve()
             };
             writes.set(path, queue);
             const revisionOfWrite = ++queue.latest;
             const generation = loadGeneration;
             editedAt.set(path, ++editClock);
-            if (put(path, marks)) bumpRevision();
+            if (put(path, { ...this.of(path), ...change })) bumpRevision();
 
-            const isLatest = () => queue.latest === revisionOfWrite;
             queue.tail = queue.tail.then(async () => {
                 try {
-                    await setMarks(path, marks);
-                    queue.written = marks;
+                    await setMark(path, change);
+                    queue.written = { ...(queue.written ?? NO_MARKS), ...change };
                 } catch (e) {
-                    if (isLatest() && generation === loadGeneration) {
-                        const ratingRestored = queue.written
-                            ? put(path, queue.written)
-                            : drop(path);
-                        if (ratingRestored) bumpRevision();
-                    }
+                    queue.failed = true;
                     toast.error(get(t)('toast.marksFailed', { values: { error: errorText(e) } }));
-                } finally {
-                    if (isLatest()) writes.delete(path);
+                }
+                if (queue.latest !== revisionOfWrite) return;
+                writes.delete(path);
+                if (queue.failed && generation === loadGeneration) {
+                    const ratingRestored = queue.written ? put(path, queue.written) : drop(path);
+                    if (ratingRestored) bumpRevision();
                 }
             });
             return queue.tail;
@@ -197,29 +197,24 @@ function createMarksStore() {
 
         /** Sets the rating as is, without toggling; for digit keys. */
         applyRating(path: string, rating: number) {
-            return this.editKnown(path, (current) => ({ ...current, rating }));
+            return this.editKnown(path, () => ({ rating }));
         },
 
         /** Pressing the same star again clears the rating, as in Bridge and Lightroom. */
         setRating(path: string, rating: number) {
             return this.editKnown(path, (current) => ({
-                ...current,
                 rating: current.rating === rating ? 0 : rating
             }));
         },
 
         setLabel(path: string, label: MarkLabel | null) {
             return this.editKnown(path, (current) => ({
-                ...current,
                 label: current.label === label ? null : label
             }));
         },
 
-        /**
-         * Rating and label are written together, so unread marks are read first to avoid
-         * erasing the file's label.
-         */
-        editKnown(path: string, edit: (current: Marks) => Marks): Promise<void> {
+        /** Unread marks are read first: the edit may depend on them and a failure restores them. */
+        editKnown(path: string, edit: (current: Marks) => MarkEdit): Promise<void> {
             const known = entries.get(path);
             if (known) return this.apply(path, edit(known));
             return this.ensure(path).then(() => this.apply(path, edit(this.of(path))));
