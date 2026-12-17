@@ -7,6 +7,7 @@ import {
     MAX_SMART_FILTERS,
     newSmartObject,
     normalizeSmartFilters,
+    sharedSurface,
     type StoredSmartFilter
 } from './smartObjects';
 import { beginSmartFilter, moveSmartFilter, replaceSmartContents } from './smartObjectOps';
@@ -65,6 +66,26 @@ describe('smart object scale', () => {
         expect(pixelsOf(smartAfter)).toEqual(original);
         expect(pixelsOf(rasterAfter)).not.toEqual(original);
         expect(smartAfter.smart?.source.canvas).toBe(source);
+    });
+
+    it('copies of a layer keep sharing one filter mask after a document transform', () => {
+        designerStore.addVectorLayer('smart', {
+            kind: 'smart',
+            smart: {
+                ...newSmartObject(new OffscreenCanvas(4, 4), scale(1)),
+                filterMask: sharedSurface(new OffscreenCanvas(SIZE, SIZE))
+            }
+        });
+        designerStore.duplicateLayer(designerStore.state.activeLayerId ?? '');
+
+        designerStore.transformLayers(SIZE / 2, SIZE / 2, scale(0.5));
+
+        const [, original, copy] = designerStore.state.layers;
+        expect(original.smart?.filterMask?.canvas).toMatchObject({
+            width: SIZE / 2,
+            height: SIZE / 2
+        });
+        expect(copy.smart?.filterMask).toBe(original.smart?.filterMask);
     });
 });
 

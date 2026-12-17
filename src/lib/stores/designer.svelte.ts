@@ -33,6 +33,7 @@ import type {
     VectorPath
 } from '#lib/types/designer.js';
 import type { Correction } from '#lib/components/designer/corrections.js';
+import { context2d } from '#lib/components/designer/canvas2d.js';
 import { ALL_CHANNELS_VISIBLE } from '#lib/components/designer/channels.js';
 import {
     clampZoom,
@@ -61,6 +62,7 @@ import { fitSelection } from '#lib/components/designer/selection/mask.js';
 import { mergeLayerPixels } from '#lib/components/designer/history/tiles.js';
 import { groupsInUse } from '#lib/components/designer/layerMerge.js';
 import { selectionLayerMask } from '#lib/components/designer/selection/ops.js';
+import { surfaceRebuilder } from '#lib/components/designer/surfaceRebuilder.js';
 import {
     DEFAULT_GLOBAL_LIGHT,
     sameGlobalLight
@@ -129,22 +131,6 @@ export interface TravelView {
 
 const NO_VECTOR = { text: null, shape: null, smart: null, clone: null } as const;
 
-/** A colorize result is immutable; a new one is created instead of changing the old. */
-function colorizeRebuilt(
-    layer: Layer,
-    rebuild: (source: OffscreenCanvas | null) => OffscreenCanvas | null
-): Pick<Layer, 'colorize'> {
-    const colorize = layer.colorize;
-    if (!colorize?.result) return {};
-    const canvas = rebuild(colorize.result.canvas);
-    return {
-        colorize: {
-            ...colorize,
-            result: canvas && { id: crypto.randomUUID(), canvas }
-        }
-    };
-}
-
 /** Properties of a new mask: it hides exactly what is painted on it. */
 const MASK_DEFAULTS = { maskDensity: MASK_DENSITY_MAX, maskFeather: 0 } as const;
 
@@ -185,11 +171,9 @@ function createDesignerStore() {
         const { selection, canvasWidth, canvasHeight } = state;
         if (selection) return selectionLayerMask(selection, canvasWidth, canvasHeight);
         const mask = new OffscreenCanvas(canvasWidth, canvasHeight);
-        const ctx = mask.getContext('2d');
-        if (ctx) {
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, mask.width, mask.height);
-        }
+        const ctx = context2d(mask);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, mask.width, mask.height);
         return mask;
     }
 
@@ -963,7 +947,7 @@ function createDesignerStore() {
         /** `base` is drawn straight onto the canvas; reading pixels at 24 MP would cost 96 MB and UI stalls. */
         initLayers(width: number, height: number, base?: CanvasImageSource, bgName?: string) {
             const bgCanvas = new OffscreenCanvas(width, height);
-            if (base) bgCanvas.getContext('2d')!.drawImage(base, 0, 0, width, height);
+            if (base) context2d(bgCanvas).drawImage(base, 0, 0, width, height);
 
             const bgLayer = newLayer({
                 name: bgName ?? 'Background',
@@ -1042,10 +1026,11 @@ function createDesignerStore() {
             touch();
         },
 
+        /** Throws without a drawing context, before the empty layer enters the document. */
         addLayer(name?: string) {
             const w = state.canvasWidth;
             const h = state.canvasHeight;
-            const canvas = new OffscreenCanvas(w, h);
+            const { canvas } = context2d(new OffscreenCanvas(w, h));
 
             this.insertLayer(
                 newLayer({
@@ -1185,13 +1170,13 @@ function createDesignerStore() {
             let canvas: OffscreenCanvas | null = null;
             if (src.canvas) {
                 canvas = new OffscreenCanvas(src.canvas.width, src.canvas.height);
-                canvas.getContext('2d')!.drawImage(src.canvas, 0, 0);
+                context2d(canvas).drawImage(src.canvas, 0, 0);
             }
 
             let mask: OffscreenCanvas | null = null;
             if (src.mask) {
                 mask = new OffscreenCanvas(src.mask.width, src.mask.height);
-                mask.getContext('2d')!.drawImage(src.mask, 0, 0);
+                context2d(mask).drawImage(src.mask, 0, 0);
             }
 
             const dup: Layer = {
@@ -1395,7 +1380,7 @@ function createDesignerStore() {
             groupId: string | null
         ) {
             const removed = new Set(layerIds.filter((id) => id !== targetId));
-            const layers = state.layers
+            const merging = state.layers
                 .filter((l) => !removed.has(l.id))
                 .map((l): Layer =>
                     l.id === targetId
@@ -1417,8 +1402,9 @@ function createDesignerStore() {
                           }
                         : l
                 );
+            const layers = settleClones(merging);
             state.layerGroups = groupsInUse(layers, state.layerGroups);
-            state.layers = groupedOrder(settleClones(layers), state.layerGroups);
+            state.layers = groupedOrder(layers, state.layerGroups);
             state.activeLayerId = targetId;
             state.selectedLayerIds = [targetId];
             touch();
@@ -1449,40 +1435,22 @@ function createDesignerStore() {
             }
         },
 
-        /**
-         * Takes a matrix so a vector layer can apply it to its parameters and stay vector.
-         * The smart-filter mask is immutable, so a new one is created.
-         */
+        /** Takes a matrix so a vector layer can apply it to its parameters and stay vector. */
         transformLayers(width: number, height: number, matrix: Affine, smooth = true) {
-            const draw = affineDraw(matrix, smooth);
-            const rebuild = (source: OffscreenCanvas | null): OffscreenCanvas | null => {
-                if (!source) return null;
-                const canvas = new OffscreenCanvas(width, height);
-                const ctx = canvas.getContext('2d');
-                if (!ctx) return null;
-                draw(ctx, source);
-                return canvas;
-            };
-
-            const withFilterMask = (layer: Layer): Layer => {
-                const mask = layer.smart?.filterMask;
-                const canvas = mask && rebuild(mask.canvas);
-                if (!layer.smart || !canvas) return layer;
+            const rebuilt = surfaceRebuilder(width, height, affineDraw(matrix, smooth));
+            state.layers = state.layers.map((layer) => {
+                const vector = isVectorLayer(layer)
+                    ? documentTransformedVector(layer, matrix)
+                    : null;
                 return {
                     ...layer,
-                    smart: { ...layer.smart, filterMask: { id: crypto.randomUUID(), canvas } }
+                    ...vector,
+                    ...(vector && { smart: rebuilt.smart(vector.smart) }),
+                    canvas: rebuilt.own(layer.canvas),
+                    mask: rebuilt.own(layer.mask),
+                    ...rebuilt.colorize(layer)
                 };
-            };
-
-            state.layers = state.layers.map((layer) =>
-                withFilterMask({
-                    ...layer,
-                    ...(isVectorLayer(layer) ? documentTransformedVector(layer, matrix) : {}),
-                    canvas: rebuild(layer.canvas),
-                    mask: rebuild(layer.mask),
-                    ...colorizeRebuilt(layer, rebuild)
-                })
-            );
+            });
             state.canvasWidth = width;
             state.canvasHeight = height;
             touch();
@@ -1501,29 +1469,21 @@ function createDesignerStore() {
         ) {
             const oldWidth = state.canvasWidth;
             const oldHeight = state.canvasHeight;
-            const rebuild = (source: OffscreenCanvas | null): OffscreenCanvas | null => {
-                if (!source) return null;
-                const canvas = new OffscreenCanvas(width, height);
-                const ctx = canvas.getContext('2d');
-                if (!ctx) return null;
-                draw(ctx, source);
-                return canvas;
-            };
-
+            const rebuilt = surfaceRebuilder(width, height, draw);
             state.layers = state.layers.map((layer) =>
                 isVectorLayer(layer)
                     ? {
                           ...layer,
                           kind: 'raster',
                           ...NO_VECTOR,
-                          canvas: rebuild(rendered(layer, oldWidth, oldHeight)),
-                          mask: rebuild(layer.mask)
+                          canvas: rebuilt.own(rendered(layer, oldWidth, oldHeight)),
+                          mask: rebuilt.own(layer.mask)
                       }
                     : {
                           ...layer,
-                          canvas: rebuild(layer.canvas),
-                          mask: rebuild(layer.mask),
-                          ...colorizeRebuilt(layer, rebuild)
+                          canvas: rebuilt.own(layer.canvas),
+                          mask: rebuilt.own(layer.mask),
+                          ...rebuilt.colorize(layer)
                       }
             );
             state.canvasWidth = width;
@@ -1545,7 +1505,7 @@ function createDesignerStore() {
             const surface = (data: ImageData | null): OffscreenCanvas | null => {
                 if (!data) return null;
                 const canvas = new OffscreenCanvas(data.width, data.height);
-                canvas.getContext('2d')?.putImageData(data, 0, 0);
+                context2d(canvas).putImageData(data, 0, 0);
                 return canvas;
             };
 
