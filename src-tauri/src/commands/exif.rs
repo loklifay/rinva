@@ -7,7 +7,7 @@ use crate::xmp;
 use exif::{In, Reader, Tag, Value};
 use little_exif::exif_tag::ExifTag;
 use little_exif::metadata::Metadata;
-use std::fs::File;
+use std::fs::{File, FileTimes};
 use std::io::{BufReader, Seek};
 use std::path::Path;
 
@@ -160,6 +160,13 @@ fn png_exif(reader: &mut BufReader<File>) -> Option<Vec<u8>> {
     }
 }
 
+pub(crate) fn png_exif_block(path: &str) -> Option<Vec<u8>> {
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    crate::png_chunks::read_signature(&mut reader)
+        .then(|| png_exif(&mut reader))
+        .flatten()
+}
+
 /// Payload after the keyword (zlib-compressed in `zTXt`): `\nexif\n<length>\n`, then hex bytes
 /// starting with an APP1-style `Exif\0\0` header.
 fn raw_profile_exif(payload: &[u8], compressed: bool) -> Option<Vec<u8>> {
@@ -201,9 +208,13 @@ pub async fn get_exif(path: String) -> CommandResult<ExifData> {
     crate::blocking::spawn(move || read(&path)).await?
 }
 
-/// Unparsed date taken: `DateTimeOriginal`, falling back to `DateTime`.
+/// Date taken in EXIF notation: `DateTimeOriginal`, else `DateTime`. A tag that holds no date,
+/// such as the zeros of a camera without a clock, counts as missing.
 fn date_taken_text(exif: &exif::Exif) -> Option<String> {
-    get_exif_string(exif, Tag::DateTimeOriginal).or_else(|| get_exif_string(exif, Tag::DateTime))
+    [Tag::DateTimeOriginal, Tag::DateTime]
+        .into_iter()
+        .filter_map(|tag| get_exif_string(exif, tag))
+        .find(|text| crate::date_taken::parse_exif(text).is_some())
 }
 
 /// [`date_taken_text`] of a file, without preparing the other panel fields.
@@ -235,27 +246,31 @@ fn build(exif: &exif::Exif) -> ExifData {
     }
 }
 
-/// Creation and modification time of a file, in seconds since the Unix epoch.
-pub(crate) type FileTimes = (Option<i64>, Option<i64>);
-
-pub(crate) fn file_times(path: &std::path::Path) -> Option<FileTimes> {
+pub(crate) fn file_times(path: &Path) -> Option<FileTimes> {
     let metadata = std::fs::metadata(path).ok()?;
-    let to_secs = crate::utils::signed_unix_secs;
-    Some((to_secs(metadata.created()), to_secs(metadata.modified())))
+    let mut times = FileTimes::new();
+    if let Ok(modified) = metadata.modified() {
+        times = times.set_modified(modified);
+    }
+    #[cfg(windows)]
+    if let Ok(created) = metadata.created() {
+        use std::os::windows::fs::FileTimesExt;
+        times = times.set_created(created);
+    }
+    Some(times)
 }
 
-/// Restores the file times captured before the file was replaced. A no-op outside Windows, where
-/// the set-times command does not exist either.
 pub(crate) fn restore_file_times(edit: &FileEdit, times: FileTimes) {
-    #[cfg(target_os = "windows")]
-    {
-        let (created, modified) = times;
-        if let Err(e) = crate::commands::file_ops::set_file_times_sync(edit, created, modified) {
-            tracing::warn!("file times of {} not restored: {e}", edit.path());
-        }
+    let path = Path::new(edit.path());
+    let _own = crate::own_writes::begin([path]);
+    edit.publishing();
+    let restored = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_times(times));
+    if let Err(error) = restored {
+        tracing::warn!("file times of {} not restored: {error}", edit.path());
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (edit, times);
 }
 
 /// Denominator of the seconds in a coordinate: 1/10000 of a second, about 3 mm of latitude.
@@ -544,7 +559,10 @@ impl StagedExif {
         iim: Option<&crate::iptc::Rewrite>,
     ) -> CommandResult<()> {
         let staged = self.copy.path();
-        let edits = xmp_edits(&properties_of(xmp::read_packet_from(edit.path(), staged)));
+        let edits = xmp_edits(&properties_of(xmp::read_packet_for_edit(
+            edit.path(),
+            staged,
+        )));
         match iim {
             Some(iim) => {
                 xmp::update_jpeg_from(edit, staged, &edits, |jpeg, out| iim.write(jpeg, out))

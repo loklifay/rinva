@@ -129,15 +129,23 @@ fn invalid(detail: String) -> CommandError {
     CommandError::new(ErrorCode::ExifWriteFailed, detail)
 }
 
-/// New date taken of a file by rule. A year outside 1-9999 is rejected: EXIF notation has exactly
-/// four year digits.
 pub fn resolve(path: &str, change: &DateChange) -> CommandResult<PrimitiveDateTime> {
+    resolve_from(path, change, || read(path))
+}
+
+/// [`resolve`] with the date to shift given by `current`. A year outside 1-9999 is rejected: EXIF
+/// notation has exactly four year digits.
+fn resolve_from(
+    path: &str,
+    change: &DateChange,
+    current: impl FnOnce() -> Option<PrimitiveDateTime>,
+) -> CommandResult<PrimitiveDateTime> {
     let value = match change {
         DateChange::Set { value } => {
             parse_exif(value).ok_or_else(|| invalid(format!("Invalid date: {value}")))?
         }
         DateChange::Shift { seconds } => {
-            let current = read(path).ok_or_else(|| {
+            let current = current().ok_or_else(|| {
                 CommandError::new(ErrorCode::DateTakenMissing, format!("{path} has no date"))
             })?;
             current
@@ -157,9 +165,10 @@ pub fn resolve(path: &str, change: &DateChange) -> CommandResult<PrimitiveDateTi
 }
 
 pub fn preview(path: &str, change: &DateChange) -> DatePreview {
+    let before = read(path);
     DatePreview {
-        before: read(path).map(format_exif),
-        after: resolve(path, change).ok().map(format_exif),
+        before: before.map(format_exif),
+        after: resolve_from(path, change, || before).ok().map(format_exif),
     }
 }
 
@@ -220,7 +229,7 @@ pub(crate) fn xmp_edits(
         .iter()
         .filter_map(|property| {
             let existing = properties.text(*property)?;
-            let text = format!("{}{}", format_xmp(value), zone_suffix(existing));
+            let text = format!("{}{}", format_xmp(value), suffix_after_seconds(existing));
             Some((*property, Some(Value::Simple(text))))
         })
         .collect()
@@ -236,12 +245,13 @@ pub(crate) fn xmp_removals(properties: &xmp::Properties) -> Vec<(Property, Optio
         .collect()
 }
 
-/// Zone suffix of an XMP value (`Z`, `+03:00`, `-05:00` or none), searched after `T` only.
-fn zone_suffix(text: &str) -> &str {
+/// Fraction of a second and zone of an XMP value (`.123+03:00`, `Z` or none), searched after `T`
+/// only. Kept like the EXIF `SubSecTime*` and `OffsetTime*` a date write leaves alone.
+fn suffix_after_seconds(text: &str) -> &str {
     let Some((_, time)) = text.split_once('T') else {
         return "";
     };
-    match time.rfind(['Z', '+', '-']) {
+    match time.find(['.', 'Z', '+', '-']) {
         Some(index) => &time[index..],
         None => "",
     }
@@ -379,24 +389,29 @@ mod tests {
     }
 
     #[test]
-    fn writing_the_date_keeps_the_file_modification_time() {
+    fn metadata_edits_keep_the_file_times_to_the_last_tick() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let path = sample(dir.path(), "photo.jpg");
-        let before = std::fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .expect("mtime");
+        for name in ["photo.jpg", "screen.png"] {
+            let path = sample(dir.path(), name);
+            let modified =
+                std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_700);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(modified))
+                .expect("set mtime");
+            let times = || {
+                let metadata = std::fs::metadata(&path).expect("metadata");
+                (metadata.modified().ok(), metadata.created().ok())
+            };
+            let before = times();
 
-        write(&path, date("2020:05:05 05:05:05")).expect("write date");
+            write(&path, date("2020:05:05 05:05:05")).expect("write date");
+            assert_eq!(times(), before, "{name}: date");
 
-        let after = std::fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .expect("mtime");
-        let seconds = |time: std::time::SystemTime| {
-            time.duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_secs())
-                .unwrap_or_default()
-        };
-        assert_eq!(seconds(after), seconds(before));
+            crate::marks::update(&path, &crate::marks::MarkEdit::Rating(4)).expect("write rating");
+            assert_eq!(times(), before, "{name}: rating");
+        }
     }
 
     #[test]
@@ -466,11 +481,99 @@ xmp:CreateDate=\"2024-01-15T10:30:00\"/></rdf:RDF></x:xmpmeta>";
     }
 
     #[test]
-    fn zone_suffix_is_taken_from_the_time_only() {
-        assert_eq!(zone_suffix("2024-01-15T10:30:00Z"), "Z");
-        assert_eq!(zone_suffix("2024-01-15T10:30:00-05:00"), "-05:00");
-        assert_eq!(zone_suffix("2024-01-15T10:30:00"), "");
-        assert_eq!(zone_suffix("2024-01-15"), "");
+    fn the_suffix_is_taken_from_the_time_only() {
+        for (text, suffix) in [
+            ("2024-01-15T10:30:00Z", "Z"),
+            ("2024-01-15T10:30:00-05:00", "-05:00"),
+            ("2024-01-15T10:30:00.123+03:00", ".123+03:00"),
+            ("2024-01-15T10:30:00.5", ".5"),
+            ("2024-01-15T10:30+03:00", "+03:00"),
+            ("2024-01-15T10:30:00", ""),
+            ("2024-01-15", ""),
+        ] {
+            assert_eq!(suffix_after_seconds(text), suffix, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_tag_without_a_date_gives_way_to_the_next_one() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        for placeholder in ["0000:00:00 00:00:00", "2024:01:15", "    :  :     :  :  "] {
+            let path = sample(dir.path(), "photo.jpg");
+            let mut exif = little_exif::metadata::Metadata::new();
+            exif.set_tag(ExifTag::DateTimeOriginal(placeholder.to_string()));
+            exif.set_tag(ExifTag::ModifyDate("2024:02:01 08:00:00".to_string()));
+            exif.write_to_file(Path::new(&path)).expect("write exif");
+
+            assert_eq!(
+                crate::commands::exif::read_sync(&path).and_then(|exif| exif.date_taken),
+                Some("2024:02:01 08:00:00".to_string()),
+                "{placeholder:?}"
+            );
+            assert_eq!(
+                preview(&path, &DateChange::Shift { seconds: 60 }),
+                DatePreview {
+                    before: Some("2024:02:01 08:00:00".to_string()),
+                    after: Some("2024:02:01 08:01:00".to_string()),
+                },
+                "{placeholder:?}"
+            );
+        }
+    }
+
+    fn png_dated_after_the_pixels(dir: &Path) -> String {
+        let path = sample(dir, "screen.png");
+        write(&path, date("2024:01:15 10:30:00")).expect("write date");
+        let packet = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+xmp:CreateDate=\"2024-01-15T10:30:00.123+03:00\"/></rdf:RDF></x:xmpmeta>";
+        xmp::write_packet(&FileEdit::begin(&path), Some(packet)).expect("write packet");
+        let bytes = std::fs::read(&path).expect("read png");
+        let chunks: Vec<crate::png_chunks::Chunk> = crate::png_chunks::in_memory(&bytes).collect();
+        let packet_chunk = chunks
+            .iter()
+            .find(|chunk| &chunk.kind == b"iTXt")
+            .expect("packet chunk");
+        let mut moved = crate::png_chunks::SIGNATURE.to_vec();
+        for chunk in chunks.iter().filter(|chunk| &chunk.kind != b"iTXt") {
+            if &chunk.kind == b"IEND" {
+                moved.extend_from_slice(&bytes[packet_chunk.whole.clone()]);
+            }
+            moved.extend_from_slice(&bytes[chunk.whole.clone()]);
+        }
+        std::fs::write(&path, moved).expect("write moved");
+        path
+    }
+
+    #[test]
+    fn an_xmp_date_after_the_pixels_follows_with_its_fraction_and_zone() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = png_dated_after_the_pixels(dir.path());
+
+        apply(&path, &DateChange::Shift { seconds: 3600 }).expect("shift");
+
+        let stored = xmp::parse(&xmp::read_packet(&path).expect("packet"));
+        assert_eq!(
+            stored.text(XMP_DATES[3]),
+            Some("2024-01-15T11:30:00.123+03:00")
+        );
+        assert_eq!(read(&path), Some(date("2024:01:15 11:30:00")));
+    }
+
+    #[test]
+    fn an_xmp_date_after_the_pixels_is_removed_with_the_date() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = png_dated_after_the_pixels(dir.path());
+        let mut metadata = open_for_write(Path::new(&path)).expect("open exif");
+        remove_exif_tags(&mut metadata);
+
+        write_metadata_with_xmp(&mut metadata, &FileEdit::begin(&path), xmp_removals)
+            .expect("remove date");
+
+        let bytes = std::fs::read(&path).expect("read png");
+        assert!(!bytes.windows(10).any(|window| window == b"CreateDate"));
+        assert_eq!(read(&path), None);
     }
 
     /// `little_exif` stores EXIF in PNG as a "Raw profile type exif" chunk. Metadata is searched
