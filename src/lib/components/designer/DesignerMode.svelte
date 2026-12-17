@@ -645,6 +645,8 @@
         if (autosaveBusy || designerStore.state.isProcessing) return;
         if (!designerStore.state.hasUnsavedChanges || !designerStore.state.active) return;
         if (draftKeeper.holding) return;
+        // The next tick saves it: settling here would cut the user's stroke or close their frame.
+        if (canvasApi?.editInProgress()) return;
         const revision = designerStore.state.revision;
         if (revision === autosavedRevision) return;
         autosaveBusy = true;
@@ -732,6 +734,7 @@
     }
 
     async function writeProject(path: string): Promise<boolean> {
+        if (!(await canvasApi?.settleEdits())) return false;
         const saved = await runExclusive(async () => {
             try {
                 const written = await saveProject(path);
@@ -789,239 +792,250 @@
      * Commands for the main menu, shortcuts and the canvas context menu; `guardCommands`
      * blocks them while the document is busy.
      */
-    const commands = guardCommands<DesignerCommands>({
-        onSave: () => void handleSave(),
-        onSaveAs: () => void handleSaveAs(),
-        onExport: () => (showExport = true),
-        onExportTimelapse: () => {
-            settleToolBeforeTravel();
-            showTimelapse = true;
-        },
-        onOpenProject: () => void handleOpenProject(),
-        onSaveProject: () => void handleSaveProject(),
-        onSaveProjectAs: () => void handleSaveProjectAs(),
-        onCompare: () => (showCompare = !showCompare),
-        onExit: handleExit,
+    const commands = guardCommands<DesignerCommands>(
+        {
+            onSave: () => void handleSave(),
+            onSaveAs: () => void handleSaveAs(),
+            onExport: async () => {
+                if (await canvasApi?.settleEdits()) showExport = true;
+            },
+            onExportTimelapse: () => {
+                settleToolBeforeTravel();
+                showTimelapse = true;
+            },
+            onOpenProject: () => void handleOpenProject(),
+            onSaveProject: () => void handleSaveProject(),
+            onSaveProjectAs: () => void handleSaveProjectAs(),
+            onCompare: () => (showCompare = !showCompare),
+            onExit: handleExit,
 
-        onUndo: handleUndo,
-        onRedo: handleRedo,
-        onCut: () => canvasApi?.cutSelection(),
-        onCopy: () => canvasApi?.copySelection(),
-        onCopyMerged: () => canvasApi?.copyMerged(),
-        onPaste: () => canvasApi?.pasteClipboard('paste'),
-        onPasteInPlace: () => canvasApi?.pasteClipboard('inPlace'),
-        onPasteInto: () => canvasApi?.pasteClipboard('into'),
-        onFill: () => (showFill = true),
-        onDefinePattern: () => (defining = 'pattern'),
-        onDefineBrush: () => (defining = 'brush'),
-        onStroke: () => canvasApi?.strokeSelection(),
-        onDelete: () => canvasApi?.deleteSelection(),
-        onTransform: (mode) => {
-            designerStore.setToolOption('transformMode', mode);
-            designerStore.setTool('transform');
-        },
-        onTransformAgain: () => {
-            const tool = getTool('transform');
-            const ctx = getToolContext();
-            if (tool instanceof TransformTool && ctx) void tool.transformAgain(ctx);
-        },
+            onUndo: handleUndo,
+            onRedo: handleRedo,
+            onCut: () => canvasApi?.cutSelection(),
+            onCopy: () => canvasApi?.copySelection(),
+            onCopyMerged: () => canvasApi?.copyMerged(),
+            onPaste: () => canvasApi?.pasteClipboard('paste'),
+            onPasteInPlace: () => canvasApi?.pasteClipboard('inPlace'),
+            onPasteInto: () => canvasApi?.pasteClipboard('into'),
+            onFill: () => (showFill = true),
+            onDefinePattern: () => (defining = 'pattern'),
+            onDefineBrush: () => (defining = 'brush'),
+            onStroke: () => canvasApi?.strokeSelection(),
+            onDelete: () => canvasApi?.deleteSelection(),
+            onTransform: (mode) => {
+                designerStore.setToolOption('transformMode', mode);
+                designerStore.setTool('transform');
+            },
+            onTransformAgain: () => {
+                const tool = getTool('transform');
+                const ctx = getToolContext();
+                if (tool instanceof TransformTool && ctx) void tool.transformAgain(ctx);
+            },
 
-        onImageSize: () => (showImageSize = true),
-        onCanvasSize: () => (showCanvasSize = true),
-        onRotate: (quarterTurns) => canvasApi?.transformDocument({ quarterTurns }),
-        onRotateArbitrary: () => (showRotate = true),
-        onFlip: (axis) => {
-            const ctx = getToolContext();
-            if (ctx) new FlipTool(axis).flip(ctx);
-        },
-        onCropToSelection: cropToSelection,
-        onAdjustment: openAdjustment,
-        onEffects: () => (showEffects = true),
+            onImageSize: () => (showImageSize = true),
+            onCanvasSize: () => (showCanvasSize = true),
+            onRotate: (quarterTurns) => canvasApi?.transformDocument({ quarterTurns }),
+            onRotateArbitrary: () => (showRotate = true),
+            onFlip: (axis) => {
+                const ctx = getToolContext();
+                if (ctx) new FlipTool(axis).flip(ctx);
+            },
+            onCropToSelection: cropToSelection,
+            onAdjustment: openAdjustment,
+            onEffects: () => (showEffects = true),
 
-        onNewFilterLayer: (kind) => addCorrectionLayer(defaultFilter(kind)),
-        onFilterPixels: openAdjustment,
+            onNewFilterLayer: (kind) => addCorrectionLayer(defaultFilter(kind)),
+            onFilterPixels: openAdjustment,
 
-        onNewLayer: () => layerOps.addLayer(layerHistory),
-        onPlaceFile: () => void handlePlaceFile(false),
-        onPlaceLinked: () => void handlePlaceFile(true),
-        onNewAdjustmentLayer: (kind) => addCorrectionLayer(defaultAdjustment(kind)),
-        onNewFillLayer: (kind) =>
-            addCorrectionLayer(
-                defaultFill(
-                    kind,
-                    designerStore.state.foregroundColor,
-                    designerStore.state.backgroundColor
-                )
-            ),
-        onNewColorizeMask: () => colorizeOps.addColorizeMask(layerHistory),
-        onToggleClipped: () => {
-            const layer = designerStore.getActiveLayer();
-            if (layer) layerOps.toggleClipped(layer.id, layerHistory);
-        },
-        onEditStyle: () => {
-            const layerId = designerStore.state.activeLayerId;
-            if (layerId) openStyleDialog(layerId);
-        },
-        onGroupLayers: () => {
-            const layer = designerStore.getActiveLayer();
-            if (layer) layerOps.groupLayer(layer.id, layerHistory);
-        },
-        onUngroupLayers: () => {
-            const layer = designerStore.getActiveLayer();
-            if (layer) layerOps.ungroupLayer(layer.id, layerHistory);
-        },
-        onToggleMaskView: () => {
-            const layer = designerStore.getActiveLayer();
-            if (layer) layerOps.toggleMaskView(layer.id);
-        },
-        onInvertMask: () => canvasApi?.invertLayerMask(),
-        onApplyMask: () => canvasApi?.applyLayerMask(),
-        onDuplicateLayer: duplicateActiveLayer,
-        onCloneLayer: () => {
-            const layer = designerStore.getActiveLayer();
-            if (layer) layerOps.cloneLayer(layer.id, layerHistory);
-        },
-        onDeleteLayer: () => layerOps.requestLayerDelete(designerStore.getActiveLayer()),
-        onMergeDown: () => {
-            const layer = designerStore.getActiveLayer();
-            if (designerStore.selectedLayers().length > 1) {
-                layerOps.mergeSelectedLayers(layerHistory);
-            } else if (layer) {
-                layerOps.mergeLayerDown(layer.id, layerHistory);
+            onNewLayer: () => layerOps.addLayer(layerHistory),
+            onPlaceFile: () => void handlePlaceFile(false),
+            onPlaceLinked: () => void handlePlaceFile(true),
+            onNewAdjustmentLayer: (kind) => addCorrectionLayer(defaultAdjustment(kind)),
+            onNewFillLayer: (kind) =>
+                addCorrectionLayer(
+                    defaultFill(
+                        kind,
+                        designerStore.state.foregroundColor,
+                        designerStore.state.backgroundColor
+                    )
+                ),
+            onNewColorizeMask: () => colorizeOps.addColorizeMask(layerHistory),
+            onToggleClipped: () => {
+                const layer = designerStore.getActiveLayer();
+                if (layer) layerOps.toggleClipped(layer.id, layerHistory);
+            },
+            onEditStyle: () => {
+                const layerId = designerStore.state.activeLayerId;
+                if (layerId) openStyleDialog(layerId);
+            },
+            onGroupLayers: () => {
+                const layer = designerStore.getActiveLayer();
+                if (layer) layerOps.groupLayer(layer.id, layerHistory);
+            },
+            onUngroupLayers: () => {
+                const layer = designerStore.getActiveLayer();
+                if (layer) layerOps.ungroupLayer(layer.id, layerHistory);
+            },
+            onToggleMaskView: () => {
+                const layer = designerStore.getActiveLayer();
+                if (layer) layerOps.toggleMaskView(layer.id);
+            },
+            onInvertMask: () => canvasApi?.invertLayerMask(),
+            onApplyMask: () => canvasApi?.applyLayerMask(),
+            onDuplicateLayer: duplicateActiveLayer,
+            onCloneLayer: () => {
+                const layer = designerStore.getActiveLayer();
+                if (layer) layerOps.cloneLayer(layer.id, layerHistory);
+            },
+            onDeleteLayer: () => layerOps.requestLayerDelete(designerStore.getActiveLayer()),
+            onMergeDown: () => {
+                const layer = designerStore.getActiveLayer();
+                if (designerStore.selectedLayers().length > 1) {
+                    layerOps.mergeSelectedLayers(layerHistory);
+                } else if (layer) {
+                    layerOps.mergeLayerDown(layer.id, layerHistory);
+                }
+            },
+            onMergeVisible: () => layerOps.mergeVisibleLayers(layerHistory),
+            onStampVisible: () => layerOps.stampVisibleLayers(layerHistory),
+            onFlatten: () => layerOps.flattenImage(layerHistory),
+            onReorderLayer: (to) => {
+                const layer = designerStore.getActiveLayer();
+                if (!layer) return;
+                if (to === 'up' || to === 'down') layerOps.moveLayer(layer.id, to, layerHistory);
+                else layerOps.moveLayerToEdge(layer.id, to === 'top' ? 'up' : 'down', layerHistory);
+            },
+            onSelectLayer: (direction, extend) =>
+                designerStore.selectNeighbourLayer(direction, extend),
+            onRasterizeLayer: () => {
+                const layer = designerStore.getActiveLayer();
+                if (layer) layerOps.rasterizeLayer(layer.id, layerHistory);
+            },
+            onAddMask: toggleActiveLayerMask,
+            onRemoveMask: toggleActiveLayerMask,
+            onCopyToLayer: () => canvasApi?.layerViaCopy(),
+            onCutToLayer: () => canvasApi?.layerViaCut(),
+            onArrange: arrange,
+            onConvertToSmartObject: () => {
+                const layers = designerStore.selectedLayers();
+                if (!canConvertToSmartObject(layers)) return;
+                if (!smartObjectOps.convertToSmartObject(layers, layerHistory)) {
+                    toast.info($t('designer.smart.nothingToConvert'));
+                }
+            },
+            onReplaceContents: () => void handleReplaceContents(),
+            onToggleSmartFilterMask: () => withActiveLayer(smartObjectOps.toggleSmartFilterMask),
+            onInvertSmartFilterMask: () => withActiveLayer(smartObjectOps.invertSmartFilterMask),
+            onToggleSmartFilterMaskEnabled: () =>
+                withActiveLayer(smartObjectOps.toggleSmartFilterMaskEnabled),
+            onUpdateLinked: () => void handleUpdateLinked(),
+            onRelinkFile: () => void handleRelinkFile(),
+            onEmbedLinked: () => withActiveLayer(embedLinkedLayer),
+
+            onSelectAll: () => canvasApi?.selectAll(),
+            onModifySelection: (kind) => (modifyKind = kind),
+            onSaveSelection: () => (showSaveSelection = true),
+            onLoadSelection: (id) =>
+                canvasApi?.loadSelection(id, designerStore.state.toolOptions.selectionMode),
+            onRemoveSavedSelection: (id) => designerStore.removeSavedSelection(id),
+            onDeselect: () => canvasApi?.deselect(),
+            onInvertSelection: () => canvasApi?.invertSelection(),
+            onSelectObject: () => canvasApi?.selectObject(null, 'new'),
+            onColorRange: () => (colorRangeTarget = 'selection'),
+            onRefineEdge: () => {
+                if (!refineEdgeTargets) refineEdgeTargets = canvasApi?.beginRefineEdge() ?? null;
+            },
+            onToggleQuickMask: () => canvasApi?.toggleQuickMask(),
+
+            onZoomIn: () => designerStore.zoomIn(),
+            onZoomOut: () => designerStore.zoomOut(),
+            onFit: () => canvasApi?.fitToWindow(),
+            onZoomActual: () => designerStore.resetZoom(),
+            onZoomToSelection: () => canvasApi?.zoomToSelection(),
+            onToggleGrid: () =>
+                settingsStore.updateDesigner({
+                    gridVisible: !settingsStore.state.designer.gridVisible
+                }),
+            onToggleSnap: () =>
+                settingsStore.updateDesigner({
+                    snapToGrid: !settingsStore.state.designer.snapToGrid
+                }),
+            onToggleRulers: () => designerStore.toggleRulersVisible(),
+            onToggleGuides: () => designerStore.toggleGuidesVisible(),
+            onToggleViewMirror: () => designerStore.toggleViewMirror(),
+            onToggleWrapAround: () => designerStore.toggleWrapAround(),
+            onToggleSmartGuides: () =>
+                settingsStore.updateDesigner({
+                    smartGuides: !settingsStore.state.designer.smartGuides
+                }),
+            onToggleAssistants: () => designerStore.toggleAssistantsVisible(),
+            onToggleSnapToAssistants: () =>
+                settingsStore.updateDesigner({
+                    snapToAssistants: !settingsStore.state.designer.snapToAssistants
+                }),
+            onToggleGridIsometric: () => {
+                const isometric = !settingsStore.state.designer.gridIsometric;
+                settingsStore.updateDesigner({
+                    gridIsometric: isometric,
+                    gridVisible: isometric || settingsStore.state.designer.gridVisible
+                });
+            },
+            onTogglePerspectiveGrid: () =>
+                settingsStore.updateDesigner({
+                    perspectiveGrid: !settingsStore.state.designer.perspectiveGrid
+                }),
+            onShowHistogram: () => {
+                panelsHidden = false;
+                rightPanelTab = 'histogram';
+            },
+            onOpenReference: (source) => void openReference(source),
+            onTogglePanels: () => (panelsHidden = !panelsHidden),
+            onToggleFullscreen: () => {
+                void toggleWindowFullscreen().then((fs) => (isFullscreen = fs));
+            },
+            onToggleToolOptions: () =>
+                settingsStore.updateDesigner({
+                    showToolOptions: !settingsStore.state.designer.showToolOptions
+                }),
+            onSetWorkspaceOpacity: (percent) => settingsStore.setDesignerWorkspaceOpacity(percent),
+            onResetPanels: () => {
+                settingsStore.setDesignerPanelPosition('toolbar', null);
+                settingsStore.setDesignerPanelPosition('options', null);
+            },
+
+            onFillForeground: () =>
+                void runFill({ ...defaultFillOptions(), contents: 'foreground' }),
+            onFillBackground: () =>
+                void runFill({ ...defaultFillOptions(), contents: 'background' }),
+            onSwapColors: () => designerStore.swapColors(),
+            onResetColors: () => designerStore.resetColors(),
+            onBrushSizeDecrease: () => stepBrushSize(-1),
+            onBrushSizeIncrease: () => stepBrushSize(1),
+            onBrushHardnessDecrease: () => stepHardness(-1),
+            onBrushHardnessIncrease: () => stepHardness(1),
+
+            get panelsHidden() {
+                return panelsHidden;
+            },
+
+            get isFullscreen() {
+                return isFullscreen;
+            },
+
+            get objectSelection() {
+                return objectSelectionStatus(
+                    onnxPluginLoaded,
+                    settingsStore.state.backgroundRemoval
+                );
+            },
+
+            get canTransformAgain() {
+                const tool = getTool('transform');
+                return tool instanceof TransformTool && tool.canTransformAgain;
             }
         },
-        onMergeVisible: () => layerOps.mergeVisibleLayers(layerHistory),
-        onStampVisible: () => layerOps.stampVisibleLayers(layerHistory),
-        onFlatten: () => layerOps.flattenImage(layerHistory),
-        onReorderLayer: (to) => {
-            const layer = designerStore.getActiveLayer();
-            if (!layer) return;
-            if (to === 'up' || to === 'down') layerOps.moveLayer(layer.id, to, layerHistory);
-            else layerOps.moveLayerToEdge(layer.id, to === 'top' ? 'up' : 'down', layerHistory);
-        },
-        onSelectLayer: (direction, extend) => designerStore.selectNeighbourLayer(direction, extend),
-        onRasterizeLayer: () => {
-            const layer = designerStore.getActiveLayer();
-            if (layer) layerOps.rasterizeLayer(layer.id, layerHistory);
-        },
-        onAddMask: toggleActiveLayerMask,
-        onRemoveMask: toggleActiveLayerMask,
-        onCopyToLayer: () => canvasApi?.layerViaCopy(),
-        onCutToLayer: () => canvasApi?.layerViaCut(),
-        onArrange: arrange,
-        onConvertToSmartObject: () => {
-            const layers = designerStore.selectedLayers();
-            if (!canConvertToSmartObject(layers)) return;
-            if (!smartObjectOps.convertToSmartObject(layers, layerHistory)) {
-                toast.info($t('designer.smart.nothingToConvert'));
-            }
-        },
-        onReplaceContents: () => void handleReplaceContents(),
-        onToggleSmartFilterMask: () => withActiveLayer(smartObjectOps.toggleSmartFilterMask),
-        onInvertSmartFilterMask: () => withActiveLayer(smartObjectOps.invertSmartFilterMask),
-        onToggleSmartFilterMaskEnabled: () =>
-            withActiveLayer(smartObjectOps.toggleSmartFilterMaskEnabled),
-        onUpdateLinked: () => void handleUpdateLinked(),
-        onRelinkFile: () => void handleRelinkFile(),
-        onEmbedLinked: () => withActiveLayer(embedLinkedLayer),
-
-        onSelectAll: () => canvasApi?.selectAll(),
-        onModifySelection: (kind) => (modifyKind = kind),
-        onSaveSelection: () => (showSaveSelection = true),
-        onLoadSelection: (id) =>
-            canvasApi?.loadSelection(id, designerStore.state.toolOptions.selectionMode),
-        onRemoveSavedSelection: (id) => designerStore.removeSavedSelection(id),
-        onDeselect: () => canvasApi?.deselect(),
-        onInvertSelection: () => canvasApi?.invertSelection(),
-        onSelectObject: () => canvasApi?.selectObject(null, 'new'),
-        onColorRange: () => (colorRangeTarget = 'selection'),
-        onRefineEdge: () => {
-            if (!refineEdgeTargets) refineEdgeTargets = canvasApi?.beginRefineEdge() ?? null;
-        },
-        onToggleQuickMask: () => canvasApi?.toggleQuickMask(),
-
-        onZoomIn: () => designerStore.zoomIn(),
-        onZoomOut: () => designerStore.zoomOut(),
-        onFit: () => canvasApi?.fitToWindow(),
-        onZoomActual: () => designerStore.resetZoom(),
-        onZoomToSelection: () => canvasApi?.zoomToSelection(),
-        onToggleGrid: () =>
-            settingsStore.updateDesigner({
-                gridVisible: !settingsStore.state.designer.gridVisible
-            }),
-        onToggleSnap: () =>
-            settingsStore.updateDesigner({
-                snapToGrid: !settingsStore.state.designer.snapToGrid
-            }),
-        onToggleRulers: () => designerStore.toggleRulersVisible(),
-        onToggleGuides: () => designerStore.toggleGuidesVisible(),
-        onToggleViewMirror: () => designerStore.toggleViewMirror(),
-        onToggleWrapAround: () => designerStore.toggleWrapAround(),
-        onToggleSmartGuides: () =>
-            settingsStore.updateDesigner({
-                smartGuides: !settingsStore.state.designer.smartGuides
-            }),
-        onToggleAssistants: () => designerStore.toggleAssistantsVisible(),
-        onToggleSnapToAssistants: () =>
-            settingsStore.updateDesigner({
-                snapToAssistants: !settingsStore.state.designer.snapToAssistants
-            }),
-        onToggleGridIsometric: () => {
-            const isometric = !settingsStore.state.designer.gridIsometric;
-            settingsStore.updateDesigner({
-                gridIsometric: isometric,
-                gridVisible: isometric || settingsStore.state.designer.gridVisible
-            });
-        },
-        onTogglePerspectiveGrid: () =>
-            settingsStore.updateDesigner({
-                perspectiveGrid: !settingsStore.state.designer.perspectiveGrid
-            }),
-        onShowHistogram: () => {
-            panelsHidden = false;
-            rightPanelTab = 'histogram';
-        },
-        onOpenReference: (source) => void openReference(source),
-        onTogglePanels: () => (panelsHidden = !panelsHidden),
-        onToggleFullscreen: () => {
-            void toggleWindowFullscreen().then((fs) => (isFullscreen = fs));
-        },
-        onToggleToolOptions: () =>
-            settingsStore.updateDesigner({
-                showToolOptions: !settingsStore.state.designer.showToolOptions
-            }),
-        onSetWorkspaceOpacity: (percent) => settingsStore.setDesignerWorkspaceOpacity(percent),
-        onResetPanels: () => {
-            settingsStore.setDesignerPanelPosition('toolbar', null);
-            settingsStore.setDesignerPanelPosition('options', null);
-        },
-
-        onFillForeground: () => void runFill({ ...defaultFillOptions(), contents: 'foreground' }),
-        onFillBackground: () => void runFill({ ...defaultFillOptions(), contents: 'background' }),
-        onSwapColors: () => designerStore.swapColors(),
-        onResetColors: () => designerStore.resetColors(),
-        onBrushSizeDecrease: () => stepBrushSize(-1),
-        onBrushSizeIncrease: () => stepBrushSize(1),
-        onBrushHardnessDecrease: () => stepHardness(-1),
-        onBrushHardnessIncrease: () => stepHardness(1),
-
-        get panelsHidden() {
-            return panelsHidden;
-        },
-
-        get isFullscreen() {
-            return isFullscreen;
-        },
-
-        get objectSelection() {
-            return objectSelectionStatus(onnxPluginLoaded, settingsStore.state.backgroundRemoval);
-        },
-
-        get canTransformAgain() {
-            const tool = getTool('transform');
-            return tool instanceof TransformTool && tool.canTransformAgain;
-        }
-    });
+        () => canvasApi?.settlePress()
+    );
 
     /** Without a selection, duplicate is Copy to New Layer, like Ctrl+J in Photoshop. */
     function duplicateActiveLayer() {
@@ -1468,6 +1482,7 @@
     /** @returns whether saving succeeded; having nothing to save also counts as success. */
     async function handleSave(): Promise<boolean> {
         recordCommand({ kind: 'save' });
+        if (canvasApi && !(await canvasApi.settleEdits())) return false;
         if (!designerStore.state.hasUnsavedChanges || !canvasApi) {
             return true;
         }
@@ -1504,7 +1519,7 @@
         operation: ConflictOperation = 'save'
     ): Promise<boolean> {
         const api = canvasApi;
-        if (!api) return false;
+        if (!api || !(await api.settleEdits())) return false;
         /** Whether it was written. A string says why the backend cannot write in place. */
         const outcome = await runExclusive(async (): Promise<boolean | string> => {
             try {
@@ -1576,7 +1591,7 @@
             toast.error($t('toast.saveFailed'));
             return false;
         }
-        if (!chosen) return false;
+        if (!chosen || !(await api.settleEdits())) return false;
         const destination = chosen;
         const exported = await runExclusive(async () => {
             try {
@@ -1852,7 +1867,11 @@
         const host = playbackHost();
         if (!host || playing) return;
         playing = true;
-        const outcome = await playSteps(steps, host).finally(() => (playing = false));
+        const settled = canvasApi?.settleEdits() ?? Promise.resolve(false);
+        const outcome = await settled
+            .then((ready) => (ready ? playSteps(steps, host) : null))
+            .finally(() => (playing = false));
+        if (!outcome) return;
         if (outcome.status === 'failed' && outcome.step.command) {
             toast.error(
                 $t('designer.actions.stepFailed', {
@@ -1893,6 +1912,7 @@
         const tool = getTool(designerStore.state.currentTool);
         const toolCtx = getToolContext();
         if (tool && toolCtx) tool.beforeHistoryTravel(toolCtx);
+        canvasApi?.settlePress();
     }
 
     /** The tool edit is finished first; a transform frame holds pixels lifted from the layer. */

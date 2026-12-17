@@ -1022,6 +1022,15 @@ export interface CanvasApi {
     deselect: () => void;
     invertSelection: () => void;
     getToolContext?: () => unknown;
+    /** Ends the tool press in progress as a release at its last position would. */
+    settlePress: () => void;
+    /**
+     * Finishes the press and the tool's pending edit before the document is read for a file.
+     * `false`: the tool still holds layer pixels, and the document must not be written.
+     */
+    settleEdits: () => Promise<boolean>;
+    /** A press is in progress or the tool holds pixels lifted from a layer. */
+    editInProgress: () => boolean;
     /**
      * Brings the main canvas up to date first, including a composite still waiting for its frame.
      * While the GPU flattens for display the main canvas lags. Damage keeps the update partial.

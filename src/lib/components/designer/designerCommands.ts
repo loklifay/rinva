@@ -37,20 +37,51 @@ export function whenIdle<A extends unknown[]>(
 }
 
 /**
- * The same command set with each command wrapped in [`whenIdle`]. Value properties
- * (`panelsHidden`, `isFullscreen`) are copied with their getters, since a snapshot would go stale.
+ * Commands that run during a tool press without ending it: they change the view or the brush.
+ * Undo and Redo are here because they cancel a move in progress themselves.
  */
-export function guardCommands<T extends object>(commands: T): T {
+const DURING_PRESS: ReadonlySet<string> = new Set<keyof DesignerCommands>([
+    'onUndo',
+    'onRedo',
+    'onZoomIn',
+    'onZoomOut',
+    'onFit',
+    'onZoomActual',
+    'onToggleViewMirror',
+    'onToggleWrapAround',
+    'onToggleGuides',
+    'onToggleRulers',
+    'onTogglePanels',
+    'onToggleFullscreen',
+    'onSwapColors',
+    'onResetColors',
+    'onBrushSizeDecrease',
+    'onBrushSizeIncrease',
+    'onBrushHardnessDecrease',
+    'onBrushHardnessIncrease'
+]);
+
+/**
+ * `settlePress` runs before a command that reads or edits the document. Value properties are copied
+ * with their getters, since a snapshot would go stale.
+ */
+export function guardCommands<T extends object>(commands: T, settlePress?: () => void): T {
     const guarded = {} as T;
     for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(commands))) {
         const command: unknown = descriptor.value;
-        Object.defineProperty(
-            guarded,
-            key,
-            typeof command === 'function'
-                ? { ...descriptor, value: whenIdle(command as (...args: unknown[]) => unknown) }
-                : descriptor
-        );
+        if (typeof command !== 'function') {
+            Object.defineProperty(guarded, key, descriptor);
+            continue;
+        }
+        const run = command as (...args: unknown[]) => unknown;
+        const settles = settlePress && !DURING_PRESS.has(key);
+        Object.defineProperty(guarded, key, {
+            ...descriptor,
+            value: whenIdle((...args: unknown[]) => {
+                if (settles) settlePress();
+                return run(...args);
+            })
+        });
     }
     return guarded;
 }

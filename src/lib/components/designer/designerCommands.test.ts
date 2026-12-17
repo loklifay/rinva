@@ -42,6 +42,24 @@ describe('command dispatcher', () => {
         expect(onSave).toHaveBeenCalledOnce();
     });
 
+    it('a document command ends the tool press first, a view command does not', () => {
+        const calls: string[] = [];
+        const commands = guardCommands(
+            {
+                onSave: () => calls.push('save'),
+                onSelectLayer: () => calls.push('selectLayer'),
+                onZoomIn: () => calls.push('zoomIn')
+            },
+            () => calls.push('settle')
+        );
+
+        commands.onZoomIn();
+        commands.onSelectLayer();
+        commands.onSave();
+
+        expect(calls).toEqual(['zoomIn', 'settle', 'selectLayer', 'settle', 'save']);
+    });
+
     it('set properties are read at the time of access', () => {
         let hidden = false;
         const commands = guardCommands({

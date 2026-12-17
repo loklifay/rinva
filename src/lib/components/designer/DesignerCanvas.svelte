@@ -69,7 +69,7 @@
         PIXEL_TOOLS,
         TOOL_OPTIONS
     } from './toolDefs';
-    import { AssistantStroke } from './assistants';
+    import { ToolGesture } from './toolGesture';
     import { drawAssistants, drawIsometricGrid, drawPerspectiveGrid } from './assistantChrome';
     import { hasLayerPixels, isVectorLayer } from './vectorLayers';
     import { ensureRasterLayer } from './layerOps.svelte';
@@ -627,6 +627,7 @@
         void designerStore.state.activeLayerId;
         void designerStore.state.layers.length;
         untrack(() => {
+            if (toolGesture?.lostLayer) settlePress();
             const tool = getTool(designerStore.state.currentTool);
             const ctx = getToolContext();
             if (tool && ctx) tool.onActiveLayerChange(ctx);
@@ -1153,6 +1154,7 @@
         const currentType = designerStore.state.currentTool;
 
         if (previousToolType && previousToolType !== currentType) {
+            untrack(settlePress);
             const prevTool = getTool(previousToolType as ToolType);
             const ctx = getToolContext();
             if (prevTool && ctx) prevTool.onDeactivate(ctx);
@@ -1187,7 +1189,19 @@
         return null;
     }
 
+    /**
+     * Until this pointer is released, presses and moves of others, such as a palm next to the pen,
+     * are ignored.
+     */
+    let pressPointerId: number | null = null;
+
+    function isForeignPointer(e: PointerEvent): boolean {
+        return pressPointerId !== null && e.pointerId !== pressPointerId;
+    }
+
     function handlePointerDown(e: PointerEvent) {
+        if (isForeignPointer(e)) return;
+        pressPointerId = e.pointerId;
         // Without capture, `pointerleave` at the window edge splits a stroke into two steps.
         containerRef?.setPointerCapture(e.pointerId);
         lastPointerEvent = e;
@@ -1244,8 +1258,14 @@
         }
 
         const activeLayer = designerStore.getActiveLayer();
-        if (PIXEL_TOOLS.has(designerStore.state.currentTool) && isVectorLayer(activeLayer)) {
+        const tool = getTool(designerStore.state.currentTool);
+        if (
+            PIXEL_TOOLS.has(designerStore.state.currentTool) &&
+            isVectorLayer(activeLayer) &&
+            tool?.editsLayerPixels()
+        ) {
             isPointerDown = false;
+            pressPointerId = null;
             containerRef?.releasePointerCapture(e.pointerId);
             void ensureRasterLayer(activeLayer, saveHistoryState).then((rasterized) => {
                 if (rasterized) scheduleComposite();
@@ -1253,19 +1273,9 @@
             return;
         }
 
-        const tool = getTool(designerStore.state.currentTool);
         if (tool && getToolContext()) {
-            toolStroke = new AssistantStroke(strokeAssistants(e), designerStore.state.zoom, {
-                down: (at, event) => {
-                    const ctx = getToolContext();
-                    if (ctx) tool.onMouseDown(at, ctx, event);
-                },
-                move: (at, event) => {
-                    const ctx = getToolContext();
-                    if (ctx) tool.onMouseMove(at, ctx, event);
-                }
-            });
-            toolStroke.begin(point, e);
+            toolGesture = new ToolGesture(tool, getToolContext, strokeAssistants(e));
+            toolGesture.begin(point, e);
         }
         paintBrushCursor();
     }
@@ -1273,11 +1283,7 @@
     /** Sample request that received the press, pending until the button is released. */
     let pickDrag: DocumentPickRequest | null = null;
 
-    /**
-     * Tool stroke from press to release. All drag points go through it: with assistants it
-     * snaps the stroke, without them it passes points through unchanged.
-     */
-    let toolStroke: AssistantStroke | null = null;
+    let toolGesture: ToolGesture | null = null;
 
     /**
      * Assistants the stroke starting at press `e` snaps to. Empty when the tool is not a brush,
@@ -1362,6 +1368,7 @@
     }
 
     function handlePointerMove(e: PointerEvent) {
+        if (isForeignPointer(e)) return;
         if (rotateDrag) {
             designerStore.setRotation(
                 dragRotation(
@@ -1450,7 +1457,7 @@
 
         if (tool && ctx) {
             for (const step of coalescedSteps(e)) {
-                toolStroke?.move(getBrushPoint(step), step);
+                toolGesture?.move(getBrushPoint(step), step);
             }
             currentCursor = tool.getCursor();
         }
@@ -1464,6 +1471,34 @@
     }
 
     function handlePointerUp(e: PointerEvent) {
+        if (!isForeignPointer(e)) endPress(e);
+    }
+
+    /** Capture lost without a release. The event has no usable position, so the last one counts. */
+    function handlePointerLost(e: PointerEvent) {
+        if (e.pointerId === pressPointerId) endPress(lastPointerEvent ?? e);
+    }
+
+    /** Ends a tool press or guide drag where it is, as a release would. */
+    function settlePress(): void {
+        if (isPointerDown && lastPointerEvent) endPress(lastPointerEvent);
+    }
+
+    function currentTool() {
+        return getTool(designerStore.state.currentTool);
+    }
+
+    /** Returns `false` if the tool still holds layer pixels, for example after a failed scale. */
+    async function settleEdits(): Promise<boolean> {
+        settlePress();
+        const tool = currentTool();
+        const ctx = getToolContext();
+        if (tool && ctx) await tool.settle(ctx);
+        return !tool?.holdsLayerPixels();
+    }
+
+    function endPress(e: PointerEvent): void {
+        pressPointerId = null;
         stopAutoScroll();
         hoverEvent = e;
         if (brushAdjust || colorHud) {
@@ -1507,18 +1542,14 @@
             restoreCursor();
             return;
         }
-        const ctx = getToolContext();
-        const tool = getTool(designerStore.state.currentTool);
-        const tail = BRUSH_CURSOR_TOOLS.has(designerStore.state.currentTool)
-            ? pointer.catchUp(e)
-            : null;
-        const stroke = toolStroke;
-        toolStroke = null;
-        if (tail) stroke?.move(tail, e);
-        const released = tail ?? getBrushPoint(e);
-        const point = stroke ? stroke.end(released) : released;
-        if (tool && ctx) tool.onMouseUp(point, ctx, e);
         isPointerDown = false;
+        const gesture = toolGesture;
+        toolGesture = null;
+        if (gesture) {
+            const tail = BRUSH_CURSOR_TOOLS.has(gesture.tool.type) ? pointer.catchUp(e) : null;
+            if (tail && !gesture.lostLayer) gesture.move(tail, e);
+            gesture.end(tail ?? getBrushPoint(e), e);
+        }
         paintBrushCursor();
         reportCursor(getHoverPoint(e));
     }
@@ -1611,7 +1642,8 @@
     function handleWindowBlur() {
         if (brushAdjust || colorHud) finishRightGesture(false);
         const last = lastPointerEvent;
-        if ((isPointerDown || isMiddlePanning || rotateDrag) && last) handlePointerUp(last);
+        if ((isPointerDown || isMiddlePanning || rotateDrag) && last) endPress(last);
+        pressPointerId = null;
         stopAutoScroll();
         const tool = getTool(designerStore.state.currentTool);
         const ctx = getToolContext();
@@ -1735,7 +1767,7 @@
                 const pan = panByScreen(viewState(), delta.dx, delta.dy);
                 designerStore.setPan(pan.panX, pan.panY);
                 if (hovering) tool.onHover(getHoverPoint(event), ctx, event);
-                else toolStroke?.move(getBrushPoint(event), event);
+                else toolGesture?.move(getBrushPoint(event), event);
             } else if (hovering) {
                 return;
             }
@@ -1869,6 +1901,9 @@
                 deselect: documentOps.deselect,
                 invertSelection: documentOps.invertSelection,
                 getToolContext: () => getToolContext(),
+                settlePress,
+                settleEdits,
+                editInProgress: () => isPointerDown || (currentTool()?.holdsLayerPixels() ?? false),
                 compositeContext: () => {
                     composePending();
                     syncMain();
@@ -2173,7 +2208,8 @@
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
-    onpointercancel={handlePointerUp}
+    onpointercancel={handlePointerLost}
+    onlostpointercapture={handlePointerLost}
     onpointerleave={handlePointerLeave}
     ondblclick={handleDblClick}
     onwheel={handleWheel}
