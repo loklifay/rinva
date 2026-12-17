@@ -243,7 +243,13 @@ pub(crate) fn with_iim_captions(path: &str, packet: Option<String>) -> Option<St
     if edits.is_empty() {
         return packet;
     }
-    xmp::patched_packet(packet.as_deref(), &edits)
+    match xmp::patched_packet(packet.as_deref(), &edits) {
+        Ok(patched) => patched,
+        Err(error) => {
+            tracing::warn!("IIM captions of {path} not carried: {error}");
+            packet
+        }
+    }
 }
 
 /// XMP packet and IIM records of a file, not yet merged into captions.

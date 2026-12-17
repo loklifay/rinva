@@ -16,6 +16,7 @@ use crate::file_edit::FileEdit;
 use crate::png_chunks;
 use crate::utils::{ext_of, is_supported_extension};
 use quick_xml::name::{LocalName, NamespaceResolver, QName, ResolveResult};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -146,12 +147,19 @@ pub fn base_sidecar_path(path: &str) -> Option<PathBuf> {
     Some(source.with_file_name(name))
 }
 
-/// `<stem>.xmp` next to `path` if it exists, plus the number of images in the folder with that
-/// stem, capped at two. Inside [`with_stem_index`] the count comes from the batch index.
+/// Whether `sidecar` is the full-name sidecar of an image on disk: `a.tif.xmp` belongs to `a.tif`,
+/// not to an `a.tif.png` beside it.
+fn belongs_by_full_name(sidecar: &Path) -> bool {
+    let image = sidecar.with_extension("");
+    image_stem(&image).is_some() && image.is_file()
+}
+
+/// `<stem>.xmp` next to `path` unless it is an image's full-name sidecar, and the number of images
+/// with that stem, capped at two. [`with_stem_index`] supplies the count for a batch.
 fn base_name_sidecar(path: &str) -> Option<(PathBuf, usize)> {
     let source = Path::new(path);
     let candidate = base_sidecar_path(path)?;
-    if !candidate.is_file() {
+    if !candidate.is_file() || belongs_by_full_name(&candidate) {
         return None;
     }
 
@@ -380,6 +388,8 @@ pub fn write_packet(edit: &FileEdit, packet: Option<&str>) -> CommandResult<()> 
         "jpg" | "jpeg" => rewrite_file(edit, packet, jpeg::write_with_packet),
         "png" => rewrite_file(edit, packet, png::write_with_packet),
         _ => {
+            // A renamed image must not leave a sidecar under its old name.
+            std::fs::metadata(path).context("Failed to read image")?;
             let sidecar = sidecar_path(path);
             match packet {
                 Some(packet) => write_file_atomic(&sidecar, Durability::Synced, |writer| {
@@ -564,7 +574,7 @@ fn next_packet_from(
 ) -> CommandResult<Option<String>> {
     let existing = match embedded_for_edit(source)? {
         Embedded::Packet(packet) => Some(packet),
-        Embedded::Absent => read_sidecar(path),
+        Embedded::Absent => sidecar_for_edit(path)?,
         Embedded::Partial(_) | Embedded::Unreadable => {
             return Err(CommandError::new(
                 ErrorCode::ExifReadFailed,
@@ -574,8 +584,48 @@ fn next_packet_from(
     };
     let left_in_place = read_left_in_place(source).map(|packet| parse(&packet));
     let edits = shadowing_removals(edits, left_in_place.as_ref());
-    Ok(patched_packet(existing.as_deref(), &edits)
-        .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[]))))
+    let packet = patched_packet(existing.as_deref(), &edits)
+        .map_err(|error| error.context(path))?
+        .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[])));
+    if let Some(packet) = &packet {
+        refuse_unreadable_size(path, packet)?;
+    }
+    Ok(packet)
+}
+
+/// [`read_sidecar`] for an edit based on it: a sidecar that exists but cannot be read is an
+/// error, since writing or removing `<file name>.xmp` would lose or hide its content.
+fn sidecar_for_edit(path: &str) -> CommandResult<Option<String>> {
+    for sidecar in std::iter::once(sidecar_path(path)).chain(foreign_sidecar(path)) {
+        match std::fs::read_to_string(&sidecar) {
+            Ok(packet) => return Ok(Some(packet)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CommandError::new(
+                    ErrorCode::ExifReadFailed,
+                    format!("Failed to read {}: {error}", sidecar.display()),
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Refuses an edit that outgrows what the readers accept: the packet would vanish from the
+/// application and could not be edited again.
+fn refuse_unreadable_size(path: &str, packet: &str) -> CommandResult<()> {
+    let readable = match ext_of(path).as_str() {
+        "jpg" | "jpeg" => jpeg::is_readable_size(packet)?,
+        "png" => packet.len() <= MAX_PACKET_BYTES,
+        _ => true,
+    };
+    if readable {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorCode::ExifWriteFailed,
+        format!("The XMP packet of {path} would exceed {MAX_PACKET_BYTES} bytes"),
+    ))
 }
 
 /// `edits` for a sidecar merged over `left_in_place`: a removed property it holds is stored as
@@ -587,7 +637,7 @@ fn shadowing_removals(
     edits
         .iter()
         .map(|(property, value)| {
-            let held = left_in_place.is_some_and(|packet| packet.0.contains_key(property.qname));
+            let held = left_in_place.is_some_and(|packet| packet.holds(*property));
             match value {
                 None if held => (*property, Some(Value::Simple(String::new()))),
                 _ => (*property, value.clone()),
@@ -601,8 +651,8 @@ fn shadowing_removals(
 enum Embedded {
     Absent,
     Packet(String),
-    /// A JPEG standard part whose stored extended part cannot be merged (over the read limit or
-    /// incomplete): readable for display, but a rewrite would drop the extended part.
+    /// A JPEG packet that is not all the file stores: its extended part cannot be merged or another
+    /// packet differs from it. A rewrite would drop the rest.
     Partial(String),
     Unreadable,
 }
@@ -624,11 +674,19 @@ pub(crate) fn packet_to_carry(path: &str) -> CarriedPacket {
     CarriedPacket { packet, complete }
 }
 
+/// The packet an edit of `path` staged in `source` starts from, for edits derived from its
+/// properties. One the edit would refuse is given as far as it is readable.
+pub(crate) fn read_packet_for_edit(path: &str, source: &Path) -> Option<String> {
+    packet_to_carry(&source.to_string_lossy())
+        .packet
+        .or_else(|| read_packet_from(path, source))
+}
+
 /// The packet the writer replaces, found by the writer's own rules: unlike [`read_embedded`],
-/// a PNG is walked to its end and an oversized packet or extended part counts as present.
+/// a PNG is walked to its end, a JPEG to its scan, and an oversized part counts as present.
 fn embedded_for_edit(path: &str) -> CommandResult<Embedded> {
     match ext_of(path).as_str() {
-        "jpg" | "jpeg" => Ok(jpeg::read(path)),
+        "jpg" | "jpeg" => Ok(jpeg::read_for_edit(path)),
         "png" => png::read_for_edit(path),
         _ => Ok(Embedded::Absent),
     }
@@ -666,16 +724,31 @@ pub enum Value {
     Bag(Vec<String>),
 }
 
-/// Parsed packet: property name to the strings found, without distinguishing attribute, language
-/// alternative or list forms. Nested structures (`Iptc4xmpExt` and similar) flatten into leaves.
+impl Property {
+    fn local(&self) -> &'static str {
+        self.qname
+            .split_once(':')
+            .map_or(self.qname, |(_, local)| local)
+    }
+
+    /// Keys the property is found under: by namespace, else by its usual prefix left undeclared.
+    fn keys(&self) -> [PropertyKey; 2] {
+        [
+            (Some(self.namespace.to_string()), self.local().to_string()),
+            (None, self.qname.to_string()),
+        ]
+    }
+}
+
+/// Parsed packet: top-level property to the strings found, without distinguishing attribute,
+/// language alternative or list forms. A nested structure flattens into the property holding it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Properties(HashMap<String, Vec<String>>);
+pub struct Properties(HashMap<PropertyKey, Vec<String>>);
 
 impl Properties {
     /// First non-empty value of the property.
     pub fn text(&self, property: Property) -> Option<&str> {
-        self.0
-            .get(property.qname)?
+        self.list(property)
             .iter()
             .map(String::as_str)
             .find(|value| !value.is_empty())
@@ -683,9 +756,87 @@ impl Properties {
 
     /// All values of the property in packet order.
     pub fn list(&self, property: Property) -> &[String] {
-        self.0
-            .get(property.qname)
+        property
+            .keys()
+            .iter()
+            .find_map(|key| self.0.get(key))
             .map_or(&[] as &[String], Vec::as_slice)
+    }
+
+    /// Whether the property is stored empty, which marks a value removed here but still present
+    /// in a source of lower priority ([`shadowing_removals`]).
+    pub(crate) fn is_cleared(&self, property: Property) -> bool {
+        self.holds(property) && self.text(property).is_none()
+    }
+
+    fn holds(&self, property: Property) -> bool {
+        property.keys().iter().any(|key| self.0.contains_key(key))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// An `rdf:Description` directly inside `rdf:RDF`: a record about the photo itself.
+    Record,
+    /// A property of a record in element form.
+    Property,
+    /// Wrapper markup or the content of a property, a nested `rdf:Description` included.
+    Other,
+}
+
+/// Tracks the open elements of a packet to tell the photo's own properties from those of
+/// resources nested in them, such as `xmpMM:DerivedFrom`.
+#[derive(Default)]
+struct Nesting {
+    depth: usize,
+    rdf: Option<usize>,
+    record: Option<usize>,
+}
+
+impl Nesting {
+    fn open(&mut self, name: &str, empty: bool) -> Role {
+        let level = self.depth + 1;
+        let role = match (self.rdf, self.record) {
+            (_, Some(record)) if record + 1 == level => Role::Property,
+            (Some(rdf), None) if rdf + 1 == level && name == "rdf:Description" => Role::Record,
+            _ => Role::Other,
+        };
+        if !empty {
+            self.depth = level;
+            if role == Role::Record {
+                self.record = Some(level);
+            } else if self.rdf.is_none() && name == "rdf:RDF" {
+                self.rdf = Some(level);
+            }
+        }
+        role
+    }
+
+    fn close(&mut self) {
+        if self.record == Some(self.depth) {
+            self.record = None;
+        }
+        if self.rdf == Some(self.depth) {
+            self.rdf = None;
+        }
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+/// Text a content event adds to the surrounding value. Entity references and CDATA sections
+/// arrive as separate events and split the value.
+fn text_of<'a>(event: &'a quick_xml::events::Event) -> Option<Cow<'a, str>> {
+    use quick_xml::events::Event;
+
+    match event {
+        Event::Text(chunk) => Some(Cow::Borrowed(chunk.as_ref())),
+        Event::CData(chunk) => Some(Cow::Borrowed(chunk.as_ref())),
+        Event::GeneralRef(reference) => {
+            quick_xml::escape::unescape(&format!("&{};", reference.as_ref()))
+                .ok()
+                .map(|resolved| Cow::Owned(resolved.into_owned()))
+        }
+        _ => None,
     }
 }
 
@@ -694,75 +845,63 @@ impl Properties {
 pub fn parse(packet: &str) -> Properties {
     use quick_xml::events::Event;
 
-    let mut found: HashMap<String, Vec<String>> = HashMap::new();
-    let mut reader = quick_xml::Reader::from_str(packet);
+    let mut found: HashMap<PropertyKey, Vec<String>> = HashMap::new();
+    let mut reader = quick_xml::NsReader::from_str(packet);
+    let mut nesting = Nesting::default();
     // Depth makes the property's own `End` close it, not an inner `rdf:li`.
-    let mut inside: Option<(String, usize)> = None;
-    let mut depth = 0usize;
-    // Entity references (`&amp;`) arrive as separate events and split the value.
+    let mut inside: Option<(PropertyKey, usize)> = None;
     let mut text = String::new();
 
-    loop {
-        match reader.read_event() {
-            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+    while let Ok(event) = reader.read_event() {
+        match &event {
+            Event::Eof => break,
+            Event::Start(element) | Event::Empty(element) => {
                 let empty = matches!(event, Event::Empty(_));
-                let (Event::Start(element) | Event::Empty(element)) = &event else {
-                    continue;
-                };
-                let name = element.name().as_ref().to_string();
                 text.clear();
-
-                for attribute in element.attributes().flatten() {
-                    let key = attribute.key.as_ref().to_string();
-                    if is_skeleton_attribute(&key) {
-                        continue;
+                match nesting.open(element.name().as_ref(), empty) {
+                    Role::Record => {
+                        for attribute in element.attributes().flatten() {
+                            if is_skeleton_attribute(attribute.key.as_ref()) {
+                                continue;
+                            }
+                            let value = attribute
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .map(Cow::into_owned)
+                                .unwrap_or_default();
+                            let name = PacketName::attribute(reader.resolver(), attribute.key);
+                            found.entry(property_key(&name)).or_default().push(value);
+                        }
                     }
-                    let value = attribute
-                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map(std::borrow::Cow::into_owned)
-                        .unwrap_or_default();
-                    found.entry(key).or_default().push(value);
-                }
-
-                if !empty {
-                    depth += 1;
-                    // `rdf:Alt`, `rdf:Seq`, `rdf:Bag` and `rdf:li` are markup inside a property.
-                    if inside.is_none() && !name.starts_with("rdf:") && !name.starts_with("x:") {
-                        inside = Some((name, depth));
+                    Role::Property if !empty => {
+                        let name = PacketName::element(reader.resolver(), element.name());
+                        inside = Some((property_key(&name), nesting.depth));
                     }
+                    Role::Property | Role::Other => {}
                 }
             }
-            Ok(Event::Text(chunk)) => {
-                if inside.is_some() {
-                    text.push_str(chunk.as_ref());
-                }
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                if inside.is_some()
-                    && let Ok(resolved) =
-                        quick_xml::escape::unescape(&format!("&{};", reference.as_ref()))
-                {
-                    text.push_str(&resolved);
-                }
-            }
-            Ok(Event::End(_)) => {
-                if let Some((name, opened_at)) = &inside {
+            Event::End(_) => {
+                if let Some((key, opened_at)) = &inside {
                     let value = text.trim();
                     if !value.is_empty() {
                         found
-                            .entry(name.clone())
+                            .entry(key.clone())
                             .or_default()
                             .push(value.to_string());
                     }
-                    if *opened_at == depth {
+                    if *opened_at == nesting.depth {
                         inside = None;
                     }
                 }
                 text.clear();
-                depth = depth.saturating_sub(1);
+                nesting.close();
             }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+            content => {
+                if inside.is_some()
+                    && let Some(chunk) = text_of(content)
+                {
+                    text.push_str(&chunk);
+                }
+            }
         }
     }
 
@@ -775,8 +914,8 @@ fn is_skeleton_attribute(key: &str) -> bool {
     key == "rdf:about" || key == "xml:lang" || key.starts_with("xmlns:")
 }
 
-/// The packet with properties set, or `None` if parsing failed. The flag tells whether anything
-/// besides the listed properties remains; if not, we wrote the packet.
+/// `None` if the packet is not well-formed. The flag tells whether anything besides the listed
+/// properties remains: if not, the app wrote the packet.
 pub fn patch(packet: &str, edits: &[(Property, Option<Value>)]) -> Option<(String, bool)> {
     rewrite(packet, edits, |_| false)
 }
@@ -798,15 +937,9 @@ pub(crate) fn without_gps(packet: &str) -> Option<String> {
 /// The packet without IPTC place names: Core fields and the Extension "location created" and
 /// "location shown" structures. The author's contact address stays. `None` if parsing failed.
 pub(crate) fn without_place_names(packet: &str) -> Option<String> {
-    let local = |property: &Property| {
-        property
-            .qname
-            .split_once(':')
-            .map_or("", |(_, local)| local)
-    };
     if !PLACE_PROPERTIES
         .iter()
-        .any(|property| packet.contains(local(property)))
+        .any(|property| packet.contains(property.local()))
     {
         return Some(packet.to_string());
     }
@@ -1127,13 +1260,68 @@ impl<'a> PacketName<'a> {
     }
 
     fn is(&self, property: Property) -> bool {
-        let (prefix, local) = property.qname.split_once(':').unwrap_or_default();
-        self.is_in(property.namespace, prefix, |name| name == local)
+        let (prefix, _) = property.qname.split_once(':').unwrap_or_default();
+        self.is_in(property.namespace, prefix, |name| name == property.local())
     }
 }
 
-/// [`patch`] that also removes properties matching `dropped`, including attributes of nested
-/// elements, as a structure field written as an attribute is a value too.
+struct WrittenNames<'a> {
+    resolver: &'a NamespaceResolver,
+    declared: Vec<(String, &'static str)>,
+}
+
+impl WrittenNames<'_> {
+    /// The usual name of `property`, or one with a numbered prefix if the packet binds the usual
+    /// prefix to another namespace. The flag tells whether the prefix has yet to be declared.
+    fn name(&mut self, property: Property) -> (String, Option<String>) {
+        let (usual, local) = property.qname.split_once(':').unwrap_or_default();
+        let mut prefix = usual.to_string();
+        let mut number = 0;
+        loop {
+            let bound = self
+                .namespace_of(&prefix)
+                .map(|bound| bound == property.namespace);
+            match bound {
+                Some(true) => return (format!("{prefix}:{local}"), None),
+                None => {
+                    self.declared.push((prefix.clone(), property.namespace));
+                    return (format!("{prefix}:{local}"), Some(format!("xmlns:{prefix}")));
+                }
+                Some(false) => {
+                    number += 1;
+                    prefix = format!("{usual}{number}");
+                }
+            }
+        }
+    }
+
+    fn namespace_of(&self, prefix: &str) -> Option<&str> {
+        if let Some((_, namespace)) = self.declared.iter().find(|(known, _)| known == prefix) {
+            return Some(namespace);
+        }
+        match self
+            .resolver
+            .resolve_prefix(QName(&format!("{prefix}:_")).prefix(), false)
+        {
+            ResolveResult::Bound(namespace) => Some(namespace.into_inner()),
+            ResolveResult::Unbound | ResolveResult::Unknown(_) => None,
+        }
+    }
+}
+
+/// An attribute copied verbatim. The writer always uses double quotes, so a value that was in
+/// single quotes gets its double ones escaped.
+fn verbatim(
+    mut attribute: quick_xml::events::attributes::Attribute,
+) -> quick_xml::events::attributes::Attribute {
+    if attribute.value.contains('"') {
+        attribute.value = Cow::Owned(attribute.value.replace('"', "&quot;"));
+    }
+    attribute
+}
+
+/// [`patch`] that also removes names matching `dropped` at any depth, including attributes of
+/// nested elements, as a structure field written as an attribute is a value too.
 fn rewrite(
     packet: &str,
     edits: &[(Property, Option<Value>)],
@@ -1141,137 +1329,131 @@ fn rewrite(
 ) -> Option<(String, bool)> {
     use quick_xml::events::{BytesEnd, BytesStart, Event};
 
-    let managed: Vec<&str> = edits.iter().map(|(property, _)| property.qname).collect();
-    let is_managed = |name: &PacketName| managed.contains(&name.qualified) || dropped(name);
+    let is_edited =
+        |name: &PacketName| edits.iter().any(|(property, _)| name.is(*property)) || dropped(name);
 
     let mut reader = quick_xml::NsReader::from_str(packet);
     let mut writer = quick_xml::Writer::new(Vec::new());
+    let mut nesting = Nesting::default();
     let mut described = false;
     let mut other_content = false;
-    let mut skipping: Option<String> = None;
+    // Depth of the removed element whose content is being skipped.
+    let mut skipping: Option<usize> = None;
 
     loop {
         let event = reader.read_event().ok()?;
-        if matches!(event, Event::Eof) {
-            break;
+        // The bytes of `Empty` carry no trailing slash, so only the event knows it is empty.
+        let (element, empty) = match &event {
+            Event::Eof => break,
+            Event::Start(element) => (element, false),
+            Event::Empty(element) => (element, true),
+            Event::End(_) => {
+                let closed = nesting.depth;
+                nesting.close();
+                match skipping {
+                    None => writer.write_event(event).ok()?,
+                    Some(removed) if removed == closed => skipping = None,
+                    Some(_) => {}
+                }
+                continue;
+            }
+            _ => {
+                if skipping.is_none() {
+                    writer.write_event(event).ok()?;
+                }
+                continue;
+            }
+        };
+
+        let role = nesting.open(element.name().as_ref(), empty);
+        if skipping.is_some() {
+            continue;
         }
 
-        if let Some(name) = &skipping {
-            if let Event::End(end) = &event
-                && end.name().as_ref() == name.as_str()
-            {
-                skipping = None;
+        let name = PacketName::element(reader.resolver(), element.name());
+        let removed = match role {
+            Role::Property => is_edited(&name),
+            Role::Record | Role::Other => dropped(&name),
+        };
+        if removed {
+            if !empty {
+                skipping = Some(nesting.depth);
             }
             continue;
         }
 
-        // The bytes of `Empty` carry no trailing slash; only the event knows it is empty.
-        let (element, empty) = match &event {
-            Event::Start(element) => (Some(element), false),
-            Event::Empty(element) => (Some(element), true),
-            _ => (None, false),
+        if role != Role::Record {
+            if !matches!(element.name().as_ref(), "x:xmpmeta" | "rdf:RDF") {
+                other_content = true;
+            }
+            let resolver = reader.resolver();
+            let event = match event {
+                Event::Start(element) => {
+                    Event::Start(without_attributes(element, resolver, &dropped)?)
+                }
+                Event::Empty(element) => {
+                    Event::Empty(without_attributes(element, resolver, &dropped)?)
+                }
+                event => event,
+            };
+            writer.write_event(event).ok()?;
+            continue;
+        }
+
+        let mut patched = BytesStart::new("rdf:Description");
+        for attribute in element.attributes() {
+            let attribute = attribute.ok()?;
+            if is_edited(&PacketName::attribute(reader.resolver(), attribute.key)) {
+                continue;
+            }
+            other_content |= !is_skeleton_attribute(attribute.key.as_ref());
+            patched.push_attribute(verbatim(attribute));
+        }
+
+        let mut children: Vec<(String, &Value, Vec<Translation>)> = Vec::new();
+        if !described {
+            let mut names = WrittenNames {
+                resolver: reader.resolver(),
+                declared: Vec::new(),
+            };
+            for (property, value) in edits {
+                let Some(value) = value else { continue };
+                let (qname, declaration) = names.name(*property);
+                if let Some(declaration) = declaration {
+                    patched.push_attribute((declaration.as_str(), property.namespace));
+                }
+                match value {
+                    Value::Simple(text) => {
+                        patched.push_attribute((qname.as_str(), text.as_str()));
+                    }
+                    Value::LangAlt(_) => {
+                        children.push((qname, value, translations(packet, *property)));
+                    }
+                    Value::Seq(_) | Value::Bag(_) => children.push((qname, value, Vec::new())),
+                }
+            }
+            described = true;
+        }
+
+        let expand = empty && !children.is_empty();
+        let event = if empty && !expand {
+            Event::Empty(patched)
+        } else {
+            Event::Start(patched)
         };
-
-        let managed_element = element.is_some_and(|element| {
-            is_managed(&PacketName::element(reader.resolver(), element.name()))
-        });
-        match element.map(|element| element.name().as_ref().to_string()) {
-            Some(name) if managed_element => {
-                if !empty {
-                    skipping = Some(name);
-                }
-            }
-            Some(name) if name == "rdf:Description" => {
-                let source = match &event {
-                    Event::Start(element) | Event::Empty(element) => element,
-                    _ => break,
-                };
-                let mut patched = BytesStart::new("rdf:Description");
-                let mut declared: Vec<String> = Vec::new();
-
-                for attribute in source.attributes().flatten() {
-                    let key = attribute.key.as_ref().to_string();
-                    if is_managed(&PacketName::attribute(reader.resolver(), attribute.key)) {
-                        continue;
-                    }
-                    if let Some(prefix) = key.strip_prefix("xmlns:") {
-                        declared.push(prefix.to_string());
-                    } else if !is_skeleton_attribute(&key) {
-                        other_content = true;
-                    }
-                    patched.push_attribute(attribute);
-                }
-
-                let mut children: Vec<(&str, &Value, Vec<Translation>)> = Vec::new();
-                if !described {
-                    for (property, value) in edits {
-                        let Some(value) = value else { continue };
-                        let prefix = property.qname.split(':').next().unwrap_or_default();
-                        if !declared.iter().any(|known| known == prefix) {
-                            patched.push_attribute((
-                                format!("xmlns:{prefix}").as_str(),
-                                property.namespace,
-                            ));
-                            declared.push(prefix.to_string());
-                        }
-                        match value {
-                            Value::Simple(text) => {
-                                patched.push_attribute((property.qname, text.as_str()));
-                            }
-                            Value::LangAlt(_) => children.push((
-                                property.qname,
-                                value,
-                                translations(packet, property.qname),
-                            )),
-                            Value::Seq(_) | Value::Bag(_) => {
-                                children.push((property.qname, value, Vec::new()));
-                            }
-                        }
-                    }
-                    described = true;
-                }
-
-                // A self-closing element expands only if children appeared.
-                let expand = empty && !children.is_empty();
-                let event = if empty && !expand {
-                    Event::Empty(patched)
-                } else {
-                    Event::Start(patched)
-                };
-                writer.write_event(event).ok()?;
-                for (qname, value, translations) in children {
-                    write_property(&mut writer, qname, value, &translations)?;
-                }
-                if expand {
-                    writer
-                        .write_event(Event::End(BytesEnd::new("rdf:Description")))
-                        .ok()?;
-                }
-            }
-            other => {
-                // Anything besides the packet skeleton is foreign content.
-                if let Some(name) = other
-                    && !matches!(name.as_str(), "x:xmpmeta" | "rdf:RDF")
-                {
-                    other_content = true;
-                }
-                let resolver = reader.resolver();
-                let event = match event {
-                    Event::Start(element) => {
-                        Event::Start(without_attributes(element, resolver, &dropped))
-                    }
-                    Event::Empty(element) => {
-                        Event::Empty(without_attributes(element, resolver, &dropped))
-                    }
-                    event => event,
-                };
-                writer.write_event(event).ok()?;
-            }
+        writer.write_event(event).ok()?;
+        for (qname, value, translations) in children {
+            write_property(&mut writer, &qname, value, &translations)?;
+        }
+        if expand {
+            writer
+                .write_event(Event::End(BytesEnd::new("rdf:Description")))
+                .ok()?;
         }
     }
 
-    // A packet cut off inside a removed value is not rewritten: a stub is worse than the original.
-    if !described || skipping.is_some() {
+    // The reader accepts a packet cut off before its closing tags, and a stub must not replace it.
+    if !described || nesting.depth != 0 {
         return None;
     }
 
@@ -1283,98 +1465,88 @@ fn rewrite(
 /// Language and text of one entry of a language alternative.
 type Translation = (String, String);
 
-/// Entries of the language alternative `qname` other than `x-default`. An edit replaces only the
-/// default text, so translations made in other programs survive it.
-fn translations(packet: &str, qname: &str) -> Vec<Translation> {
+/// Entries of the photo's language alternative `property` other than `x-default`. An edit replaces
+/// only the default text, so translations made in other programs survive it.
+fn translations(packet: &str, property: Property) -> Vec<Translation> {
     use quick_xml::events::Event;
 
     /// Depth of `rdf:li` below the property: property, `rdf:Alt`, `rdf:li`.
     const ITEM_DEPTH: usize = 2;
 
-    let mut reader = quick_xml::Reader::from_str(packet);
+    let mut reader = quick_xml::NsReader::from_str(packet);
+    let mut nesting = Nesting::default();
     let mut found = Vec::new();
-    // Depth below the property element, `None` outside it.
+    // Depth of the property element, `None` outside it.
     let mut inside: Option<usize> = None;
     let mut item: Option<Translation> = None;
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(element)) => {
-                if let Some(depth) = inside.as_mut() {
-                    *depth += 1;
-                    if *depth == ITEM_DEPTH && element.name().as_ref() == "rdf:li" {
-                        item = element
-                            .attributes()
-                            .flatten()
-                            .find(|attribute| attribute.key.as_ref() == "xml:lang")
-                            .and_then(|attribute| {
-                                attribute
-                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                    .ok()
-                                    .map(std::borrow::Cow::into_owned)
-                            })
-                            .map(|language| (language, String::new()));
-                    }
-                } else if element.name().as_ref() == qname {
-                    inside = Some(0);
-                }
-            }
-            Ok(Event::Text(chunk)) => {
-                if let Some((_, text)) = item.as_mut() {
-                    text.push_str(chunk.as_ref());
-                }
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                if let Some((_, text)) = item.as_mut()
-                    && let Ok(resolved) =
-                        quick_xml::escape::unescape(&format!("&{};", reference.as_ref()))
+    while let Ok(event) = reader.read_event() {
+        match &event {
+            Event::Eof => break,
+            Event::Empty(_) => {}
+            Event::Start(element) => {
+                let role = nesting.open(element.name().as_ref(), false);
+                if role == Role::Property
+                    && PacketName::element(reader.resolver(), element.name()).is(property)
                 {
-                    text.push_str(&resolved);
+                    inside = Some(nesting.depth);
+                } else if inside.is_some_and(|opened| opened + ITEM_DEPTH == nesting.depth)
+                    && element.name().as_ref() == "rdf:li"
+                {
+                    item = element
+                        .attributes()
+                        .flatten()
+                        .find(|attribute| attribute.key.as_ref() == "xml:lang")
+                        .and_then(|attribute| {
+                            attribute
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .ok()
+                                .map(Cow::into_owned)
+                        })
+                        .map(|language| (language, String::new()));
                 }
             }
-            Ok(Event::End(_)) => match inside {
-                Some(0) => inside = None,
-                Some(depth) => {
-                    if depth == ITEM_DEPTH
-                        && let Some((language, text)) = item.take()
-                        && !language.eq_ignore_ascii_case("x-default")
-                    {
-                        found.push((language, text));
-                    }
-                    inside = Some(depth - 1);
+            Event::End(_) => {
+                if inside.is_some_and(|opened| opened + ITEM_DEPTH == nesting.depth)
+                    && let Some((language, text)) = item.take()
+                    && !language.eq_ignore_ascii_case("x-default")
+                {
+                    found.push((language, text));
                 }
-                None => {}
-            },
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+                if inside == Some(nesting.depth) {
+                    inside = None;
+                }
+                nesting.close();
+            }
+            content => {
+                if let Some((_, text)) = item.as_mut()
+                    && let Some(chunk) = text_of(content)
+                {
+                    text.push_str(&chunk);
+                }
+            }
         }
     }
     found
 }
 
+/// `None` if the attributes do not parse and a dropped one may hide among them.
 fn without_attributes<'a>(
     element: quick_xml::events::BytesStart<'a>,
     resolver: &NamespaceResolver,
     dropped: &impl Fn(&PacketName) -> bool,
-) -> quick_xml::events::BytesStart<'a> {
-    let is_dropped = |attribute: &quick_xml::events::attributes::Attribute| {
-        dropped(&PacketName::attribute(resolver, attribute.key))
-    };
-    if !element
-        .attributes()
-        .flatten()
-        .any(|attribute| is_dropped(&attribute))
-    {
-        return element;
-    }
-    let name = element.name().as_ref().to_string();
-    let mut kept = quick_xml::events::BytesStart::new(name);
-    for attribute in element.attributes().flatten() {
-        if !is_dropped(&attribute) {
-            kept.push_attribute(attribute);
+) -> Option<quick_xml::events::BytesStart<'a>> {
+    let mut any_dropped = false;
+    let mut kept = quick_xml::events::BytesStart::new(element.name().as_ref().to_string());
+    for attribute in element.attributes() {
+        let attribute = attribute.ok()?;
+        if dropped(&PacketName::attribute(resolver, attribute.key)) {
+            any_dropped = true;
+        } else {
+            kept.push_attribute(verbatim(attribute));
         }
     }
-    kept
+    Some(if any_dropped { kept } else { element })
 }
 
 /// Writes a value in element form: a language alternative or a list. `translations` follow the
@@ -1476,21 +1648,49 @@ pub fn new_packet(edits: &[(Property, Option<Value>)]) -> String {
 }
 
 /// The packet with properties set, or `None` if there is nothing to write. A packet left empty
-/// after removals is ours and disappears with its last value.
+/// after removals is ours and disappears with its last value. Fails if `existing` is malformed.
 pub fn patched_packet(
     existing: Option<&str>,
     edits: &[(Property, Option<Value>)],
-) -> Option<String> {
+) -> CommandResult<Option<String>> {
     let empty = edits.iter().all(|(_, value)| value.is_none());
-    match existing {
-        // A foreign packet that does not parse is written back unchanged.
-        Some(packet) => match patch(packet, edits) {
-            Some((_, false)) if empty => None,
-            Some((patched, _)) => Some(patched),
-            None => Some(packet.to_string()),
-        },
-        None if empty => None,
-        None => Some(new_packet(edits)),
+    let Some(packet) = existing.filter(|packet| !is_blank(packet)) else {
+        return Ok((!empty).then(|| new_packet(edits)));
+    };
+    match patch(packet, edits) {
+        Some((_, false)) if empty => Ok(None),
+        Some((patched, _)) => Ok(Some(patched)),
+        None => Err(CommandError::new(
+            ErrorCode::ExifReadFailed,
+            "The XMP packet is malformed, so it is left untouched",
+        )),
+    }
+}
+
+/// Whether the packet is well-formed and holds only its wrapper, with no record to edit or lose.
+fn is_blank(packet: &str) -> bool {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(packet);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return depth == 0,
+            Ok(Event::Start(element))
+                if matches!(element.name().as_ref(), "x:xmpmeta" | "rdf:RDF") =>
+            {
+                depth += 1;
+            }
+            Ok(Event::Empty(element))
+                if matches!(element.name().as_ref(), "x:xmpmeta" | "rdf:RDF") => {}
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Text(text))
+                if text
+                    .chars()
+                    .all(|char| char.is_whitespace() || matches!(char, '\0' | '\u{feff}')) => {}
+            Ok(Event::Decl(_) | Event::PI(_) | Event::Comment(_)) => {}
+            Ok(_) | Err(_) => return false,
+        }
     }
 }
 
@@ -1547,60 +1747,89 @@ mod jpeg {
     const EXTENSION_CHUNK: usize = 65400;
 
     pub(super) fn read_packet(path: &str) -> Option<String> {
-        match read(path) {
+        match scan(path, Extent::FirstPacket) {
             Embedded::Packet(packet) | Embedded::Partial(packet) => Some(packet),
             Embedded::Absent | Embedded::Unreadable => None,
         }
     }
 
     /// A standard part that is not UTF-8 is unreadable: the writer still drops its segment. A
-    /// stored extended part that cannot be merged leaves the packet partial.
-    pub(super) fn read(path: &str) -> Embedded {
-        scan(path).unwrap_or(Embedded::Absent)
+    /// stored part the packet does not include leaves it partial.
+    pub(super) fn read_for_edit(path: &str) -> Embedded {
+        scan(path, Extent::WholeHead)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Extent {
+        /// Up to the packet to display.
+        FirstPacket,
+        /// Up to the pixels, as the writer drops every standard part it meets.
+        WholeHead,
     }
 
     /// Streaming read, as every gallery tile asks for the packet. Extended pieces are collected up
     /// to the scan start because segment order is not fixed; an incomplete one is not merged.
-    fn scan(path: &str) -> Option<Embedded> {
-        let mut reader = crate::jpeg_segments::open(path)?;
+    fn scan(path: &str, extent: Extent) -> Embedded {
+        let Some(mut reader) = crate::jpeg_segments::open(path) else {
+            return Embedded::Absent;
+        };
         let mut standard: Option<String> = None;
+        let mut ambiguous = false;
         let mut pieces = Pieces::default();
         while let Some((marker, length)) = crate::jpeg_segments::next_segment(&mut reader) {
             if marker != 0xE1 || length <= HEADER.len() {
-                reader.seek_relative(length as i64).ok()?;
+                if reader.seek_relative(length as i64).is_err() {
+                    break;
+                }
                 continue;
             }
             let mut payload = vec![0u8; length];
-            reader.read_exact(&mut payload).ok()?;
+            // The writer copies a segment overrunning the file verbatim.
+            if reader.read_exact(&mut payload).is_err() {
+                break;
+            }
             if let Some(packet) = payload.strip_prefix(HEADER) {
-                if standard.is_none() {
-                    let Ok(packet) = String::from_utf8(packet.to_vec()) else {
-                        return Some(Embedded::Unreadable);
-                    };
-                    if !packet.contains(extended::HAS_EXTENDED_XMP) {
-                        return Some(Embedded::Packet(packet));
+                match (&standard, std::str::from_utf8(packet)) {
+                    (None, Err(_)) => return Embedded::Unreadable,
+                    (None, Ok(packet)) => {
+                        if extent == Extent::FirstPacket
+                            && !packet.contains(extended::HAS_EXTENDED_XMP)
+                        {
+                            return Embedded::Packet(packet.to_string());
+                        }
+                        standard = Some(packet.to_string());
                     }
-                    standard = Some(packet);
+                    (Some(first), _) => ambiguous |= first.as_bytes() != packet,
                 }
             } else if let Some(piece) = payload.strip_prefix(EXTENSION_HEADER) {
                 pieces.add(piece);
             }
         }
-        let standard = standard?;
-        let Some(guid) = extended::guid(&standard) else {
-            return Some(Embedded::Packet(standard));
+        let Some(standard) = standard else {
+            return Embedded::Absent;
         };
-        // An extended part referenced but never stored has nothing to lose.
-        if !pieces.holds(guid.as_bytes()) {
-            return Some(Embedded::Packet(standard));
+        let (packet, complete) = with_extended_part(standard, &mut pieces);
+        if complete && !(ambiguous && extent == Extent::WholeHead) {
+            Embedded::Packet(packet)
+        } else {
+            Embedded::Partial(packet)
         }
+    }
+
+    /// The packet with its extended part merged in and whether nothing stored is left out.
+    fn with_extended_part(standard: String, pieces: &mut Pieces) -> (String, bool) {
+        // An extended part referenced but never stored has nothing to lose.
+        let Some(guid) = extended::guid(&standard).filter(|guid| pieces.holds(guid.as_bytes()))
+        else {
+            return (standard, true);
+        };
         let merged = pieces
             .assemble(guid.as_bytes())
             .and_then(|extended| extended::merge(&standard, &extended));
-        Some(match merged {
-            Some(merged) => Embedded::Packet(merged),
-            None => Embedded::Partial(standard),
-        })
+        match merged {
+            Some(merged) => (merged, true),
+            None => (standard, false),
+        }
     }
 
     /// Extended-part pieces by GUID; which one is needed is known only from the standard part,
@@ -1766,6 +1995,24 @@ mod jpeg {
         Ok(pending)
     }
 
+    fn too_large() -> CommandError {
+        CommandError::new(
+            ErrorCode::ExifWriteFailed,
+            "XMP packet does not fit a JPEG segment",
+        )
+    }
+
+    /// Whether [`Pieces`] would accept the extended part the packet is written with.
+    pub(super) fn is_readable_size(packet: &str) -> CommandResult<bool> {
+        if packet.len() <= STANDARD_LIMIT {
+            return Ok(true);
+        }
+        let split = extended::split(packet, STANDARD_LIMIT).ok_or_else(too_large)?;
+        Ok(split
+            .extended
+            .is_none_or(|(extended, _)| extended.len() <= MAX_PACKET_BYTES))
+    }
+
     /// Packet segments: one if the packet fits, else the standard part followed by extended
     /// segments ([`extended::split`]).
     fn segments(packet: &str) -> CommandResult<Vec<u8>> {
@@ -1777,12 +2024,6 @@ mod jpeg {
             push_segment(&mut out, &[HEADER, packet.as_bytes()]);
             return Ok(out);
         }
-        let too_large = || {
-            CommandError::new(
-                ErrorCode::ExifWriteFailed,
-                "XMP packet does not fit a JPEG segment",
-            )
-        };
         let split = extended::split(packet, STANDARD_LIMIT).ok_or_else(too_large)?;
         push_segment(&mut out, &[HEADER, split.standard.as_bytes()]);
         if let Some((extended, guid)) = split.extended {
@@ -1825,6 +2066,8 @@ mod png {
     /// Compression flag, compression method, language and translated keyword: four zeros, so the
     /// packet text is uncompressed and has no language.
     const TEXT_PREFIX: &[u8] = &[0, 0, 0, 0];
+    /// Longest chunk read: a packet of [`MAX_PACKET_BYTES`] with its keyword and prefix.
+    const MAX_CHUNK_BYTES: usize = MAX_PACKET_BYTES + KEYWORD.len() + TEXT_PREFIX.len();
 
     /// Streaming read as for JPEG; the packet precedes the pixels.
     pub(super) fn read_packet(path: &str) -> Option<String> {
@@ -1842,7 +2085,7 @@ mod png {
             }
 
             let length = chunk.length as usize;
-            if &chunk.kind == b"iTXt" && length <= super::MAX_PACKET_BYTES {
+            if &chunk.kind == b"iTXt" && length <= MAX_CHUNK_BYTES {
                 let mut payload = vec![0u8; length];
                 reader.read_exact(&mut payload).ok()?;
                 if let Some(text) = payload
@@ -1885,7 +2128,7 @@ mod png {
                 consumed = KEYWORD.len() as u32;
                 if keyword == KEYWORD {
                     let length = chunk.length as usize;
-                    if !matches!(found, Embedded::Absent) || length > super::MAX_PACKET_BYTES {
+                    if !matches!(found, Embedded::Absent) || length > MAX_CHUNK_BYTES {
                         return Ok(Embedded::Unreadable);
                     }
                     let mut payload = vec![0u8; length - KEYWORD.len()];
@@ -2417,7 +2660,10 @@ dc:creator=\"Автор\"><dc:description><rdf:Alt><rdf:li>Подпись</rdf:l
     fn clearing_our_own_packet_drops_it() {
         let packet = new_packet(&[(TITLE, Some(Value::LangAlt("Заголовок".into())))]);
 
-        assert_eq!(patched_packet(Some(&packet), &[(TITLE, None)]), None);
+        assert_eq!(
+            patched_packet(Some(&packet), &[(TITLE, None)]).expect("patch"),
+            None
+        );
     }
 
     #[test]
@@ -2426,7 +2672,9 @@ dc:creator=\"Автор\"><dc:description><rdf:Alt><rdf:li>Подпись</rdf:l
 <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
 dc:creator=\"Автор\"/></rdf:RDF>";
 
-        let patched = patched_packet(Some(packet), &[(TITLE, None)]).expect("packet stays");
+        let patched = patched_packet(Some(packet), &[(TITLE, None)])
+            .expect("patch")
+            .expect("packet stays");
 
         assert_eq!(
             parse(&patched).text(Property {
@@ -2608,18 +2856,124 @@ xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Автор\"/></rdf:R
     }
 
     #[test]
-    fn a_packet_cut_inside_a_value_is_left_alone() {
+    fn an_edit_refuses_a_packet_cut_short() {
+        let whole = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+xmp:Rating=\"2\"><dc:subject><rdf:Bag><rdf:li>обрыв";
+        let after_the_record_opens = &whole[..whole.find("<dc:subject>").expect("subject")];
+
+        for packet in [whole, after_the_record_opens] {
+            for edits in [
+                [(SUBJECT, Some(Value::Bag(vec!["новое".into()])))],
+                [(RATING, None)],
+            ] {
+                assert_eq!(
+                    patched_packet(Some(packet), &edits).map_err(|error| error.code()),
+                    Err(ErrorCode::ExifReadFailed),
+                    "{packet}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapper_without_a_record_counts_as_no_packet() {
+        let edits = [(RATING, Some(Value::Simple("5".into())))];
+        for blank in [
+            "",
+            "\0\0",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>",
+        ] {
+            assert_eq!(
+                patched_packet(Some(blank), &edits).expect("patch"),
+                Some(new_packet(&edits)),
+                "{blank:?}"
+            );
+        }
+    }
+
+    /// The original of a derived photo has its own rating and title, which are not the photo's.
+    #[test]
+    fn a_nested_resource_keeps_its_properties_and_does_not_lend_them() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">\
+<xmpMM:DerivedFrom><rdf:Description xmp:Rating=\"2\">\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"de\">Abend</rdf:li></rdf:Alt></dc:title>\
+</rdf:Description></xmpMM:DerivedFrom><xmp:Rating>4</xmp:Rating></rdf:Description></rdf:RDF>";
+        assert_eq!(parse(packet).list(RATING), ["4"]);
+
+        let (rated, _) = patch(
+            packet,
+            &[
+                (RATING, Some(Value::Simple("5".into()))),
+                (TITLE, Some(Value::LangAlt("Закат".into()))),
+            ],
+        )
+        .expect("patch");
+        let (cleared, _) = patch(packet, &[(RATING, None)]).expect("patch");
+
+        assert_eq!(parse(&rated).list(RATING), ["5"]);
+        assert_eq!(parse(&rated).list(TITLE), ["Закат"]);
+        assert!(parse(&cleared).list(RATING).is_empty(), "{cleared}");
+        for patched in [&rated, &cleared] {
+            assert!(
+                patched.contains("<rdf:Description xmp:Rating=\"2\">"),
+                "{patched}"
+            );
+            assert!(patched.contains("Abend"), "{patched}");
+        }
+    }
+
+    #[test]
+    fn an_edit_matches_properties_by_namespace_not_by_prefix() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"urn:other\" \
+xmlns:a=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"7\" a:Rating=\"3\"/></rdf:RDF>";
+        let foreign = Property {
+            qname: "xmp:Rating",
+            namespace: "urn:other",
+        };
+        assert_eq!(parse(packet).list(RATING), ["3"]);
+
+        let (patched, _) =
+            patch(packet, &[(RATING, Some(Value::Simple("5".into())))]).expect("patch");
+
+        assert!(is_well_formed(&patched));
+        assert!(!patched.contains("a:Rating"), "{patched}");
+        assert_eq!(parse(&patched).list(RATING), ["5"], "{patched}");
+        assert_eq!(parse(&patched).list(foreign), ["7"], "{patched}");
+    }
+
+    #[test]
+    fn a_translation_in_cdata_survives_an_edit() {
         let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
 <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
-<dc:subject><rdf:Bag><rdf:li>обрыв";
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\"><![CDATA[Alt & neu]]></rdf:li>\
+<rdf:li xml:lang=\"de\">Abend &amp; <![CDATA[<Meer>]]></rdf:li></rdf:Alt></dc:title>\
+</rdf:Description></rdf:RDF>";
+        assert_eq!(parse(packet).list(TITLE), ["Alt & neu", "Abend & <Meer>"]);
 
-        let edits = [(SUBJECT, Some(Value::Bag(vec!["новое".into()])))];
+        let (patched, _) =
+            patch(packet, &[(TITLE, Some(Value::LangAlt("Закат".into())))]).expect("patch");
 
-        assert_eq!(patch(packet, &edits), None);
-        assert_eq!(
-            patched_packet(Some(packet), &edits).as_deref(),
-            Some(packet)
-        );
+        assert_eq!(parse(&patched).list(TITLE), ["Закат", "Abend & <Meer>"]);
+    }
+
+    #[test]
+    fn a_value_in_single_quotes_stays_well_formed() {
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+dc:creator='The \"Pier\" studio'/></rdf:RDF>";
+
+        let (patched, _) =
+            patch(packet, &[(RATING, Some(Value::Simple("5".into())))]).expect("patch");
+
+        let properties = parse(&patched);
+        assert_eq!(properties.text(CREATOR), Some("The \"Pier\" studio"));
+        assert_eq!(properties.text(RATING), Some("5"));
     }
 
     #[test]
@@ -2643,6 +2997,7 @@ xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Автор\"/></rdf:R
             Some(&packet),
             &[(TITLE, Some(Value::LangAlt("Новый".into())))],
         )
+        .expect("patch")
         .expect("the packet remains");
 
         assert_eq!(parse(&patched).text(TITLE), Some("Новый"));
@@ -2983,7 +3338,7 @@ dc:creator=\"Автор\"/></rdf:RDF>";
             payload.extend_from_slice(text);
             chunk(b"iTXt", &payload)
         };
-        let oversized = packet_chunk(&[0, 0, 0, 0], &vec![b' '; MAX_PACKET_BYTES]);
+        let oversized = packet_chunk(&[0, 0, 0, 0], &vec![b' '; MAX_PACKET_BYTES + 1]);
         let compressed = packet_chunk(&[1, 0, 0, 0], b"x\x9c\x03\x00");
         let not_utf8 = packet_chunk(&[0, 0, 0, 0], b"<x:xmpmeta>\xff</x:xmpmeta>");
         let readable = packet_chunk(&[0, 0, 0, 0], sample_packet().as_bytes());
@@ -3047,10 +3402,158 @@ dc:creator=\"Автор\"/></rdf:RDF>";
     }
 
     #[test]
+    fn an_edit_refuses_a_jpeg_with_two_different_packets() {
+        let standard = |title: &str| {
+            let mut payload = XMP_SEGMENT_HEADER.to_vec();
+            payload.extend_from_slice(
+                new_packet(&[(TITLE, Some(Value::LangAlt(title.into())))]).as_bytes(),
+            );
+            segment(0xE1, &payload)
+        };
+        let with_packets = |packets: &[Vec<u8>]| {
+            let mut bytes = vec![0xFF, 0xD8];
+            bytes.extend_from_slice(&segment(0xE1, XMP_SEGMENT_HEADER));
+            bytes.extend(packets.iter().flatten());
+            bytes.extend_from_slice(&jpeg_file()[2..]);
+            bytes
+        };
+        let rating = [(RATING, Some(Value::Simple("5".into())))];
+
+        let different = with_packets(&[standard("Закат"), standard("Рассвет")]);
+        let path = write_temp("two_packets.jpg", &different);
+        let file = path.to_str().expect("path");
+        let refused = update(&FileEdit::begin(file), &rating);
+        assert_eq!(
+            refused.map_err(|error| error.code()),
+            Err(ErrorCode::ExifReadFailed)
+        );
+        assert_eq!(std::fs::read(&path).expect("read the file"), different);
+        assert!(!packet_to_carry(file).complete);
+
+        std::fs::write(&path, with_packets(&[standard("Закат"), standard("Закат")]))
+            .expect("write the file");
+        update(&FileEdit::begin(file), &rating).expect("a repeated packet loses nothing");
+        let properties = parse(&read_packet(file).expect("packet is read"));
+        assert_eq!(properties.text(TITLE), Some("Закат"));
+        assert_eq!(properties.text(RATING), Some("5"));
+        cleanup(&path);
+    }
+
+    /// UTF-16 and truncated XML exist but cannot be edited, a missing sidecar is a normal start.
+    #[test]
+    fn an_edit_refuses_a_sidecar_it_cannot_read() {
+        let utf16: Vec<u8> = std::iter::once(0xFEFF)
+            .chain(sample_packet().encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let sample = sample_packet();
+        let cut = &sample.as_bytes()[..sample.find("</rdf:RDF>").expect("rdf end")];
+
+        for (name, content) in [("utf16.tiff", utf16.as_slice()), ("cut.tiff", cut)] {
+            let path = write_temp(name, b"II*\0");
+            let file = path.to_str().expect("path");
+            std::fs::write(sidecar_path(file), content).expect("write the sidecar");
+
+            for value in [Some(Value::Simple("5".into())), None] {
+                let refused = update(&FileEdit::begin(file), &[(RATING, value)]);
+
+                assert_eq!(
+                    refused.map_err(|error| error.code()),
+                    Err(ErrorCode::ExifReadFailed),
+                    "{name}"
+                );
+                assert_eq!(
+                    std::fs::read(sidecar_path(file)).expect("read the sidecar"),
+                    content,
+                    "{name}"
+                );
+            }
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn an_edit_of_a_vanished_image_leaves_no_sidecar() {
+        let path = write_temp("renamed_away.tiff", b"II*\0");
+        let file = path.to_str().expect("path");
+        std::fs::remove_file(&path).expect("remove the image");
+
+        let refused = update(
+            &FileEdit::begin(file),
+            &[(RATING, Some(Value::Simple("5".into())))],
+        );
+
+        assert_eq!(
+            refused.map_err(|error| error.code()),
+            Err(ErrorCode::FileNotFound)
+        );
+        assert!(!sidecar_path(file).exists());
+    }
+
+    #[test]
+    fn an_edit_keeps_the_packet_within_the_read_limit() {
+        let keywords = |bytes: usize| [(SUBJECT, Some(Value::Bag(vec!["x".repeat(bytes)])))];
+        let overhead = new_packet(&keywords(1)).len() - 1;
+
+        let path = write_temp("limit.png", &png_file());
+        let file = path.to_str().expect("path");
+        update(
+            &FileEdit::begin(file),
+            &keywords(MAX_PACKET_BYTES - overhead),
+        )
+        .expect("a packet of exactly the limit");
+        assert_eq!(
+            read_packet(file).map(|packet| packet.len()),
+            Some(MAX_PACKET_BYTES)
+        );
+        assert!(
+            matches!(embedded_for_edit(file), Ok(Embedded::Packet(_))),
+            "the packet stays editable"
+        );
+
+        for (name, source) in [("limit.png", png_file()), ("limit.jpg", jpeg_file())] {
+            let path = write_temp(name, &source);
+            let file = path.to_str().expect("path");
+
+            let refused = update(&FileEdit::begin(file), &keywords(MAX_PACKET_BYTES + 1));
+
+            assert_eq!(
+                refused.map_err(|error| error.code()),
+                Err(ErrorCode::ExifWriteFailed),
+                "{name}"
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), source, "{name}");
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn a_full_name_sidecar_is_not_shared_with_a_longer_image_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = dir.path().join("a.tif");
+        let other = dir.path().join("a.tif.png");
+        std::fs::write(&owner, b"II*\0").expect("write tiff");
+        std::fs::write(&other, png_file()).expect("write png");
+        let sidecar = dir.path().join("a.tif.xmp");
+        std::fs::write(&sidecar, sample_packet()).expect("write sidecar");
+        let (owner, other) = (owner.to_string_lossy(), other.to_string_lossy());
+
+        assert_eq!(
+            companions(&owner),
+            [(sidecar.clone(), SidecarNaming::FullName)]
+        );
+        assert!(companions(&other).is_empty());
+        assert_eq!(read_packet(&other), None);
+
+        std::fs::remove_file(owner.as_ref()).expect("remove tiff");
+        assert_eq!(companions(&other), [(sidecar, SidecarNaming::BaseName)]);
+    }
+
+    #[test]
     fn a_chunk_beyond_the_limit_is_not_read() {
         let mut payload = b"XML:com.adobe.xmp\0".to_vec();
         payload.extend_from_slice(&[0, 0, 0, 0]);
-        payload.resize(MAX_PACKET_BYTES + 1, b' ');
+        payload.resize(payload.len() + MAX_PACKET_BYTES + 1, b' ');
 
         let mut bytes = PNG_SIGNATURE.to_vec();
         bytes.extend_from_slice(&chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
@@ -3248,10 +3751,8 @@ dc:creator=\"Автор\"/></rdf:RDF>";
         qname: "xmpNote:HasExtendedXMP",
         namespace: "http://ns.adobe.com/xmp/note/",
     };
-    const HISTORY_EVENT: Property = Property {
-        qname: "stEvt:instanceID",
-        namespace: "http://ns.adobe.com/xap/1.0/sType/ResourceEvent#",
-    };
+    /// Attribute of one event in `xmpMM:History`.
+    const HISTORY_EVENT: &str = "stEvt:instanceID=";
     const PHOTOSHOP_HISTORY: Property = Property {
         qname: "photoshop:History",
         namespace: "http://ns.adobe.com/photoshop/1.0/",
@@ -3294,7 +3795,9 @@ dc:creator=\"Автор\"/></rdf:RDF>";
         let [standard] = standard[..] else {
             panic!("expected a single main part: {}", standard.len());
         };
-        let standard = parse(std::str::from_utf8(standard).expect("UTF-8"));
+        let standard = std::str::from_utf8(standard).expect("UTF-8");
+        assert!(!standard.contains(HISTORY_EVENT));
+        let standard = parse(standard);
         let guid = standard
             .text(HAS_EXTENDED)
             .expect("reference to the extended part");
@@ -3322,15 +3825,18 @@ dc:creator=\"Автор\"/></rdf:RDF>";
         assert_eq!(guid, md5);
         assert_eq!(standard.text(TITLE), Some("Закат"));
         assert_eq!(standard.text(RATING), Some("4"));
-        assert!(standard.list(HISTORY_EVENT).is_empty());
         assert!(standard.list(PHOTOSHOP_HISTORY).is_empty());
         assert!(standard.list(CAMERA_RAW_VERSION).is_empty());
 
-        let merged = parse(&read_packet(file).expect("packet is read"));
+        let merged = read_packet(file).expect("packet is read");
+        assert_eq!(
+            merged.matches(HISTORY_EVENT).count(),
+            fixtures::HISTORY_EVENTS
+        );
+        let merged = parse(&merged);
         assert_eq!(merged.text(TITLE), Some("Закат"));
         assert_eq!(merged.text(CAMERA_RAW_VERSION), Some("16.0"));
         assert!(merged.text(PHOTOSHOP_HISTORY).is_some());
-        assert_eq!(merged.list(HISTORY_EVENT).len(), fixtures::HISTORY_EVENTS);
         assert!(merged.list(HAS_EXTENDED).is_empty());
         cleanup(&path);
     }
@@ -3359,9 +3865,12 @@ dc:creator=\"Автор\"/></rdf:RDF>";
             .expect("reference to the extended part");
         assert_eq!(pieces.len(), written);
         assert!(pieces.iter().all(|piece| &piece[..32] == guid.as_bytes()));
-        let merged = parse(&read_packet(file).expect("packet is read"));
-        assert_eq!(merged.text(TITLE), Some("Рассвет"));
-        assert_eq!(merged.list(HISTORY_EVENT).len(), fixtures::HISTORY_EVENTS);
+        let merged = read_packet(file).expect("packet is read");
+        assert_eq!(parse(&merged).text(TITLE), Some("Рассвет"));
+        assert_eq!(
+            merged.matches(HISTORY_EVENT).count(),
+            fixtures::HISTORY_EVENTS
+        );
 
         write_packet(&FileEdit::begin(file), Some(&sample_packet())).expect("rewrite the packet");
 
