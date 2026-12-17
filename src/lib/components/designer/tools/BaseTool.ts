@@ -106,6 +106,22 @@ export function strokeSteps(dist: number, spacing: number): number {
     return Math.min(needed, affordable, MAX_STROKE_STEPS);
 }
 
+/** Dab centers of a brush of `size` from `from`, excluded, to `to`, included. */
+export function eachStrokePoint(
+    from: Point,
+    to: Point,
+    size: number,
+    visit: (point: Point) => void
+): void {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const steps = strokeSteps(Math.hypot(dx, dy), size / 8);
+    for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        visit({ x: from.x + dx * t, y: from.y + dy * t });
+    }
+}
+
 /** Shape of one brush dab. */
 export interface DabShape {
     /** Major-axis radius in document pixels. */

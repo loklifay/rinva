@@ -6,6 +6,7 @@ import type {
     ToolType
 } from '#lib/types/designer.js';
 import { icons } from '#lib/icons.js';
+import { pointsBounds } from '../pixelRect';
 import { snapToAngle } from '../pointerInput';
 import { BaseTool, type ToolContext } from './BaseTool';
 import { strokeLassoOutline } from './lassoOutline';
@@ -359,26 +360,16 @@ export class LassoTool extends BaseTool {
         const plainClick = !this.clicked && this.mode === 'new';
         this.reset(ctx);
 
-        if (points.length < 3) {
+        const bounds = pointsBounds(points);
+        if (!bounds || points.length < 3) {
             this.store.setSelecting(false);
             if (plainClick) this.commitSelection(null, 'deselect', ctx);
             return;
         }
 
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-        for (const p of points) {
-            if (p.x < minX) minX = p.x;
-            if (p.y < minY) minY = p.y;
-            if (p.x > maxX) maxX = p.x;
-            if (p.y > maxY) maxY = p.y;
-        }
-
         const selection: SelectionData = {
             type: sketched ? 'lasso' : 'polygon',
-            bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+            bounds,
             path: { points, closed: true },
             feather: this.options.feather,
             antiAlias: this.options.antiAlias

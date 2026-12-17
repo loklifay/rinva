@@ -5,6 +5,7 @@ import type {
     SelectionMask,
     SelectionMode
 } from '#lib/types/designer.js';
+import { pointsBounds } from '../pixelRect';
 
 /** Rasterizes selections into coverage masks without a canvas. */
 
@@ -240,20 +241,6 @@ function refitMask(mask: SelectionMask, width: number, height: number): Selectio
     return out;
 }
 
-function pointsExtent(points: readonly Point[]): SelectionBounds {
-    let left = Infinity;
-    let top = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    for (const p of points) {
-        if (p.x < left) left = p.x;
-        if (p.x > right) right = p.x;
-        if (p.y < top) top = p.y;
-        if (p.y > bottom) bottom = p.y;
-    }
-    return { x: left, y: top, width: right - left, height: bottom - top };
-}
-
 function buildMask(sel: SelectionData, width: number, height: number): SelectionMask {
     let mask: SelectionMask;
 
@@ -274,8 +261,9 @@ function buildMask(sel: SelectionData, width: number, height: number): Selection
             fillSpans(mask, b, antiAlias, ellipseSpans(b));
         } else if ((sel.type === 'lasso' || sel.type === 'polygon') && sel.path) {
             const points = sel.path.points;
-            if (points.length >= 3) {
-                fillSpans(mask, pointsExtent(points), antiAlias, polygonSpans(points));
+            const extent = pointsBounds(points);
+            if (extent && points.length >= 3) {
+                fillSpans(mask, extent, antiAlias, polygonSpans(points));
             }
         } else {
             fillSpans(mask, b, antiAlias, rectSpans(b));
@@ -471,10 +459,8 @@ export function fitSelection(
  */
 export function coverageExtent(sel: SelectionData): SelectionBounds | undefined {
     if (sel.inverted) return undefined;
-    const shape =
-        (sel.type === 'lasso' || sel.type === 'polygon') && sel.path
-            ? pointsExtent(sel.path.points)
-            : sel.bounds;
+    const outline = sel.type === 'lasso' || sel.type === 'polygon' ? sel.path : undefined;
+    const shape = (outline && pointsBounds(outline.points)) ?? sel.bounds;
     const reach = sel.feather > 0 ? featherReach(sel.feather) : 0;
     return {
         x: shape.x - reach,

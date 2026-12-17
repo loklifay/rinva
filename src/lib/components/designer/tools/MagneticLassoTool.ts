@@ -5,6 +5,7 @@ import type {
     SelectionMode,
     ToolType
 } from '#lib/types/designer.js';
+import { pointsBounds } from '../pixelRect';
 import { BaseTool, type ToolContext } from './BaseTool';
 import { strokeLassoOutline } from './lassoOutline';
 import { LazyPixels } from './lazyPixels';
@@ -333,25 +334,15 @@ export class MagneticLassoTool extends BaseTool {
         const points = this.points.map((p) => ({ x: p.x, y: p.y }));
         this.reset(ctx);
 
-        if (points.length < 3) {
+        const bounds = pointsBounds(points);
+        if (!bounds || points.length < 3) {
             this.store.setSelecting(false);
             return;
         }
 
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-        for (const p of points) {
-            if (p.x < minX) minX = p.x;
-            if (p.y < minY) minY = p.y;
-            if (p.x > maxX) maxX = p.x;
-            if (p.y > maxY) maxY = p.y;
-        }
-
         const selection: SelectionData = {
             type: 'lasso',
-            bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+            bounds,
             path: { points, closed: true },
             feather: this.options.feather,
             antiAlias: this.options.antiAlias

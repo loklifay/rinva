@@ -1,4 +1,20 @@
-import type { PixelRect } from '#lib/types/designer.js';
+import type { PixelRect, Point } from '#lib/types/designer.js';
+
+/** Exact bounding box of `points`, `null` without points. */
+export function pointsBounds(points: readonly Point[]): PixelRect | null {
+    if (points.length === 0) return null;
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    for (const { x, y } of points) {
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        if (y > bottom) bottom = y;
+    }
+    return { x: left, y: top, width: right - left, height: bottom - top };
+}
 
 /** Overlap of two half-open rectangles; `null` without shared area, even when they touch. */
 export function intersectRect(a: PixelRect, b: PixelRect): PixelRect | null {

@@ -7,7 +7,7 @@ import { logError } from '#lib/services/diagnostics.js';
 import { nextBatchId } from '#lib/services/batch-cancel.js';
 import { removeObject, watchContentFillProgress } from '#lib/services/tauri/index.js';
 import type { BrushPoint, PixelRect, Point, ToolType } from '#lib/types/designer.js';
-import { BaseTool, strokeSteps, type ToolContext } from './BaseTool';
+import { BaseTool, eachStrokePoint, type ToolContext } from './BaseTool';
 import { selectionFillMask } from '../fill';
 import { encodePng, withPngBitmap } from '../png';
 
@@ -44,15 +44,9 @@ export class RemoveTool extends BaseTool {
     onMouseMove(point: BrushPoint, ctx: ToolContext): void {
         if (!this.store.state.isDrawing || !this.coverage) return;
 
-        const from = this.lastPoint ?? point;
-        const dx = point.x - from.x;
-        const dy = point.y - from.y;
-        const spacing = Math.max(1, this.options.size / 8);
-        const steps = strokeSteps(Math.hypot(dx, dy), spacing);
-        for (let i = 1; i <= steps; i++) {
-            const t = i / steps;
-            this.stamp({ x: from.x + dx * t, y: from.y + dy * t }, ctx);
-        }
+        eachStrokePoint(this.lastPoint ?? point, point, this.options.size, (at) =>
+            this.stamp(at, ctx)
+        );
         this.lastPoint = point;
     }
 

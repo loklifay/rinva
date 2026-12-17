@@ -23,7 +23,7 @@ import { confirmStore } from '#lib/stores/confirm.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { BaseTool, type ToolContext } from './BaseTool';
 import type { Dab } from './dabWalker';
-import { strokeSteps } from './BaseTool';
+import { eachStrokePoint, strokeSteps } from './BaseTool';
 import { getTool, TransformTool } from './index';
 import { boxBlur } from './RetouchTool';
 import { keepAlphaOf } from './PixelBrushTool';
@@ -210,6 +210,20 @@ describe('number of stamps between points', () => {
             // Spacing is at most half a radius, so a dab diameter spans at least four spacings.
             expect(gap).toBeLessThanOrEqual(spacing * 4);
         }
+    });
+
+    it('stamp centers divide the segment evenly and end exactly at its end', () => {
+        const centers: Point[] = [];
+
+        eachStrokePoint({ x: 10, y: -4 }, { x: 16, y: 4 }, 16, (point) => centers.push(point));
+
+        expect(centers).toEqual([
+            { x: 11.2, y: -2.4 },
+            { x: 12.4, y: -0.7999999999999998 },
+            { x: 13.6, y: 0.7999999999999998 },
+            { x: 14.8, y: 2.4000000000000004 },
+            { x: 16, y: 4 }
+        ]);
     });
 });
 
@@ -1654,7 +1668,7 @@ describe('repeating a distortion', () => {
         transform.onActivate(target);
         transform.onMouseDown({ x: 0, y: 0, pressure: 1 }, target, press);
         transform.onMouseMove({ x: 30, y: 20, pressure: 1 }, target, press);
-        transform.onMouseUp({ x: 30, y: 20, pressure: 1 }, target, press);
+        transform.onMouseUp({ x: 30, y: 20, pressure: 1 }, target);
         transform.onKeyDown({ key: 'Enter', preventDefault: () => {} } as KeyboardEvent, target);
         designerStore.setToolOptions({ transformMode: 'free' });
         expect(saved).toEqual(['transform']);

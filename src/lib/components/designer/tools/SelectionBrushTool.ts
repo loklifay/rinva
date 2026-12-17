@@ -1,5 +1,5 @@
 import type { BrushPoint, Point, SelectionMode, ToolType } from '#lib/types/designer.js';
-import { BaseTool, strokeSteps, type ToolContext } from './BaseTool';
+import { BaseTool, eachStrokePoint, type ToolContext } from './BaseTool';
 import { clearScreenLayer } from '../screenLayers';
 import { createMask, selectionFromMask } from '../selection';
 
@@ -32,17 +32,7 @@ export class SelectionBrushTool extends BaseTool {
     onMouseMove(point: BrushPoint, ctx: ToolContext): void {
         if (!this.store.state.isDrawing || !this.strokeCtx) return;
 
-        const from = this.lastPoint ?? point;
-        const dx = point.x - from.x;
-        const dy = point.y - from.y;
-        const distance = Math.hypot(dx, dy);
-        const spacing = Math.max(1, this.options.size / 8);
-        const steps = strokeSteps(distance, spacing);
-        for (let i = 1; i <= steps; i++) {
-            const t = i / steps;
-            this.stamp({ x: from.x + dx * t, y: from.y + dy * t });
-        }
-
+        eachStrokePoint(this.lastPoint ?? point, point, this.options.size, (at) => this.stamp(at));
         this.lastPoint = point;
         this.drawPreview(ctx);
     }

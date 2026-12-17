@@ -1,4 +1,5 @@
 import type { Point } from '#lib/types/designer.js';
+import { pointsBounds } from '../pixelRect';
 
 /**
  * QuickShape geometry: recognition from stroke points, drag adjustment and the outline for dab
@@ -41,18 +42,6 @@ function pathLength(points: readonly Point[]): number {
     let length = 0;
     for (let i = 1; i < points.length; i++) length += distance(points[i - 1], points[i]);
     return length;
-}
-
-function bounds(points: readonly Point[]): { min: Point; max: Point } {
-    const min = { x: Infinity, y: Infinity };
-    const max = { x: -Infinity, y: -Infinity };
-    for (const point of points) {
-        min.x = Math.min(min.x, point.x);
-        min.y = Math.min(min.y, point.y);
-        max.x = Math.max(max.x, point.x);
-        max.y = Math.max(max.y, point.y);
-    }
-    return { min, max };
 }
 
 function segmentDistance(point: Point, a: Point, b: Point): number {
@@ -302,11 +291,11 @@ export function recognizeShape(points: readonly Point[]): QuickShape | null {
     const path = points.filter(
         (point, index) => index === 0 || distance(point, points[index - 1]) > 0
     );
-    if (path.length < 2) return null;
+    const box = pointsBounds(path);
+    if (!box || path.length < 2) return null;
     const length = pathLength(path);
     if (length < MIN_STROKE_LENGTH) return null;
-    const { min, max } = bounds(path);
-    const size = Math.max(1, Math.hypot(max.x - min.x, max.y - min.y));
+    const size = Math.max(1, Math.hypot(box.width, box.height));
     const closed = distance(path[0], path[path.length - 1]) <= length * CLOSED_GAP;
     return closed && path.length >= 4 ? recognizeClosed(path, size) : recognizeOpen(path, size);
 }
