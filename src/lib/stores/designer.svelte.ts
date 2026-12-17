@@ -771,9 +771,13 @@ function createDesignerStore() {
             state.rotation = normalizeRotation(degrees);
         },
 
-        /** Flip about the window center: the pan is unchanged and the point under the center stays put. */
+        /**
+         * Flip about the window center: the pan is unchanged and the point under the center stays
+         * put. The tool rotation compensates a document angle, which mirrors on screen.
+         */
         toggleViewMirror() {
             state.viewMirrored = !state.viewMirrored;
+            if (state.toolRotation !== 0) state.toolRotation = -state.toolRotation;
         },
 
         toggleWrapAround() {
@@ -1209,6 +1213,21 @@ function createDesignerStore() {
         setActiveLayer(layerId: string) {
             state.activeLayerId = layerId;
             state.selectedLayerIds = [layerId];
+        },
+
+        /**
+         * Runs `edit` with `layerId` active, then returns to the current layer unless `edit` chose
+         * another one. The layer selection is untouched.
+         */
+        withActiveLayer(layerId: string | null, edit: () => void) {
+            const current = state.activeLayerId;
+            state.activeLayerId = layerId;
+            try {
+                edit();
+            } finally {
+                const chosen = state.activeLayerId !== layerId;
+                if (!chosen) state.activeLayerId = current;
+            }
         },
 
         /** Tools draw into the active layer; layer commands act on the selected layers. */

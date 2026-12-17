@@ -45,7 +45,8 @@ export class CropTool extends BaseTool {
     private cropRect: CropRect | null = null;
     private dragMode: DragMode = 'none';
     private activeHandle: HandleId | null = null;
-    private moveStart: Point | null = null;
+    /** The shift is counted from the press: rounding each event would lose slow moves. */
+    private moveStart: { point: Point; rect: CropRect } | null = null;
     private hoverHandle: HandleId | null = null;
     private horizon: { from: Point; to: Point } | null = null;
     /** Angle the frame is already fitted for; option changes are compared against it. */
@@ -128,7 +129,7 @@ export class CropTool extends BaseTool {
 
             if (this.isInsideRect(local, this.cropRect)) {
                 this.dragMode = 'move';
-                this.moveStart = local;
+                this.moveStart = { point: local, rect: this.cropRect };
                 return;
             }
         }
@@ -164,22 +165,18 @@ export class CropTool extends BaseTool {
                 this.cropRect = spanRect(start, end);
             }
             ctx.repaintChrome();
-        } else if (this.dragMode === 'move' && this.cropRect && this.moveStart) {
-            const step = { x: local.x - this.moveStart.x, y: local.y - this.moveStart.y };
+        } else if (this.dragMode === 'move' && this.moveStart) {
+            const { point: from, rect } = this.moveStart;
+            const shift = { x: local.x - from.x, y: local.y - from.y };
             const offset = clampFrameOffset(
-                this.cropRect,
-                this.angle === 0 ? { x: Math.round(step.x), y: Math.round(step.y) } : step,
+                rect,
+                this.angle === 0 ? { x: Math.round(shift.x), y: Math.round(shift.y) } : shift,
                 ctx.canvasWidth,
                 ctx.canvasHeight,
                 this.angle
             );
 
-            this.cropRect = {
-                ...this.cropRect,
-                x: this.cropRect.x + offset.x,
-                y: this.cropRect.y + offset.y
-            };
-            this.moveStart = local;
+            this.cropRect = { ...rect, x: rect.x + offset.x, y: rect.y + offset.y };
             ctx.repaintChrome();
         } else if (this.dragMode === 'resize' && this.cropRect && this.activeHandle) {
             const rect = this.cropRect;
@@ -271,9 +268,13 @@ export class CropTool extends BaseTool {
         }
     }
 
-    /** Rotates the on-screen document opposite to the frame angle so the frame stays upright. */
+    /**
+     * Rotates the on-screen document opposite to the frame angle so the frame stays upright. In a
+     * mirrored view the frame angle runs the other way on screen.
+     */
     private turnView(angle: number, anchor: Point): void {
-        const rotation = angle === 0 ? 0 : -angle;
+        const upright = this.store.state.viewMirrored ? angle : -angle;
+        const rotation = angle === 0 ? 0 : upright;
         if (this.store.state.toolRotation === rotation) return;
         this.store.setToolRotation(rotation, anchor);
     }
