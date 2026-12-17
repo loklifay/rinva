@@ -351,6 +351,14 @@
     busy={loading}
     busyLabel={$t('convert.converting')}
 >
+    {#snippet busyAction()}
+        {#if runningRequestId !== null}
+            <Button icon="stop" onclick={() => cancelBatch(runningRequestId ?? 0)}>
+                {runningIsTrace ? $t('convert.stopTracing') : $t('convert.stopConverting')}
+            </Button>
+        {/if}
+    {/snippet}
+
     <div class="convert-container">
         {#if error}
             <div class="error-message">{error}</div>
@@ -552,15 +560,9 @@
     </div>
 
     {#snippet footer()}
-        {#if runningRequestId !== null}
-            <Button icon="stop" onclick={() => cancelBatch(runningRequestId ?? 0)}>
-                {runningIsTrace ? $t('convert.stopTracing') : $t('convert.stopConverting')}
-            </Button>
-        {:else}
-            <Button icon="close" onclick={() => (open = false)} disabled={loading}>
-                {$t('common.cancel')}
-            </Button>
-        {/if}
+        <Button icon="close" onclick={() => (open = false)} disabled={loading}>
+            {$t('common.cancel')}
+        </Button>
         <Button variant="primary" icon="convert" onclick={handleConvert} disabled={loading}>
             {loading ? $t('app.loading') : $t('convert.convert')}
         </Button>
