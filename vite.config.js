@@ -45,6 +45,7 @@ const DOM_TESTS = [
     'src/lib/components/sidebar/exifPanel.test.ts',
     'src/lib/components/sidebar/metadataEditor.test.ts',
     'src/lib/components/slideshow/slideshow.test.ts',
+    'src/lib/components/thumbnails/thumbnailStrip.test.ts',
     'src/lib/components/viewer/compareView.test.ts',
     'src/lib/components/viewer/cropToolbar.test.ts',
     'src/lib/components/viewer/magnifier.test.ts',

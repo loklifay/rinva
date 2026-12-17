@@ -1,6 +1,6 @@
 <script lang="ts">
     import { Icon } from '#lib/components/ui/index.js';
-    import { onDestroy } from 'svelte';
+    import { onDestroy, untrack } from 'svelte';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { imageStore } from '#lib/stores/image.svelte.js';
@@ -37,8 +37,6 @@
     let isDraggingToExpand = $state(false);
     let dragStartY = $state(0);
     let expandThreshold = 80;
-
-    let previousIndex = $state(-1);
 
     const BUFFER_ITEMS = 5;
     const GAP = 8;
@@ -97,30 +95,56 @@
     });
 
     let lastAutoScrollTime = 0;
+    let shownPath: string | null = null;
+    let shownIndex = -1;
+    /** Off once the strip is scrolled by hand, until another file is opened. */
+    let followsActive = true;
+
+    /** `scrollLeft` is updated without waiting for the event, so the old range is never painted. */
+    function jumpTo(left: number) {
+        containerRef.scrollTo({ left, behavior: 'auto' });
+        scrollLeft = containerRef.scrollLeft;
+    }
+
+    function isInView(index: number): boolean {
+        const left = 12 + index * itemWidth - containerRef.scrollLeft;
+        return left >= 0 && left + thumbnailSize <= containerWidth;
+    }
+
+    /** Runs on every layout change too: the listing streams in, then gets its final order. */
+    function followActive(path: string | null, index: number, count: number, left: number) {
+        const previousPath = shownPath;
+        const diff = Math.abs(index - shownIndex);
+        shownPath = path;
+        shownIndex = index;
+        if (path === null) return;
+
+        if (path === previousPath) {
+            if (followsActive) jumpTo(left);
+            return;
+        }
+
+        followsActive = true;
+        if (previousPath !== null && (diff <= 1 || diff === count - 1)) {
+            // With a held arrow key, smooth scrolling cannot keep up with frame changes.
+            const now = performance.now();
+            const fast = now - lastAutoScrollTime < 200;
+            lastAutoScrollTime = now;
+            containerRef.scrollTo({ left, behavior: fast ? 'auto' : 'smooth' });
+        } else if (previousPath === null || !isInView(index)) {
+            jumpTo(left);
+        } else {
+            followsActive = false;
+        }
+    }
 
     $effect(() => {
         const index = activeIndex;
-
-        if (containerRef && totalCount > 0 && index !== -1 && previousIndex !== -1) {
-            const diff = Math.abs(index - previousIndex);
-            const isSequential = diff === 1;
-            const isLoop = diff === totalCount - 1;
-
-            if (isSequential || isLoop) {
-                // With a held arrow key, smooth scrolling cannot keep up with frame changes.
-                const now = performance.now();
-                const fast = now - lastAutoScrollTime < 200;
-                lastAutoScrollTime = now;
-
-                const targetScroll = index * itemWidth - containerWidth / 2 + itemWidth / 2;
-                containerRef.scrollTo({
-                    left: Math.max(0, targetScroll),
-                    behavior: fast ? 'auto' : 'smooth'
-                });
-            }
-        }
-
-        previousIndex = index;
+        const count = totalCount;
+        const path = displayImages[index]?.path ?? null;
+        const left = Math.max(0, index * itemWidth - containerWidth / 2 + itemWidth / 2);
+        if (containerWidth === 0) return;
+        untrack(() => followActive(path, index, count, left));
     });
 
     function handleImageClick(path: string) {
@@ -145,6 +169,7 @@
             }
         } else if (mode === 'scroll') {
             if (containerRef) {
+                followsActive = false;
                 containerRef.scrollLeft += e.deltaY;
             }
         } else if (mode === 'navigate') {
@@ -209,6 +234,7 @@
 
             if (hasDragged) {
                 e.preventDefault();
+                followsActive = false;
                 const walk = (x - dragStartX) * 1.5;
                 containerRef.scrollLeft = dragScrollLeft - walk;
             }
@@ -252,6 +278,7 @@
     tabindex="-1"
     onwheel={handleWheel}
     onscroll={handleScroll}
+    ontouchmove={() => (followsActive = false)}
     onmousedown={handleMouseDown}
     onmousemove={handleMouseMove}
     onmouseup={handleMouseUp}
