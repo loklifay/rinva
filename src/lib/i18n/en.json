@@ -516,6 +516,9 @@
         "trash": {
             "nothingToRestore": "Nothing to restore"
         },
+        "canvas": {
+            "context": "Not enough memory for the image — close other documents or make the image smaller"
+        },
         "cancelled": "Cancelled",
         "internal": "Something went wrong: {detail}",
         "update": {

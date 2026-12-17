@@ -4,7 +4,7 @@ vi.mock('./placeFile', () => ({ decodeFileImage: vi.fn() }));
 
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { SmartObjectData } from '#lib/types/designer.js';
-import { installFakeCanvas } from './history/fakeCanvas';
+import { FakeCanvas, installFakeCanvas } from './history/fakeCanvas';
 import { decodeFileImage } from './placeFile';
 import { newSmartObject } from './smartObjects';
 import {
@@ -102,6 +102,20 @@ describe('file layer', () => {
         vi.mocked(decodeFileImage).mockResolvedValue(fileImage(4, 4));
         await updateLinkedLayers([PATH], history);
         expect(isLinkMissing({ path: PATH })).toBe(false);
+    });
+
+    it('a file decoded without a 2D context keeps the last content and marks the link', async () => {
+        const before = smart();
+        vi.mocked(decodeFileImage).mockResolvedValue(fileImage(8, 2));
+        const getContext = vi.spyOn(FakeCanvas.prototype, 'getContext').mockReturnValue(null);
+
+        const updated = await updateLinkedLayers([PATH], history);
+        getContext.mockRestore();
+
+        expect(updated).toBe(false);
+        expect(smart()).toBe(before);
+        expect(isLinkMissing({ path: PATH })).toBe(true);
+        expect(history).not.toHaveBeenCalled();
     });
 
     it('the layer does not reread an unrelated file', async () => {

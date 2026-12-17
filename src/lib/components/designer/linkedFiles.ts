@@ -40,8 +40,9 @@ export async function readLinkedFile(
 ): Promise<OffscreenCanvas | null> {
     try {
         const image = await decodeFileImage(path, admit);
+        const source = sourceCanvas(image, image.naturalWidth, image.naturalHeight);
         markLink(path, true);
-        return sourceCanvas(image, image.naturalWidth, image.naturalHeight);
+        return source;
     } catch {
         markLink(path, false);
         return null;

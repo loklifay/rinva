@@ -20,6 +20,7 @@ import { filterReach, type FilterFrame } from './filters';
 import type { DocumentSize } from './fills';
 import { atOrigin, drawPlaced, type PlacedPixels } from './placedPixels';
 import { blendModeToComposite, isBlendMode } from './blendCatalog';
+import { context2d } from './canvas2d';
 import { isCorrectionBlend } from './customBlend';
 import { alphaBounds } from './layerBounds';
 import { layerPixels, multiplyAffine, translation } from './vectorLayers';
@@ -76,7 +77,7 @@ export function sourceCanvas(
     height: number
 ): OffscreenCanvas {
     const source = new OffscreenCanvas(width, height);
-    source.getContext('2d')?.drawImage(image, 0, 0, width, height);
+    context2d(source).drawImage(image, 0, 0, width, height);
     return source;
 }
 
@@ -196,8 +197,7 @@ export function renderedLayerCanvas(
     const pixels = filteredSmartContent(layer, width, height) ?? layerPixels(layer, width, height);
     if (!pixels) return null;
     const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d');
-    if (ctx) drawPlaced(ctx, pixels);
+    drawPlaced(context2d(canvas), pixels);
     return canvas;
 }
 
@@ -261,8 +261,8 @@ export function filteredSmartContent(
         {
             scratch: (index) => {
                 scratches[index] ??= new OffscreenCanvas(rect.width, rect.height);
-                const ctx = scratches[index].getContext('2d', { willReadFrequently: true });
-                ctx?.clearRect(0, 0, rect.width, rect.height);
+                const ctx = context2d(scratches[index], { willReadFrequently: true });
+                ctx.clearRect(0, 0, rect.width, rect.height);
                 return ctx;
             },
             area: { x: 0, y: 0, width: rect.width, height: rect.height },
@@ -293,7 +293,7 @@ export function opaqueBounds(canvas: OffscreenCanvas): PixelRect | null {
 
 export function cropCanvas(canvas: CanvasImageSource, rect: PixelRect): OffscreenCanvas {
     const piece = new OffscreenCanvas(rect.width, rect.height);
-    piece.getContext('2d')?.drawImage(canvas, -rect.x, -rect.y);
+    context2d(piece).drawImage(canvas, -rect.x, -rect.y);
     return piece;
 }
 

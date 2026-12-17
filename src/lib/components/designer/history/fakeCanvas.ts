@@ -716,8 +716,27 @@ export class FakeCanvas {
 
     getContext(kind: string): FakeContext | null {
         if (kind !== '2d') return null;
-        this.context ??= new FakeContext(this);
+        if (!this.context) {
+            if (contextsLeft <= 0) return null;
+            contextsLeft -= 1;
+            this.context = new FakeContext(this);
+        }
         return this.context;
+    }
+}
+
+let contextsLeft = Number.POSITIVE_INFINITY;
+
+/**
+ * Runs `run` with only `allowed` new 2D contexts available, like a browser out of memory.
+ * Canvases that already have a context keep it.
+ */
+export function withContextLimit<T>(allowed: number, run: () => T): T {
+    contextsLeft = allowed;
+    try {
+        return run();
+    } finally {
+        contextsLeft = Number.POSITIVE_INFINITY;
     }
 }
 
