@@ -690,6 +690,19 @@ export abstract class BaseTool {
     /** Called on any tool option change, not only the tool's own. */
     onOptionsChange(_ctx: ToolContext): void {}
 
+    /** Applies a pending edit so that the layers can be read for a file. */
+    async settle(_ctx: ToolContext): Promise<void> {}
+
+    /** Layer pixels are lifted into the tool, so the layers are incomplete until it is done. */
+    holdsLayerPixels(): boolean {
+        return false;
+    }
+
+    /** A press edits the layer's own pixels and not a mask, so the layer must be raster. */
+    editsLayerPixels(): boolean {
+        return this.strokeSurface === 'image';
+    }
+
     /** Close pending edits here: history travel replaces layer pixels. */
     beforeHistoryTravel(_ctx: ToolContext): void {}
 

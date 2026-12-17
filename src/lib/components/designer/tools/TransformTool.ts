@@ -143,7 +143,7 @@ export class TransformTool extends BaseTool {
         const last = this.lastApplied;
         if (!last) return;
         if (this.box) await this.applyTransform(ctx);
-        if (this.box) return;
+        if (this.box || this.isPositionLocked) return;
 
         let target = ctx;
         const layer = this.store.getActiveLayer();
@@ -202,7 +202,12 @@ export class TransformTool extends BaseTool {
         this.lifted = { piece, layerId: layer.id, layerCtx };
         this.startSelection = sel;
         if (!sel && !kind) {
-            this.linked = LinkedFollowers.begin(layer.id, ctx.canvasWidth, ctx.canvasHeight);
+            try {
+                this.linked = LinkedFollowers.begin(layer.id, ctx.canvasWidth, ctx.canvasHeight);
+            } catch (error) {
+                this.cancelTransform(ctx);
+                throw error;
+            }
         }
         const box = this.scaling?.origin ?? piece.bounds;
         this.box = new TransformFrame(frameAround(box), {
@@ -289,7 +294,10 @@ export class TransformTool extends BaseTool {
             if (!vector) ctx.compositeToMain?.();
         }
         if (!vector || !delta) return;
-        this.store.setLayerVector(vector.layer.id, transformedVector(vector.layer, delta));
+        this.store.setLayerVector(
+            vector.layer.id,
+            this.linked?.transformed(vector.layer, delta) ?? transformedVector(vector.layer, delta)
+        );
         ctx.compositeToMain?.();
     }
 
@@ -298,6 +306,14 @@ export class TransformTool extends BaseTool {
         if (this.box) void this.applyTransform(ctx);
         this.reset(ctx);
         super.onDeactivate(ctx);
+    }
+
+    async settle(ctx: ToolContext): Promise<void> {
+        if (this.box) await this.applyTransform(ctx);
+    }
+
+    holdsLayerPixels(): boolean {
+        return this.lifted !== null || this.committing !== null;
     }
 
     /** Cancels like Escape: history ignores lifted pixels, so applying them would duplicate. */
@@ -533,7 +549,8 @@ export class TransformTool extends BaseTool {
                     layer.id === vector.layer.id &&
                     (layer.text !== vector.layer.text ||
                         layer.shape !== vector.layer.shape ||
-                        layer.smart !== vector.layer.smart)
+                        layer.smart !== vector.layer.smart ||
+                        layer.clone !== vector.layer.clone)
             );
             const matrix = box?.delta() ?? null;
             if (changed && matrix) {

@@ -19,6 +19,7 @@ import { createHistoryOps } from '../history/historyOps';
 import { fitRotatedFrame, frameInsideDocument, rotateAround } from '../cropGeometry';
 import { TOOL_DEFS } from '../toolDefs';
 import { designerStore } from '#lib/stores/designer.svelte.js';
+import { confirmStore } from '#lib/stores/confirm.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { BaseTool, type ToolContext } from './BaseTool';
 import type { Dab } from './dabWalker';
@@ -26,7 +27,9 @@ import { strokeSteps } from './BaseTool';
 import { getTool, TransformTool } from './index';
 import { boxBlur } from './RetouchTool';
 import { keepAlphaOf } from './PixelBrushTool';
-import { docToScreen } from '../viewTransform';
+import { docToScreen, screenAngle } from '../viewTransform';
+import { applyAffine } from '../vectorLayers';
+import { newCloneLayer } from '../cloneLayers';
 import { createMask, selectionFromMask } from '../selection';
 
 // Stroke bounds feed the history step diff, and a rectangle that misses painted pixels leaves undo
@@ -633,6 +636,58 @@ describe('straightening by cropping', () => {
 
         expect(designerStore.view().rotation).toBe(30);
         expect(designerStore.state.rotation).toBe(30);
+    });
+
+    it.each([
+        ['tilted right', 110],
+        ['tilted left', 90]
+    ])('a horizon %s is level in the mirrored view, before and after switching', (_name, y) => {
+        const crop = straighten(ctx, { x: 0, y: 100 }, { x: 100, y });
+        const angle = designerStore.state.toolOptions.cropAngle;
+        const level = () => screenAngle(designerStore.view(), angle);
+        expect(level()).toBeCloseTo(0, 9);
+
+        designerStore.toggleViewMirror();
+        expect(level()).toBeCloseTo(0, 9);
+
+        designerStore.setToolOptions({ cropAngle: angle * 2 });
+        crop.onOptionsChange(ctx);
+        expect(screenAngle(designerStore.view(), angle * 2)).toBeCloseTo(0, 9);
+
+        crop.onDeactivate(ctx);
+        expect(designerStore.view().rotation).toBe(0);
+    });
+
+    it.each([
+        ['right', 1],
+        ['left', -1]
+    ])('the frame dragged %s ends where one move of the same length does', (_name, sign) => {
+        const press = { button: 0 } as MouseEvent;
+        const cropDocument = vi.fn();
+        const target: ToolContext = {
+            ...ctx,
+            canvasApi: { cropDocument } as unknown as CanvasApi
+        };
+        const crop = getTool('crop');
+        if (!crop) throw new Error('no crop tool');
+        const drag = (from: Point, ...stops: Point[]) => {
+            crop.onMouseDown({ ...from, pressure: 1 }, target, press);
+            for (const stop of stops) crop.onMouseMove({ ...stop, pressure: 1 }, target, press);
+            const last = stops.at(-1) ?? from;
+            crop.onMouseUp({ ...last, pressure: 1 }, target, press);
+        };
+        crop.onActivate(target);
+        drag({ x: 20, y: 20 }, { x: 120, y: 100 });
+
+        const steps = Array.from({ length: 12 }, (_step, index) => ({
+            x: 70 + sign * 0.25 * (index + 1),
+            y: 60
+        }));
+        drag({ x: 70, y: 60 }, ...steps);
+        crop.onKeyDown({ key: 'Enter', preventDefault: () => {} } as KeyboardEvent, target);
+
+        const [rect] = cropDocument.mock.calls[0] as [PixelRect, number];
+        expect(rect).toEqual({ x: 20 + sign * 3, y: 20, width: 100, height: 80 });
     });
 
     it('moving and handles do not take the frame outside the rotated document', () => {
@@ -1480,6 +1535,145 @@ describe('linked layers', () => {
         expect(alphaAt(linked, 125, 100)).toBe(255);
         expect(alphaAt(linked, 101, 101)).toBe(0);
         expect(shapeShift(shape)).toEqual([20, -5]);
+    });
+
+    function drag(target: ToolContext, dx: number): void {
+        const move = getTool('move');
+        if (!move) throw new Error('no move tool');
+        move.onMouseDown({ x: 50, y: 50, pressure: 1 }, target, press);
+        move.onMouseMove({ x: 50 + dx, y: 50, pressure: 1 }, target, press);
+        move.onMouseUp({ x: 50 + dx, y: 50, pressure: 1 }, target, press);
+    }
+
+    it('small moves of a vector layer do not separate it from a linked raster', () => {
+        const { target, saved, linked, shape } = linkedDocument();
+        designerStore.setActiveLayer(shape);
+
+        for (let gesture = 0; gesture < 4; gesture++) drag(target, 0.25);
+        expect(shapeShift(shape)).toEqual([0, 0]);
+        expect(saved).toEqual([]);
+
+        drag(target, 2.75);
+        expect(shapeShift(shape)).toEqual([3, 0]);
+        expect(alphaAt(linked, 112, 105)).toBe(255);
+        expect(alphaAt(linked, 102, 105)).toBe(0);
+    });
+
+    it('a link of vector layers only keeps the fraction in both', () => {
+        const { target, linked, shape } = linkedDocument();
+        designerStore.addVectorLayer('second', {
+            kind: 'shape',
+            shape: newShape('rectangle', getDefaultToolOptions(), '#00ff00', {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20
+            })
+        });
+        const second = designerStore.state.activeLayerId ?? '';
+        designerStore.unlinkLayers([linked, shape, designerStore.state.layers[0].id]);
+        designerStore.linkLayers([shape, second]);
+
+        drag(target, 0.25);
+
+        expect(shapeShift(second)).toEqual([0.25, 0]);
+        expect(shapeShift(shape)).toEqual([0.25, 0]);
+    });
+
+    describe('with a clone of a linked layer', () => {
+        function cloneOf(sourceId: string): string {
+            const source = designerStore.state.layers.find((item) => item.id === sourceId);
+            const clone = source && newCloneLayer(source, 'clone');
+            if (!clone?.clone) throw new Error('no clone');
+            designerStore.insertLayer({
+                ...clone,
+                clone: { ...clone.clone, transform: [0, 1, -1, 0, 60, 0] }
+            });
+            designerStore.linkLayers([sourceId, clone.id]);
+            return clone.id;
+        }
+
+        /** Where the document shows source point (150, 40) through the clone. */
+        function shownAt(cloneId: string, shapeId: string): Point {
+            const layers = designerStore.state.layers;
+            const clone = layers.find((item) => item.id === cloneId)?.clone;
+            const shape = layers.find((item) => item.id === shapeId)?.shape;
+            if (!clone || !shape) throw new Error('no clone or shape');
+            return applyAffine(clone.transform, applyAffine(shape.transform, { x: 150, y: 40 }));
+        }
+
+        it.each(['clone', 'source'])('dragging the %s moves both by one shift', (active) => {
+            const { target, shape } = linkedDocument();
+            const clone = cloneOf(shape);
+            const before = shownAt(clone, shape);
+            designerStore.setActiveLayer(active === 'clone' ? clone : shape);
+
+            drag(target, 10);
+
+            expect(shapeShift(shape)).toEqual([10, 0]);
+            expect(shownAt(clone, shape)).toEqual({ x: before.x + 10, y: before.y });
+        });
+
+        it('a locked source stays, and the clone moves by itself', () => {
+            const { target, shape } = linkedDocument();
+            const clone = cloneOf(shape);
+            const before = shownAt(clone, shape);
+            designerStore.setLayerLocked(shape, true);
+            designerStore.setActiveLayer(clone);
+
+            drag(target, 10);
+
+            expect(shapeShift(shape)).toEqual([0, 0]);
+            expect(shownAt(clone, shape)).toEqual({ x: before.x + 10, y: before.y });
+        });
+    });
+});
+
+describe('repeating a distortion', () => {
+    const press = { button: 0 } as MouseEvent;
+
+    it.each([
+        ['fully locked', (id: string) => designerStore.setLayerLocked(id, true)],
+        ['position-locked', (id: string) => designerStore.setLayerLockPosition(id, true)]
+    ])('a %s vector layer is neither rasterized nor asked about', async (_name, lock) => {
+        const layer = designerStore.state.layers[0].canvas?.getContext('2d');
+        if (!layer) throw new Error('no layer canvas');
+        layer.fillStyle = '#ff0000';
+        layer.fillRect(0, 0, WIDTH, HEIGHT);
+        const saved: string[] = [];
+        const target: ToolContext = {
+            ...ctx,
+            activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
+            canvasApi: {
+                saveHistoryState: (action: string) => saved.push(action)
+            } as unknown as CanvasApi
+        };
+        const transform = getTool('transform');
+        if (!(transform instanceof TransformTool)) throw new Error('wrong tool');
+        designerStore.setToolOptions({ transformMode: 'distort' });
+        transform.onActivate(target);
+        transform.onMouseDown({ x: 0, y: 0, pressure: 1 }, target, press);
+        transform.onMouseMove({ x: 30, y: 20, pressure: 1 }, target, press);
+        transform.onMouseUp({ x: 30, y: 20, pressure: 1 }, target, press);
+        transform.onKeyDown({ key: 'Enter', preventDefault: () => {} } as KeyboardEvent, target);
+        designerStore.setToolOptions({ transformMode: 'free' });
+        expect(saved).toEqual(['transform']);
+        designerStore.addVectorLayer('shape', {
+            kind: 'shape',
+            shape: newShape('rectangle', getDefaultToolOptions(), '#00ff00', {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20
+            })
+        });
+        lock(designerStore.state.activeLayerId ?? '');
+
+        await transform.transformAgain({ ...target, activeLayerCtx: null });
+
+        expect(confirmStore.current).toBeNull();
+        expect(designerStore.getActiveLayer()?.kind).toBe('shape');
+        expect(saved).toEqual(['transform']);
     });
 });
 

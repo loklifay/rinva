@@ -72,12 +72,13 @@ export class MoveTool extends BaseTool {
     private nudge(step: Point, ctx: ToolContext): void {
         const layer = this.store.getActiveLayer();
         if (layer && isVectorLayer(layer) && !this.isPositionLocked) {
+            const shift = translation(step.x, step.y);
+            const linked = LinkedFollowers.begin(layer.id, ctx.canvasWidth, ctx.canvasHeight);
             this.store.setLayerVector(
                 layer.id,
-                transformedVector(layer, translation(step.x, step.y))
+                linked?.transformed(layer, shift) ?? transformedVector(layer, shift)
             );
-            const linked = LinkedFollowers.begin(layer.id, ctx.canvasWidth, ctx.canvasHeight);
-            linked?.follow(translation(step.x, step.y));
+            linked?.follow(shift);
             ctx.compositeToMain?.();
             ctx.canvasApi?.saveHistoryState('move', { layerIds: [], merge: `move:${layer.id}` });
             return;
@@ -160,13 +161,26 @@ export class MoveTool extends BaseTool {
     private beginLinked(ctx: ToolContext): void {
         const layerId = this.store.state.activeLayerId;
         if (!layerId || this.lifted?.selection) return;
-        this.linked = LinkedFollowers.begin(layerId, ctx.canvasWidth, ctx.canvasHeight);
+        try {
+            this.linked = LinkedFollowers.begin(layerId, ctx.canvasWidth, ctx.canvasHeight);
+        } catch (error) {
+            this.cancel(ctx);
+            throw error;
+        }
+    }
+
+    /** The one shift of the moved layer and its link, fractional only if all of them are vector. */
+    private shift(): Point {
+        const { x, y } = this.offset;
+        const fractional = this.vectorStart !== null && !this.linked?.hasRaster;
+        return fractional ? { x, y } : { x: Math.round(x), y: Math.round(y) };
     }
 
     /** `true` if linked layers moved and need recompositing. */
     private followLinked(): boolean {
         if (!this.linked) return false;
-        this.linked.follow(translation(Math.round(this.offset.x), Math.round(this.offset.y)));
+        const { x, y } = this.shift();
+        this.linked.follow(translation(x, y));
         return true;
     }
 
@@ -198,10 +212,12 @@ export class MoveTool extends BaseTool {
     onMouseMove(point: BrushPoint, ctx: ToolContext, event?: MouseEvent): void {
         if (this.vectorStart && this.origin) {
             this.offset = this.dragOffset(point, event);
-            const shift = translation(this.offset.x, this.offset.y);
+            const { x, y } = this.shift();
+            const matrix = translation(x, y);
             this.store.setLayerVector(
                 this.vectorStart.id,
-                transformedVector(this.vectorStart, shift)
+                this.linked?.transformed(this.vectorStart, matrix) ??
+                    transformedVector(this.vectorStart, matrix)
             );
             this.followLinked();
             ctx.compositeToMain?.();
@@ -226,8 +242,16 @@ export class MoveTool extends BaseTool {
         super.onDeactivate(ctx);
     }
 
+    holdsLayerPixels(): boolean {
+        return this.lifted !== null;
+    }
+
     /** History travel would restore another step, so a move in progress is canceled. */
     beforeHistoryTravel(ctx: ToolContext): void {
+        this.cancel(ctx);
+    }
+
+    private cancel(ctx: ToolContext): void {
         if (this.vectorStart) this.store.setLayerVector(this.vectorStart.id, this.vectorStart);
         this.vectorStart = null;
         this.endLinked(false);
@@ -244,9 +268,8 @@ export class MoveTool extends BaseTool {
     }
 
     /** Smart filters are suspended only during the drag. */
-    private resumeSmartFilters(ctx: ToolContext): void {
-        const layerId = this.store.state.activeLayerId;
-        if (!layerId || !smartFiltersSuspended(layerId)) return;
+    private resumeSmartFilters(layerId: string, ctx: ToolContext): void {
+        if (!smartFiltersSuspended(layerId)) return;
         suspendSmartFilters(null);
         ctx.compositeToMain?.();
     }
@@ -255,27 +278,26 @@ export class MoveTool extends BaseTool {
         const lifted = this.lifted;
         if (!lifted) return;
         const { canvas, bounds } = lifted.piece;
+        const { x, y } = this.shift();
         const overlay = ctx.overlayCtx;
         overlay.save();
         overlay.globalCompositeOperation = 'source-over';
         overlay.globalAlpha = 1;
         overlay.clearRect(0, 0, ctx.canvasWidth, ctx.canvasHeight);
-        overlay.drawImage(
-            canvas,
-            bounds.x + Math.round(this.offset.x),
-            bounds.y + Math.round(this.offset.y)
-        );
+        overlay.drawImage(canvas, bounds.x + x, bounds.y + y);
         overlay.restore();
     }
 
     private drop(ctx: ToolContext): void {
         if (this.vectorStart) {
-            const moved = this.offset.x !== 0 || this.offset.y !== 0;
+            const layerId = this.vectorStart.id;
+            const { x, y } = this.shift();
+            const moved = x !== 0 || y !== 0;
             this.endLinked(moved);
             if (moved) ctx.canvasApi?.saveHistoryState('move', { layerIds: [] });
             this.vectorStart = null;
             this.reset();
-            this.resumeSmartFilters(ctx);
+            this.resumeSmartFilters(layerId, ctx);
             return;
         }
 
@@ -293,8 +315,7 @@ export class MoveTool extends BaseTool {
         }
 
         const { piece, layerCtx } = lifted;
-        const dx = Math.round(this.offset.x);
-        const dy = Math.round(this.offset.y);
+        const { x: dx, y: dy } = this.shift();
         this.clearOverlay(ctx);
         this.store.endDrawing();
         this.reset();
