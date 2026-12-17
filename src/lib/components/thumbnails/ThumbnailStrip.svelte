@@ -290,7 +290,7 @@
             <span>{$t('gallery.dragToExpand')}</span>
         </div>
     {/if}
-    {#if totalCount > 0}
+    {#if totalCount > 0 && galleryStore.state.pendingPath === null}
         <div class="thumbnail-container" style:width="{totalWidth}px">
             {#each visibleItems as { image, index, offset } (image.path)}
                 <div class="thumbnail-wrapper" style:left="{offset}px">
@@ -303,7 +303,7 @@
                 </div>
             {/each}
         </div>
-    {:else if galleryStore.state.loading}
+    {:else if galleryStore.state.loading || galleryStore.state.pendingPath !== null}
         <div class="loading-message">{$t('app.loading')}</div>
     {:else}
         <div class="empty-message">{$t('app.noImagesInFolder')}</div>

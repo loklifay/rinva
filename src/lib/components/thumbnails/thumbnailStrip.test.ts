@@ -113,7 +113,7 @@ describe('thumbnail strip position', () => {
     it('moves to the opened file when its entry arrives', () => {
         galleryStore.state.pendingPath = images[100].path;
         render();
-        expect(scrolls).toEqual([]);
+        expect(target.querySelector('.thumbnail-wrapper')).toBeNull();
 
         galleryStore.state.pendingPath = null;
         flushSync();
