@@ -29,11 +29,12 @@
     import type { BasicExifInfo, ExifData, ExifWriteData, GpsCoords } from '#lib/types/index.js';
 
     interface Props {
-        /** Trigger counter: an external increment (F2 hotkey) starts a rename. */
-        triggerRename?: number;
+        /** Path of the file to start renaming (F2 hotkey), taken once through `onRenameTaken`. */
+        renameRequest?: string | null;
+        onRenameTaken?: () => void;
     }
 
-    let { triggerRename = 0 }: Props = $props();
+    let { renameRequest = null, onRenameTaken }: Props = $props();
 
     let exifData = $state<BasicExifInfo | null>(null);
     let colorProfile = $state<ColorProfileInfo | null>(null);
@@ -317,12 +318,13 @@
         renameError = '';
     }
 
-    /** The first effect run is mounting, not an edit request. */
-    let lastRenameTrigger = untrack(() => triggerRename);
     $effect(() => {
-        if (triggerRename === lastRenameTrigger) return;
-        lastRenameTrigger = triggerRename;
-        if (galleryStore.currentImage) startEditing();
+        const requested = renameRequest;
+        if (requested === null) return;
+        untrack(() => {
+            onRenameTaken?.();
+            if (galleryStore.currentImage?.path === requested) startEditing();
+        });
     });
 
     /** The name-conflict dialog steals focus; its `blur` would repeat the running rename. */

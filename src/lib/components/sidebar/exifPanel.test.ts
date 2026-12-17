@@ -153,6 +153,25 @@ describe('EXIF editor', () => {
         await settle();
     }
 
+    it('a panel opened by a rename request shows the name field and takes the request once', () => {
+        const onRenameTaken = vi.fn();
+        instance = mount(ExifPanel, {
+            target,
+            props: { renameRequest: 'C:/photos/a.jpg', onRenameTaken }
+        });
+        flushSync();
+
+        expect(target.querySelector<HTMLInputElement>('.filename-input')?.value).toBe('a.jpg');
+        expect(onRenameTaken).toHaveBeenCalledTimes(1);
+    });
+
+    it('a rename request for another file is dropped', () => {
+        instance = mount(ExifPanel, { target, props: { renameRequest: 'C:/photos/b.jpg' } });
+        flushSync();
+
+        expect(target.querySelector('.filename-input')).toBeNull();
+    });
+
     it("switching frames closes the editor holding the previous file's fields", async () => {
         await render();
         toggle();

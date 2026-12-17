@@ -3,15 +3,16 @@
 
     interface Props {
         visible?: boolean;
-        triggerRename?: number;
+        renameRequest?: string | null;
+        onRenameTaken?: () => void;
     }
 
-    let { visible = true, triggerRename = 0 }: Props = $props();
+    let { visible = true, renameRequest = null, onRenameTaken }: Props = $props();
 </script>
 
 {#if visible}
     <aside class="sidebar">
-        <ExifPanel {triggerRename} />
+        <ExifPanel {renameRequest} {onRenameTaken} />
     </aside>
 {/if}
 

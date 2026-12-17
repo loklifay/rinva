@@ -89,7 +89,7 @@
     let searchQuery = $state('');
     let searchBarRef: ReturnType<typeof SearchBar> | undefined = $state();
     let gallerySearchTrigger = $state(0);
-    let renameTrigger = $state(0);
+    let renameRequest = $state<string | null>(null);
     let customizingToolbar = $state(false);
 
     let keyboardManagerRef: ReturnType<typeof KeyboardManager> | undefined = $state();
@@ -307,7 +307,7 @@
     function startRename() {
         if (!galleryStore.currentImage) return;
         showSidebar = true;
-        renameTrigger++;
+        renameRequest = galleryStore.currentImage.path;
     }
 
     /** IDs match the hotkeys, so a button and its key share one handler. */
@@ -1003,7 +1003,8 @@
     <SidebarDragManager
         {showSidebar}
         {isMaximized}
-        triggerRename={renameTrigger}
+        {renameRequest}
+        onRenameTaken={() => (renameRequest = null)}
         onClose={() => {
             showSidebar = false;
         }}

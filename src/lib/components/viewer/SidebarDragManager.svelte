@@ -10,10 +10,17 @@
         showSidebar: boolean;
         isMaximized: boolean;
         onClose: () => void;
-        triggerRename?: number;
+        renameRequest?: string | null;
+        onRenameTaken?: () => void;
     }
 
-    let { showSidebar, isMaximized, onClose, triggerRename = 0 }: Props = $props();
+    let {
+        showSidebar,
+        isMaximized,
+        onClose,
+        renameRequest = null,
+        onRenameTaken
+    }: Props = $props();
 
     const sidebarPosition = $derived(settingsStore.state.appearance.detailsPanelPosition);
     const panelOpacity = $derived(settingsStore.state.appearance.imageInfoOpacity / 100);
@@ -38,6 +45,6 @@
         {onClose}
         onPositionChange={handlePositionChange}
     >
-        <Sidebar visible={true} {triggerRename} />
+        <Sidebar visible={true} {renameRequest} {onRenameTaken} />
     </DraggablePanel>
 {/if}
