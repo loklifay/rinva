@@ -22,6 +22,7 @@ use crate::iptc::{self, field};
 use crate::utils::ext_of;
 use crate::xmp::{self, Property, Value};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
@@ -161,6 +162,15 @@ impl Metadata {
         ]
     }
 
+    fn changes_to(&self, next: &Metadata) -> Vec<(Property, Option<Value>)> {
+        self.edits()
+            .into_iter()
+            .zip(next.edits())
+            .filter(|((_, before), (_, after))| before != after)
+            .map(|(_, after)| after)
+            .collect()
+    }
+
     /// Values of the IIM fields the application manages; an empty list removes the field.
     fn iim_values(&self) -> Vec<(u8, Vec<String>)> {
         let one = |value: &str| {
@@ -224,22 +234,15 @@ pub fn read(path: &str) -> Metadata {
 /// `packet` of the file at `path` with the captions only its IIM holds, for a pixel rewrite that
 /// writes no IIM. EXIF fallbacks are left out: the rewrite carries EXIF itself.
 pub(crate) fn with_iim_captions(path: &str, packet: Option<String>) -> Option<String> {
-    let sources = Sources {
-        packet: packet.as_deref().map(xmp::parse),
-        iim: iptc::read(path),
-    };
-    if sources.iim.is_empty() || sources.reconciled() {
+    let iim = iptc::read(path);
+    if iim.is_empty() {
         return packet;
     }
-    let shown = resolve(sources.packet.as_ref(), &sources.iim, &ExifFallback(None));
-    let edits: Vec<(Property, Option<Value>)> = sources
-        .packet_view()
-        .edits()
-        .into_iter()
-        .zip(shown.edits())
-        .filter(|((_, before), (_, after))| before != after)
-        .map(|(_, after)| after)
-        .collect();
+    let sources = Sources {
+        packet: packet.as_deref().map(xmp::parse),
+        iim,
+    };
+    let edits = sources.packet_view().changes_to(&sources.stored());
     if edits.is_empty() {
         return packet;
     }
@@ -269,10 +272,26 @@ impl Sources {
     /// Captions as the user sees them. If the packet's digest matches the IIM block, the packet
     /// absorbed that IIM, so a field missing from it was cleared and must not return from IIM.
     fn metadata(&self, path: &str) -> Metadata {
+        let unabsorbed = self.unabsorbed_iim();
+        let exif = ExifFallback::new(path, self.packet.as_ref(), &unabsorbed);
+        resolve(self.packet.as_ref(), &unabsorbed, &exif)
+    }
+
+    /// [`Self::metadata`] without the EXIF fallback: what XMP and IIM themselves hold.
+    fn stored(&self) -> Metadata {
+        resolve(
+            self.packet.as_ref(),
+            &self.unabsorbed_iim(),
+            &ExifFallback(None),
+        )
+    }
+
+    /// The IIM records that still contribute captions, none once the packet is reconciled.
+    fn unabsorbed_iim(&self) -> Cow<'_, iptc::Iptc> {
         if self.reconciled() {
-            self.xmp_view(path)
+            Cow::Owned(iptc::Iptc::default())
         } else {
-            self.resolved(path, &self.iim)
+            Cow::Borrowed(&self.iim)
         }
     }
 
@@ -285,11 +304,6 @@ impl Sources {
         })
     }
 
-    /// Captions without IIM, which is what the packet says once IIM stops contributing.
-    fn xmp_view(&self, path: &str) -> Metadata {
-        self.resolved(path, &iptc::Iptc::default())
-    }
-
     /// Captions from the packet alone, without IIM and EXIF.
     fn packet_view(&self) -> Metadata {
         resolve(
@@ -297,11 +311,6 @@ impl Sources {
             &iptc::Iptc::default(),
             &ExifFallback(None),
         )
-    }
-
-    fn resolved(&self, path: &str, iim: &iptc::Iptc) -> Metadata {
-        let exif = ExifFallback::new(path, self.packet.as_ref(), iim);
-        resolve(self.packet.as_ref(), iim, &exif)
     }
 }
 
@@ -371,28 +380,43 @@ fn resolve(packet: Option<&xmp::Properties>, iim: &iptc::Iptc, exif: &ExifFallba
     }
 }
 
-/// Description, author and copyright from EXIF, the last caption source. EXIF is parsed once and
-/// only if XMP and IIM leave one of these fields uncovered, since parsing costs a file open.
+/// EXIF as the last source of captions. It is parsed once and only if XMP and IIM leave a field
+/// uncovered, since parsing costs a file open. A field the packet marks as cleared
+/// ([`shadow_exif`]) is left out.
 struct ExifFallback(Option<crate::models::ExifData>);
 
 impl ExifFallback {
     fn new(path: &str, packet: Option<&xmp::Properties>, iim: &iptc::Iptc) -> Self {
+        let cleared = |property| packet.is_some_and(|packet| packet.is_cleared(property));
         let covered = |property: Property, iim_field: u8| {
             packet.is_some_and(|packet| packet.text(property).is_some())
                 || iim.text(iim_field).is_some()
+                || cleared(property)
         };
         let description_covered = caption(packet.and_then(|packet| packet.text(DESCRIPTION)))
             .is_some()
-            || caption(iim.text(field::DESCRIPTION)).is_some();
+            || caption(iim.text(field::DESCRIPTION)).is_some()
+            || cleared(DESCRIPTION);
         let needed = !description_covered
             || !covered(CREATOR, field::CREATOR)
             || !covered(RIGHTS, field::COPYRIGHT);
+        if !needed {
+            return Self(None);
+        }
 
-        Self(
-            needed
-                .then(|| crate::commands::exif::read_sync(path))
-                .flatten(),
-        )
+        let mut exif = crate::commands::exif::read_sync(path);
+        if let Some(exif) = &mut exif {
+            for (property, value) in [
+                (DESCRIPTION, &mut exif.description),
+                (CREATOR, &mut exif.artist),
+                (RIGHTS, &mut exif.copyright),
+            ] {
+                if cleared(property) {
+                    *value = None;
+                }
+            }
+        }
+        Self(exif)
     }
 
     fn description(&self) -> Option<&str> {
@@ -441,13 +465,8 @@ fn write_changes(
         return Ok(());
     }
     let path = edit.path();
-    let baseline = match sources.iim.digest() {
-        Some(_) => sources.xmp_view(path),
-        None => current.clone(),
-    };
-    let rewrite = sources
-        .iim
-        .rewrite(&packet_after(&baseline, next, &sources.packet_view()).iim_values());
+    let after = captions_after(current, next, sources.stored());
+    let rewrite = sources.iim.rewrite(&after.iim_values());
     if rewrite.is_none() && sources.iim.digest().is_some() {
         tracing::warn!("IIM {path} cannot be rebuilt: captions were written to XMP only");
     }
@@ -456,17 +475,15 @@ fn write_changes(
         .map(iptc::Rewrite::digest)
         .or(sources.iim.digest());
 
-    let mut edits: Vec<(Property, Option<Value>)> = baseline
-        .edits()
-        .into_iter()
-        .zip(next.edits())
-        .filter(|((_, before), (_, after))| before != after)
-        .map(|(_, after)| after)
-        .collect();
+    let mut edits = sources.packet_view().changes_to(&after);
     if let Some(digest) = digest {
         edits.push((LEGACY_IPTC_DIGEST, Some(Value::Simple(hex(&digest)))));
     }
-    match (exif_mirror(edit, current, next), rewrite) {
+    let mirror = exif_mirror(edit, current, next);
+    if mirror.is_none() {
+        shadow_exif(path, current, next, &mut edits);
+    }
+    match (mirror, rewrite) {
         (Some(mirror), rewrite) => mirror.publish_with_xmp(edit, move |_| edits, rewrite.as_ref()),
         (None, Some(rewrite)) => {
             xmp::update_jpeg_with(edit, &edits, |jpeg, out| rewrite.write(jpeg, out))
@@ -475,20 +492,64 @@ fn write_changes(
     }
 }
 
-/// Captions the packet will hold after the write: changed fields from `next`, the rest from the
-/// packet itself, so the EXIF fallback for description, author and copyright does not leak in.
-fn packet_after(baseline: &Metadata, next: &Metadata, packet: &Metadata) -> Metadata {
-    let mut after = next.clone();
-    if baseline.description == next.description {
-        after.description = packet.description.clone();
+/// Captions XMP and IIM will hold after the write: changed fields from `next`, the rest from
+/// `stored`, so the EXIF fallback does not leak in and a value IIM shares with EXIF stays.
+fn captions_after(current: &Metadata, next: &Metadata, stored: Metadata) -> Metadata {
+    fn pick<T: PartialEq + Clone>(current: &T, next: &T, stored: T) -> T {
+        if current == next {
+            stored
+        } else {
+            next.clone()
+        }
     }
-    if baseline.creators == next.creators {
-        after.creators = packet.creators.clone();
+    Metadata {
+        title: pick(&current.title, &next.title, stored.title),
+        description: pick(&current.description, &next.description, stored.description),
+        creators: pick(&current.creators, &next.creators, stored.creators),
+        keywords: pick(&current.keywords, &next.keywords, stored.keywords),
+        copyright: pick(&current.copyright, &next.copyright, stored.copyright),
+        headline: pick(&current.headline, &next.headline, stored.headline),
+        instructions: pick(
+            &current.instructions,
+            &next.instructions,
+            stored.instructions,
+        ),
+        city: pick(&current.city, &next.city, stored.city),
+        state: pick(&current.state, &next.state, stored.state),
+        country: pick(&current.country, &next.country, stored.country),
+        credit: pick(&current.credit, &next.credit, stored.credit),
+        source: pick(&current.source, &next.source, stored.source),
     }
-    if baseline.copyright == next.copyright {
-        after.copyright = packet.copyright.clone();
+}
+
+/// Stores an empty value for each cleared caption that EXIF keeps because it is not mirrored, so
+/// the caption does not return from the EXIF fallback.
+fn shadow_exif(
+    path: &str,
+    current: &Metadata,
+    next: &Metadata,
+    edits: &mut Vec<(Property, Option<Value>)>,
+) {
+    let description = !current.description.is_empty() && next.description.is_empty();
+    let creators = !current.creators.is_empty() && next.creators.is_empty();
+    let copyright = !current.copyright.is_empty() && next.copyright.is_empty();
+    if !(description || creators || copyright) {
+        return;
     }
-    after
+    let exif = ExifFallback(crate::commands::exif::read_sync(path));
+    for (property, returns) in [
+        (
+            DESCRIPTION,
+            description && caption(exif.description()).is_some(),
+        ),
+        (CREATOR, creators && exif.artist().is_some()),
+        (RIGHTS, copyright && exif.copyright().is_some()),
+    ] {
+        if returns {
+            edits.retain(|(edited, _)| *edited != property);
+            edits.push((property, Some(Value::Simple(String::new()))));
+        }
+    }
 }
 
 /// Caption patch for one file or a batch, `None` leaves a field untouched.
@@ -926,6 +987,115 @@ mod tests {
             exif.description, None,
             "the caption must disappear from the tag"
         );
+    }
+
+    /// A PNG has no EXIF mirror, and its packet must say that the caption is gone.
+    #[test]
+    fn a_caption_cleared_over_unmirrored_exif_stays_cleared() {
+        use little_exif::exif_tag::ExifTag;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let from_exif = Metadata {
+            description: "Подпись камеры".into(),
+            creators: vec!["Фотограф".into()],
+            copyright: "© Архив".into(),
+            ..Metadata::default()
+        };
+        let remove_author = ListEdit {
+            add: Vec::new(),
+            remove: from_exif.creators.clone(),
+        };
+        for (patch, left) in [
+            (
+                MetadataPatch {
+                    description: Some(String::new()),
+                    ..MetadataPatch::default()
+                },
+                Metadata {
+                    description: String::new(),
+                    ..from_exif.clone()
+                },
+            ),
+            (
+                MetadataPatch {
+                    creators: Some(remove_author),
+                    ..MetadataPatch::default()
+                },
+                Metadata {
+                    creators: Vec::new(),
+                    ..from_exif.clone()
+                },
+            ),
+            (
+                MetadataPatch {
+                    copyright: Some(String::new()),
+                    ..MetadataPatch::default()
+                },
+                Metadata {
+                    copyright: String::new(),
+                    ..from_exif.clone()
+                },
+            ),
+        ] {
+            let path = sample(dir.path(), "shot.png");
+            set_exif_tags(
+                &path,
+                &[
+                    ExifTag::ImageDescription(from_exif.description.clone()),
+                    ExifTag::Artist(from_exif.creators.join("; ")),
+                    ExifTag::Copyright(from_exif.copyright.clone()),
+                ],
+            );
+            assert_eq!(read(&path), from_exif);
+
+            update(&path, &patch).expect("clear caption");
+            assert_eq!(read(&path), left);
+
+            write(&path, &filled()).expect("write captions again");
+            assert_eq!(read(&path), filled());
+        }
+    }
+
+    /// EXIF repeats the author and holds the only copyright: the first is an IIM record to keep,
+    /// the second must not be copied into IIM or XMP.
+    #[test]
+    fn a_caption_iim_shares_with_exif_survives_an_edit_of_another() {
+        use crate::iptc::fixtures::{app13, iim, jpeg_with_segment, resource};
+        use little_exif::exif_tag::ExifTag;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let block = iim(&[
+            (2, field::CREATOR, b"Alice"),
+            (2, field::DESCRIPTION, b"Pier"),
+        ]);
+        let path = jpeg_with_segment(dir.path(), "stock.jpg", &app13(&resource(0x0404, &block)));
+        set_exif_tags(
+            &path,
+            &[
+                ExifTag::Artist("Alice".into()),
+                ExifTag::ImageDescription("Pier".into()),
+                ExifTag::Copyright("Archive".into()),
+            ],
+        );
+
+        update(
+            &path,
+            &MetadataPatch {
+                title: Some("Harbour".into()),
+                ..MetadataPatch::default()
+            },
+        )
+        .expect("update title");
+
+        let iim = iptc::read(&path);
+        assert_eq!(iim.text(field::TITLE), Some("Harbour"));
+        assert_eq!(iim.list(field::CREATOR), ["Alice"]);
+        assert_eq!(iim.text(field::DESCRIPTION), Some("Pier"));
+        assert_eq!(iim.text(field::COPYRIGHT), None);
+        let packet = xmp::parse(&xmp::read_packet(&path).expect("packet"));
+        assert_eq!(packet.list(CREATOR), ["Alice"]);
+        assert_eq!(packet.text(RIGHTS), None);
+        assert_eq!(read(&path).copyright, "Archive");
     }
 
     /// Another program cleared the keywords in XMP and left IIM untouched.
