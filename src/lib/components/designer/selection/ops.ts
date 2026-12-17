@@ -12,6 +12,7 @@ import {
     selectionFromMask
 } from './mask';
 import { selectionHasShape, selectionPath } from './path';
+import { context2d } from '../canvas2d';
 import { atOrigin, drawPlaced, type PlacedPixels } from '../placedPixels';
 
 /** Canvas operations restricted to the selection, honoring its shape and inversion. */
@@ -101,8 +102,7 @@ export function selectionMaskDataUrl(sel: SelectionData, width: number, height: 
 
 export function maskToCanvas(mask: SelectionMask): OffscreenCanvas {
     const canvas = new OffscreenCanvas(mask.width, mask.height);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return canvas;
+    const ctx = context2d(canvas);
 
     const image = ctx.createImageData(mask.width, mask.height);
     const out = image.data;
@@ -127,12 +127,10 @@ export function selectionLayerMask(
 }
 
 /** Inverse of [`maskToCanvas`]: canvas alpha as a coverage mask. */
-export function canvasToMask(canvas: OffscreenCanvas): SelectionMask | null {
+export function canvasToMask(canvas: OffscreenCanvas): SelectionMask {
     const { width, height } = canvas;
-    const pixels = canvas
-        .getContext('2d', { willReadFrequently: true })
-        ?.getImageData(0, 0, width, height).data;
-    if (!pixels) return null;
+    const ctx = context2d(canvas, { willReadFrequently: true });
+    const pixels = ctx.getImageData(0, 0, width, height).data;
     const mask = createMask(width, height);
     for (let i = 0; i < mask.data.length; i++) mask.data[i] = pixels[i * 4 + 3];
     return mask;
@@ -151,20 +149,34 @@ export function clipToSelection(
     return true;
 }
 
-function scratch(
-    width: number,
-    height: number
-): {
-    canvas: OffscreenCanvas;
-    ctx: OffscreenCanvasRenderingContext2D;
-} | null {
-    const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d');
-    return ctx ? { canvas, ctx } : null;
-}
-
 function wholeCanvas(width: number, height: number): SelectionBounds {
     return { x: 0, y: 0, width, height };
+}
+
+/** `draw` on a new canvas the size of `area`, which holds the document from `area`'s corner. */
+function drawnArea(
+    area: SelectionBounds,
+    draw: (ctx: OffscreenCanvasRenderingContext2D) => void
+): OffscreenCanvas {
+    const canvas = new OffscreenCanvas(area.width, area.height);
+    const ctx = context2d(canvas);
+    ctx.save();
+    ctx.translate(-area.x, -area.y);
+    draw(ctx);
+    ctx.restore();
+    return canvas;
+}
+
+/** Keeps only the selected part of what is already drawn, scaled by coverage. */
+function keepSelected(ctx: AnyContext, sel: SelectionData, width: number, height: number): void {
+    ctx.globalCompositeOperation = 'destination-in';
+    if (selectionHasShape(sel)) {
+        const { path, rule } = selectionPath(sel, width, height);
+        ctx.fillStyle = '#000000';
+        ctx.fill(path, rule);
+    } else {
+        ctx.drawImage(selectionAlphaCanvas(sel, width, height), 0, 0);
+    }
 }
 
 /** Runs `draw` only inside the selection, feathered edges soft; `area` bounds what it touches. */
@@ -191,13 +203,11 @@ export function drawThroughSelection(
         return;
     }
 
-    const layer = scratch(area.width, area.height);
-    if (!layer) return;
-    layer.ctx.translate(-area.x, -area.y);
-    draw(layer.ctx);
-    layer.ctx.globalCompositeOperation = 'destination-in';
-    layer.ctx.drawImage(selectionAlphaCanvas(sel, width, height), 0, 0);
-    target.drawImage(layer.canvas, area.x, area.y);
+    const layer = drawnArea(area, (ctx) => {
+        draw(ctx);
+        keepSelected(ctx, sel, width, height);
+    });
+    target.drawImage(layer, area.x, area.y);
 }
 
 /** Erases pixels inside the selection, or the whole canvas without one. */
@@ -212,14 +222,15 @@ export function eraseSelection(
         return;
     }
 
+    const coverage = selectionHasShape(sel) ? null : selectionAlphaCanvas(sel, width, height);
     target.save();
     target.globalCompositeOperation = 'destination-out';
-    if (selectionHasShape(sel)) {
+    if (coverage) {
+        target.drawImage(coverage, 0, 0);
+    } else {
         const { path, rule } = selectionPath(sel, width, height);
         target.fillStyle = '#000000';
         target.fill(path, rule);
-    } else {
-        target.drawImage(selectionAlphaCanvas(sel, width, height), 0, 0);
     }
     target.restore();
 }
@@ -227,6 +238,7 @@ export function eraseSelection(
 /**
  * Replaces the selection with `source` (placed at `area`, which must cover it), blending feathered
  * edges as `α·new + (1−α)·old`; `lighter` because erasing already scaled the layer by `1−α`.
+ * The replacement is ready before anything is erased.
  */
 export function replaceThroughSelection(
     target: AnyContext,
@@ -242,22 +254,17 @@ export function replaceThroughSelection(
         return;
     }
 
-    const layer = scratch(area.width, area.height);
-    if (!layer) return;
-    layer.ctx.translate(-area.x, -area.y);
-    drawThroughSelection(
-        layer.ctx,
-        sel,
-        width,
-        height,
-        (ctx) => ctx.drawImage(source, area.x, area.y),
-        area
-    );
+    const layer = drawnArea(area, (ctx) => {
+        const shaped = selectionHasShape(sel);
+        if (shaped) clipToSelection(ctx, sel, width, height);
+        ctx.drawImage(source, area.x, area.y);
+        if (!shaped) keepSelected(ctx, sel, width, height);
+    });
 
     eraseSelection(target, sel, width, height);
     target.save();
     target.globalCompositeOperation = 'lighter';
-    target.drawImage(layer.canvas, area.x, area.y);
+    target.drawImage(layer, area.x, area.y);
     target.restore();
 }
 
@@ -271,25 +278,11 @@ export function extractSelection(
     const bounds = selectionBounds(sel, width, height);
     if (bounds.width <= 0 || bounds.height <= 0) return null;
 
-    const full = scratch(width, height);
-    if (!full) return null;
-    drawPlaced(full.ctx, source);
-
-    if (sel) {
-        full.ctx.globalCompositeOperation = 'destination-in';
-        if (selectionHasShape(sel)) {
-            const { path, rule } = selectionPath(sel, width, height);
-            full.ctx.fillStyle = '#000000';
-            full.ctx.fill(path, rule);
-        } else {
-            full.ctx.drawImage(selectionAlphaCanvas(sel, width, height), 0, 0);
-        }
-    }
-
-    const cropped = scratch(bounds.width, bounds.height);
-    if (!cropped) return null;
-    cropped.ctx.drawImage(full.canvas, -bounds.x, -bounds.y);
-    return { canvas: cropped.canvas, bounds };
+    const canvas = drawnArea(bounds, (ctx) => {
+        drawPlaced(ctx, source);
+        if (sel) keepSelected(ctx, sel, width, height);
+    });
+    return { canvas, bounds };
 }
 
 /** Selection contents lifted from a layer for moving or transforming. */
@@ -314,16 +307,14 @@ export function liftSelection(
     const extracted = extractSelection(atOrigin(source), sel, width, height);
     if (!extracted) return null;
     const { bounds } = extracted;
-    const backup = scratch(bounds.width, bounds.height);
-    if (!backup) return null;
-    backup.ctx.drawImage(source, -bounds.x, -bounds.y);
+    const backup = drawnArea(bounds, (ctx) => ctx.drawImage(source, 0, 0));
 
     eraseSelection(target, sel, width, height);
     return {
         ...extracted,
         restore(into) {
             into.clearRect(bounds.x, bounds.y, bounds.width, bounds.height);
-            into.drawImage(backup.canvas, bounds.x, bounds.y);
+            into.drawImage(backup, bounds.x, bounds.y);
         }
     };
 }
@@ -339,8 +330,7 @@ export function transformSelectionRaster(
 ): SelectionData | null {
     const source = selectionAlphaCanvas(sel, width, height);
     const out = new OffscreenCanvas(targetWidth, targetHeight);
-    const ctx = out.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return null;
+    const ctx = context2d(out, { willReadFrequently: true });
 
     draw(ctx, source);
 
