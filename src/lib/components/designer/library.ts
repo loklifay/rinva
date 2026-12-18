@@ -1,6 +1,7 @@
 import type { LayerStyle } from '#lib/types/designer.js';
 import type { DesignerLibraryStyle } from '#lib/types/settings.js';
 import { normalizeLayerStyle } from './layerStyleFormat';
+import { isPatternRef } from './patterns';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -15,7 +16,7 @@ export function readLibraryStyles(stored: readonly unknown[] | undefined): Desig
         const { id, name } = item;
         if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
         if (typeof name !== 'string' || name.trim() === '' || !isRecord(item.style)) continue;
-        const style = normalizeLayerStyle(item.style);
+        const style = normalizeLayerStyle(item.style, isPatternRef);
         if (!style) continue;
         seen.add(id);
         styles.push({ id, name, style });

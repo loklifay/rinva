@@ -11,6 +11,7 @@ import { EXPORT_FORMATS, type ExportFormat } from '../exportImage';
 import { FILL_KINDS } from '../fills';
 import { FILTER_KINDS } from '../filters/types';
 import { normalizeLayerStyle } from '../layerStyleFormat';
+import { isPatternRef } from '../patterns';
 
 /** Step schema version. A step of another version is not run: unknown fields may alter it. */
 export const RECORDED_STEP_VERSION = 1;
@@ -100,7 +101,7 @@ const CORRECTION_KINDS = new Set<string>([...ADJUSTMENT_KINDS, ...FILTER_KINDS, 
 function correction(value: unknown): Correction | null {
     if (!isRecord(value) || typeof value.kind !== 'string') return null;
     if (!CORRECTION_KINDS.has(value.kind)) return null;
-    return normalizeCorrection(value as unknown as StoredCorrection);
+    return normalizeCorrection(value as unknown as StoredCorrection, isPatternRef);
 }
 
 function command(value: unknown): StepCommand | null {
@@ -114,7 +115,7 @@ function command(value: unknown): StepCommand | null {
         }
         case 'layerStyle': {
             if (value.style === null) return { kind: 'layerStyle', style: null };
-            const style = normalizeLayerStyle(value.style);
+            const style = normalizeLayerStyle(value.style, isPatternRef);
             return style && { kind: 'layerStyle', style };
         }
         case 'imageSize': {

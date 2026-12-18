@@ -178,6 +178,16 @@ export function isPatternId(value: unknown): value is PatternId {
     return typeof value === 'string' && (PATTERN_IDS as readonly string[]).includes(value);
 }
 
+export type PatternCheck = (value: unknown) => value is PatternRef;
+
+/**
+ * The session may not know a user pattern yet: settings are read before the library, and replacing
+ * the id there would lose it on the next write.
+ */
+export function isPatternRef(value: unknown): value is PatternRef {
+    return isPatternId(value) || isUserPatternId(value);
+}
+
 export function isKnownPattern(value: unknown): value is PatternRef {
     return isPatternId(value) || (isUserPatternId(value) && userPatterns.has(value));
 }

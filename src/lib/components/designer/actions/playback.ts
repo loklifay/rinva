@@ -2,6 +2,7 @@ import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { DocumentOps } from '../documentOps';
 import * as layerOps from '../layerOps.svelte';
 import type { HistoryPush } from '../layerOps.svelte';
+import { isKnownPattern, type PatternRef } from '../patterns';
 import { withoutRecording } from './recorder.svelte';
 import { hasDialog, isReadable, type ActionStep, type StepCommand } from './steps';
 
@@ -37,8 +38,23 @@ function activeLayerId(): string | null {
     return designerStore.state.activeLayerId;
 }
 
+/** Whether the command draws a pattern the session lacks, which the default tile would replace. */
+function lacksPattern(command: StepCommand): boolean {
+    const drawn: PatternRef[] = [];
+    if ('correction' in command && command.correction.kind === 'patternFill') {
+        drawn.push(command.correction.pattern);
+    }
+    if (command.kind === 'layerStyle' && command.style) {
+        const { patternOverlay, stroke } = command.style;
+        if (patternOverlay.enabled) drawn.push(patternOverlay.pattern);
+        if (stroke.enabled && stroke.fill === 'pattern') drawn.push(stroke.pattern);
+    }
+    return !drawn.every(isKnownPattern);
+}
+
 /** Executes a step command; `false` if it does not apply to the document. */
 export async function executeStep(command: StepCommand, host: PlaybackHost): Promise<boolean> {
+    if (lacksPattern(command)) return false;
     const { ops, history } = host;
     switch (command.kind) {
         case 'correctPixels':

@@ -21,6 +21,7 @@ import {
 } from './filters';
 import { styleReach } from './layerStyles';
 import { maskReach } from './maskProperties';
+import type { PatternCheck } from './patterns';
 import { smartFilterReach } from './smartObjects';
 import {
     applyFill,
@@ -106,11 +107,14 @@ export function compositeReach(
     return reach;
 }
 
-export function normalizeCorrection(stored: StoredCorrection): Correction {
+/** `accepts` as in [`normalizeFill`]. */
+export function normalizeCorrection(stored: StoredCorrection, accepts?: PatternCheck): Correction {
     if (isFilterKind(stored.kind)) {
         return normalizeFilter(stored as Filter & Record<string, unknown>);
     }
-    if (isFillKind(stored.kind)) return normalizeFill(stored as Fill & Record<string, unknown>);
+    if (isFillKind(stored.kind)) {
+        return normalizeFill(stored as Fill & Record<string, unknown>, accepts);
+    }
     return normalizeAdjustment(stored as StoredAdjustment);
 }
 

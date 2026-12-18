@@ -11,7 +11,8 @@ import * as layerOps from '../layerOps.svelte';
 import { findAction, readActionSets, storedActionSets, type ActionRef } from './actionSets';
 import { playSteps, type PlaybackHost } from './playback';
 import { recordOnceDone, recorder } from './recorder.svelte';
-import { recordStep } from './steps';
+import { newUserPatternId, registerUserPattern } from '../patterns';
+import { readStep, recordStep } from './steps';
 import {
     claimDesignerForBatch,
     releaseDesignerFromBatch
@@ -296,6 +297,27 @@ describe('recording and playback', () => {
         recorder.start(REF);
         ops.cropDocument({ x: 100, y: 0, width: 20, height: 10 });
         expect(recordedSteps()).toEqual([]);
+    });
+
+    it('a step with a pattern the library has not given yet keeps its id and does not run', async () => {
+        const id = newUserPatternId();
+        const step = readStep(
+            JSON.parse(
+                JSON.stringify(
+                    recordStep({
+                        kind: 'addCorrectionLayer',
+                        correction: { kind: 'patternFill', pattern: id, scale: 100 }
+                    })
+                )
+            )
+        );
+
+        expect(step.command).toMatchObject({ correction: { pattern: id } });
+        expect(await playSteps([step], host())).toMatchObject({ status: 'failed' });
+
+        const data = new Uint8ClampedArray(4);
+        registerUserPattern({ id, name: 'Tile', tile: { width: 1, height: 1, data } });
+        expect(await playSteps([step], host())).toEqual({ status: 'done' });
     });
 
     it('a save is recorded once it is done, and only into the recording it began in', () => {

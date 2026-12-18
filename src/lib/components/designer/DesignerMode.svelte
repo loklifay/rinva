@@ -1924,7 +1924,9 @@
         if (!host || playing) return;
         playing = true;
         const settled = canvasApi?.settleEdits() ?? Promise.resolve(false);
-        const outcome = await settled
+        const outcome = await designerLibrary
+            .load()
+            .then(() => settled)
             .then((ready) => (ready ? playSteps(steps, host) : null))
             .finally(() => (playing = false));
         if (!outcome) return;

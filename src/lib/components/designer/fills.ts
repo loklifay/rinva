@@ -11,7 +11,13 @@ import {
     type DocumentSize,
     type GradientShape
 } from './gradientGeometry';
-import { PATTERN_SCALE, fillPattern, isKnownPattern, type PatternRef } from './patterns';
+import {
+    PATTERN_SCALE,
+    fillPattern,
+    isKnownPattern,
+    type PatternCheck,
+    type PatternRef
+} from './patterns';
 
 export type { DocumentSize };
 
@@ -84,9 +90,12 @@ function isHex(value: unknown): value is string {
 
 /**
  * A fill loaded from a project, which validates shape only: missing fields get defaults and
- * out-of-range values are clamped.
+ * out-of-range values are clamped. A pattern `accepts` refuses becomes the default one.
  */
-export function normalizeFill(stored: Fill & Record<string, unknown>): Fill {
+export function normalizeFill(
+    stored: Fill & Record<string, unknown>,
+    accepts: PatternCheck = isKnownPattern
+): Fill {
     const fallback = defaultFill(stored.kind);
     switch (fallback.kind) {
         case 'solidFill':
@@ -127,7 +136,7 @@ export function normalizeFill(stored: Fill & Record<string, unknown>): Fill {
         case 'patternFill':
             return {
                 kind: 'patternFill',
-                pattern: isKnownPattern(stored.pattern) ? stored.pattern : fallback.pattern,
+                pattern: accepts(stored.pattern) ? stored.pattern : fallback.pattern,
                 scale: numberIn(stored.scale, PATTERN_SCALE.min, PATTERN_SCALE.max, fallback.scale)
             };
     }

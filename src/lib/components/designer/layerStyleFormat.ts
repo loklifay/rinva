@@ -29,7 +29,7 @@ import type {
 import { CONTOUR_IDS } from './contours';
 import { isGradientShape } from './gradientGeometry';
 import { isBlendMode } from './blendCatalog';
-import { PATTERN_SCALE, isKnownPattern } from './patterns';
+import { PATTERN_SCALE, isKnownPattern, type PatternCheck } from './patterns';
 
 /**
  * Style parameter limits for the style dialog and for normalizing loaded styles. Stroke width and
@@ -346,7 +346,7 @@ function gradientOf(raw: Fields, base: StyleGradient): StyleGradient {
     };
 }
 
-function strokeOf(raw: Fields): StrokeStyle {
+function strokeOf(raw: Fields, accepts: PatternCheck): StrokeStyle {
     const base = DEFAULT_LAYER_STYLE.stroke;
     return {
         ...effectOf(raw, base),
@@ -359,7 +359,7 @@ function strokeOf(raw: Fields): StrokeStyle {
         fill: oneOf<StrokeFill>(raw.fill, ['color', 'gradient', 'pattern'], base.fill),
         color: colorOf(raw.color, base.color),
         gradient: gradientOf(isFields(raw.gradient) ? raw.gradient : {}, base.gradient),
-        pattern: isKnownPattern(raw.pattern) ? raw.pattern : base.pattern,
+        pattern: accepts(raw.pattern) ? raw.pattern : base.pattern,
         patternScale: numberIn(raw.patternScale, STYLE_LIMITS.patternScale, base.patternScale)
     };
 }
@@ -472,11 +472,11 @@ function gradientOverlayOf(raw: Fields): GradientOverlayStyle {
     return { ...effectOf(raw, base), ...gradientOf(raw, base) };
 }
 
-function patternOverlayOf(raw: Fields): PatternOverlayStyle {
+function patternOverlayOf(raw: Fields, accepts: PatternCheck): PatternOverlayStyle {
     const base = DEFAULT_LAYER_STYLE.patternOverlay;
     return {
         ...effectOf(raw, base),
-        pattern: isKnownPattern(raw.pattern) ? raw.pattern : base.pattern,
+        pattern: accepts(raw.pattern) ? raw.pattern : base.pattern,
         scale: numberIn(raw.scale, STYLE_LIMITS.patternScale, base.scale)
     };
 }
@@ -548,8 +548,12 @@ function blendIfOf(value: unknown): BlendIf {
 /**
  * Normalizes an external style to a complete one within [`STYLE_LIMITS`]: invalid fields take
  * defaults and legacy sections (`shadow`, `glow`) convert. A non-object gives `null` (no style).
+ * `accepts` as in `normalizeFill`.
  */
-export function normalizeLayerStyle(value: unknown): LayerStyle | null {
+export function normalizeLayerStyle(
+    value: unknown,
+    accepts: PatternCheck = isKnownPattern
+): LayerStyle | null {
     if (!isFields(value)) return null;
     const section = (key: string, legacyKey?: string): Fields | null => {
         const raw = value[key] ?? (legacyKey ? value[legacyKey] : undefined);
@@ -575,8 +579,12 @@ export function normalizeLayerStyle(value: unknown): LayerStyle | null {
         satin: read(section('satin'), satinOf, base.satin),
         colorOverlay: read(section('colorOverlay'), colorOverlayOf, base.colorOverlay),
         gradientOverlay: read(section('gradientOverlay'), gradientOverlayOf, base.gradientOverlay),
-        patternOverlay: read(section('patternOverlay'), patternOverlayOf, base.patternOverlay),
-        stroke: read(section('stroke'), strokeOf, base.stroke),
+        patternOverlay: read(
+            section('patternOverlay'),
+            (raw) => patternOverlayOf(raw, accepts),
+            base.patternOverlay
+        ),
+        stroke: read(section('stroke'), (raw) => strokeOf(raw, accepts), base.stroke),
         bevel: read(section('bevel'), bevelOf, base.bevel)
     };
 }
