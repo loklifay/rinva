@@ -29,14 +29,15 @@ import type {
 import { CanvasContextError } from './canvas2d';
 import { layerPixelRevision } from './pixelRevisions';
 import { normalizeSmartFilters, sharedSurface, type StoredSmartObject } from './smartObjects';
+import { admitWithin, layerPatterns } from './documentBudget';
 import {
+    findLinkedFile,
     linkCandidates,
     linkedSmart,
-    readLinkedFile,
     relativeLinkPath,
-    resolveLinkPath
+    resolveLinkPath,
+    type LinkedReads
 } from './linkedFiles';
-import { pathKey } from '#lib/paths.js';
 import { normalizeColorizeMask, type StoredColorizeMask } from './colorizeMask';
 import { normalizeCorrection } from './corrections';
 import { designerLibrary } from './designerLibrary.svelte';
@@ -49,11 +50,9 @@ import {
     maskFeather,
     normalizeMaskProperties
 } from './maskProperties';
-import { referencedUserPatterns, type PatternRef, type UserPattern } from './patterns';
+import { referencedUserPatterns, type UserPattern } from './patterns';
 import { encodePng, pngToCanvas } from './png';
 import {
-    MAX_CANVAS_AREA,
-    MAX_CANVAS_SIDE,
     PROJECT_VERSION,
     ProjectFormatError,
     checkSurfaces,
@@ -105,14 +104,6 @@ export function onlyProjectKeeps(
                 !!layer.colorize
         )
     );
-}
-
-/** Patterns a layer references, including disabled effects, which keep their parameters. */
-function layerPatterns(layer: Layer): PatternRef[] {
-    const refs: PatternRef[] = [];
-    if (layer.adjustment?.kind === 'patternFill') refs.push(layer.adjustment.pattern);
-    if (layer.style) refs.push(layer.style.patternOverlay.pattern, layer.style.stroke.pattern);
-    return refs;
 }
 
 /** PNGs of rasters and masks per canvas, valid while [`layerPixelRevision`] is unchanged. */
@@ -448,15 +439,8 @@ async function documentFrom(
     const manifest = parseManifest(raw);
     const files = new Map(blobs.map((blob) => [blob.name, blob.bytes]));
     const budget = decodedBudget(await physicalMemoryBytes());
-    let remaining = budget - checkSurfaces(manifest, files, budget);
     // A linked file over the canvas limits or the rest of the budget keeps the stored content.
-    const admitLinked = (width: number, height: number): boolean => {
-        const bytes = width * height * 4;
-        const fits = width <= MAX_CANVAS_SIDE && height <= MAX_CANVAS_SIDE;
-        if (!fits || width * height > MAX_CANVAS_AREA || bytes > remaining) return false;
-        remaining -= bytes;
-        return true;
-    };
+    const admitLinked = admitWithin(budget - checkSurfaces(manifest, files, budget));
 
     const surface = async (name: string | undefined): Promise<OffscreenCanvas | null> => {
         const bytes = name === undefined ? undefined : files.get(name);
@@ -501,7 +485,7 @@ async function documentFrom(
     const sourceFrom = sharedOnce();
     const filterMaskFrom = sharedOnce();
 
-    const linkedReads = new Map<string, Promise<OffscreenCanvas | null>>();
+    const linkedReads: LinkedReads = new Map();
     /** Decodes the surfaces. The returned builder normalizes the filters. */
     const smartFrom = async (
         stored: StoredSmartObject
@@ -519,16 +503,13 @@ async function documentFrom(
         });
         const { link } = stored;
         if (!link) return smart;
-        const candidates = [link.path];
-        if (projectPath && link.relativePath) {
-            candidates.unshift(resolveLinkPath(projectPath, link.relativePath));
-        }
-        for (const path of candidates) {
-            const read = linkedReads.get(pathKey(path)) ?? readLinkedFile(path, admitLinked);
-            linkedReads.set(pathKey(path), read);
-            const fresh = await read;
-            if (fresh) return () => linkedSmart(smart(), fresh, path);
-        }
+        const beside =
+            projectPath && link.relativePath
+                ? resolveLinkPath(projectPath, link.relativePath)
+                : null;
+        const candidates = beside === null ? [link.path] : [beside, link.path];
+        const fresh = await findLinkedFile(candidates, linkedReads, admitLinked);
+        if (fresh) return () => linkedSmart(smart(), fresh.source, fresh.path);
         return () => ({
             ...smart(),
             link: candidates.length > 1 ? { path: link.path, candidates } : { path: link.path }

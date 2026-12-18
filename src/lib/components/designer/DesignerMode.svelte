@@ -36,6 +36,7 @@
     } from '#lib/services/tauri/index.js';
     import type { ConflictOperation } from '#lib/stores/conflict.svelte.js';
     import { registerDraftCleanup } from '#lib/stores/designerSession.svelte.js';
+    import { sourceBudget } from './documentBudget';
     import { createDraftKeeper } from './draftKeeper';
     import {
         embedLinkedLayer,
@@ -2301,9 +2302,10 @@
         }
         if (typeof selected !== 'string') return;
         const path = selected;
+        const replaced = designerStore.state.layers.filter((layer) => layer.id === layerId);
         const image = await runExclusive(async () => {
             try {
-                return await decodeFileImage(path);
+                return await decodeFileImage(path, (await sourceBudget()).replacing(replaced));
             } catch (error) {
                 logError('Replace contents failed', error);
                 toast.error($t('designer.smart.replaceFailed'));

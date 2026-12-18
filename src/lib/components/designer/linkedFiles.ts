@@ -1,5 +1,6 @@
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { Layer, SmartLink, SmartObjectData } from '#lib/types/designer.js';
+import { sourceBudget, type Admission } from './documentBudget';
 import type { HistoryPush } from './layerOps.svelte';
 import { pathKey } from '#lib/paths.js';
 import { markLink } from './linkStatus.svelte';
@@ -34,10 +35,7 @@ export function linkedPaths(layers: readonly Layer[]): string[] {
  * Image at its own resolution, or `null`. Also records file availability for the layers panel.
  * A size `admit` refuses counts as unavailable.
  */
-export async function readLinkedFile(
-    path: string,
-    admit?: (width: number, height: number) => boolean
-): Promise<OffscreenCanvas | null> {
+async function readLinkedFile(path: string, admit: Admission): Promise<OffscreenCanvas | null> {
     try {
         const image = await decodeFileImage(path, admit);
         const source = sourceCanvas(image, image.naturalWidth, image.naturalHeight);
@@ -47,6 +45,27 @@ export async function readLinkedFile(
         markLink(path, false);
         return null;
     }
+}
+
+/** Files already read in one pass over the links, keyed by path. */
+export type LinkedReads = Map<string, Promise<OffscreenCanvas | null>>;
+
+/**
+ * The candidates after the first readable one are not touched: an unreachable network path can take
+ * long to fail.
+ */
+export async function findLinkedFile(
+    candidates: readonly string[],
+    reads: LinkedReads,
+    admit: Admission
+): Promise<{ path: string; source: OffscreenCanvas } | null> {
+    for (const path of candidates) {
+        const read = reads.get(pathKey(path)) ?? readLinkedFile(path, admit);
+        reads.set(pathKey(path), read);
+        const source = await read;
+        if (source) return { path, source };
+    }
+    return null;
 }
 
 export function linkedSmart(
@@ -68,27 +87,34 @@ export async function updateLinkedLayers(
     const wanted = new Set(paths.map(pathKey));
     const touches = (link: SmartLink) =>
         linkCandidates(link).some((path) => wanted.has(pathKey(path)));
-    const sources = new Map<string, OffscreenCanvas | null>();
+    const placeOf = (link: SmartLink) => linkCandidates(link).map(pathKey).join('|');
+    /** Layers whose links look in the same places share the file. */
+    const groups = new Map<string, { candidates: string[]; layers: Layer[] }>();
     for (const layer of designerStore.state.layers) {
         const link = layerLink(layer);
         if (!link || !touches(link)) continue;
-        for (const path of linkCandidates(link)) {
-            if (!sources.has(pathKey(path))) {
-                sources.set(pathKey(path), await readLinkedFile(path));
-            }
-        }
+        const group = groups.get(placeOf(link)) ?? {
+            candidates: linkCandidates(link),
+            layers: []
+        };
+        group.layers.push(layer);
+        groups.set(placeOf(link), group);
+    }
+    if (groups.size === 0) return false;
+
+    const budget = await sourceBudget();
+    const reads: LinkedReads = new Map();
+    const found = new Map<string, Awaited<ReturnType<typeof findLinkedFile>>>();
+    for (const [place, { candidates, layers }] of groups) {
+        found.set(place, await findLinkedFile(candidates, reads, budget.replacing(layers)));
     }
 
     let updated = false;
     for (const layer of designerStore.state.layers) {
         const link = layerLink(layer);
-        if (!link || !layer.smart || !touches(link)) continue;
-        const candidates = linkCandidates(link);
-        if (!candidates.every((path) => sources.has(pathKey(path)))) continue;
-        const path = candidates.find((candidate) => sources.get(pathKey(candidate)));
-        const source = path && sources.get(pathKey(path));
-        if (!path || !source) continue;
-        designerStore.setLayerSmart(layer.id, linkedSmart(layer.smart, source, path));
+        const file = link && found.get(placeOf(link));
+        if (!file || !layer.smart) continue;
+        designerStore.setLayerSmart(layer.id, linkedSmart(layer.smart, file.source, file.path));
         updated = true;
     }
     if (updated) history('smartLinkUpdate', { layerIds: [] });
@@ -103,8 +129,11 @@ export async function relinkLayer(
     path: string,
     history: HistoryPush
 ): Promise<boolean> {
-    const source = await readLinkedFile(path);
-    const layer = designerStore.state.layers.find((item) => item.id === layerId);
+    const find = () => designerStore.state.layers.find((item) => item.id === layerId);
+    const replaced = find();
+    if (!replaced) return false;
+    const source = await readLinkedFile(path, (await sourceBudget()).replacing([replaced]));
+    const layer = find();
     if (!source || layer?.kind !== 'smart' || !layer.smart) return false;
     designerStore.setLayerSmart(layerId, linkedSmart(layer.smart, source, path));
     history('smartLinkReplace', { layerIds: [] });
@@ -131,13 +160,18 @@ function isUnc(path: string): boolean {
     return /^[\\/]{2}/.test(path);
 }
 
+/** Leading segments that name the drive, or the server and share. */
+function rootLength(path: string): number {
+    return isUnc(path) ? 2 : 1;
+}
+
 /**
  * Path relative to the project folder, so the link survives moving both together. `null` if there
  * is no common root (another drive or network share); a network root is server plus share.
  */
 export function relativeLinkPath(projectPath: string, filePath: string): string | null {
     if (isUnc(projectPath) !== isUnc(filePath)) return null;
-    const root = isUnc(projectPath) ? 2 : 1;
+    const root = rootLength(projectPath);
     const from = folderOf(projectPath);
     const to = segments(filePath);
     let common = 0;
@@ -152,12 +186,14 @@ export function relativeLinkPath(projectPath: string, filePath: string): string 
     return [...from.slice(common).map(() => '..'), ...to.slice(common)].join('\\');
 }
 
-/** Inverse of [`relativeLinkPath`]. */
-export function resolveLinkPath(projectPath: string, relative: string): string {
+/** Inverse of [`relativeLinkPath`]. `null` if the path climbs above the drive or the share. */
+export function resolveLinkPath(projectPath: string, relative: string): string | null {
     const parts = folderOf(projectPath);
     for (const part of segments(relative)) {
-        if (part === '..') parts.pop();
-        else if (part !== '.') parts.push(part);
+        if (part === '..') {
+            if (parts.length <= rootLength(projectPath)) return null;
+            parts.pop();
+        } else if (part !== '.') parts.push(part);
     }
     return (isUnc(projectPath) ? '\\\\' : '') + parts.join('\\');
 }

@@ -1,7 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('./placeFile', () => ({ decodeFileImage: vi.fn() }));
+vi.mock('#lib/services/tauri/index.js', () => ({
+    physicalMemoryBytes: vi.fn().mockResolvedValue(null)
+}));
 
+import { physicalMemoryBytes } from '#lib/services/tauri/index.js';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { SmartObjectData } from '#lib/types/designer.js';
 import { FakeCanvas, installFakeCanvas } from './history/fakeCanvas';
@@ -10,6 +14,7 @@ import { newSmartObject } from './smartObjects';
 import {
     embedLinkedLayer,
     relativeLinkPath,
+    relinkLayer,
     resolveLinkPath,
     updateLinkedLayers
 } from './linkedFiles';
@@ -38,7 +43,7 @@ describe('link paths in a project', () => {
         'a file next to project %s gets a relative path that leads back',
         (project, file, relative) => {
             expect(relativeLinkPath(project, file)).toBe(relative);
-            expect(resolveLinkPath(project, relative).toLowerCase()).toBe(
+            expect(resolveLinkPath(project, relative)?.toLowerCase()).toBe(
                 file.replace(/\//g, '\\').toLowerCase()
             );
         }
@@ -51,6 +56,13 @@ describe('link paths in a project', () => {
     ])('project %s and file %s have no common root - only an absolute path', (project, file) => {
         expect(relativeLinkPath(project, file)).toBeNull();
     });
+
+    it.each(['C:\\poster.rinva', 'D:\\work\\poster.rinva', '\\\\nas\\share\\work\\poster.rinva'])(
+        'a project moved closer to its root %s does not lead the path above it',
+        (project) => {
+            expect(resolveLinkPath(project, '..\\..\\photos\\a.jpg')).toBeNull();
+        }
+    );
 });
 
 describe('file layer', () => {
@@ -116,6 +128,40 @@ describe('file layer', () => {
         expect(smart()).toBe(before);
         expect(isLinkMissing({ path: PATH })).toBe(true);
         expect(history).not.toHaveBeenCalled();
+    });
+
+    it('a fallback path is not read once the preferred one is', async () => {
+        const link = { path: PATH, candidates: ['D:\\moved\\logo.png', PATH] };
+        designerStore.setLayerSmart(layerId, { ...smart(), link });
+        vi.mocked(decodeFileImage).mockResolvedValue(fileImage(8, 2));
+
+        expect(await updateLinkedLayers([PATH], history)).toBe(true);
+
+        expect(vi.mocked(decodeFileImage).mock.calls.map(([path]) => path)).toEqual([
+            'D:\\moved\\logo.png'
+        ]);
+        expect(smart().link).toEqual({ path: 'D:\\moved\\logo.png' });
+    });
+
+    it('a file that outgrew the memory a project may take keeps the last content', async () => {
+        // The budget is half of memory: the background, the 4×4 source and room for 4×4 more.
+        const budget = (SIZE * SIZE + 4 * 4 + 4 * 4) * 4;
+        vi.mocked(physicalMemoryBytes).mockResolvedValue(budget * 2);
+        const before = smart();
+        const sized = (width: number, height: number) =>
+            vi.mocked(decodeFileImage).mockImplementation(async (_path, admit) => {
+                if (!admit?.(width, height)) throw new Error('too large');
+                return fileImage(width, height);
+            });
+
+        sized(9, 4);
+        expect(await updateLinkedLayers([PATH], history)).toBe(false);
+        expect(await relinkLayer(layerId, 'C:\\art\\big.png', history)).toBe(false);
+        expect(smart()).toBe(before);
+
+        sized(8, 4);
+        expect(await updateLinkedLayers([PATH], history)).toBe(true);
+        vi.mocked(physicalMemoryBytes).mockResolvedValue(null);
     });
 
     it('the layer does not reread an unrelated file', async () => {
