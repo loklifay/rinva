@@ -45,7 +45,9 @@ import {
     type CompositeView
 } from './compositeView';
 import type { LayerOverride } from './screenPreview';
+import { isImageSide } from '#lib/limits.js';
 import { rotateAround } from './cropGeometry';
+import { rotatedCanvasSize } from './documentSize';
 import { runExclusive } from './designerCommands';
 import {
     maskFromModelAlpha,
@@ -207,7 +209,8 @@ export interface DocumentOps {
     adjustmentHistograms(layerId: string | null): ChannelHistograms | null;
     squareThumbnail(size: number): ImageData | null;
     resampleDocument(options: { width: number; height: number; smooth: boolean }): void;
-    rotateDocument(options: { angle: number; smooth: boolean }): void;
+    /** @returns `false` when the grown canvas would exceed the image side limit. */
+    rotateDocument(options: { angle: number; smooth: boolean }): boolean;
     resizeCanvas(options: CanvasResizeOptions): void;
     selectAll(): void;
     deselect(): void;
@@ -956,20 +959,22 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
          * Rotates the document by an arbitrary angle, growing the canvas to the rotated bounds.
          * Quarter turns go to [`DocumentOps.transformDocument`], which is exact.
          */
-        rotateDocument({ angle, smooth }): void {
+        rotateDocument({ angle, smooth }): boolean {
             const normalized = ((angle % 360) + 360) % 360;
-            if (normalized === 0) return;
+            if (normalized === 0) return true;
             if (normalized % 90 === 0) {
                 ops.transformDocument({ quarterTurns: normalized / 90 });
-                return;
+                return true;
             }
 
             const { width: oldWidth, height: oldHeight } = deps.docSize();
+            const { width: newWidth, height: newHeight } = rotatedCanvasSize(
+                oldWidth,
+                oldHeight,
+                normalized
+            );
+            if (!isImageSide(newWidth) || !isImageSide(newHeight)) return false;
             const radians = (normalized * Math.PI) / 180;
-            const cos = Math.abs(Math.cos(radians));
-            const sin = Math.abs(Math.sin(radians));
-            const newWidth = Math.max(1, Math.round(oldWidth * cos + oldHeight * sin));
-            const newHeight = Math.max(1, Math.round(oldWidth * sin + oldHeight * cos));
 
             const matrix = multiplyAffine(
                 translation(newWidth / 2, newHeight / 2),
@@ -995,6 +1000,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                 layerIds: designerStore.state.layers.map((l) => l.id),
                 values: { angle: normalized }
             });
+            return true;
         },
 
         /** Resamples the document by layer, masks included; `smooth: false` skips interpolation. */

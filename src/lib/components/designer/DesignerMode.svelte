@@ -2718,8 +2718,7 @@
     height={designerStore.state.canvasHeight}
     initial={rotateInitial}
     onapply={whenIdle((options) => {
-        canvasApi?.rotateDocument(options);
-        finishStep('rotate', true);
+        finishStep('rotate', canvasApi?.rotateDocument(options) ?? false);
     })}
 />
 

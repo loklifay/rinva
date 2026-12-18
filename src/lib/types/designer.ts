@@ -972,7 +972,8 @@ export interface CanvasApi {
     /** Stretches the quad (corners clockwise from top-left) into a rectangle. */
     perspectiveCropDocument: (quad: readonly Point[]) => void;
     resampleDocument: (options: { width: number; height: number; smooth: boolean }) => void;
-    rotateDocument: (options: { angle: number; smooth: boolean }) => void;
+    /** Returns `false` when the grown canvas would exceed the image side limit. */
+    rotateDocument: (options: { angle: number; smooth: boolean }) => boolean;
     loadProject: (document: ProjectDocument, origin: DocumentOrigin) => void;
     selectionFromPath: (pathId: string) => void;
     strokePath: (pathId: string) => void;

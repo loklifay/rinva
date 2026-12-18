@@ -66,8 +66,7 @@ export async function executeStep(command: StepCommand, host: PlaybackHost): Pro
             ops.resizeCanvas(command);
             return true;
         case 'rotate':
-            ops.rotateDocument(command);
-            return true;
+            return ops.rotateDocument(command);
         case 'flip':
             ops.transformDocument(
                 command.axis === 'horizontal' ? { flipX: true } : { flipY: true }

@@ -3,6 +3,7 @@ import { flushSync, mount, unmount, type Component } from 'svelte';
 import { MAX_IMAGE_SIDE } from '#lib/limits.js';
 import CanvasSizeDialog from './CanvasSizeDialog.svelte';
 import ImageSizeDialog from './ImageSizeDialog.svelte';
+import RotateDialog from './RotateDialog.svelte';
 import { MAX_CANVAS_AREA } from './projectFormat';
 
 vi.hoisted(() => {
@@ -147,6 +148,17 @@ describe('document size dialogs', () => {
     // The size dialogs rely on this and do not check area themselves.
     it('the largest side on both axes stays within the canvas area', () => {
         expect(MAX_IMAGE_SIDE * MAX_IMAGE_SIDE).toBeLessThanOrEqual(MAX_CANVAS_AREA);
+    });
+
+    it('a rotation beyond the side limit is not applied, a quarter turn of the same document is', () => {
+        const size = { width: 16000, height: 9000 };
+        open(RotateDialog, { ...size, initial: { angle: 45, smooth: true } });
+
+        expect(applyButton().disabled).toBe(true);
+
+        type(fields()[0], '90');
+        applyButton().click();
+        expect(onapply).toHaveBeenCalledWith({ angle: 90, smooth: true });
     });
 
     it('an operation step opens the image size dialog with its own values', () => {

@@ -1,7 +1,9 @@
 <script lang="ts">
     import { Button, Modal, NumberField, Slider } from '#lib/components/ui/index.js';
     import { t } from '#lib/i18n/index.js';
+    import { MAX_IMAGE_SIDE, isImageSide } from '#lib/limits.js';
     import { untrack } from 'svelte';
+    import { rotatedCanvasSize } from './documentSize';
 
     interface Props {
         open?: boolean;
@@ -26,18 +28,11 @@
         smooth = preset?.smooth ?? true;
     });
 
-    /** Bounds of the rotated frame; the canvas is expanded to them. */
-    const result = $derived.by(() => {
-        const radians = (angle * Math.PI) / 180;
-        const cos = Math.abs(Math.cos(radians));
-        const sin = Math.abs(Math.sin(radians));
-        return {
-            width: Math.max(1, Math.round(width * cos + height * sin)),
-            height: Math.max(1, Math.round(width * sin + height * cos))
-        };
-    });
-
+    const result = $derived(rotatedCanvasSize(width, height, angle));
     const exact = $derived((((angle % 360) + 360) % 360) % 90 === 0);
+    /** A quarter turn only swaps the sides, so it never outgrows the limit. */
+    const tooLarge = $derived(!exact && !(isImageSide(result.width) && isImageSide(result.height)));
+    const valid = $derived(angle !== 0 && !tooLarge);
 
     function setAngle(value: string) {
         const parsed = Number(value);
@@ -45,7 +40,7 @@
     }
 
     function apply() {
-        if (angle === 0) return;
+        if (!valid) return;
         onapply({ angle, smooth });
         open = false;
     }
@@ -73,6 +68,9 @@
 
         <p class="current">
             {$t('designer.rotate.result', { values: result })}
+            {#if tooLarge}
+                <strong>{$t('resize.tooLarge', { values: { max: MAX_IMAGE_SIDE } })}</strong>
+            {/if}
         </p>
 
         <!-- A multiple of 90° only permutes pixels, so there is nothing to smooth. -->
@@ -86,7 +84,7 @@
 
     {#snippet footer()}
         <Button icon="close" onclick={() => (open = false)}>{$t('common.cancel')}</Button>
-        <Button variant="primary" icon="check" disabled={angle === 0} onclick={apply}>
+        <Button variant="primary" icon="check" disabled={!valid} onclick={apply}>
             {$t('designer.adjustments.apply')}
         </Button>
     {/snippet}

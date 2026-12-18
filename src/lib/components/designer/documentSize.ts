@@ -1,3 +1,5 @@
+import { rotatedExtent } from './viewTransform';
+
 export type SizeUnit = 'px' | 'percent';
 
 /**
@@ -8,4 +10,16 @@ export function fieldPixels(value: string, base: number, unit: SizeUnit = 'px'):
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed <= 0) return 0;
     return unit === 'px' ? Math.round(parsed) : Math.round((base * parsed) / 100);
+}
+
+export function rotatedCanvasSize(
+    width: number,
+    height: number,
+    degrees: number
+): { width: number; height: number } {
+    const extent = rotatedExtent(width, height, degrees);
+    return {
+        width: Math.max(1, Math.round(extent.width)),
+        height: Math.max(1, Math.round(extent.height))
+    };
 }

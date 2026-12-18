@@ -204,6 +204,16 @@ describe('arbitrary rotation', () => {
         );
     });
 
+    it('a rotation that would outgrow the image side limit is refused', () => {
+        width = 16000;
+        height = 9000;
+
+        expect(ops.rotateDocument({ angle: 45, smooth: true })).toBe(false);
+
+        expect([width, height]).toEqual([16000, 9000]);
+        expect(steps).toEqual([]);
+    });
+
     it('a zero angle changes nothing', () => {
         ops.rotateDocument({ angle: 0, smooth: true });
 
