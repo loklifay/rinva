@@ -492,6 +492,7 @@ pub fn canonicalize_normalized(path: &Path) -> CommandResult<PathBuf> {
 
 /// Canonicalizes a write path from the frontend: the parent must exist and the name is validated.
 /// Writes are not confined to a root, as Tauri's capability scope covers only plugin commands.
+/// Refuses read-only cache copies, also when `path` reaches them through a link.
 pub fn resolve_output_path(path: &str) -> CommandResult<PathBuf> {
     let path = PathBuf::from(path);
     let parent = path
@@ -502,7 +503,9 @@ pub fn resolve_output_path(path: &str) -> CommandResult<PathBuf> {
     })?;
     validate_file_name(&filename.to_string_lossy())?;
 
-    Ok(canonicalize_normalized(parent)?.join(filename))
+    let resolved = canonicalize_normalized(parent)?.join(filename);
+    crate::read_only::deny_write(&resolved.to_string_lossy())?;
+    Ok(resolved)
 }
 
 /// [`ImageReader`] with the format taken from the file signature, else the extension; the second

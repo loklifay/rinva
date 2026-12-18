@@ -250,6 +250,30 @@ fn an_unpacked_entry_refuses_to_be_written() {
     );
 }
 
+#[test]
+fn a_write_to_the_unpack_cache_through_another_spelling_is_refused() {
+    use rinva_lib::error::ErrorCode;
+    use rinva_lib::utils::{canonicalize_normalized, resolve_output_path};
+
+    let fixture = fixture("book.cbz", &[("001.png", png([1, 2, 3, 255]))]);
+    let cache = canonicalize_normalized(&fixture.cache).expect("canonicalize cache");
+    let entries = rinva_lib::archive::open_at(&fixture.archive.to_string_lossy(), &cache)
+        .expect("open archive");
+    let entry = Path::new(&entries[0].path);
+    std::fs::create_dir_all(entry.parent().expect("entry folder")).expect("create entry folder");
+    let detour = cache.with_file_name("detour");
+    std::fs::create_dir(&detour).expect("create detour");
+    let respelled = detour
+        .join("..")
+        .join("cache")
+        .join(entry.strip_prefix(&cache).expect("entry under the cache"));
+
+    let error = resolve_output_path(&respelled.to_string_lossy())
+        .expect_err("the resolved destination lies in the cache");
+
+    assert_eq!(error.code(), ErrorCode::ArchiveReadOnly);
+}
+
 /// Nine other archives evict the first from the registry, which keeps only a few.
 #[test]
 fn an_evicted_archive_is_reopened_on_request() {
