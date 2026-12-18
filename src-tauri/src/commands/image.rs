@@ -32,6 +32,8 @@ struct DecodedFrame {
 struct SamplingFrames {
     entries: Vec<DecodedFrame>,
     budget_bytes: u64,
+    /// Counts releases, so a decode that outlives its eyedropper session is not kept.
+    session: u64,
 }
 
 static DECODED_FRAMES: std::sync::Mutex<SamplingFrames> =
@@ -613,6 +615,7 @@ impl SamplingFrames {
         Self {
             entries: Vec::new(),
             budget_bytes,
+            session: 0,
         }
     }
 
@@ -626,6 +629,20 @@ impl SamplingFrames {
         let image = Arc::clone(&entry.image);
         self.entries.push(entry);
         Some(image)
+    }
+
+    /// [`Self::store`] unless the frames were released since `session` was read.
+    fn store_in_session(
+        &mut self,
+        session: u64,
+        path: &str,
+        frame: u32,
+        signature: String,
+        image: Arc<DynamicImage>,
+    ) {
+        if session == self.session {
+            self.store(path, frame, signature, image);
+        }
     }
 
     fn store(&mut self, path: &str, frame: u32, signature: String, image: Arc<DynamicImage>) {
@@ -661,6 +678,7 @@ impl SamplingFrames {
 
     fn release(&mut self) {
         self.entries.clear();
+        self.session += 1;
     }
 }
 
@@ -690,6 +708,7 @@ fn sampling_frame(
     frame: u32,
     ticket: &DecodeTicket,
 ) -> CommandResult<Arc<DynamicImage>> {
+    let session = sampling_frames().session;
     let signature = file_signature(path);
     if let Some(image) = sampling_frames().get(path, frame, &signature) {
         return Ok(image);
@@ -703,7 +722,10 @@ fn sampling_frame(
     let memory = ticket.admit(path, frame)?;
     let image = Arc::new(viewer_frame(path, frame, ticket.stop_token().as_ref())?);
     drop(memory);
-    sampling_frames().store(path, frame, signature, Arc::clone(&image));
+    let mut frames = sampling_frames();
+    if ticket.interrupted().is_ok() {
+        frames.store_in_session(session, path, frame, signature, Arc::clone(&image));
+    }
     Ok(image)
 }
 
@@ -3021,6 +3043,24 @@ mod tests {
             "paging back and forth must not decode the neighboring file again"
         );
         assert!(cache.get(second, 0, "sig").is_some());
+    }
+
+    #[test]
+    fn a_decode_that_outlives_its_session_is_not_kept() {
+        let mut cache = SamplingFrames::new(MAX_CACHED_BYTES);
+        let path = "test://closed-eyedropper";
+        let mut decoded = |cache: &mut SamplingFrames, session| {
+            let image = solid_frame([1, 2, 3, 255]);
+            cache.store_in_session(session, path, 0, "sig".to_string(), image);
+            cache.get(path, 0, "sig").is_some()
+        };
+
+        let session = cache.session;
+        cache.release();
+        assert!(!decoded(&mut cache, session));
+
+        let session = cache.session;
+        assert!(decoded(&mut cache, session));
     }
 
     /// A 16-bit frame of the same area weighs twice as much and evicts a neighbor that an RGBA8
