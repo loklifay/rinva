@@ -73,7 +73,14 @@ export const PROJECT_EXTENSION = 'rinva';
 export function onlyProjectKeeps(
     document: Pick<
         ProjectDocument,
-        'layers' | 'layerGroups' | 'guides' | 'assistants' | 'paths' | 'savedSelections'
+        | 'layers'
+        | 'layerGroups'
+        | 'guides'
+        | 'assistants'
+        | 'paths'
+        | 'selection'
+        | 'samplingArea'
+        | 'savedSelections'
     >
 ): boolean {
     return (
@@ -82,10 +89,15 @@ export function onlyProjectKeeps(
         document.guides.length > 0 ||
         document.assistants.length > 0 ||
         document.paths.length > 0 ||
+        document.selection !== null ||
+        document.samplingArea !== null ||
         document.savedSelections.length > 0 ||
         document.layers.some(
             (layer) =>
                 layer.kind !== 'raster' ||
+                !layer.visible ||
+                layer.opacity < 100 ||
+                layer.blendMode !== 'normal' ||
                 layer.mask !== null ||
                 layer.style !== null ||
                 !!layer.colorize

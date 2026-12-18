@@ -1185,7 +1185,7 @@
             "malformed": "The file is not a Rinva project or is damaged",
             "version": "The project was made by a newer version of Rinva",
             "tooLarge": "The project is too large: its layers will not fit in memory",
-            "structureWarning": "Leaving the designer drops the layer stack, smart objects, styles, masks, groups, paths and guides — only a project keeps them.",
+            "structureWarning": "Leaving the designer drops the layer stack, smart objects, styles, masks, groups, paths, guides, the selection and layer visibility and opacity — only a project keeps them.",
             "replaceTitle": "Open project",
             "replaceMessage": "The current document has unsaved changes. Open the project and lose them?"
         },

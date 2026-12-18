@@ -1238,6 +1238,27 @@ describe('what only a project preserves', () => {
         expect(onlyProjectKeeps(documentWith([designerStore.getActiveLayer()!]))).toBe(true);
     });
 
+    it('a hidden or translucent single layer would be flattened with its look', () => {
+        const [layer] = designerStore.state.layers;
+
+        for (const change of [{ visible: false }, { opacity: 60 }] as const) {
+            expect(onlyProjectKeeps(documentWith([{ ...layer, ...change }]))).toBe(true);
+        }
+    });
+
+    it('a selection and a sampling area have no place in an image', () => {
+        const selection = {
+            type: 'rectangle' as const,
+            bounds: { x: 1, y: 1, width: 4, height: 4 },
+            feather: 0,
+            antiAlias: true
+        };
+        const samplingArea = new OffscreenCanvas(WIDTH, HEIGHT);
+
+        expect(onlyProjectKeeps({ ...documentWith(), selection })).toBe(true);
+        expect(onlyProjectKeeps({ ...documentWith(), samplingArea })).toBe(true);
+    });
+
     it('the style of a single layer would be baked into pixels', () => {
         designerStore.setLayerStyle(designerStore.state.activeLayerId!, DEFAULT_LAYER_STYLE);
 
