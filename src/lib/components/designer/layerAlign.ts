@@ -5,7 +5,7 @@ import { context2d } from './canvas2d';
 import { layerBounds } from './layerBounds';
 import { unionRect } from './pixelRect';
 import { bumpLayerPixels } from './pixelRevisions';
-import { isVectorLayer, transformedVector, translation } from './vectorLayers';
+import { isVectorLayer, multiplyAffine, transformedVector, translation } from './vectorLayers';
 
 /**
  * Layer alignment and distribution, like the Photoshop Move-tool options bar. The shift
@@ -141,20 +141,37 @@ export function arrangeUnitCount(selected: readonly Layer[]): number {
     return keys.size;
 }
 
-/**
- * Shifts a layer. A vector layer uses its matrix, losslessly for fractional shifts. A raster layer
- * is redrawn on a new canvas, because history keeps the old one as the "before" side.
- */
-function shiftLayer(layer: Layer, shift: Point): boolean {
+function canShift(layer: Layer): boolean {
     if (layer.locked || layer.lockPosition) return false;
+    return isVectorLayer(layer) || (layer.kind === 'raster' && layer.canvas !== null);
+}
+
+function isShift({ x, y }: Point): boolean {
+    return Math.abs(x) >= 1e-9 || Math.abs(y) >= 1e-9;
+}
+
+/**
+ * A vector layer shifts by its matrix, losslessly for fractions. A raster layer is redrawn on a new
+ * canvas, because history keeps the old one as the "before" side. `carried` is the shift of a
+ * clone's source, which already moves what the clone shows.
+ */
+function shiftLayer(layer: Layer, shift: Point, carried: Point): boolean {
+    if (!isShift(shift) && !isShift(carried)) return false;
     if (isVectorLayer(layer)) {
-        designerStore.setLayerVector(
-            layer.id,
-            transformedVector(layer, translation(shift.x, shift.y))
-        );
+        const moved = transformedVector(layer, translation(shift.x, shift.y));
+        if (moved.clone) {
+            moved.clone = {
+                ...moved.clone,
+                transform: multiplyAffine(
+                    moved.clone.transform,
+                    translation(-carried.x, -carried.y)
+                )
+            };
+        }
+        designerStore.setLayerVector(layer.id, moved);
         return true;
     }
-    const canvas = layer.kind === 'raster' ? layer.canvas : null;
+    const { canvas } = layer;
     if (!canvas) return false;
     const moved = new OffscreenCanvas(canvas.width, canvas.height);
     context2d(moved).drawImage(canvas, shift.x, shift.y);
@@ -195,14 +212,18 @@ export function arrangeLayers(request: ArrangeRequest, deps: ArrangeDeps): boole
             ? alignShifts(boxes, request.kind, alignReference(units, deps))
             : distributeShifts(boxes, request.kind);
 
-    let moved = false;
+    const planned = new Map<string, { layer: Layer; shift: Point }>();
     units.forEach((unit, index) => {
         const whole = unit.layers.some((layer) => layer.kind === 'raster');
         const raw = shifts[index];
         const shift = whole ? { x: Math.round(raw.x), y: Math.round(raw.y) } : raw;
-        if (Math.abs(shift.x) < 1e-9 && Math.abs(shift.y) < 1e-9) return;
-        for (const layer of unit.layers) moved = shiftLayer(layer, shift) || moved;
+        for (const layer of unit.layers.filter(canShift)) planned.set(layer.id, { layer, shift });
     });
+    let moved = false;
+    for (const { layer, shift } of planned.values()) {
+        const source = layer.clone && planned.get(layer.clone.sourceId);
+        moved = shiftLayer(layer, shift, source?.shift ?? { x: 0, y: 0 }) || moved;
+    }
     if (!moved) return false;
     deps.composite();
     deps.history(request.mode);

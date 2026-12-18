@@ -3,6 +3,8 @@ import { designerStore } from '#lib/stores/designer.svelte.js';
 import { getDefaultToolOptions, type PixelRect } from '#lib/types/designer.js';
 import { installFakeCanvas } from './history/fakeCanvas';
 import { createHistoryOps, type HistoryOps } from './history/historyOps';
+import { newCloneLayer } from './cloneLayers';
+import { layerBounds } from './layerBounds';
 import { newShape } from './vectorOptions';
 import { alignShifts, arrangeLayers, distributeShifts, type ArrangeRequest } from './layerAlign';
 
@@ -168,6 +170,26 @@ describe('aligning document layers', () => {
 
         expect(opaqueColumns(blue, 75)).toEqual([100, 129]);
         expect(shapeShift()).toEqual([0, 0]);
+    });
+
+    it('a clone selected with its source lands where the source does', () => {
+        const source = designerStore.getActiveLayer();
+        const clone = source && newCloneLayer(source, 'clone');
+        if (!clone) throw new Error('no clone');
+        designerStore.insertLayer({
+            ...clone,
+            clone: { sourceId: background, transform: [1, 0, 0, 1, 60, 30] }
+        });
+        designerStore.toggleLayerSelection(background);
+        const left = (layerId: string) => {
+            const layer = designerStore.state.layers.find((item) => item.id === layerId);
+            return layer && layerBounds(layer)?.x;
+        };
+        expect([left(background), left(clone.id)]).toEqual([20, 80]);
+
+        expect(arrange({ mode: 'align', kind: 'right' })).toBe(true);
+
+        expect([left(background), left(clone.id)]).toEqual([80, 80]);
     });
 
     it('a single layer aligns to the canvas, or to the selection when there is one', () => {
