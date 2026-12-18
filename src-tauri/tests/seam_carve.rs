@@ -206,6 +206,17 @@ fn height_is_carved_through_the_transposed_image() {
     }
 }
 
+/// The axis carved first changes the pixels, so equal results mean one order in both orientations.
+#[test]
+fn the_shrinking_side_is_carved_first_in_both_orientations() {
+    let scene = RgbaImage::from_fn(60, 48, noise_pixel);
+
+    let wide = scale(&scene, 90, 30, &ScaleOptions::default());
+    let tall = scale(&transpose(&scene), 30, 90, &ScaleOptions::default());
+
+    assert_eq!(wide, transpose(&tall));
+}
+
 #[test]
 fn scaling_does_not_depend_on_the_thread_count() {
     let scene = RgbaImage::from_fn(97, 61, |x, y| {

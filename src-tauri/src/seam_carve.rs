@@ -78,15 +78,25 @@ pub fn content_aware_scale(
     if !ticker.report() {
         return Err(ScaleError::Cancelled);
     }
-    let wide = carve_width(source, carved_width, &mut ticker).ok_or(ScaleError::Cancelled)?;
-    let carved = if carved_height == wide.height {
-        wide
+    // A shrinking height goes before a growing width, or the plane between them outgrows both.
+    let height_first = carved_width > source.width && carved_height < source.height;
+    let carved = if height_first {
+        carve_height(source, carved_height, &mut ticker)
+            .and_then(|low| carve_width(low, carved_width, &mut ticker))
     } else {
-        carve_width(wide.transposed(), carved_height, &mut ticker)
-            .ok_or(ScaleError::Cancelled)?
-            .transposed()
+        carve_width(source, carved_width, &mut ticker)
+            .and_then(|wide| carve_height(wide, carved_height, &mut ticker))
     };
-    carved.into_image(width, height)
+    carved
+        .ok_or(ScaleError::Cancelled)?
+        .into_image(width, height)
+}
+
+fn carve_height(plane: Plane, target: usize, ticker: &mut Ticker) -> Option<Plane> {
+    if target == plane.height {
+        return Some(plane);
+    }
+    Some(carve_width(plane.transposed(), target, ticker)?.transposed())
 }
 
 struct Ticker<'a> {
