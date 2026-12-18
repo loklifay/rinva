@@ -373,10 +373,17 @@ const SESSION_CANVASES: u64 = 4;
 const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Frame from a session that keeps the decoder open, avoiding [`extract_frame`]'s O(N²) paging.
-/// `version` must change with the file content; empty disables the session.
-pub fn sequential_frame(path: &str, version: &str, index: u32) -> CommandResult<DynamicImage> {
+/// `version` must change with the file content, and an empty one disables the session. `stop` is
+/// checked before each decoded frame.
+pub fn sequential_frame(
+    path: &str,
+    version: &str,
+    index: u32,
+    stop: Option<&StopToken>,
+) -> CommandResult<DynamicImage> {
+    let direct = || extract_frame_within(path, index, MAX_IMAGE_DIMENSIONS, stop);
     if version.is_empty() || !matches!(container_ext(path).as_str(), "gif" | "png" | "webp") {
-        return extract_frame(path, index);
+        return direct();
     }
 
     let (reply, answer) = mpsc::channel();
@@ -384,6 +391,7 @@ pub fn sequential_frame(path: &str, version: &str, index: u32) -> CommandResult<
         path: path.to_string(),
         version: version.to_string(),
         index,
+        stop: stop.cloned(),
         reply,
     };
     {
@@ -406,13 +414,14 @@ pub fn sequential_frame(path: &str, version: &str, index: u32) -> CommandResult<
         }
     }
 
-    answer.recv().unwrap_or_else(|_| extract_frame(path, index))
+    answer.recv().unwrap_or_else(|_| direct())
 }
 
 struct FrameRequest {
     path: String,
     version: String,
     index: u32,
+    stop: Option<StopToken>,
     reply: mpsc::Sender<CommandResult<DynamicImage>>,
 }
 
@@ -431,6 +440,8 @@ fn frame_from(
     slot: &mut Option<AnimationCursor>,
     request: &FrameRequest,
 ) -> CommandResult<DynamicImage> {
+    let stop = request.stop.as_ref();
+    stop.map_or(Ok(()), StopToken::interrupted)?;
     if !slot.as_ref().is_some_and(|cursor| cursor.reaches(request)) {
         *slot = None;
         let Some(animation) = Animation::open(&request.path)? else {
@@ -452,8 +463,11 @@ fn frame_from(
     let Some(cursor) = slot.as_mut() else {
         return extract_frame(&request.path, request.index);
     };
-    let result = cursor.frame(request.index);
-    if result.is_err() || !cursor.retained {
+    let result = cursor.frame(request.index, stop);
+    let failed = result
+        .as_ref()
+        .is_err_and(|error| error.code() != ErrorCode::Cancelled);
+    if failed || !cursor.retained {
         *slot = None;
     }
     result
@@ -483,19 +497,24 @@ impl AnimationCursor {
                     .is_some_and(|(at, _)| *at == request.index))
     }
 
-    fn frame(&mut self, index: u32) -> CommandResult<DynamicImage> {
+    fn frame(&mut self, index: u32, stop: Option<&StopToken>) -> CommandResult<DynamicImage> {
         if let Some((at, image)) = &self.last
             && *at == index
         {
             return Ok(image.clone());
         }
+        let interrupted = || stop.map_or(Ok(()), StopToken::interrupted);
         while self.next < index {
+            interrupted()?;
             next_frame(&mut self.frames, index)?;
             self.next += 1;
         }
+        interrupted()?;
         let image = DynamicImage::ImageRgba8(next_frame(&mut self.frames, index)?);
         self.next += 1;
-        self.last = Some((index, image.clone()));
+        if self.retained {
+            self.last = Some((index, image.clone()));
+        }
         Ok(image)
     }
 }
@@ -740,6 +759,54 @@ mod tests {
 
         let second = extract_frame(&path, 1).expect("second frame");
         assert_eq!(second.to_rgba8().get_pixel(0, 0).0, [0, 255, 0, 255]);
+    }
+
+    /// Frame `index` is gray at that level. `stop` is raised once frame 2 is decoded.
+    fn cursor_stopping_after_frame_two(
+        retained: bool,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> AnimationCursor {
+        let stop = std::sync::Arc::clone(stop);
+        let frames = (0..10u8).map(move |index| {
+            if index == 2 {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok((ImageBuffer::from_pixel(1, 1, Rgba([index; 4])), 0))
+        });
+        AnimationCursor {
+            path: String::new(),
+            version: String::new(),
+            retained,
+            frames: Box::new(frames),
+            next: 0,
+            last: None,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_jump_stops_between_frames_and_keeps_the_position() {
+        let flag = std::sync::Arc::default();
+        let mut cursor = cursor_stopping_after_frame_two(true, &flag);
+
+        let error = cursor
+            .frame(9, Some(&StopToken::new(std::sync::Arc::clone(&flag))))
+            .expect_err("the jump must be cancelled");
+
+        assert_eq!(error.code(), ErrorCode::Cancelled);
+        assert_eq!(cursor.next, 3);
+        let frame = cursor.frame(5, None).expect("a later frame");
+        assert_eq!(frame.to_rgba8().get_pixel(0, 0).0, [5; 4]);
+    }
+
+    #[test]
+    fn only_a_retained_session_keeps_the_last_frame() {
+        for retained in [true, false] {
+            let mut cursor = cursor_stopping_after_frame_two(retained, &std::sync::Arc::default());
+
+            cursor.frame(1, None).expect("frame");
+
+            assert_eq!(cursor.last.is_some(), retained);
+        }
     }
 
     #[test]

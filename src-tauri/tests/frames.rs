@@ -6,14 +6,18 @@
 
 use image::{DynamicImage, RgbaImage};
 use rinva_lib::commands::file_ops::{frame_preview_cancellable, get_convert_source};
-use rinva_lib::error::ErrorCode;
-use rinva_lib::frames::{FrameKind, extract_frame, frame_dimensions, frame_info, sequential_frame};
+use rinva_lib::error::{CommandResult, ErrorCode};
+use rinva_lib::frames::{self, FrameKind, extract_frame, frame_dimensions, frame_info};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 const SIDE: u32 = 8;
+
+fn sequential_frame(path: &str, version: &str, index: u32) -> CommandResult<DynamicImage> {
+    frames::sequential_frame(path, version, index, None)
+}
 
 fn canvas(color: [u8; 4]) -> RgbaImage {
     RgbaImage::from_pixel(SIDE, SIDE, image::Rgba(color))

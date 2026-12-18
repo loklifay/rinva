@@ -787,7 +787,7 @@ async fn a_turned_animation_is_shown_and_cropped_in_the_same_axes() {
             let index = index as u32;
             let direct = extract_frame(&text(&path), index).unwrap().into_rgba8();
             assert_shows(&direct, frame, &format!("{path:?}: frame {index}"));
-            let paged = sequential_frame(&text(&path), "v1", index).unwrap();
+            let paged = sequential_frame(&text(&path), "v1", index, None).unwrap();
             assert_eq!(paged.into_rgba8(), direct, "{path:?}: paged frame {index}");
             assert_eq!(
                 frame_dimensions(&text(&path), index),

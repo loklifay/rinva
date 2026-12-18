@@ -226,6 +226,7 @@ impl Drop for CancelGuard<'_> {
 
 /// Cancellation token in the form `webpx` expects: encoding a large WebP frame takes seconds
 /// inside libwebp.
+#[derive(Clone)]
 pub struct StopToken(Arc<AtomicBool>);
 
 impl StopToken {

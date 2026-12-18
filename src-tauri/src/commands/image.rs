@@ -1,4 +1,5 @@
 use crate::atomic_write::Durability;
+use crate::commands::cancel::StopToken;
 use crate::commands::file_ops::ReservedPath;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::frame_geometry::{header_dimensions, oriented_dimensions};
@@ -695,23 +696,23 @@ fn sampling_frame(
     }
 
     let memory = ticket.admit(path)?;
-    let image = Arc::new(viewer_frame(path, frame)?);
+    let image = Arc::new(viewer_frame(path, frame, ticket.stop_token().as_ref())?);
     drop(memory);
     sampling_frames().store(path, frame, signature, Arc::clone(&image));
     Ok(image)
 }
 
 /// The frame turned upright.
-fn editable_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
+fn editable_frame(path: &str, frame: u32, stop: Option<&StopToken>) -> CommandResult<DynamicImage> {
     if frame > 0 {
-        return page_frame(path, frame);
+        return page_frame(path, frame, stop);
     }
     decode_oriented(path)
 }
 
 /// Frames of one file are requested in sequence and share a sequential decode session.
-fn page_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
-    crate::frames::sequential_frame(path, &file_signature(path), frame)
+fn page_frame(path: &str, frame: u32, stop: Option<&StopToken>) -> CommandResult<DynamicImage> {
+    crate::frames::sequential_frame(path, &file_signature(path), frame, stop)
 }
 
 pub(crate) fn decode_oriented(path: &str) -> CommandResult<DynamicImage> {
@@ -1033,10 +1034,15 @@ impl FrameRoute {
         })
     }
 
-    /// Frame pixels as displayed.
-    fn decode(self, path: &str, ext: &str) -> CommandResult<DynamicImage> {
+    /// Frame pixels as displayed. `stop` interrupts the pass to a later animation frame.
+    fn decode(
+        self,
+        path: &str,
+        ext: &str,
+        stop: Option<&StopToken>,
+    ) -> CommandResult<DynamicImage> {
         match self {
-            Self::Page(index) => page_frame(path, index),
+            Self::Page(index) => page_frame(path, index, stop),
             Self::Svg => svg_frame(path),
             Self::Jxl => jxl_frame(path),
             Self::Raw => crate::pixel_source::raw_frame(path),
@@ -1119,7 +1125,7 @@ fn load_image_routed(
     let identity = early.unwrap_or_else(|| RenderIdentity::frame(path, frame, policy));
     identity.ready_or_render(format, || {
         let memory = ticket.admit(path)?;
-        let image = route.decode(path, &ext)?;
+        let image = route.decode(path, &ext, ticket.stop_token().as_ref())?;
         ticket.interrupted()?;
         Ok(Rendered {
             image,
@@ -1153,9 +1159,13 @@ fn oversized_frame(path: &str, raw_w: u32, raw_h: u32) -> CommandResult<DynamicI
 
 /// The frame in exactly the coordinate system in which the frontend got its dimensions from
 /// [`load_image`] or [`load_image_frame`].
-pub(crate) fn viewer_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
+pub(crate) fn viewer_frame(
+    path: &str,
+    frame: u32,
+    stop: Option<&StopToken>,
+) -> CommandResult<DynamicImage> {
     let ext = container_ext(path);
-    FrameRoute::select(path, &ext, frame)?.decode(path, &ext)
+    FrameRoute::select(path, &ext, frame)?.decode(path, &ext, stop)
 }
 
 /// The frame of a format the `image` crate cannot open, decoded as the viewer shows it, for
@@ -1359,7 +1369,7 @@ fn transform_image_sync(
     identity.ready_or_render(ext_of(path), || {
         let memory = ticket.admit(path)?;
         let image = crate::utils::apply_view_transform(
-            editable_frame(path, frame)?,
+            editable_frame(path, frame, ticket.stop_token().as_ref())?,
             rotation,
             flip_horizontal,
             flip_vertical,
@@ -1478,6 +1488,10 @@ impl DecodeTicket {
         self.stop
             .as_ref()
             .map_or(Ok(()), crate::commands::cancel::CancelSignal::interrupted)
+    }
+
+    fn stop_token(&self) -> Option<StopToken> {
+        self.stop.as_ref().map(|stop| StopToken::new(stop.token()))
     }
 
     /// Cancellation is checked before, during and after the wait.
@@ -3069,7 +3083,7 @@ mod tests {
 
             let file = path.to_str().expect("path to str");
             let reported = load_image_sync(file).unwrap_or_else(|e| panic!("load {ext}: {e}"));
-            let frame = viewer_frame(file, 0).unwrap_or_else(|e| panic!("frame {ext}: {e}"));
+            let frame = viewer_frame(file, 0, None).unwrap_or_else(|e| panic!("frame {ext}: {e}"));
 
             assert_eq!(
                 (reported.width, reported.height),
@@ -3250,13 +3264,14 @@ mod tests {
             let reported =
                 load_image_with(file, frame, ProfilePolicy::Apply, &DecodeTicket::prepaid())
                     .unwrap_or_else(|e| panic!("load {name}: {e}"));
-            let pixels = viewer_frame(file, frame).unwrap_or_else(|e| panic!("frame {name}: {e}"));
+            let pixels =
+                viewer_frame(file, frame, None).unwrap_or_else(|e| panic!("frame {name}: {e}"));
 
             assert_eq!((reported.width, reported.height), expected, "{name}");
             assert_eq!((pixels.width(), pixels.height()), expected, "{name}");
         }
 
-        let second = viewer_frame(gif.to_str().expect("path to str"), 1)
+        let second = viewer_frame(gif.to_str().expect("path to str"), 1, None)
             .expect("second frame")
             .to_rgba8();
         assert_eq!(second.get_pixel(0, 0).0, [0, 0, 200, 255]);
@@ -3277,7 +3292,7 @@ mod tests {
 
         let file = path.to_str().expect("path to str");
         let reported = load_image_sync(file).expect("load");
-        let pixels = viewer_frame(file, 0).expect("frame");
+        let pixels = viewer_frame(file, 0, None).expect("frame");
 
         assert_eq!(reported.width, MAX_IMAGE_DIMENSIONS);
         assert_eq!(
@@ -3324,7 +3339,7 @@ mod tests {
 
             let file = path.to_str().expect("path to str");
             let reported = load_image_sync(file).unwrap_or_else(|e| panic!("load {name}: {e}"));
-            let frame = viewer_frame(file, 0).unwrap_or_else(|e| panic!("frame {name}: {e}"));
+            let frame = viewer_frame(file, 0, None).unwrap_or_else(|e| panic!("frame {name}: {e}"));
 
             assert_eq!((reported.width, reported.height), expected, "{name}");
             assert_eq!((frame.width(), frame.height()), expected, "{name}");
@@ -3394,7 +3409,7 @@ mod tests {
         )
         .expect("write svg");
 
-        let frame = viewer_frame(path.to_str().expect("path to str"), 0)
+        let frame = viewer_frame(path.to_str().expect("path to str"), 0, None)
             .expect("svg frame")
             .to_rgba8();
 
@@ -3427,7 +3442,7 @@ mod tests {
 
         assert_eq!(
             rewritten,
-            viewer_frame(file, 0).expect("svg frame").to_rgba8()
+            viewer_frame(file, 0, None).expect("svg frame").to_rgba8()
         );
     }
 
@@ -3442,7 +3457,7 @@ mod tests {
             .expect("write png");
 
         let file = path.to_str().expect("path to str");
-        let frame = viewer_frame(file, 0).expect("viewer frame");
+        let frame = viewer_frame(file, 0, None).expect("viewer frame");
         assert_eq!((frame.width(), frame.height()), (3, 3));
         assert_eq!(
             get_pixel_color_sync(file, 2, 2, 0, &DecodeTicket::viewer(None)).expect("sample"),

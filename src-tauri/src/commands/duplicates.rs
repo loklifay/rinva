@@ -688,7 +688,7 @@ fn hash_source(
     if is_cancelled(token) {
         return None;
     }
-    let image = crate::commands::image::viewer_frame(path, 0).ok()?;
+    let image = crate::commands::image::viewer_frame(path, 0, None).ok()?;
     Some(hash_of(&image))
 }
 
