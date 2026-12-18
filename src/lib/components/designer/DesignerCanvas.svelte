@@ -720,6 +720,8 @@
 
     /** Loads a document from a project file; the project itself is the comparison original. */
     function loadProject(document: ProjectDocument, origin: DocumentOrigin) {
+        // An image still decoding would replace this document when it finishes.
+        imageLoadGeneration += 1;
         pointer.invalidate();
         resizeDocCanvases(document.canvasWidth, document.canvasHeight);
         historyOps.reset();
@@ -771,7 +773,10 @@
         centerOn(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
     }
 
-    /** Bumped by each [`loadImage`]: a decode that finishes after a newer load is dropped. */
+    /**
+     * Bumped when a document starts to replace the open one and when the canvas goes away, so an
+     * image decoded after that is dropped.
+     */
     let imageLoadGeneration = 0;
 
     /**
@@ -1940,6 +1945,7 @@
         gpu?.destroy();
         gpu = null;
         originalGeneration += 1;
+        imageLoadGeneration += 1;
         releaseScratchBuffers();
     });
 
