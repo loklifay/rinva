@@ -1,6 +1,6 @@
 use crate::atomic_write::{TempExtension, TempFile};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::FileEdit;
+use crate::file_edit::{FileEdit, FileRevision};
 use crate::models::{BasicExifInfo, ExifData, ExifWriteData, FieldEdit, FrameSize, GpsCoords};
 use crate::utils::ext_of;
 use crate::xmp;
@@ -267,7 +267,12 @@ pub(crate) fn restore_file_times(edit: &FileEdit, times: FileTimes) {
     let restored = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .and_then(|file| file.set_times(times));
+        .and_then(|file| {
+            let before = FileRevision::of_file(&file).ok();
+            file.set_times(times)?;
+            edit.changed_in_place(before, &file);
+            Ok(())
+        });
     if let Err(error) = restored {
         tracing::warn!("file times of {} not restored: {error}", edit.path());
     }
