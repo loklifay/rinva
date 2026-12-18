@@ -693,6 +693,22 @@ describe('paste', () => {
         expect(designerStore.state.selection).toBeNull();
     });
 
+    it('holds the document until the clipboard answers and pastes only into the same one', async () => {
+        copySquare();
+        const save = (action: string) =>
+            designerStore.pushHistory({ action, layerSnapshots: {} } as never);
+        save('open');
+
+        const pasting = ops.pasteClipboard('paste');
+        expect(designerStore.beginProcessing()).toBeNull();
+        newDocument();
+        save('open');
+        await pasting;
+
+        expect(designerStore.state.layers).toHaveLength(1);
+        expect(designerStore.state.isProcessing).toBe(false);
+    });
+
     it('"Paste Into" without a selection does nothing', async () => {
         copySquare();
 

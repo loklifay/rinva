@@ -709,19 +709,25 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         /** Pastes onto a new layer per [`PastePlacement`]; "Paste Into" needs a selection. */
         async pasteClipboard(placement): Promise<void> {
             if (placement === 'into' && !selection()) return;
-            const own = await deps.clipboard.current();
-            if (own) {
-                pasteOnNewLayer(own.canvas, own.bounds, placement);
-                return;
-            }
-
-            try {
-                const png = await readClipboardImage();
-                if (png.length === 0) return;
-                await withPngBitmap(png, (bitmap) => pasteOnNewLayer(bitmap, null, placement));
-            } catch (error) {
-                toast.error(errorText(error));
-            }
+            // The document is held while the clipboard answers, and may still close.
+            await runExclusive(async () => {
+                const [opened] = designerStore.state.history;
+                const paste: typeof pasteOnNewLayer = (...content) => {
+                    if (designerStore.state.history[0] === opened) pasteOnNewLayer(...content);
+                };
+                const own = await deps.clipboard.current();
+                if (own) {
+                    paste(own.canvas, own.bounds, placement);
+                    return;
+                }
+                try {
+                    const png = await readClipboardImage();
+                    if (png.length === 0) return;
+                    await withPngBitmap(png, (bitmap) => paste(bitmap, null, placement));
+                } catch (error) {
+                    toast.error(errorText(error));
+                }
+            });
         },
 
         /**
