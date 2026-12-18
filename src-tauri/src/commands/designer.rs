@@ -385,24 +385,21 @@ pub async fn content_aware_fill(
 
     let png = crate::blocking::spawn(move || {
         let images = split_fill_payload(&data, args.image_len, args.mask_len, args.region_len)?;
-
-        let img = decode_bytes(images.image).context("Failed to load image")?;
-        let (width, height) = (img.width(), img.height());
-        ensure_max_dimensions(width, height)?;
-        let mask_img = decode_matching(images.mask, width, height, "fill mask")?;
+        let rgba = decode_layer(images.image, &cancelled)?;
+        let (width, height) = rgba.dimensions();
+        let mask = decode_mask(images.mask, width, height, "fill mask")?;
 
         // In `Region` mode an empty area is not an error: the window around the selection is used.
         let region = match (args.sampling, images.region.is_empty()) {
             (SamplingScope::Region, false) => {
-                Some(decode_matching(images.region, width, height, "sampling area")?.into_luma8())
+                Some(decode_mask(images.region, width, height, "sampling area")?)
             }
             _ => None,
         };
         let composite = flattened_source(images.source, width, height)?;
 
-        let rgba = img.into_rgba8();
         let mask = crate::inpaint::expand_mask(
-            mask_img.into_luma8().as_raw(),
+            mask.as_raw(),
             width,
             height,
             args.expand.min(MAX_FILL_EXPAND),
@@ -458,14 +455,13 @@ pub async fn remove_object(
             Some(args.mask_len),
             Some(args.selection_len),
         )?;
-        let img = decode_bytes(images.image).context("Failed to load image")?;
-        let (width, height) = (img.width(), img.height());
-        ensure_max_dimensions(width, height)?;
-        let stroke = decode_matching(images.mask, width, height, "stroke mask")?.into_luma8();
+        let layer = decode_layer(images.image, &cancelled)?;
+        let (width, height) = layer.dimensions();
+        let stroke = decode_mask(images.mask, width, height, "stroke mask")?;
         let selection = if images.region.is_empty() {
             None
         } else {
-            Some(decode_matching(images.region, width, height, "selection mask")?.into_luma8())
+            Some(decode_mask(images.region, width, height, "selection mask")?)
         };
         let composite = flattened_source(images.source, width, height)?;
 
@@ -475,14 +471,33 @@ pub async fn remove_object(
             limit: selection.as_ref().map(|mask| mask.as_raw().as_slice()),
             progress: Some(&report),
         };
-        let removed =
-            crate::inpaint::remove_object(&img.into_rgba8(), stroke.as_raw(), &options)
-                .ok_or_else(|| CommandError::new(ErrorCode::Cancelled, "Removal was cancelled"))?;
+        let removed = crate::inpaint::remove_object(&layer, stroke.as_raw(), &options)
+            .ok_or_else(|| CommandError::new(ErrorCode::Cancelled, "Removal was cancelled"))?;
         encode_png(&DynamicImage::ImageRgba8(removed))
     })
     .await
     .context("Task error")??;
     Ok(Response::new(png))
+}
+
+fn decode_layer(
+    bytes: &[u8],
+    cancelled: &Arc<std::sync::atomic::AtomicBool>,
+) -> CommandResult<image::RgbaImage> {
+    crate::commands::cancel::StopToken::new(Arc::clone(cancelled)).interrupted()?;
+    let decoded = decode_bytes(bytes).context("Failed to load image")?;
+    ensure_max_dimensions(decoded.width(), decoded.height())?;
+    Ok(decoded.into_rgba8())
+}
+
+/// A mask of the layer size, one byte per pixel.
+fn decode_mask(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    what: &str,
+) -> CommandResult<image::GrayImage> {
+    Ok(decode_matching(bytes, width, height, what)?.into_luma8())
 }
 
 /// An envelope image that must match the layer size.
@@ -599,14 +614,13 @@ pub async fn content_aware_move(
 
     let png = crate::blocking::spawn(move || {
         let images = split_fill_payload(&data, args.image_len, None, None)?;
-        let img = decode_bytes(images.image).context("Failed to load image")?;
-        let (width, height) = (img.width(), img.height());
-        ensure_max_dimensions(width, height)?;
-        let selection = decode_matching(images.mask, width, height, "selection mask")?;
+        let layer = decode_layer(images.image, &cancelled)?;
+        let (width, height) = layer.dimensions();
+        let selection = decode_mask(images.mask, width, height, "selection mask")?;
         let report = fill_progress(&app, args.request_id, &cancelled);
         let moved = crate::content_move::content_aware_move(
-            &img.into_rgba8(),
-            selection.into_luma8().as_raw(),
+            &layer,
+            selection.as_raw(),
             &crate::content_move::MoveOptions {
                 placement,
                 mode: args.mode.into(),
@@ -1494,6 +1508,15 @@ mod tests {
             split_fill_payload(data, 5, Some(4), Some(99)).is_err(),
             "the sampling area is longer than the remainder"
         );
+    }
+
+    #[test]
+    fn a_cancelled_request_does_not_decode_its_layer() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let error = decode_layer(b"not a png", &cancelled).expect_err("cancelled");
+
+        assert_eq!(error.code(), ErrorCode::Cancelled);
     }
 
     #[test]
