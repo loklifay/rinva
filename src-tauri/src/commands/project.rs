@@ -10,7 +10,7 @@ use crate::commands::envelope::{pack_reply_with, unpack_call};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use tauri::ipc::{Request, Response};
 use zip::write::SimpleFileOptions;
@@ -161,10 +161,13 @@ pub(crate) fn read_declared(
     Ok(())
 }
 
+pub(crate) fn read_project(path: &str) -> CommandResult<Vec<u8>> {
+    read_container(File::open(path).context("Failed to open project file")?)
+}
+
 /// Reads the project straight into the reply envelope; layer lengths come from the archive
 /// directory up front, so the tail is written into the final buffer without a copy.
-pub(crate) fn read_project(path: &str) -> CommandResult<Vec<u8>> {
-    let file = File::open(path).context("Failed to open project file")?;
+fn read_container(file: File) -> CommandResult<Vec<u8>> {
     let mut archive = ZipArchive::new(BufReader::new(file))?;
 
     let mut total: u64 = 0;
@@ -237,17 +240,26 @@ pub fn physical_memory_bytes() -> Option<u64> {
     }
 }
 
+/// `None` for a file that does not exist. Any other failure stays an error.
+pub(crate) fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads a container that may not exist yet; a missing one gives an empty reply with a `null`
 /// description.
 fn read_optional(path: &Path) -> CommandResult<Vec<u8>> {
-    if !path.is_file() {
+    let Some(file) = if_present(File::open(path)).context("Failed to open project file")? else {
         let empty = LoadProjectReply {
             manifest: serde_json::Value::Null,
             blobs: Vec::new(),
         };
         return pack_reply_with(&empty, 0, |_| Ok(()));
-    }
-    read_project(&path.to_string_lossy())
+    };
+    read_container(file)
 }
 
 #[tauri::command]
@@ -360,6 +372,15 @@ mod tests {
 
         assert_eq!(parsed, serde_json::json!({ "manifest": null, "blobs": [] }));
         assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn an_optional_container_that_cannot_be_opened_is_an_error() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let occupied = dir.path().join("library.rinva");
+        std::fs::create_dir(&occupied).expect("create a folder under the name");
+
+        assert!(read_optional(&occupied).is_err());
     }
 
     #[test]

@@ -273,7 +273,7 @@ fn a_legacy_container_opens_until_the_first_new_write_replaces_it() {
     let draft = RecoveryDraft::in_data_dir(root.path());
     write_legacy_container(root.path());
 
-    assert!(draft.saved_at().is_some());
+    assert!(draft.saved_at().expect("saved at").is_some());
     assert_eq!(
         load(&draft),
         (
@@ -307,12 +307,33 @@ fn clearing_removes_the_draft_and_the_legacy_container() {
 
     draft.clear().expect("clear draft");
 
-    assert_eq!(draft.saved_at(), None);
+    assert_eq!(draft.saved_at().expect("saved at"), None);
     assert!(draft.load().is_err());
     assert!(!root.path().join("designer-recovery").exists());
     draft
         .clear()
         .expect("clearing an absent draft is not an error");
+}
+
+fn date_draft(root: &Path, written: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("designer-recovery/draft.json"))
+        .and_then(|file| file.set_modified(written))
+        .expect("date the draft");
+}
+
+#[test]
+fn a_draft_dated_before_1970_is_still_offered() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    save_marked(&draft, root.path(), 1, 0);
+    date_draft(
+        root.path(),
+        std::time::UNIX_EPOCH - std::time::Duration::from_secs(5),
+    );
+
+    assert_eq!(draft.offered_at().expect("offer"), Some(-5000));
 }
 
 /// Saves a one-surface draft marked by `revision`, written `age` seconds ago.
@@ -323,12 +344,10 @@ fn save_marked(draft: &RecoveryDraft, root: &Path, revision: u32, age: u64) {
         vec![surface("layers/0.png", &format!("surface-{revision}"), 4)],
         &[(&format!("surface-{revision}"), b"base")],
     );
-    let written = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
-    std::fs::File::options()
-        .write(true)
-        .open(root.join("designer-recovery/draft.json"))
-        .and_then(|file| file.set_modified(written))
-        .expect("date the draft");
+    date_draft(
+        root,
+        std::time::SystemTime::now() - std::time::Duration::from_secs(age),
+    );
 }
 
 #[test]
@@ -338,7 +357,7 @@ fn a_draft_set_aside_waits_while_autosave_goes_on_and_is_offered_once_no_draft_i
     save_marked(&draft, root.path(), 1, 60);
 
     assert!(draft.set_aside().expect("set aside"));
-    assert_eq!(draft.saved_at(), None);
+    assert_eq!(draft.saved_at().expect("saved at"), None);
     save_marked(&draft, root.path(), 2, 0);
 
     assert!(draft.offered_at().expect("offer").is_some());
@@ -376,6 +395,31 @@ fn with_both_aside_slots_taken_setting_aside_fails_and_keeps_every_draft() {
             "the older aside draft is offered first"
         );
     }
+}
+
+#[test]
+fn a_superseded_container_does_not_hide_the_draft_set_aside() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    save_marked(&draft, root.path(), 1, 0);
+    write_legacy_container(root.path());
+
+    assert!(draft.set_aside().expect("set aside"));
+
+    assert!(draft.offered_at().expect("offer").is_some());
+    assert_eq!(load(&draft).0, serde_json::json!({ "revision": 1 }));
+}
+
+#[test]
+fn a_superseded_container_that_stays_keeps_the_draft_in_place() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    save_marked(&draft, root.path(), 1, 0);
+    std::fs::create_dir(root.path().join("designer-recovery.rinva")).expect("block the removal");
+
+    assert!(draft.set_aside().is_err());
+
+    assert_eq!(load(&draft).0, serde_json::json!({ "revision": 1 }));
 }
 
 #[test]
