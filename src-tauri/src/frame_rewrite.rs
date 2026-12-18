@@ -14,7 +14,9 @@ use crate::pixel_source::CarriedMetadata;
 use crate::resolution::Resolution;
 use crate::tiff_write::PageTags;
 use crate::timelapse::{AnimationHeader, TimelapseEncoder, TimelapseFormat};
-use crate::utils::{MAX_DECODE_ALLOC, Orientation, decode_limits, ensure_max_dimensions, ext_of};
+use crate::utils::{
+    MAX_DECODE_ALLOC, Orientation, container_ext, decode_limits, ensure_max_dimensions, ext_of,
+};
 use image::{DynamicImage, ImageDecoder, ImageFormat, RgbaImage};
 use std::borrow::Cow;
 use std::fs::File;
@@ -38,12 +40,11 @@ pub(crate) fn replaces_frames_of(source: &str, targets_source: bool) -> CommandR
     Ok(true)
 }
 
-/// Whether [`rewrite`] writes every frame of `source` back into its own container.
+/// Whether [`rewrite`] writes every frame of `source` back into its own container, which its name
+/// must match: under another one, a write by name would store a single frame.
 fn rewrites_in_place(source: &str) -> bool {
-    matches!(
-        ext_of(source).as_str(),
-        "gif" | "png" | "webp" | "tif" | "tiff"
-    )
+    crate::utils::get_format_from_extension(&ext_of(source))
+        .is_some_and(|format| keeps_container(source, format))
 }
 
 pub(crate) fn frames_would_be_lost(source: &str) -> CommandError {
@@ -60,7 +61,7 @@ pub(crate) fn frames_would_be_lost(source: &str) -> CommandError {
 /// Whether [`rewrite`] can write `source` back as `format`: the same container, all frames kept.
 pub(crate) fn keeps_container(source: &str, format: ImageFormat) -> bool {
     matches!(
-        (ext_of(source).as_str(), format),
+        (container_ext(source).as_str(), format),
         ("gif", ImageFormat::Gif)
             | ("png", ImageFormat::Png)
             | ("webp", ImageFormat::WebP)
@@ -70,7 +71,7 @@ pub(crate) fn keeps_container(source: &str, format: ImageFormat) -> bool {
 
 /// Whether [`convert_animation`] can write the animation `source` as `format`.
 pub(crate) fn converts_animation(source: &str, format: ImageFormat) -> bool {
-    matches!(ext_of(source).as_str(), "gif" | "png" | "webp")
+    matches!(container_ext(source).as_str(), "gif" | "png" | "webp")
         && matches!(
             format,
             ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP
@@ -184,7 +185,7 @@ pub(crate) fn rewrite(
     encoding: Encoding,
     stop: Option<&StopToken>,
 ) -> CommandResult<()> {
-    match ext_of(source).as_str() {
+    match container_ext(source).as_str() {
         "tif" | "tiff" => rewrite_pages(source, edit, change, stop),
         "gif" => match change.exact {
             Some(exact) => rewrite_gif(source, edit, change.turn, exact, stop),
@@ -928,7 +929,7 @@ pub(crate) fn convert_animation(
 ) -> CommandResult<()> {
     let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
     // Every count is in plays: the GIF repeat count is translated on reading and on writing.
-    let (plays, frames) = match ext_of(source).as_str() {
+    let (plays, frames) = match container_ext(source).as_str() {
         "gif" => (
             crate::timelapse::gif_plays(gif_repeat(source)?),
             composed_frames(source)?,

@@ -4,8 +4,8 @@ use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::frame_geometry::{header_dimensions, oriented_dimensions};
 use crate::models::ImageData;
 use crate::utils::{
-    MAX_IMAGE_DIMENSIONS, dimensions_too_large, exceeds_max_dimensions, ext_of, is_raw_format,
-    limited_reader, output_format, sniffed_reader, try_decode_with_formats,
+    MAX_IMAGE_DIMENSIONS, container_ext, dimensions_too_large, exceeds_max_dimensions, ext_of,
+    is_raw_format, output_format, sniffed_reader, try_decode_with_formats,
 };
 use image::ImageReader;
 use image::metadata::Orientation;
@@ -495,7 +495,7 @@ pub struct ColorProfileInfo {
 pub async fn get_color_profile(path: String) -> CommandResult<Option<ColorProfileInfo>> {
     crate::archive::ensure_ready(&path).await?;
     crate::blocking::spawn(move || {
-        let ext = ext_of(&path);
+        let ext = container_ext(&path);
         if ext == "svg" {
             return None;
         }
@@ -898,7 +898,9 @@ fn is_browser_native(ext: &str) -> bool {
 /// Decode of a format the WebView cannot show, turned upright here: the re-encoded copy carries
 /// no EXIF. Crop, rotation and saving read the same upright frame through [`decode_oriented`].
 fn recoded_frame(path: &str) -> CommandResult<DynamicImage> {
-    let mut decoder = limited_reader(path)?.into_decoder();
+    let (mut reader, _) = sniffed_reader(path)?;
+    reader.limits(crate::utils::decode_limits());
+    let mut decoder = reader.into_decoder();
     let orientation = decoder
         .as_mut()
         .ok()
@@ -957,6 +959,7 @@ enum FrameRoute {
 }
 
 impl FrameRoute {
+    /// `ext` is the file's [`container_ext`].
     fn select(path: &str, ext: &str, frame: u32) -> CommandResult<Self> {
         if frame > 0 {
             return Ok(Self::Page(frame));
@@ -988,7 +991,7 @@ impl FrameRoute {
     /// The route of `frame` held motionless: an animation the WebView would play from the file is
     /// rendered as a page.
     fn still(path: &str, frame: u32) -> CommandResult<Self> {
-        Ok(match Self::select(path, &ext_of(path), frame)? {
+        Ok(match Self::select(path, &container_ext(path), frame)? {
             Self::Browser { .. }
                 if crate::frames::frame_info(path)?.kind == crate::frames::FrameKind::Animation =>
             {
@@ -1071,12 +1074,13 @@ fn load_image_routed(
     route: Option<FrameRoute>,
 ) -> CommandResult<ImageData> {
     ticket.interrupted()?;
-    let ext = ext_of(path);
+    let named = ext_of(path);
     let early =
-        (frame > 0 || !may_show_source(&ext)).then(|| RenderIdentity::frame(path, frame, policy));
+        (frame > 0 || !may_show_source(&named)).then(|| RenderIdentity::frame(path, frame, policy));
     if let Some(ready) = early.as_ref().and_then(RenderIdentity::ready) {
         return Ok(ready);
     }
+    let ext = container_ext(path);
     let route = match route {
         Some(route) => route,
         None => FrameRoute::select(path, &ext, frame)?,
@@ -1093,14 +1097,14 @@ fn load_image_routed(
             let stripped = match policy {
                 ProfilePolicy::Apply => None,
                 ProfilePolicy::Ignore => {
-                    browser_native_without_profile(path, codec, (width, height), &ext)?
+                    browser_native_without_profile(path, codec, (width, height), &named)?
                 }
             };
             return Ok(stripped.unwrap_or_else(|| ImageData {
                 data: format!("asset:{path}"),
                 width,
                 height,
-                format: ext,
+                format: named,
                 vector: false,
             }));
         }
@@ -1110,7 +1114,7 @@ fn load_image_routed(
         FrameRoute::Page(_)
         | FrameRoute::Jxl
         | FrameRoute::Oversized { .. }
-        | FrameRoute::Recoded { .. } => ext.clone(),
+        | FrameRoute::Recoded { .. } => named,
     };
 
     let identity = early.unwrap_or_else(|| RenderIdentity::frame(path, frame, policy));
@@ -1151,7 +1155,7 @@ fn oversized_frame(path: &str, raw_w: u32, raw_h: u32) -> CommandResult<DynamicI
 /// The frame in exactly the coordinate system in which the frontend got its dimensions from
 /// [`load_image`] or [`load_image_frame`].
 pub(crate) fn viewer_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
-    let ext = ext_of(path);
+    let ext = container_ext(path);
     FrameRoute::select(path, &ext, frame)?.decode(path, &ext)
 }
 
@@ -1343,7 +1347,6 @@ fn transform_image_sync(
     ticket: &DecodeTicket,
 ) -> CommandResult<ImageData> {
     ticket.interrupted()?;
-    let ext = ext_of(path);
     let identity = RenderIdentity::transform(path, &transform, frame, policy);
     let ViewTransform {
         rotation,
@@ -1354,7 +1357,7 @@ fn transform_image_sync(
     } = transform;
 
     // Without the profile the rotation would change colors too.
-    identity.ready_or_render(ext.clone(), || {
+    identity.ready_or_render(ext_of(path), || {
         let memory = ticket.admit(path)?;
         let image = crate::utils::apply_view_transform(
             editable_frame(path, frame)?,
@@ -1366,7 +1369,7 @@ fn transform_image_sync(
         ticket.interrupted()?;
         Ok(Rendered {
             image,
-            icc: policy.profile(path, &ext),
+            icc: policy.profile(path, &container_ext(path)),
             memory,
         })
     })
@@ -1510,12 +1513,13 @@ static PREFETCH_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(||
 /// Route and prefetch weight (MiB) from one header read. File size is no weight: a 1 MB
 /// compressed TIFF decodes to hundreds. Archive entries get no route; the decode picks it.
 fn prefetch_plan(path: &str) -> (Option<FrameRoute>, u32) {
-    let ext = ext_of(path);
     if crate::archive::is_archive_entry(path) {
-        let dimensions = (ext != "svg").then(|| decoded_dimensions(path)).flatten();
+        let dimensions = (ext_of(path) != "svg")
+            .then(|| decoded_dimensions(path))
+            .flatten();
         return (None, frame_footprint_mib(path, dimensions));
     }
-    match FrameRoute::select(path, &ext, 0) {
+    match FrameRoute::select(path, &container_ext(path), 0) {
         Ok(route) => (Some(route), route.footprint_mib(path)),
         Err(_) => (None, frame_footprint_mib(path, None)),
     }

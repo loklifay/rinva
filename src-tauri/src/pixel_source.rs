@@ -16,13 +16,13 @@ use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileEdit;
 use crate::resolution::Resolution;
 use crate::utils::{
-    decode_limits, decoder_with_tags, ext_of, is_raw_format, raw_developed_image,
-    raw_embedded_image, try_decode_with_formats,
+    container_ext, decode_limits, decoder_with_tags, is_raw_format, raw_developed_image,
+    raw_embedded_image, sniffed_reader, try_decode_with_formats,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat};
 use std::io::{Cursor, Write};
 
 /// Frame rotated per EXIF and the metadata that must survive writing it.
@@ -49,7 +49,7 @@ pub(crate) struct CarriedMetadata {
 /// Reads the source, an APNG as its first animation frame. Files `image` cannot parse itself,
 /// RAW frames ([`raw_frame`]) and SVG come without metadata.
 pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
-    let ext = ext_of(path);
+    let ext = container_ext(path);
     if is_raw_format(&ext) {
         return Ok(PixelSource {
             image: raw_frame(path)?,
@@ -73,7 +73,7 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
         image.apply_orientation(orientation);
         return Ok(PixelSource { image, metadata });
     }
-    if let Ok(reader) = ImageReader::open(path)
+    if let Ok((reader, _)) = sniffed_reader(path)
         && let Ok((decoder, (orientation, metadata))) =
             decoder_with_tags(reader, decode_limits(), |decoder| carried_by(path, decoder))
         && let Ok(mut image) = DynamicImage::from_decoder(decoder)
@@ -113,7 +113,7 @@ pub(crate) fn read_metadata(path: &str) -> CarriedMetadata {
 /// that turn the pixels themselves.
 pub(crate) fn read_oriented_metadata(path: &str) -> (Orientation, CarriedMetadata) {
     let nothing = (Orientation::NoTransforms, CarriedMetadata::default());
-    let ext = ext_of(path);
+    let ext = container_ext(path);
     if is_raw_format(&ext) {
         return nothing;
     }
@@ -121,9 +121,9 @@ pub(crate) fn read_oriented_metadata(path: &str) -> (Orientation, CarriedMetadat
     if let Some(metadata) = foreign_codec_metadata(path, &ext) {
         return (Orientation::NoTransforms, metadata);
     }
-    ImageReader::open(path)
+    sniffed_reader(path)
         .ok()
-        .and_then(|reader| {
+        .and_then(|(reader, _)| {
             decoder_with_tags(reader, decode_limits(), |decoder| carried_by(path, decoder)).ok()
         })
         .map_or(nothing, |(_, carried)| carried)
@@ -203,7 +203,7 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
             .and_then(|mut chunk| ExifBlock::new(&mut chunk)?.resolution())
     };
     // A container's own field first: EXIF beside it is often a camera's untouched 72 dpi.
-    let resolution = match ext_of(path).as_str() {
+    let resolution = match container_ext(path).as_str() {
         "tif" | "tiff" => Resolution::of_first_tiff_page(path),
         "jpg" | "jpeg" => Resolution::of_jfif(path).or_else(from_exif),
         "png" => Resolution::of_png(path).or_else(from_exif),
@@ -289,7 +289,7 @@ pub(crate) fn read_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
         return read(path);
     }
     let image = crate::frames::extract_frame(path, frame)?;
-    let metadata = match ext_of(path).as_str() {
+    let metadata = match container_ext(path).as_str() {
         "tif" | "tiff" => crate::frame_rewrite::tiff_page_metadata(path, frame)
             .map_or_else(|_| CarriedMetadata::default(), CarriedMetadata::from),
         _ => CarriedMetadata::default(),
@@ -300,7 +300,7 @@ pub(crate) fn read_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
 /// Frame `frame` as dialogs list it ([`crate::frames::extract_frame`]). A TIFF page comes
 /// from [`read_frame`] with its tags, frames of other formats carry nothing.
 pub(crate) fn read_listed_frame(path: &str, frame: u32) -> CommandResult<PixelSource> {
-    if matches!(ext_of(path).as_str(), "tif" | "tiff") {
+    if matches!(container_ext(path).as_str(), "tif" | "tiff") {
         return read_frame(path, frame);
     }
     Ok(PixelSource {

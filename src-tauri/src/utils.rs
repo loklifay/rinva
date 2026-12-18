@@ -523,6 +523,34 @@ pub fn sniffed_reader(
     Ok((reader, sniffed))
 }
 
+/// Extension of the container the file holds, by its signature when that contradicts the name. SVG
+/// and RAW, a TIFF by signature, keep the name's, as does a signature without an `image` decoder.
+#[must_use]
+pub fn container_ext(path: &str) -> String {
+    let named = ext_of(path);
+    if named == "svg" || is_raw_format(&named) {
+        return named;
+    }
+    let Ok((_, Some(format))) = sniffed_reader(path) else {
+        return named;
+    };
+    let held = match format {
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Png => "png",
+        ImageFormat::Gif => "gif",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tif",
+        ImageFormat::Ico => "ico",
+        _ => return named,
+    };
+    if get_format_from_extension(&named) == Some(format) {
+        named
+    } else {
+        held.to_string()
+    }
+}
+
 fn format_from_header(header: &[u8]) -> Option<ImageFormat> {
     if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some(ImageFormat::Jpeg);

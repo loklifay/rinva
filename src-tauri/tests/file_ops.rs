@@ -499,6 +499,51 @@ async fn conversion_over_an_animation_into_another_format_is_refused() {
     assert_eq!(std::fs::read(&source).expect("re-read source"), before);
 }
 
+#[tokio::test]
+async fn edits_over_an_animation_named_as_another_format_are_refused() {
+    use rinva_lib::commands::image::crop_image;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("animation.png");
+    write_gif(&source, 8, 6, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let before = std::fs::read(&source).expect("read source");
+    let text = source.to_string_lossy().to_string();
+
+    let cropped = crop_image(
+        text.clone(),
+        0,
+        0,
+        4,
+        4,
+        0,
+        false,
+        false,
+        false,
+        Some(text.clone()),
+        None,
+        None,
+    )
+    .await
+    .expect_err("a crop over the animation must be refused");
+    assert_eq!(cropped.code(), ErrorCode::FramesWouldBeLost);
+
+    let turned = save_image_as(
+        text.clone(),
+        text,
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("a rotation over the animation must be refused");
+    assert_eq!(turned.code(), ErrorCode::FramesWouldBeLost);
+    assert_eq!(std::fs::read(&source).expect("re-read source"), before);
+}
+
 fn isobmff_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
     out.extend_from_slice(kind);
@@ -2229,6 +2274,38 @@ async fn resizing_in_place_keeps_metadata_and_the_visible_orientation() {
     assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
     assert_eq!(marks::read(&path_text), rated);
     assert!(tmp_leftovers(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn cropping_a_jpeg_named_as_a_png_keeps_its_orientation_and_profile() {
+    use rinva_lib::commands::image::crop_image;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.png");
+    oriented_jpeg(&path);
+    let path_text = path.to_string_lossy().to_string();
+
+    crop_image(
+        path_text.clone(),
+        0,
+        10,
+        20,
+        30,
+        0,
+        false,
+        false,
+        false,
+        Some(path_text),
+        None,
+        None,
+    )
+    .await
+    .expect("crop");
+
+    let (dimensions, icc, orientation) = decoded_facts(&path);
+    assert_eq!(dimensions, (20, 30));
+    assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
+    assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
 }
 
 /// The profile outweighs the pixels of the page: a tag read capped at the pixel bytes loses it.

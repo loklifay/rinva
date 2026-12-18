@@ -5,7 +5,7 @@
 use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::png_chunks;
-use crate::utils::{MAX_DECODE_ALLOC, MAX_IMAGE_DIMENSIONS, decode_limits, ext_of};
+use crate::utils::{MAX_DECODE_ALLOC, MAX_IMAGE_DIMENSIONS, container_ext, decode_limits};
 use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, RgbaImage};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -50,8 +50,9 @@ impl FrameInfo {
 pub(crate) const MAX_FRAMES: u32 = 65_536;
 
 /// Frames, pages or images the file stores, read from the container without decoding pixels.
+/// The container is the file's own ([`container_ext`]), whatever the name says.
 pub fn frame_info(path: &str) -> CommandResult<FrameInfo> {
-    let ext = ext_of(path);
+    let ext = container_ext(path);
 
     let (count, kind) = match ext.as_str() {
         "gif" => (count_gif_frames(path)?, FrameKind::Animation),
@@ -118,7 +119,7 @@ pub fn extract_frame_within(
     }
 
     interrupted()?;
-    let ext = ext_of(path);
+    let ext = container_ext(path);
     match ext.as_str() {
         #[cfg(target_os = "windows")]
         "tiff" | "tif" => {
@@ -145,7 +146,7 @@ pub fn extract_frame_within(
 /// Size of the frame [`extract_frame`] returns, without decoding pixels. Animation frames are
 /// composed on the full canvas, so they all share the header size.
 pub fn frame_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
-    match ext_of(path).as_str() {
+    match container_ext(path).as_str() {
         "gif" | "png" | "webp" => crate::frame_geometry::header_dimensions(path),
         "tiff" | "tif" => page_dimensions(path, index),
         #[cfg(target_os = "windows")]
@@ -214,7 +215,7 @@ struct Animation {
 impl Animation {
     /// `None` if the format has no animation frames.
     fn open(path: &str) -> CommandResult<Option<Self>> {
-        let (decoder_canvas, frames) = match ext_of(path).as_str() {
+        let (decoder_canvas, frames) = match container_ext(path).as_str() {
             "gif" => {
                 let mut decoder = image::codecs::gif::GifDecoder::new(open_buffered(path)?)
                     .context("Failed to decode GIF")?;
@@ -348,7 +349,7 @@ const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 /// Frame from a session that keeps the decoder open, avoiding [`extract_frame`]'s O(N²) paging.
 /// `version` must change with the file content; empty disables the session.
 pub fn sequential_frame(path: &str, version: &str, index: u32) -> CommandResult<DynamicImage> {
-    if version.is_empty() || !matches!(ext_of(path).as_str(), "gif" | "png" | "webp") {
+    if version.is_empty() || !matches!(container_ext(path).as_str(), "gif" | "png" | "webp") {
         return extract_frame(path, index);
     }
 

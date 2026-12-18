@@ -4,7 +4,7 @@
 //! Displayed sizes include the EXIF rotation ([`read_source_dimensions`]). [`swaps_axes`] decides
 //! whether the sides are exchanged.
 
-use crate::utils::{ext_of, is_raw_format};
+use crate::utils::{container_ext, ext_of, is_raw_format};
 use image::ImageDecoder;
 use image::metadata::Orientation;
 
@@ -84,7 +84,7 @@ impl SourceHeader {
 /// Whether the decoded image can hold transparent pixels, judged from the header. A header this
 /// module cannot read (HEIC, HEIF, AVIF) counts as transparent.
 pub(crate) fn may_have_alpha(path: &str) -> bool {
-    let ext = ext_of(path);
+    let ext = container_ext(path);
     match ext.as_str() {
         "svg" => true,
         "gif" => crate::frames::gif_declares_transparency(path).unwrap_or(true),
