@@ -635,6 +635,8 @@
         "moveToFolderMessage": "Move {count, plural, one {# file} other {# files}} to this folder?",
         "unsavedDesignerTitle": "Unsaved Changes",
         "unsavedDesignerMessage": "The designer has unsaved changes. Discard them?",
+        "libraryNotSavedTitle": "Library Not Saved",
+        "libraryNotSavedMessage": "The designer's pattern and brush library could not be written. Changes since the last save will be lost when the app closes. Close anyway?",
         "settingsNotSavedTitle": "Settings Not Saved",
         "settingsNotSavedMessage": "The settings file could not be written. Changes since the last save will be lost when the app closes. Close anyway?",
         "exitWithoutSettings": "Close Without Saving",

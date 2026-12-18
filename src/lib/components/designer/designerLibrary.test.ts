@@ -86,6 +86,33 @@ describe('designer library', () => {
         expect(savedPatterns()).toEqual(['user:kept', expect.stringMatching(/^user:/)]);
     });
 
+    it('a flush waits for every edit made before it and retries a failed write', async () => {
+        vi.mocked(loadDesignerLibrary).mockResolvedValue(
+            library([{ id: 'user:kept', name: 'Kept', bytes: pngHeader(2, 2) }])
+        );
+        const designerLibrary = await freshLibrary();
+        await designerLibrary.load();
+        await expect(designerLibrary.flush()).resolves.toBe(true);
+        expect(saveDesignerLibrary).not.toHaveBeenCalled();
+
+        vi.mocked(saveDesignerLibrary)
+            .mockResolvedValueOnce(undefined)
+            .mockRejectedValueOnce(new Error('disk is busy'));
+        designerLibrary.renamePattern('user:kept', 'Renamed');
+        void designerLibrary.addPattern('Dots', TILE).catch(() => {});
+        await expect(designerLibrary.flush()).resolves.toBe(true);
+
+        expect(saveDesignerLibrary).toHaveBeenCalledTimes(3);
+        expect(savedPatterns()).toHaveLength(2);
+
+        vi.mocked(saveDesignerLibrary)
+            .mockRejectedValueOnce(new Error('disk is full'))
+            .mockRejectedValueOnce(new Error('disk is full'));
+        designerLibrary.removePattern('user:kept');
+        await expect(designerLibrary.flush()).resolves.toBe(false);
+        await expect(designerLibrary.flush()).resolves.toBe(true);
+    });
+
     it('writes back an entry whose image does not decode', async () => {
         vi.mocked(loadDesignerLibrary).mockResolvedValue(
             library([

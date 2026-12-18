@@ -4,6 +4,7 @@ import {
     type ProjectBlob
 } from '#lib/services/tauri/index.js';
 import { logError } from '#lib/services/diagnostics.js';
+import { linkLibraryFlush } from '#lib/stores/designerSession.svelte.js';
 import type { PngBytes } from '#lib/types/designer.js';
 import {
     newBrushTipId,
@@ -49,6 +50,16 @@ function createDesignerLibrary() {
     let loaded = false;
     let loading: Promise<boolean> | null = null;
     let writes: Promise<unknown> = Promise.resolve();
+    /** Numbers of the last edit asked to be written and of the last one in the file. */
+    let edits = 0;
+    let written = 0;
+    /** Additions still reading or encoding, which have not reached `writes` yet. */
+    let additions: Promise<unknown> = Promise.resolve();
+
+    function trackAddition<T>(addition: Promise<T>): Promise<T> {
+        additions = Promise.allSettled([additions, addition]);
+        return addition;
+    }
 
     /** Decodes everything first and publishes the whole library at once. */
     async function loadOnce(): Promise<boolean> {
@@ -148,14 +159,48 @@ function createDesignerLibrary() {
             manifest.brushTips.push({ id, file });
             blobs.push({ name: file, bytes });
         }
-        const write = writes.then(() => saveDesignerLibrary(manifest, blobs));
+        const edit = ++edits;
+        const write = writes.then(async () => {
+            await saveDesignerLibrary(manifest, blobs);
+            written = edit;
+        });
         writes = write.catch((error: unknown) =>
             logError('Designer library failed to save', error)
         );
         return write;
     }
 
+    async function addPattern(name: string, tile: PatternTile): Promise<UserPatternId | null> {
+        await ensureLoaded();
+        const id = newUserPatternId();
+        if (!registerUserPattern({ id, name, tile })) return null;
+        encoded[id] = await encodeTile(tile);
+        patterns.push({ id, name });
+        revision++;
+        await persist();
+        return id;
+    }
+
+    async function addBrushTip(tip: BrushTip): Promise<BrushTipId | null> {
+        await ensureLoaded();
+        const id = newBrushTipId();
+        if (!registerBrushTip(id, tip)) return null;
+        encoded[id] = await encodeTile(tipToImage(tip, { r: 0, g: 0, b: 0 }));
+        tipIds.push(id);
+        await persist();
+        return id;
+    }
+
     return {
+        /** Retries a write that failed. `false` means the file lacks some of the edits. */
+        async flush(): Promise<boolean> {
+            await additions;
+            const target = edits;
+            await writes;
+            if (written < target) await persist().catch(() => undefined);
+            return written >= target;
+        },
+
         /** Library patterns in insertion order. */
         get patterns(): { id: UserPatternId; name: string }[] {
             return patterns;
@@ -171,15 +216,8 @@ function createDesignerLibrary() {
         load,
 
         /** Rejects when the library file cannot be read: a write would replace it. */
-        async addPattern(name: string, tile: PatternTile): Promise<UserPatternId | null> {
-            await ensureLoaded();
-            const id = newUserPatternId();
-            if (!registerUserPattern({ id, name, tile })) return null;
-            encoded[id] = await encodeTile(tile);
-            patterns.push({ id, name });
-            revision++;
-            await persist();
-            return id;
+        addPattern(name: string, tile: PatternTile): Promise<UserPatternId | null> {
+            return trackAddition(addPattern(name, tile));
         },
 
         renamePattern(id: UserPatternId, name: string): void {
@@ -207,14 +245,8 @@ function createDesignerLibrary() {
             if (changed) revision++;
         },
 
-        async addBrushTip(tip: BrushTip): Promise<BrushTipId | null> {
-            await ensureLoaded();
-            const id = newBrushTipId();
-            if (!registerBrushTip(id, tip)) return null;
-            encoded[id] = await encodeTile(tipToImage(tip, { r: 0, g: 0, b: 0 }));
-            tipIds.push(id);
-            await persist();
-            return id;
+        addBrushTip(tip: BrushTip): Promise<BrushTipId | null> {
+            return trackAddition(addBrushTip(tip));
         },
 
         /** Drops tips that no set references any more. */
@@ -229,3 +261,4 @@ function createDesignerLibrary() {
 }
 
 export const designerLibrary = createDesignerLibrary();
+linkLibraryFlush(() => designerLibrary.flush());

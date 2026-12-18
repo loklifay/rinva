@@ -3,6 +3,7 @@ import { confirmStore } from '#lib/stores/confirm.svelte.js';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import {
     designerSession,
+    linkLibraryFlush,
     registerDraftCleanup,
     trackDraftWork
 } from '#lib/stores/designerSession.svelte.js';
@@ -149,6 +150,27 @@ describe('quitting from the tray', () => {
         await quitting;
         unregisterCleanup();
 
+        expect(quit).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for the designer library, and unwritten edits are asked about', async () => {
+        let finishWrite: (saved: boolean) => void = () => {};
+        linkLibraryFlush(() => new Promise<boolean>((resolve) => (finishWrite = resolve)));
+        const { window, quit, flushSettings, appClose } = closer();
+
+        const quitting = appClose.onQuit(1);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(flushSettings).not.toHaveBeenCalled();
+        finishWrite(false);
+        await vi.waitFor(() => expect(confirmStore.current).not.toBeNull());
+        expect(confirmStore.current?.question.title).toBe('dialogs.libraryNotSavedTitle');
+        expect(window.show).toHaveBeenCalledTimes(1);
+        confirmStore.settle(false);
+        await quitting;
+        expect(quit).not.toHaveBeenCalled();
+
+        linkLibraryFlush(async () => true);
+        await appClose.onQuit(2);
         expect(quit).toHaveBeenCalledTimes(1);
     });
 

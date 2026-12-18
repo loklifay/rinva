@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
+import type { IconName } from '#lib/icons.js';
 import { confirm } from '#lib/stores/confirm.svelte.js';
 import { designerSession } from '#lib/stores/designerSession.svelte.js';
 import { mayLeaveDesignerDocument } from './designer-leave.js';
@@ -16,7 +17,7 @@ export interface AppCloseDeps {
 
 /**
  * Settles what ending the process would lose: unsaved designer edits, queued draft writes and
- * cleanups, and pending settings writes. `false` means the user chose to stay.
+ * pending writes of the stores. `false` means the user chose to stay.
  */
 export async function prepareAppExit(
     flushSettings: () => Promise<boolean>,
@@ -24,17 +25,37 @@ export async function prepareAppExit(
 ): Promise<boolean> {
     if (!(await mayLeaveDesignerDocument())) return false;
     await designerSession.draftSettled();
-    if (await flushSettings()) return true;
-    await showWindow();
+
     const labels = get(t);
-    return confirm({
-        title: labels('dialogs.settingsNotSavedTitle'),
-        message: labels('dialogs.settingsNotSavedMessage'),
-        confirmLabel: labels('dialogs.exitWithoutSettings'),
-        variant: 'danger',
-        icon: 'settings',
-        tone: 'contrast'
-    });
+    const leaveWithout = async (title: string, message: string, icon: IconName) => {
+        await showWindow();
+        return confirm({
+            title,
+            message,
+            confirmLabel: labels('dialogs.exitWithoutSettings'),
+            variant: 'danger',
+            icon,
+            tone: 'contrast'
+        });
+    };
+    if (
+        !(await designerSession.librarySettled()) &&
+        !(await leaveWithout(
+            labels('dialogs.libraryNotSavedTitle'),
+            labels('dialogs.libraryNotSavedMessage'),
+            'pattern'
+        ))
+    ) {
+        return false;
+    }
+    return (
+        (await flushSettings()) ||
+        leaveWithout(
+            labels('dialogs.settingsNotSavedTitle'),
+            labels('dialogs.settingsNotSavedMessage'),
+            'settings'
+        )
+    );
 }
 
 /**

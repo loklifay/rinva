@@ -29,6 +29,9 @@ let draftWork: Promise<unknown> = Promise.resolve();
 /** Set by the mounted designer: deletes the draft when its document is clean. */
 let draftCleanup: (() => Promise<void>) | null = null;
 
+/** Linked when the designer library loads. Until then it has no edits. */
+let libraryFlush: (() => Promise<boolean>) | null = null;
+
 export const designerSession = {
     get active(): boolean {
         return session.active;
@@ -54,8 +57,17 @@ export const designerSession = {
     async draftSettled(): Promise<void> {
         await draftCleanup?.();
         await draftWork.catch(() => undefined);
+    },
+
+    /** `false` when the file still lacks some edits after a retry. */
+    async librarySettled(): Promise<boolean> {
+        return (await libraryFlush?.()) ?? true;
     }
 };
+
+export function linkLibraryFlush(next: () => Promise<boolean>): void {
+    libraryFlush = next;
+}
 
 export function registerDraftCleanup(next: () => Promise<void>): () => void {
     draftCleanup = next;
