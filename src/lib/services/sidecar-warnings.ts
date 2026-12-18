@@ -14,8 +14,7 @@ const MESSAGES: Record<SidecarProblem, string> = {
 
 const NAMES_SHOWN = 3;
 
-function listNames(failures: readonly FileFailure[]): string {
-    const names = failures.map((failure) => fileNameOf(failure.path));
+export function listNames(names: readonly string[]): string {
     if (names.length <= NAMES_SHOWN) return names.join(', ');
     return get(t)('fileTransfer.sidecarNamesMore', {
         values: {
@@ -29,7 +28,10 @@ function showWarning(problem: SidecarProblem, failures: readonly FileFailure[]):
     if (failures.length === 0) return;
     toast.warning(
         get(t)(MESSAGES[problem], {
-            values: { count: failures.length, names: listNames(failures) }
+            values: {
+                count: failures.length,
+                names: listNames(failures.map((failure) => fileNameOf(failure.path)))
+            }
         })
     );
 }

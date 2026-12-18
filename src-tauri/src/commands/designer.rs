@@ -645,12 +645,12 @@ pub async fn select_object(
     Ok(Response::new(mask))
 }
 
-/// Returns the version written, which the next Save of the document replaces.
+/// Returns the version written, `None` if the file is saved but its version could not be read.
 #[tauri::command]
 pub async fn save_designer_image(
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
     request: Request<'_>,
-) -> CommandResult<FileRevision> {
+) -> CommandResult<Option<FileRevision>> {
     let (args, data): (SaveArgs, Vec<u8>) = unpack_call(&request)?;
     let guard = args.request_id.map(|id| cancel.begin(id));
     let stop = guard
@@ -670,7 +670,7 @@ fn save_designer_sync(
     data: &[u8],
     args: &SaveArgs,
     stop: Option<&crate::commands::cancel::StopToken>,
-) -> CommandResult<FileRevision> {
+) -> CommandResult<Option<FileRevision>> {
     let image_format = output_format(&args.format.clone().unwrap_or_else(|| ext_of(&args.path)))?;
 
     let safe_path = resolve_output_path(&args.path)?;
@@ -693,7 +693,7 @@ fn save_designer_sync(
     crate::commands::file_ops::write_image_atomic(destination.edit(), stop, |writer| {
         encode_designer_image(&img, image_format, args.quality, &metadata, stop, writer)
     })?;
-    let written = FileRevision::of(std::path::Path::new(destination.edit().path()))?;
+    let written = destination.edit().published();
     destination.commit();
     Ok(written)
 }
@@ -938,7 +938,7 @@ mod tests {
         path: &str,
         format: Option<String>,
         quality: Option<u8>,
-    ) -> CommandResult<FileRevision> {
+    ) -> CommandResult<Option<FileRevision>> {
         let args = SaveArgs {
             path: path.to_string(),
             format,
@@ -1253,7 +1253,7 @@ mod tests {
         )
         .expect("save over the app's own edit");
 
-        assert_eq!(written, FileRevision::of(&source).expect("revision"));
+        assert_eq!(written, Some(FileRevision::of(&source).expect("revision")));
         assert_eq!(crate::marks::read(&path), rerated);
     }
 

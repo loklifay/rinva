@@ -76,7 +76,9 @@ export async function deleteImageToTrashWithToast(path: string): Promise<boolean
             action: {
                 icon: 'undo',
                 label: translate('actions.undo'),
-                run: () => restoreDeleted([info])
+                run: async () => {
+                    await restoreDeleted(info);
+                }
             }
         });
         return true;

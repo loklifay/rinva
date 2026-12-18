@@ -1,4 +1,4 @@
-import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
+import { listNames, SidecarWarnings } from '#lib/services/sidecar-warnings.js';
 import { generateThumbnail, type FileRevision } from '#lib/services/tauri/index.js';
 import { discardThumbUrl } from '#lib/services/thumbnail-cache.js';
 import { errorText } from '#lib/errors.js';
@@ -91,20 +91,44 @@ export async function restoreLastDeletion(): Promise<boolean> {
     return true;
 }
 
-export async function restoreDeletion(deletion: DeletionRef): Promise<void> {
-    await trashStore.restoreItem(deletion);
+export async function restoreDeletion(deletion: DeletionRef): Promise<FileRevision | null> {
+    const revision = await trashStore.restoreItem(deletion);
     await showRestored([deletion]);
+    return revision;
 }
 
 /**
- * A failure is shown here and rethrown so the undo history does not treat a failed
- * restore as success.
+ * {@link restoreDeletion} for undo: a failure is shown here and rethrown so the undo history does
+ * not treat a failed restore as success.
  */
-export async function restoreDeleted(deletions: readonly DeletionRef[]): Promise<void> {
-    const { failed, error } = await restoreEach(deletions);
-    if (failed.length === 0) return;
-    toast.error(`${get(t)('trash.restoreFailed')}: ${errorText(error)}`);
-    throw error;
+export async function restoreDeleted(deletion: DeletionRef): Promise<FileRevision | null> {
+    try {
+        return await restoreDeletion(deletion);
+    } catch (error) {
+        toast.error(`${get(t)('trash.restoreFailed')}: ${errorText(error)}`);
+        throw error;
+    }
+}
+
+/** Names files that a failed operation left in the trash and offers to restore them. */
+export function offerLeftInTrash(deletions: readonly DeletionRef[]): void {
+    if (deletions.length === 0) return;
+    const translate = get(t);
+    toast.error(
+        translate('trash.leftInTrash', {
+            values: {
+                count: deletions.length,
+                names: listNames(deletions.map(({ originalPath }) => originalPath))
+            }
+        }),
+        {
+            action: {
+                icon: 'refresh',
+                label: translate('trash.restoreRetry'),
+                run: () => undoBatchDeletion(deletions)
+            }
+        }
+    );
 }
 
 /**

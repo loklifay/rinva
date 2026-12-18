@@ -489,8 +489,7 @@ fn publish_staged(
         .and_then(|f| f.sync_all())
         .map_err(|e| CommandError::from(e).context("Failed to sync EXIF write"))?;
 
-    edit.publishing();
-    staged.commit(Path::new(edit.path()))?;
+    edit.publish(staged)?;
 
     if let Some(times) = original_times {
         restore_file_times(edit, times);

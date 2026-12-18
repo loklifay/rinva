@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import ExifPanel from './ExifPanel.svelte';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { historyStore } from '#lib/stores/history.svelte.js';
+import { imageStore } from '#lib/stores/image.svelte.js';
+import type { FileRename } from '#lib/services/file-transfer.svelte.js';
 import type { FileDates } from '#lib/services/tauri/index.js';
 import type { ExifData, ExifWriteData, ImageEntry } from '#lib/types/index.js';
 import { formatDateTimeDisplay } from '#lib/utils.js';
@@ -59,13 +62,14 @@ vi.mock('#lib/services/tauri/index.js', async (original) => {
     };
 });
 
-/** A rename waiting on the name-conflict question. */
 const renameCalls: { path: string; name: string }[] = [];
+/** Result of the next rename. Without one the rename waits on the name-conflict question. */
+let renamed: FileRename | null = null;
 vi.mock('#lib/services/file-transfer.svelte.js', async (original) => ({
     ...(await original<typeof import('#lib/services/file-transfer.svelte.js')>()),
     renameResolvingConflict: (path: string, name: string) => {
         renameCalls.push({ path, name });
-        return new Promise(() => {});
+        return renamed ? Promise.resolve(renamed) : new Promise(() => {});
     }
 }));
 
@@ -92,6 +96,8 @@ describe('EXIF editor', () => {
         exifByPath.clear();
         exifWrites.length = 0;
         renameCalls.length = 0;
+        renamed = null;
+        historyStore.clear();
         pendingExif = [];
         holdExif = false;
         datesByPath.clear();
@@ -303,6 +309,47 @@ describe('EXIF editor', () => {
         await settle();
 
         expect(renameCalls).toEqual([{ path: 'C:/photos/a.jpg', name: 'c.jpg' }]);
+    });
+
+    async function renameTo(name: string) {
+        await render();
+        (target.querySelector('.filename-editable') as HTMLButtonElement).click();
+        flushSync();
+        const input = target.querySelector<HTMLInputElement>('.filename-input');
+        type(input, name);
+        input?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await settle();
+    }
+
+    it.each(['sub\\c.jpg', 'sub/c.jpg'])('a path is refused as a name: %s', async (name) => {
+        await renameTo(name);
+
+        expect(renameCalls).toEqual([]);
+        expect(target.textContent).toContain('errors.file.nameInvalid');
+    });
+
+    it('undo and redo of a rename in another folder leave the selected file shown', async () => {
+        const steps: string[] = [];
+        renamed = {
+            path: 'C:/photos/c.jpg',
+            replaced: false,
+            undo: async () => void steps.push('undo'),
+            redo: async () => void steps.push('redo')
+        };
+        const load = vi.spyOn(imageStore, 'load').mockResolvedValue(undefined);
+        await renameTo('c.jpg');
+        expect(galleryStore.currentImage?.path).toBe('C:/photos/c.jpg');
+
+        galleryStore.state.images = [entry('D:/other/z.jpg')];
+        flushSync();
+        load.mockClear();
+        await historyStore.undo();
+        await historyStore.redo();
+
+        expect(steps).toEqual(['undo', 'redo']);
+        expect(galleryStore.currentImage?.path).toBe('D:/other/z.jpg');
+        expect(load).not.toHaveBeenCalled();
+        load.mockRestore();
     });
 
     describe('file dates', () => {

@@ -27,7 +27,8 @@
     import {
         setWindowSeeThrough,
         setWindowFullscreen,
-        toggleWindowMaximize
+        toggleWindowMaximize,
+        type FileRevision
     } from '#lib/services/tauri/index.js';
     import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
     import { BusyIndicator } from '#lib/components/ui/index.js';
@@ -222,8 +223,8 @@
         }
     }
 
-    async function performDelete(path: string): Promise<DeletionRef> {
-        const info = await deleteToTrash(path);
+    async function performDelete(path: string, expected?: FileRevision): Promise<DeletionRef> {
+        const info = await deleteToTrash(path, { expected });
 
         galleryStore.removeImage(path);
         const newCurrentImage = galleryStore.currentImage;
@@ -243,15 +244,18 @@
         busy = { label: $t('toast.deleting') };
         try {
             const path = currentImage.path;
-            // Redo deletes anew, and the next undo restores that deletion.
+            // Redo deletes only the file undo restored, and the next undo restores that deletion.
             let deletion = await performDelete(path);
+            let restored: FileRevision | null = null;
 
             const historyId = historyStore.push({
                 type: 'delete',
-                undo: () => restoreDeleted([deletion]),
+                undo: async () => {
+                    restored = await restoreDeleted(deletion);
+                },
                 redo: async () => {
                     try {
-                        deletion = await performDelete(path);
+                        deletion = await performDelete(path, restored ?? undefined);
                     } catch (e) {
                         toast.error(`${$t('toast.deleteFailed')}: ${errorText(e)}`);
                         throw e;

@@ -21,8 +21,13 @@ export function isCancelled(error: unknown): boolean {
 }
 
 /** The destination already exists; the user is asked what to do. */
-export function isFileExists(error: unknown): boolean {
+export function isFileExists(error: unknown): error is BackendError {
     return isBackendError(error) && error.code === 'file.exists';
+}
+
+/** The file is no longer the version the operation was meant for, and was left alone. */
+export function isFileOutdated(error: unknown): boolean {
+    return isBackendError(error) && error.code === 'file.outdated';
 }
 
 /**

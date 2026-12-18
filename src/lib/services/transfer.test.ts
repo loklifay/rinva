@@ -197,6 +197,64 @@ describe('a batch with taken names', () => {
     });
 });
 
+describe('a replacement covers only the file the user was asked about', () => {
+    const OUTDATED = { code: 'file.outdated', params: { name: 'a.jpg' }, detail: 'outdated' };
+
+    /** The occupant changes to the next version each time it is about to be trashed. */
+    function changingOccupant(disk: ReturnType<typeof fakeDisk>, versions: string[]) {
+        const asked: (string | undefined)[] = [];
+        disk.deps.perform = async (_source, target) => {
+            if (!disk.files.has(target)) return target;
+            throw { ...EXISTS, params: { name: 'a.jpg', revision: versions[0] } };
+        };
+        const trash = disk.deps.trash;
+        disk.deps.trash = async (target, expected) => {
+            asked.push(expected);
+            if (versions.length > 1) versions.shift();
+            if (expected !== versions[0]) throw OUTDATED;
+            await trash(target);
+        };
+        return asked;
+    }
+
+    it('a file changed after the question is asked about again, even after "all"', async () => {
+        const disk = fakeDisk(
+            ['D:\\dst\\a.jpg'],
+            [
+                { action: 'replace', applyToAll: true },
+                { action: 'replace', applyToAll: false }
+            ]
+        );
+        const asked = changingOccupant(disk, ['first', 'second']);
+
+        const outcome = await runTransfer(steps, disk.deps);
+
+        expect(disk.questions).toHaveLength(2);
+        expect(asked).toEqual(['first', 'second']);
+        expect(outcome.done[0].replaced).toEqual(['D:\\dst\\a.jpg']);
+    });
+
+    it('a folder is never sent to the trash, not even by "Replace" for all', async () => {
+        const disk = fakeDisk(
+            ['D:\\dst\\a.jpg', 'D:\\dst\\b.jpg'],
+            [
+                { action: 'replace', applyToAll: true },
+                { action: 'skip', applyToAll: false }
+            ]
+        );
+        const perform = disk.deps.perform;
+        disk.deps.perform = async (source, target) => {
+            if (target === 'D:\\dst\\b.jpg') throw { ...EXISTS, params: { folder: 'true' } };
+            return await perform(source, target);
+        };
+
+        await runTransfer(steps.slice(0, 2), disk.deps);
+
+        expect(disk.questions.map(({ folder }) => folder)).toEqual([undefined, true]);
+        expect(disk.trashed).toEqual(['D:\\dst\\a.jpg']);
+    });
+});
+
 describe('a replacement after which the step did not complete', () => {
     it('a failed operation restores the replaced file', async () => {
         const disk = fakeDisk(['D:\\dst\\a.jpg'], [{ action: 'replace', applyToAll: false }]);
@@ -435,6 +493,25 @@ describe('parallel steps', () => {
             'D:\\dst\\d.jpg',
             'D:\\dst\\e.jpg'
         ]);
+    });
+
+    it('"Cancel" during another step\'s replacement restores the file and does not retry', async () => {
+        const disk = fakeDisk(
+            ['D:\\dst\\a.jpg', 'D:\\dst\\b.jpg'],
+            [{ action: 'replace', applyToAll: false }, { action: 'cancel' }]
+        );
+        const trash = disk.deps.trash;
+        disk.deps.trash = async (target) => {
+            await trash(target);
+            await vi.waitFor(() => expect(disk.questions).toHaveLength(2));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        };
+
+        const outcome = await runTransfer(many.slice(0, 2), { ...disk.deps, concurrency: 2 });
+
+        expect(outcome.cancelled).toBe(true);
+        expect(outcome.done).toEqual([]);
+        expect(disk.restored).toEqual(['D:\\dst\\a.jpg']);
     });
 
     it('"Cancel" asks no pending questions and starts no new steps', async () => {

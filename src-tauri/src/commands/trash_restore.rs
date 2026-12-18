@@ -1,6 +1,7 @@
 use crate::commands::batch::FileFailure;
+use crate::commands::file_ops::{refuse_unclaimed_sidecar, with_sidecar_names};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::{FileRevision, OwnEdits};
+use crate::file_edit::{FileEditSet, FileRevision, OwnEdits};
 use crate::utils::path_compare_key;
 use crate::xmp::SidecarNaming;
 use parking_lot::RwLock;
@@ -21,18 +22,20 @@ pub struct DeletedImageInfo {
     /// Second the deletion started. With `deleted_at` it bounds the recycle bin entry of this
     /// deletion, so a later deletion of the same path is not restored in its place.
     pub started_at: u64,
-    /// Second the deletion ended, after its sidecars.
+    /// Second the image itself was deleted, before its sidecars.
     pub deleted_at: u64,
     pub size: u64,
+    /// Version deleted, which tells it from another file of this path deleted in the same second.
+    pub revision: Option<FileRevision>,
 }
 
-/// Which deletion to restore: its path and the seconds bounding it ([`DeletedImageInfo`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletionRef {
     pub original_path: String,
     pub started_at: u64,
     pub deleted_at: u64,
+    pub revision: Option<FileRevision>,
 }
 
 impl DeletionRef {
@@ -41,6 +44,7 @@ impl DeletionRef {
             original_path: info.original_path.clone(),
             started_at: info.started_at,
             deleted_at: info.deleted_at,
+            revision: info.revision,
         }
     }
 
@@ -66,7 +70,14 @@ pub struct DeletedItemsState(RwLock<Vec<Deletion>>);
 /// its own sidecar from a same-named one deleted separately; the frontend never sees them.
 struct Deletion {
     info: DeletedImageInfo,
-    companions: Vec<std::path::PathBuf>,
+    sidecars: TrashedSidecars,
+}
+
+#[derive(Clone, Default)]
+struct TrashedSidecars {
+    paths: Vec<PathBuf>,
+    /// Second the last of them was deleted.
+    finished_at: u64,
 }
 
 /// With `expected`, another version of the file is refused, as in [`trash_image`], but one made
@@ -83,7 +94,7 @@ pub async fn delete_with_restore_info(
 
     let path_clone = path.clone();
 
-    let (name, size, started_at, trashed) = crate::blocking::spawn(move || {
+    let (name, size, trashed) = crate::blocking::spawn(move || {
         let path_obj = Path::new(&path_clone);
         let name = path_obj
             .file_name()
@@ -92,12 +103,11 @@ pub async fn delete_with_restore_info(
             .to_string();
         let size = std::fs::metadata(&path_clone).map(|m| m.len()).unwrap_or(0);
 
-        let started_at = unix_now();
         let expected = expected
             .as_ref()
             .map(|revision| (revision, OwnEdits::Accept));
         let trashed = trash_image_with(&path_clone, expected, |target| trash::delete(target))?;
-        Ok::<_, CommandError>((name, size, started_at, trashed))
+        Ok::<_, CommandError>((name, size, trashed))
     })
     .await
     .context("Task failed")??;
@@ -106,10 +116,10 @@ pub async fn delete_with_restore_info(
         original_path: path,
         name,
         thumbnail,
-        started_at,
-        // Taken after the sidecars are trashed: restore uses it as the upper bound of the window.
-        deleted_at: unix_now(),
+        started_at: trashed.started_at,
+        deleted_at: trashed.deleted_at,
         size,
+        revision: trashed.revision,
     };
 
     let key = path_compare_key(Path::new(&info.original_path));
@@ -117,7 +127,7 @@ pub async fn delete_with_restore_info(
     items.retain(|i| path_compare_key(Path::new(&i.info.original_path)) != key);
     items.push(Deletion {
         info: info.clone(),
-        companions: trashed.companions,
+        sidecars: trashed.sidecars,
     });
 
     // A zero cap would evict the entry just added, which the command returns.
@@ -149,38 +159,56 @@ pub(crate) fn trash_image(
     Ok(trash_image_with(path, expected, |target| trash::delete(target))?.failures)
 }
 
-/// Result of [`trash_image_with`]: sidecars trashed after the image and those left in place.
 struct Trashed {
-    companions: Vec<std::path::PathBuf>,
+    started_at: u64,
+    deleted_at: u64,
+    revision: Option<FileRevision>,
+    sidecars: TrashedSidecars,
     failures: Vec<FileFailure>,
 }
 
 /// [`trash_image`] with an injectable delete. Sidecars are collected before the image goes, as
-/// `<stem>.xmp` is its own only while it is the sole image with that stem, and are trashed
-/// strictly after it; [`companions_of`] relies on that order.
+/// `<stem>.xmp` is its own only while no other image has that stem, and trashed after it, as
+/// [`companions_of`] expects. Refuses a folder, which the shell would take with its contents.
 fn trash_image_with(
     path: &str,
     expected: Option<(&FileRevision, OwnEdits)>,
     delete: impl Fn(&Path) -> Result<(), trash::Error>,
 ) -> CommandResult<Trashed> {
     let _edit = crate::file_edit::FileEdit::begin(path);
+    let image = Path::new(path);
+    if image.is_dir() {
+        return Err(CommandError::new(
+            ErrorCode::PathNotAllowed,
+            format!("{path} is a folder, not an image"),
+        ));
+    }
     if let Some((expected, own_edits)) = expected {
-        expected.ensure_current(Path::new(path), own_edits)?;
+        expected.ensure_current(image, own_edits)?;
     }
     let _own = crate::own_writes::begin([path]);
     let companions = crate::xmp::companions(path);
-    delete(Path::new(path)).context("Failed to delete")?;
-    let mut trashed = Trashed {
-        companions: Vec::new(),
-        failures: Vec::new(),
-    };
+    let revision = FileRevision::of(image).ok();
+    let started_at = unix_now();
+    delete(image).context("Failed to delete")?;
+    let deleted_at = unix_now();
+
+    let mut sidecars = TrashedSidecars::default();
+    let mut failures = Vec::new();
     for (sidecar, _) in companions {
         match trash_companion(&sidecar, &delete) {
-            Some(failure) => trashed.failures.push(failure),
-            None => trashed.companions.push(sidecar),
+            Some(failure) => failures.push(failure),
+            None => sidecars.paths.push(sidecar),
         }
     }
-    Ok(trashed)
+    sidecars.finished_at = unix_now();
+    Ok(Trashed {
+        started_at,
+        deleted_at,
+        revision,
+        sidecars,
+        failures,
+    })
 }
 
 /// Trashes a sidecar after its image so it is not inherited by a new file of the same name.
@@ -201,67 +229,92 @@ fn trash_companion(
     })
 }
 
-/// The recycle bin entry of this deletion: its path, deleted within its seconds. A later deletion
-/// of the same path, from Explorer or of a newer file, is someone else's.
+/// The recycle bin entry deleted from its path within its seconds. The version settles entries of
+/// one second, and `None` is returned when it does not.
 fn deletion_in_trash<'a>(items: &'a [TrashItem], deletion: &DeletionRef) -> Option<&'a TrashItem> {
     let key = path_compare_key(Path::new(&deletion.original_path));
     let started_at = i64::try_from(deletion.started_at).ok()?;
     let deleted_at = i64::try_from(deletion.deleted_at).ok()?;
-    items
+    let candidates = items.iter().filter(|item| {
+        path_compare_key(&item.original_path()) == key
+            && (started_at..=deleted_at).contains(&item.time_deleted)
+    });
+    let Some(revision) = deletion.revision else {
+        return sole(candidates);
+    };
+    let versions: Vec<_> = candidates
+        .map(|item| (item, FileRevision::of(Path::new(&item.id)).ok()))
+        .collect();
+    let exact = versions
         .iter()
-        .filter(|item| {
-            path_compare_key(&item.original_path()) == key
-                && (started_at..=deleted_at).contains(&item.time_deleted)
-        })
-        .max_by_key(|item| item.time_deleted)
+        .find(|(_, version)| *version == Some(revision));
+    match exact {
+        Some((item, _)) => Some(item),
+        // File systems without stable file indexes renumber a file moved into the bin.
+        None => sole(
+            versions
+                .into_iter()
+                .filter(|(_, version)| version.is_none_or(|version| version.looks_like(revision)))
+                .map(|(item, _)| item),
+        ),
+    }
 }
 
-/// What the history knows about an image deletion.
-struct KnownDeletion<'a> {
-    /// Sidecars this deletion trashed.
-    companions: &'a [PathBuf],
-    /// Second the deletion ended, after all sidecars.
-    finished_at: i64,
+fn sole<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
 }
 
-/// Sidecars trashed by the same deletion as `main`, one per name. A same-named sidecar deleted
-/// before the image is foreign ([`trash_image_with`]); the closest candidate wins, as the trash
-/// has one-second precision. With a history entry only its sidecars up to the deletion end
-/// qualify; without one, both [`SidecarNaming`] names within [`COMPANION_WINDOW_SECS`].
+/// Sidecars trashed by the same deletion as `main`, one per name, the closest one, and the recorded
+/// ones that have left the bin. With a history entry only its sidecars qualify, without one both
+/// [`SidecarNaming`] names within [`COMPANION_WINDOW_SECS`] after the image.
 fn companions_of<'a>(
     items: &'a [TrashItem],
     main: &TrashItem,
-    known: Option<&KnownDeletion<'_>>,
-) -> Vec<&'a TrashItem> {
-    let image = main.original_path().to_string_lossy().into_owned();
-    let (keys, latest): (std::collections::BTreeSet<String>, i64) = match known {
-        Some(known) => (
-            known
-                .companions
-                .iter()
-                .map(|path| path_compare_key(path))
-                .collect(),
-            known.finished_at,
+    recorded: Option<&TrashedSidecars>,
+) -> (Vec<&'a TrashItem>, Vec<PathBuf>) {
+    let (paths, latest) = match recorded {
+        Some(recorded) => (
+            recorded.paths.clone(),
+            i64::try_from(recorded.finished_at).unwrap_or(i64::MAX),
         ),
-        None => (
-            [SidecarNaming::FullName, SidecarNaming::BaseName]
-                .into_iter()
-                .map(|naming| path_compare_key(&naming.path_for(&image)))
-                .collect(),
-            main.time_deleted + COMPANION_WINDOW_SECS,
-        ),
+        None => {
+            let image = main.original_path().to_string_lossy().into_owned();
+            let mut paths = [SidecarNaming::FullName, SidecarNaming::BaseName]
+                .map(|naming| naming.path_for(&image))
+                .to_vec();
+            paths.dedup();
+            (paths, main.time_deleted + COMPANION_WINDOW_SECS)
+        }
     };
-    keys.into_iter()
-        .filter_map(|key| {
-            items
-                .iter()
-                .filter(|item| {
-                    path_compare_key(&item.original_path()) == key
-                        && (main.time_deleted..=latest).contains(&item.time_deleted)
-                })
-                .min_by_key(|item| item.time_deleted)
-        })
-        .collect()
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for path in paths {
+        let key = path_compare_key(&path);
+        let companion = items
+            .iter()
+            .filter(|item| {
+                path_compare_key(&item.original_path()) == key
+                    && (main.time_deleted..=latest).contains(&item.time_deleted)
+            })
+            .min_by_key(|item| item.time_deleted);
+        match companion {
+            Some(companion) => found.push(companion),
+            None if recorded.is_some() => missing.push(path),
+            None => {}
+        }
+    }
+    (found, missing)
+}
+
+fn sidecar_left_the_bin(sidecar: &Path) -> FileFailure {
+    FileFailure {
+        path: sidecar.to_string_lossy().into_owned(),
+        error: CommandError::new(
+            ErrorCode::NothingToRestore,
+            format!("{} is no longer in the recycle bin", sidecar.display()),
+        ),
+    }
 }
 
 /// Restores a sidecar in a call separate from the image: `restore_all` checks collisions for
@@ -278,11 +331,15 @@ fn restore_companion(companion: TrashItem) -> Option<FileFailure> {
 
 /// Recycle bin entries among which `deletion` and its sidecars are looked up: those of its own
 /// seconds, or the whole bin when the deletion is not among them.
-fn bin_entries(deletion: &DeletionRef) -> Result<Vec<TrashItem>, trash::Error> {
+fn bin_entries(
+    deletion: &DeletionRef,
+    recorded: Option<&TrashedSidecars>,
+) -> Result<Vec<TrashItem>, trash::Error> {
     #[cfg(windows)]
     {
         let started_at = i64::try_from(deletion.started_at).unwrap_or(i64::MAX);
-        let latest = i64::try_from(deletion.deleted_at)
+        let finished_at = recorded.map_or(0, |recorded| recorded.finished_at);
+        let latest = i64::try_from(deletion.deleted_at.max(finished_at))
             .unwrap_or(i64::MAX)
             .saturating_add(COMPANION_WINDOW_SECS);
         let original = Path::new(&deletion.original_path);
@@ -293,7 +350,7 @@ fn bin_entries(deletion: &DeletionRef) -> Result<Vec<TrashItem>, trash::Error> {
         }
     }
     #[cfg(not(windows))]
-    let _ = deletion;
+    let _ = (deletion, recorded);
     trash::os_limited::list()
 }
 
@@ -311,71 +368,81 @@ fn remove_from_history(state: &tauri::State<'_, DeletedItemsState>, deletion: &D
     state.0.write().retain(|i| !deletion.is(&i.info));
 }
 
-/// Sidecars and end time of this deletion, if the history still holds it.
-fn recorded_deletion(
+fn recorded_sidecars(
     state: &tauri::State<'_, DeletedItemsState>,
     deletion: &DeletionRef,
-) -> Option<(Vec<PathBuf>, i64)> {
+) -> Option<TrashedSidecars> {
     let items = state.0.read();
     let recorded = items.iter().find(|i| deletion.is(&i.info))?;
-    Some((
-        recorded.companions.clone(),
-        i64::try_from(recorded.info.deleted_at).ok()?,
-    ))
+    Some(recorded.sidecars.clone())
 }
 
-/// Restores exactly this deletion with its sidecars, or refuses with `NothingToRestore` when
-/// its entry has left the recycle bin. Returns the sidecars that failed to restore.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Restored {
+    /// Version of the restored file, for deleting it again. `None` if it could not be read.
+    pub revision: Option<FileRevision>,
+    pub sidecar_failures: Vec<FileFailure>,
+}
+
+/// Restores exactly this deletion with its sidecars, or refuses with `NothingToRestore`. An `.xmp`
+/// that appeared under the image's name meanwhile is refused with `FileExists`, as the image would
+/// take it over.
 #[tauri::command]
 pub async fn restore_from_trash(
     state: tauri::State<'_, DeletedItemsState>,
     deletion: DeletionRef,
-) -> CommandResult<Vec<FileFailure>> {
-    let recorded = recorded_deletion(&state, &deletion);
+) -> CommandResult<Restored> {
+    let recorded = recorded_sidecars(&state, &deletion);
     let wanted = deletion.clone();
-
-    let sidecar_failures = crate::blocking::spawn(move || {
-        let items = bin_entries(&wanted).context("Failed to list trash")?;
-
-        let item = deletion_in_trash(&items, &wanted).ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::NothingToRestore,
-                format!(
-                    "The deletion of {} is no longer in the recycle bin",
-                    wanted.original_path
-                ),
-            )
-        })?;
-        let known = recorded
-            .as_ref()
-            .map(|(companions, finished_at)| KnownDeletion {
-                companions,
-                finished_at: *finished_at,
-            });
-        let companions: Vec<TrashItem> = companions_of(&items, item, known.as_ref())
-            .into_iter()
-            .cloned()
-            .collect();
-        let _own = crate::own_writes::begin(
-            std::iter::once(item.original_path())
-                .chain(companions.iter().map(TrashItem::original_path)),
-        );
-
-        trash::os_limited::restore_all(std::iter::once(item.clone()))
-            .context("Failed to restore")?;
-
-        Ok::<_, CommandError>(
-            companions
-                .into_iter()
-                .filter_map(restore_companion)
-                .collect(),
-        )
-    })
-    .await
-    .context("Task failed")??;
+    let restored = crate::blocking::spawn(move || restore_deletion(&wanted, recorded.as_ref()))
+        .await
+        .context("Task failed")??;
 
     remove_from_history(&state, &deletion);
-    Ok(sidecar_failures)
+    Ok(restored)
+}
+
+fn restore_deletion(
+    deletion: &DeletionRef,
+    recorded: Option<&TrashedSidecars>,
+) -> CommandResult<Restored> {
+    let original = Path::new(&deletion.original_path);
+    let _edit = FileEditSet::begin(with_sidecar_names(original));
+    let items = bin_entries(deletion, recorded).context("Failed to list trash")?;
+
+    let item = deletion_in_trash(&items, deletion).ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::NothingToRestore,
+            format!(
+                "The deletion of {} is no longer in the recycle bin",
+                deletion.original_path
+            ),
+        )
+    })?;
+    refuse_unclaimed_sidecar(original)?;
+    let (companions, missing) = companions_of(&items, item, recorded);
+    let _own = crate::own_writes::begin(
+        std::iter::once(item)
+            .chain(companions.iter().copied())
+            .map(TrashItem::original_path),
+    );
+
+    let revision = FileRevision::across_rename(Path::new(&item.id), || {
+        trash::os_limited::restore_all(std::iter::once(item.clone()))
+    })
+    .context("Failed to restore")?;
+
+    let sidecar_failures = companions
+        .into_iter()
+        .cloned()
+        .filter_map(restore_companion)
+        .chain(missing.iter().map(|path| sidecar_left_the_bin(path)))
+        .collect();
+    Ok(Restored {
+        revision,
+        sidecar_failures,
+    })
 }
 
 #[tauri::command]
@@ -389,10 +456,10 @@ pub async fn restore_last_deleted(
 
     match last_item {
         Some(item) => {
-            let sidecar_failures = restore_from_trash(state, DeletionRef::of(&item)).await?;
+            let restored = restore_from_trash(state, DeletionRef::of(&item)).await?;
             Ok(TrashOutcome {
                 item,
-                sidecar_failures,
+                sidecar_failures: restored.sidecar_failures,
             })
         }
         None => Err(CommandError::new(
@@ -426,7 +493,42 @@ mod tests {
             original_path: path.to_string(),
             started_at,
             deleted_at,
+            revision: None,
         }
+    }
+
+    #[test]
+    fn the_deleted_version_settles_deletions_of_the_same_second() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let in_bin = |name: &str, content: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).expect("write bin content");
+            TrashItem {
+                id: path.into_os_string(),
+                ..deleted("C:\\photos\\IMG.png", 900)
+            }
+        };
+        let items = [
+            in_bin("$RAAAAAA.png", b"own"),
+            in_bin("$RBBBBBB.png", b"other file"),
+        ];
+        let unknown = deletion("C:\\photos\\IMG.png", 900, 900);
+        let own = DeletionRef {
+            revision: FileRevision::of(Path::new(&items[0].id)).ok(),
+            ..unknown.clone()
+        };
+
+        assert_eq!(deletion_in_trash(&items, &own), Some(&items[0]));
+        assert_eq!(
+            deletion_in_trash(&items[1..], &own),
+            None,
+            "with its own entry gone, another file must not be taken instead"
+        );
+        assert_eq!(
+            deletion_in_trash(&items, &unknown),
+            None,
+            "an ambiguous deletion must be refused"
+        );
     }
 
     #[test]
@@ -458,7 +560,7 @@ mod tests {
         let main =
             deletion_in_trash(&items, &deletion("c:/photos/img.NEF", 900, 901)).expect("image");
         assert_eq!(main.time_deleted, 900);
-        let companions = companions_of(&items, main, None);
+        let (companions, _) = companions_of(&items, main, None);
         assert_eq!(
             companions
                 .iter()
@@ -471,7 +573,7 @@ mod tests {
             .iter()
             .find(|item| item.time_deleted == 500)
             .expect("earlier image");
-        assert!(companions_of(&items, earlier, None).is_empty());
+        assert!(companions_of(&items, earlier, None).0.is_empty());
     }
 
     #[test]
@@ -483,7 +585,7 @@ mod tests {
 
         let main =
             deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 900)).expect("image");
-        assert!(companions_of(&items, main, None).is_empty());
+        assert!(companions_of(&items, main, None).0.is_empty());
     }
 
     #[test]
@@ -496,20 +598,29 @@ mod tests {
         ];
         let main =
             deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 906)).expect("image");
-        let trashed = [PathBuf::from("C:\\photos\\IMG.nef.xmp")];
-        let known = KnownDeletion {
-            companions: &trashed,
+        let own = PathBuf::from("C:\\photos\\IMG.nef.xmp");
+        let recorded = TrashedSidecars {
+            paths: vec![own.clone()],
             finished_at: 906,
         };
 
-        let companions = companions_of(&items, main, Some(&known));
+        let (companions, missing) = companions_of(&items, main, Some(&recorded));
 
         assert_eq!(
             companions
                 .iter()
                 .map(|item| (item.original_path(), item.time_deleted))
                 .collect::<Vec<_>>(),
-            [(trashed[0].clone(), 905)]
+            [(own.clone(), 905)]
+        );
+        assert!(missing.is_empty());
+
+        let (companions, missing) = companions_of(&items[..1], main, Some(&recorded));
+        assert!(companions.is_empty());
+        assert_eq!(
+            missing,
+            [own],
+            "a recorded sidecar that left the bin is reported"
         );
     }
 
@@ -524,6 +635,7 @@ mod tests {
         let main =
             deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 901)).expect("image");
         let mut restored: Vec<_> = companions_of(&items, main, None)
+            .0
             .iter()
             .map(|item| item.original_path())
             .collect();
@@ -556,7 +668,7 @@ mod tests {
         assert!(sidecar.exists(), "the shared sidecar must remain");
 
         let trashed = trash_image_with(&raw.to_string_lossy(), None, remove).expect("trash raw");
-        assert_eq!(trashed.companions, std::slice::from_ref(&sidecar));
+        assert_eq!(trashed.sidecars.paths, std::slice::from_ref(&sidecar));
         assert!(!raw.exists());
         assert!(
             !sidecar.exists(),
@@ -583,6 +695,25 @@ mod tests {
 
         assert_eq!(error.code(), ErrorCode::FileOutdated);
         assert!(image.exists(), "the edited file must stay in place");
+    }
+
+    #[test]
+    fn a_folder_under_an_image_name_is_not_trashed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("b.jpg");
+        std::fs::create_dir(&folder).expect("create folder");
+        std::fs::write(folder.join("inside.jpg"), b"pixels").expect("write inside");
+
+        let error = trash_image_with(&folder.to_string_lossy(), None, |target| {
+            std::fs::remove_dir_all(target).map_err(|error| trash::Error::Unknown {
+                description: error.to_string(),
+            })
+        })
+        .err()
+        .expect("a folder must not be trashed as an image");
+
+        assert_eq!(error.code(), ErrorCode::PathNotAllowed);
+        assert!(folder.join("inside.jpg").exists());
     }
 
     /// A scanned duplicate rated since is no longer the scanned file, while undoing a copy
@@ -646,7 +777,7 @@ mod tests {
 
         assert!(!image.exists(), "the image must go to the recycle bin");
         assert!(
-            trashed.companions.is_empty(),
+            trashed.sidecars.paths.is_empty(),
             "the remaining sidecar is not part of the deletion"
         );
         assert_eq!(
@@ -684,6 +815,35 @@ mod tests {
 
         trash::os_limited::restore_all([found]).expect("restore");
         assert_eq!(std::fs::read(&image).expect("read"), b"pixels");
+    }
+
+    #[test]
+    #[ignore = "uses the real recycle bin"]
+    fn a_restore_waits_for_a_foreign_sidecar_to_go_and_returns_the_restored_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::utils::canonicalize_normalized(dir.path()).expect("canonicalize");
+        let image = dir.join("photo.tif");
+        std::fs::write(&image, b"pixels").expect("write image");
+        let path = image.to_string_lossy().into_owned();
+        let trashed = trash_image_with(&path, None, |target| trash::delete(target)).expect("trash");
+        let own = DeletionRef {
+            revision: trashed.revision,
+            ..deletion(&path, trashed.started_at, trashed.deleted_at)
+        };
+
+        for name in ["photo.tif.xmp", "photo.xmp"] {
+            let foreign = dir.join(name);
+            std::fs::write(&foreign, b"foreign marks").expect("write foreign sidecar");
+            let error = restore_deletion(&own, Some(&trashed.sidecars))
+                .expect_err("the image must not take the sidecar over");
+            assert_eq!(error.code(), ErrorCode::FileExists, "{name}");
+            assert!(!image.exists());
+            std::fs::remove_file(&foreign).expect("remove foreign sidecar");
+        }
+
+        let restored = restore_deletion(&own, Some(&trashed.sidecars)).expect("restore");
+        assert_eq!(std::fs::read(&image).expect("read"), b"pixels");
+        assert_eq!(restored.revision, FileRevision::of(&image).ok());
     }
 
     /// Thumbnails and scaled decoding run on Tokio blocking threads in the MTA, and deletes land

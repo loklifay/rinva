@@ -16,6 +16,10 @@ fn replacing(path: &Path) -> ExistingDestination {
     ExistingDestination::Replace(FileRevision::of(path).expect("revision"))
 }
 
+fn path_of(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 fn tmp_leftovers(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .into_iter()
@@ -1145,6 +1149,7 @@ async fn rename_does_not_overwrite_an_occupied_name() {
     let result = rename_file(
         source.to_string_lossy().to_string(),
         "occupied.png".to_string(),
+        None,
     )
     .await;
 
@@ -1171,9 +1176,11 @@ async fn rename_allows_changing_only_the_letter_case() {
     let renamed = rename_file(
         source.to_string_lossy().to_string(),
         "PHOTO.png".to_string(),
+        None,
     )
     .await
-    .expect("a case change must go through");
+    .expect("a case change must go through")
+    .path;
 
     assert!(renamed.ends_with("PHOTO.png"), "got: {renamed}");
     assert!(
@@ -1196,6 +1203,7 @@ async fn rename_takes_the_sidecar_along() {
     rename_file(
         source.to_string_lossy().to_string(),
         "sunset.nef".to_string(),
+        None,
     )
     .await
     .expect("rename");
@@ -1225,9 +1233,11 @@ async fn rename_takes_a_base_name_sidecar_along() {
     let renamed = rename_file(
         source.to_string_lossy().to_string(),
         "sunset.nef".to_string(),
+        None,
     )
     .await
-    .expect("rename");
+    .expect("rename")
+    .path;
 
     assert_eq!(
         std::fs::read(dir.path().join("sunset.xmp")).expect("read moved sidecar"),
@@ -1238,7 +1248,7 @@ async fn rename_takes_a_base_name_sidecar_along() {
         "the sidecar must not stay under the old stem"
     );
 
-    rename_file(renamed, "sunset.dng".to_string())
+    rename_file(renamed, "sunset.dng".to_string(), None)
         .await
         .expect("rename extension");
     assert_eq!(
@@ -1326,15 +1336,15 @@ async fn moving_back_takes_the_moved_file_but_not_its_replacement() {
     let moved = move_file(path(&source), path(&target), None)
         .await
         .expect("move");
-    let back = move_file(path(&target), path(&source), Some(moved.revision))
+    let back = move_file(path(&target), path(&source), moved.revision)
         .await
         .expect("the moved file goes back");
-    move_file(path(&source), path(&target), Some(back.revision))
+    move_file(path(&source), path(&target), back.revision)
         .await
         .expect("move again");
     std::fs::write(&target, b"replacement").expect("replace the moved file");
 
-    let error = move_file(path(&target), path(&source), Some(back.revision))
+    let error = move_file(path(&target), path(&source), back.revision)
         .await
         .expect_err("a replaced file must not be moved back");
 
@@ -1366,12 +1376,12 @@ async fn moving_back_takes_a_file_rated_in_the_app_but_not_its_later_replacement
         .expect("move");
     marks::write(&path(&target), &rating(2)).expect("rate");
     marks::write(&path(&target), &rating(4)).expect("rate again");
-    let back = move_file(path(&target), path(&source), Some(moved.revision))
+    let back = move_file(path(&target), path(&source), moved.revision)
         .await
         .expect("a file rated in the app goes back");
     assert_eq!(marks::read(&path(&source)), rating(4));
 
-    move_file(path(&source), path(&target), Some(back.revision))
+    move_file(path(&source), path(&target), back.revision)
         .await
         .expect("move again");
     marks::write(&path(&target), &rating(5)).expect("rate");
@@ -1379,7 +1389,7 @@ async fn moving_back_takes_a_file_rated_in_the_app_but_not_its_later_replacement
     std::fs::copy(&target, &replacement).expect("copy the rated file");
     std::fs::rename(&replacement, &target).expect("replace the rated file");
 
-    let error = move_file(path(&target), path(&source), Some(back.revision))
+    let error = move_file(path(&target), path(&source), back.revision)
         .await
         .expect_err("a file replaced by another program must not be moved back");
 
@@ -1583,6 +1593,7 @@ async fn rename_does_not_overwrite_an_occupied_sidecar_name() {
     let error = rename_file(
         source.to_string_lossy().to_string(),
         "target.tif".to_string(),
+        None,
     )
     .await
     .expect_err("a taken sidecar name must be refused");
@@ -1729,6 +1740,7 @@ async fn rename_refuses_an_orphaned_sidecar_at_the_target() {
     let error = rename_file(
         source.to_string_lossy().to_string(),
         "target.tif".to_string(),
+        None,
     )
     .await
     .expect_err("an orphaned sidecar must be refused");
@@ -1740,6 +1752,99 @@ async fn rename_refuses_an_orphaned_sidecar_at_the_target() {
     );
     assert!(source.exists(), "the source must stay in place");
     assert!(!dir.path().join("target.tif").exists());
+}
+
+#[tokio::test]
+async fn an_own_sidecar_does_not_let_a_name_take_an_orphaned_one_of_the_other_scheme() {
+    use rinva_lib::commands::file_ops::{duplicate_file, rename_file};
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("a.tif");
+    std::fs::write(&source, b"image").expect("write source");
+    std::fs::write(dir.path().join("a.tif.xmp"), b"own marks").expect("write sidecar");
+    for orphan in ["b.xmp", "a (2).xmp"] {
+        std::fs::write(dir.path().join(orphan), b"orphaned marks").expect("write orphan");
+    }
+
+    let error = rename_file(path_of(&source), "b.tif".to_string(), None)
+        .await
+        .expect_err("an orphaned sidecar must be refused");
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert!(source.exists(), "the source must stay in place");
+
+    let copy = duplicate_file(path_of(&source))
+        .await
+        .expect("duplicate")
+        .path;
+    assert!(copy.ends_with("a (3).tif"), "got: {copy}");
+}
+
+#[tokio::test]
+async fn batch_rename_refuses_a_name_that_would_inherit_a_shared_base_name_sidecar() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["d.tif", "1.jpg", "1.nef", "1.xmp"] {
+        std::fs::write(dir.path().join(name), name).expect("write file");
+    }
+    let entry = |from: &str, to: &str| BatchRenameEntry {
+        path: path_of(&dir.path().join(from)),
+        new_name: to.to_string(),
+        expected: None,
+    };
+
+    let refused = batch_rename(vec![
+        entry("d.tif", "1.tif"),
+        entry("1.jpg", "2.jpg"),
+        entry("1.nef", "3.nef"),
+    ])
+    .await
+    .expect("the command must return results, not an error as a whole");
+    assert!(
+        refused.iter().all(|r| !r.success),
+        "the sidecar of the leaving pair must not pass to a newcomer"
+    );
+    assert!(dir.path().join("d.tif").exists());
+
+    let results = batch_rename(vec![entry("1.jpg", "1.JPG"), entry("1.nef", "3.nef")])
+        .await
+        .expect("the command must return results, not an error as a whole");
+    assert!(
+        results.iter().all(|r| r.success),
+        "an image that shared the sidecar may keep its stem: {:?}",
+        results.iter().map(|r| r.error.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn renaming_back_takes_the_renamed_file_but_not_its_replacement() {
+    use rinva_lib::commands::file_ops::rename_file;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("a.png");
+    write_source(&source);
+    let target = dir.path().join("b.png");
+
+    let renamed = rename_file(path_of(&source), "b.png".to_string(), None)
+        .await
+        .expect("rename");
+    let back = rename_file(renamed.path, "a.png".to_string(), renamed.revision)
+        .await
+        .expect("the renamed file goes back");
+    let again = rename_file(back.path, "b.png".to_string(), back.revision)
+        .await
+        .expect("rename again");
+    std::fs::write(&target, b"replacement").expect("replace the renamed file");
+
+    let error = rename_file(again.path, "a.png".to_string(), again.revision)
+        .await
+        .expect_err("a replaced file must not be renamed back");
+
+    assert_eq!(error.code(), ErrorCode::FileOutdated);
+    assert_eq!(std::fs::read(&target).expect("re-read"), b"replacement");
+    assert!(!source.exists(), "nothing must arrive at the old name");
 }
 
 /// A Lightroom `<stem>.xmp` is read only for the sole image with that stem; otherwise it would

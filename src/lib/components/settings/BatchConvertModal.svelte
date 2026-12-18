@@ -7,7 +7,7 @@
     import { BatchRun } from '#lib/services/batch-run.svelte.js';
     import { logError } from '#lib/services/diagnostics.js';
     import { runTransfer } from '#lib/services/transfer.js';
-    import { replacedFiles } from '#lib/services/file-transfer.svelte.js';
+    import { replacedFiles, strandedIn } from '#lib/services/file-transfer.svelte.js';
     import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
     import { errorText } from '#lib/errors.js';
     import { samePath, splitExtension, withFileName } from '#lib/paths.js';
@@ -56,6 +56,7 @@
         open = false;
 
         const sidecarWarnings = new SidecarWarnings();
+        const replaced = replacedFiles(sidecarWarnings);
         let outcome;
         try {
             outcome = await runTransfer(steps, {
@@ -75,7 +76,7 @@
                     return destPath;
                 },
                 suggestName: suggestFreeName,
-                ...replacedFiles(sidecarWarnings),
+                ...replaced,
                 ask: askConflict,
                 stopped: () => run.cancelled,
                 onProgress: (done) => {
@@ -96,6 +97,7 @@
             { done: outcome.done.length, skipped: outcome.skipped, failed: run.failed },
             { sidecarWarnings }
         );
+        replaced.offerStranded(strandedIn(outcome.failed));
         onComplete?.();
     }
 </script>

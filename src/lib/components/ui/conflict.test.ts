@@ -91,14 +91,32 @@ describe('name conflict window', () => {
         });
     });
 
-    it('a taken name in the field disables renaming', () => {
-        void ask();
+    it.each(['PHOTO.jpg', 'sub\\new.jpg', 'sub/new.jpg'])(
+        'a taken name or a path in the field disables renaming: %s',
+        (name) => {
+            void ask();
 
-        nameField().value = 'PHOTO.jpg';
-        nameField().dispatchEvent(new Event('input', { bubbles: true }));
-        flushSync();
+            nameField().value = name;
+            nameField().dispatchEvent(new Event('input', { bubbles: true }));
+            flushSync();
 
-        expect(footerButton('fileTransfer.rename').disabled).toBe(true);
+            expect(footerButton('fileTransfer.rename').disabled).toBe(true);
+        }
+    );
+
+    it('a folder in the way offers no "Replace"', () => {
+        void ask({ ...QUESTION, folder: true });
+
+        const buttons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>('.modal-footer button')
+        );
+        expect(buttons.map((button) => button.textContent?.trim())).toEqual([
+            'fileTransfer.rename',
+            'fileTransfer.skip'
+        ]);
+        expect(document.querySelector('.conflict-message')?.textContent?.trim()).toBe(
+            'fileTransfer.folderMessage'
+        );
     });
 
     it('"Apply to all" is sent together with the answer', async () => {

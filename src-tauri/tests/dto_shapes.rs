@@ -7,9 +7,11 @@ use rinva_lib::commands::batch::{BatchEditOutcome, FileFailure};
 use rinva_lib::commands::duplicates::{
     DeleteDuplicatesOutcome, DuplicateGroup, DuplicateImage, ScanProgress, ScanRequest,
 };
-use rinva_lib::commands::file_ops::{ConvertSource, Converted, FileDates, FramePreview};
+use rinva_lib::commands::file_ops::{
+    ConvertSource, Converted, Copied, FileDates, FramePreview, Moved, Renamed,
+};
 use rinva_lib::commands::print::PaperSize;
-use rinva_lib::commands::trash_restore::{DeletedImageInfo, TrashOutcome};
+use rinva_lib::commands::trash_restore::{DeletedImageInfo, Restored, TrashOutcome};
 use rinva_lib::date_taken::{DateChange, DatePreview};
 use rinva_lib::error::{CommandError, ErrorCode};
 use rinva_lib::file_edit::FileRevision;
@@ -47,6 +49,7 @@ fn dto_shapes_snapshot() {
         started_at: 4,
         deleted_at: 5,
         size: 6,
+        revision: Some(FileRevision::try_from("1.2.3.4".to_string()).expect("revision")),
     };
 
     let duplicate_group = DuplicateGroup {
@@ -144,6 +147,24 @@ fn dto_shapes_snapshot() {
         sidecar_failures: vec![file_failure.clone()],
     };
 
+    let revision = || FileRevision::try_from("1.2.3.4".to_string()).ok();
+    let renamed = Renamed {
+        path: "C:\\photos\\b.jpg".into(),
+        revision: revision(),
+    };
+    let moved = Moved {
+        revision: revision(),
+        sidecar_failures: vec![file_failure.clone()],
+    };
+    let copied = Copied {
+        path: "C:\\photos\\b.jpg".into(),
+        revision: revision(),
+    };
+    let restored = Restored {
+        revision: revision(),
+        sidecar_failures: vec![file_failure.clone()],
+    };
+
     let delete_duplicates_outcome = DeleteDuplicatesOutcome {
         failed: vec!["C:\\photos\\b.jpg".into()],
         outdated: vec!["C:\\photos\\c.jpg".into()],
@@ -193,6 +214,10 @@ fn dto_shapes_snapshot() {
             "FileFailure": file_failure,
             "BatchEditOutcome": batch_edit_outcome,
             "TrashOutcome": trash_outcome,
+            "Restored": restored,
+            "Renamed": renamed,
+            "Moved": moved,
+            "Copied": copied,
             "DeleteDuplicatesOutcome": delete_duplicates_outcome,
             "DateChangeSet": date_changes[0],
             "DateChangeShift": date_changes[1],

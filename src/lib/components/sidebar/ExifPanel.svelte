@@ -11,7 +11,6 @@
         getExif,
         setExif,
         openUrl,
-        renameFile,
         getFileDates,
         getColorProfile,
         copyToClipboard,
@@ -21,7 +20,7 @@
     import { createFileDates, shownDateRows } from '#lib/services/file-date-editor.svelte.js';
     import { renameResolvingConflict } from '#lib/services/file-transfer.svelte.js';
     import { revealInExplorerReporting } from '#lib/services/file-actions.js';
-    import { fileNameOf } from '#lib/paths.js';
+    import { fileNameOf, isBareFileName } from '#lib/paths.js';
     import { historyStore } from '#lib/stores/history.svelte.js';
     import { formatDateTimeDisplay, formatFileSize } from '#lib/utils.js';
     import { errorText } from '#lib/errors.js';
@@ -351,47 +350,49 @@
             renameError = $t('errors.file.nameEmpty');
             return;
         }
+        if (!isBareFileName(editedName)) {
+            renameError = $t('errors.file.nameInvalid');
+            return;
+        }
 
         try {
             const oldPath = currentImage.path;
             const oldName = currentImage.name;
-            const result = await renameResolvingConflict(oldPath, editedName);
-            if (!result) {
+            const renamed = await renameResolvingConflict(oldPath, editedName);
+            if (!renamed) {
                 editingName = false;
                 editedName = oldName;
                 return;
             }
-            const newPath = result.path;
-            const newName = fileNameOf(newPath);
-            galleryStore.updateImagePath(oldPath, newPath, newName);
-            if (result.replaced) await galleryStore.syncDirectory();
-            await imageStore.load(newPath);
+            const newPath = renamed.path;
+            // The page loads the file that is selected, which may be in another folder by now.
+            const showRenamed = async (from: string, to: string) => {
+                galleryStore.updateImagePath(from, to, fileNameOf(to));
+                if (renamed.replaced) await galleryStore.syncDirectory();
+            };
+            await showRenamed(oldPath, newPath);
             editingName = false;
             renameError = '';
 
             // The history step reports its own failure reason; the Ctrl+Z handler cannot know it.
+            const reporting = (step: () => Promise<void>) => async () => {
+                try {
+                    await step();
+                } catch (e) {
+                    toast.error(`${$t('toast.renameFailed')}: ${errorText(e)}`);
+                    throw e;
+                }
+            };
             historyStore.push({
                 type: 'rename',
-                undo: async () => {
-                    try {
-                        const restoredPath = await renameFile(newPath, oldName);
-                        galleryStore.updateImagePath(newPath, restoredPath, oldName);
-                        await imageStore.load(restoredPath);
-                    } catch (e) {
-                        toast.error(`${$t('toast.renameFailed')}: ${errorText(e)}`);
-                        throw e;
-                    }
-                },
-                redo: async () => {
-                    try {
-                        const redoPath = await renameFile(oldPath, newName);
-                        galleryStore.updateImagePath(oldPath, redoPath, newName);
-                        await imageStore.load(redoPath);
-                    } catch (e) {
-                        toast.error(`${$t('toast.renameFailed')}: ${errorText(e)}`);
-                        throw e;
-                    }
-                }
+                undo: reporting(async () => {
+                    await renamed.undo();
+                    await showRenamed(newPath, oldPath);
+                }),
+                redo: reporting(async () => {
+                    await renamed.redo();
+                    await showRenamed(oldPath, newPath);
+                })
             });
         } catch (e) {
             renameError = errorText(e);

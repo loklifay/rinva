@@ -595,6 +595,7 @@
         "undoFailed": "Failed to undo the operation",
         "conflictTitle": "Name already taken",
         "conflictMessage": "The folder already has a file named “{name}”. What to do with the new one?",
+        "folderMessage": "“{name}” is the name of a folder, which a file cannot replace. Choose another name or skip the file.",
         "sidecarSharedMessage": "The folder has “{name}” with the same base name. Under this name, the sidecar “{sidecar}” with the rating and captions would be shared by both files and no longer read. Choose another name or skip the file.",
         "changedTitle": "File changed on disk",
         "changedMessage": "“{name}” was changed by another program after it was opened. Replace it with your version or save yours under a new name?",
@@ -1016,6 +1017,7 @@
         "restoreFailed": "Failed to restore image",
         "restoreFailedCount": "Failed to restore {count, plural, one {# file} other {# files}}: {error}",
         "restoreRetry": "Try again",
+        "leftInTrash": "{count, plural, one {The replaced file is still} other {The replaced files are still}} in the Recycle Bin: {names}",
         "clearHistory": "Clear history",
         "clearFailed": "Failed to clear deletion history"
     },

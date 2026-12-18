@@ -1,10 +1,12 @@
 use crate::atomic_write::{
-    Durability, TempExtension, TempFile, TempRole, create_temp_sibling, write_file_atomic_checked,
+    Durability, TempExtension, TempFile, TempRole, create_temp_sibling, write_beside,
 };
 use crate::commands::batch::FileFailure;
 use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::{FileEdit, FileEditSet, FileRevision, OwnEdits};
+use crate::file_edit::{
+    FileEdit, FileEditSet, FileRevision, OwnEdits, Replaces, file_name_param, name_taken,
+};
 use crate::frame_rewrite::{
     Encoding, ExactEdit, FrameEdit, frames_would_be_lost, replaces_frames,
     rewrite as rewrite_frames,
@@ -15,6 +17,7 @@ use crate::utils::{
     path_compare_key, resolve_output_path, validate_file_name,
 };
 use image::{DynamicImage, ImageFormat};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -34,28 +37,31 @@ fn validate_and_resolve_rename(path: &Path, new_name: &str) -> CommandResult<Pat
             "Path traversal detected: new path escapes parent directory",
         ));
     }
+    crate::read_only::deny_write(&new_path.to_string_lossy())?;
 
     Ok(new_path)
 }
 
-/// A name reserved with `create_new` (`O_EXCL`): Windows `rename` silently replaces a file that
-/// appears after an `exists()` check. The later rename overwrites the empty placeholder.
+/// A name reserved with `create_new` (`O_EXCL`), since Windows `rename` silently replaces a file
+/// that appears after an `exists()` check. Another program's file there is never replaced or
+/// removed.
 pub(crate) struct ReservedPath {
     path: PathBuf,
     committed: bool,
-    _own: crate::own_writes::OwnWrite,
+    /// The placeholder, then the file published over it. `None` if the version is unreadable.
+    holds: Option<FileRevision>,
 }
 
 impl ReservedPath {
     /// Reserves the name. A taken name is an answer to the user ("a file with this name exists"),
     /// not a failure, so `AlreadyExists` carries a `name` param for the translated message.
     pub(crate) fn claim(path: PathBuf) -> CommandResult<Self> {
-        let own = crate::own_writes::begin([&path]);
+        let _own = crate::own_writes::begin([&path]);
         match File::create_new(&path) {
-            Ok(_) => Ok(Self {
+            Ok(placeholder) => Ok(Self {
                 path,
                 committed: false,
-                _own: own,
+                holds: FileRevision::of_file(&placeholder).ok(),
             }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(name_taken(&path)),
             Err(e) => Err(CommandError::from(e).context("Failed to reserve destination name")),
@@ -82,6 +88,28 @@ impl ReservedPath {
         &self.path
     }
 
+    fn placeholder(&self) -> Option<Replaces> {
+        self.holds.map(Replaces::Placeholder)
+    }
+
+    /// The edit of the reserved name, which publishes only over the placeholder.
+    pub(crate) fn edit(&self) -> FileEdit {
+        FileEdit::begin(&self.path.to_string_lossy()).replacing(self.placeholder())
+    }
+
+    /// Publishes `staged` over the placeholder. Until [`ReservedPath::commit`] the reservation
+    /// removes the published file on drop.
+    fn publish(&mut self, staged: TempFile) -> CommandResult<()> {
+        self.ensure_placeholder()?;
+        self.holds = staged.commit(&self.path)?;
+        Ok(())
+    }
+
+    fn ensure_placeholder(&self) -> CommandResult<()> {
+        self.placeholder()
+            .map_or(Ok(()), |placeholder| placeholder.ensure_held(&self.path))
+    }
+
     /// The result is in place, so there is nothing left to clean up.
     pub(crate) fn commit(mut self) {
         self.committed = true;
@@ -90,26 +118,19 @@ impl ReservedPath {
 
 impl Drop for ReservedPath {
     fn drop(&mut self) {
-        if !self.committed {
+        if self.committed {
+            return;
+        }
+        let is_own = self.holds.is_none_or(|holds| {
+            FileRevision::of_existing(&self.path).is_ok_and(|current| {
+                current.is_some_and(|current| current == holds || holds.is_same_empty_file(current))
+            })
+        });
+        if is_own {
+            let _own = crate::own_writes::begin([&self.path]);
             let _ = std::fs::remove_file(&self.path);
         }
     }
-}
-
-/// The name is taken. The `name` param is substituted into the translated message.
-fn name_taken(path: &Path) -> CommandError {
-    CommandError::new(
-        ErrorCode::FileExists,
-        format!("Destination already exists: {}", path.to_string_lossy()),
-    )
-    .with("name", file_name_param(path))
-}
-
-fn file_name_param(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// `sidecar` would land next to `neighbor`, another image with its stem.
@@ -131,7 +152,8 @@ fn sidecar_shared(neighbor: &Path, sidecar: &Path) -> CommandError {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Moved {
-    pub revision: FileRevision,
+    /// `None` if it could not be read: the file is moved, but the move cannot be undone.
+    pub revision: Option<FileRevision>,
     pub sidecar_failures: Vec<FileFailure>,
 }
 
@@ -149,19 +171,18 @@ pub async fn move_file(
     crate::blocking::spawn(move || {
         let target = resolve_output_path(&to)?;
         let (_edit, moves) =
-            locked_with_sidecars(&[(PathBuf::from(&from), target.clone())], Transfer::Move)?;
+            locked_with_sidecars(&[(PathBuf::from(&from), target)], Transfer::Move)?;
         if let Some(expected) = expected {
             expected.ensure_current(Path::new(&from), OwnEdits::Accept)?;
         }
-        let sidecar_failures = match rename_together(&moves) {
-            Ok(()) => Vec::new(),
-            Err(failure) if failure.across_volumes => move_across_volumes(moves)?,
-            Err(failure) => return Err(failure.into_error()),
-        };
-        Ok(Moved {
-            revision: FileRevision::of(&target)?,
-            sidecar_failures,
-        })
+        match rename_together(&moves) {
+            Ok(revisions) => Ok(Moved {
+                revision: revisions.first().copied().flatten(),
+                sidecar_failures: Vec::new(),
+            }),
+            Err(failure) if failure.across_volumes => move_across_volumes(moves),
+            Err(failure) => Err(failure.into_error()),
+        }
     })
     .await?
 }
@@ -170,17 +191,8 @@ pub async fn move_file(
 #[derive(Debug, serde::Serialize)]
 pub struct Copied {
     pub path: String,
-    pub revision: FileRevision,
-}
-
-impl Copied {
-    /// Call while the set lock is still held, so the version is the one just published.
-    fn of(path: PathBuf) -> CommandResult<Self> {
-        Ok(Self {
-            revision: FileRevision::of(&path)?,
-            path: path.to_string_lossy().into_owned(),
-        })
-    }
+    /// `None` if it could not be read: the copy exists, but the copying cannot be undone.
+    pub revision: Option<FileRevision>,
 }
 
 fn is_cross_device(error: &std::io::Error) -> bool {
@@ -196,13 +208,13 @@ fn is_cross_device(error: &std::io::Error) -> bool {
 
 /// Sources move to staging names on their volume first, so a file saved under a source name
 /// meanwhile stays. If the image cannot be deleted, copies are removed and sources restored.
-fn move_across_volumes(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Vec<FileFailure>> {
+fn move_across_volumes(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Moved> {
     let _own = crate::own_writes::begin(moves.iter().map(|(source, _)| source));
-    let claimed = claim_targets(moves)?;
+    let mut claimed = claim_targets(moves)?;
     let staged = stage_beside(claimed.iter().map(|(source, _)| source.as_path()))?;
 
     let image_moved = claimed
-        .iter()
+        .iter_mut()
         .zip(&staged)
         .try_for_each(|((_, reserved), (_, staging))| {
             copy_onto(staging, reserved, Durability::Synced)
@@ -218,9 +230,7 @@ fn move_across_volumes(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Vec<File
         return Err(with_stranded(error, &restore_staged(&staged)));
     }
 
-    for (_, reserved) in claimed {
-        reserved.commit();
-    }
+    let revision = commit_targets(claimed);
     let mut stranded = Vec::new();
     for (sidecar, staging) in staged.into_iter().skip(1) {
         if let Err(error) = std::fs::remove_file(&staging) {
@@ -239,7 +249,10 @@ fn move_across_volumes(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Vec<File
             });
         }
     }
-    Ok(stranded)
+    Ok(Moved {
+        revision,
+        sidecar_failures: stranded,
+    })
 }
 
 /// Renames each source to a staging name beside it, returning `(source, staging)` pairs. On a
@@ -289,7 +302,11 @@ fn restore_staged(staged: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
 
 /// The reservation is not committed; the caller decides. The copy is reopened for writing since
 /// Windows rejects `FlushFileBuffers` on a read-only handle.
-fn copy_onto(source: &Path, reserved: &ReservedPath, durability: Durability) -> CommandResult<()> {
+fn copy_onto(
+    source: &Path,
+    reserved: &mut ReservedPath,
+    durability: Durability,
+) -> CommandResult<()> {
     let tmp = TempFile::beside(reserved.path(), TempExtension::Service)?;
     std::fs::copy(source, tmp.path())
         .map_err(|e| CommandError::from(e).context("Failed to copy file"))?;
@@ -300,18 +317,36 @@ fn copy_onto(source: &Path, reserved: &ReservedPath, durability: Durability) -> 
             .and_then(|copy| copy.sync_all())
             .map_err(|e| CommandError::from(e).context("Failed to sync the copy"))?;
     }
-    tmp.commit(reserved.path())
+    reserved.publish(tmp)
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct Renamed {
+    pub path: String,
+    pub revision: Option<FileRevision>,
+}
+
+/// `expected` works as in [`move_file`].
 #[tauri::command]
-pub async fn rename_file(path: String, new_name: String) -> CommandResult<String> {
+pub async fn rename_file(
+    path: String,
+    new_name: String,
+    expected: Option<FileRevision>,
+) -> CommandResult<Renamed> {
     crate::read_only::deny_write(&path)?;
-    crate::blocking::spawn(move || -> CommandResult<String> {
-        let new_path = validate_and_resolve_rename(Path::new(&path), &new_name)?;
+    crate::blocking::spawn(move || {
+        let source = PathBuf::from(&path);
+        let new_path = validate_and_resolve_rename(&source, &new_name)?;
         let (_edit, moves) =
-            locked_with_sidecars(&[(PathBuf::from(&path), new_path.clone())], Transfer::Move)?;
-        rename_together(&moves).map_err(RenameFailure::into_error)?;
-        Ok(new_path.to_string_lossy().into_owned())
+            locked_with_sidecars(&[(source.clone(), new_path.clone())], Transfer::Move)?;
+        if let Some(expected) = expected {
+            expected.ensure_current(&source, OwnEdits::Accept)?;
+        }
+        let revisions = rename_together(&moves).map_err(RenameFailure::into_error)?;
+        Ok(Renamed {
+            path: new_path.to_string_lossy().into_owned(),
+            revision: revisions.first().copied().flatten(),
+        })
     })
     .await?
 }
@@ -391,15 +426,21 @@ fn claim_numbered_copy(source: &Path) -> CommandResult<NumberedCopy> {
 type NumberedCopy = (PathBuf, Vec<(PathBuf, ReservedPath)>, FileEditSet);
 
 /// Copies the set all or nothing: reservations commit only after everything is published, and a
-/// dropped reservation removes its copy.
-fn copy_into(claimed: Vec<(PathBuf, ReservedPath)>) -> CommandResult<()> {
-    for (source, reserved) in &claimed {
+/// dropped reservation removes its copy. Returns the version of the image's copy.
+fn copy_into(mut claimed: Vec<(PathBuf, ReservedPath)>) -> CommandResult<Option<FileRevision>> {
+    for (source, reserved) in &mut claimed {
         copy_onto(source, reserved, Durability::Buffered)?;
     }
+    Ok(commit_targets(claimed))
+}
+
+/// Returns the version published under the image's name, which goes first in a set.
+fn commit_targets(claimed: Vec<(PathBuf, ReservedPath)>) -> Option<FileRevision> {
+    let revision = claimed.first().and_then(|(_, reserved)| reserved.holds);
     for (_, reserved) in claimed {
         reserved.commit();
     }
-    Ok(())
+    revision
 }
 
 /// Copies a file to `to`. A taken name, of the image or its sidecar, fails with `FileExists`;
@@ -412,8 +453,10 @@ pub async fn copy_file(from: String, to: String) -> CommandResult<Copied> {
         let target = resolve_output_path(&to)?;
         let (_edit, moves) =
             locked_with_sidecars(&[(PathBuf::from(&from), target.clone())], Transfer::Copy)?;
-        copy_into(claim_targets(moves)?)?;
-        Copied::of(target)
+        Ok(Copied {
+            revision: copy_into(claim_targets(moves)?)?,
+            path: target.to_string_lossy().into_owned(),
+        })
     })
     .await?
 }
@@ -423,8 +466,10 @@ pub async fn duplicate_file(path: String) -> CommandResult<Copied> {
     crate::read_only::deny_write(&path)?;
     crate::blocking::spawn(move || {
         let (target, claimed, _edit) = claim_numbered_copy(&resolve_output_path(&path)?)?;
-        copy_into(claimed)?;
-        Copied::of(target)
+        Ok(Copied {
+            revision: copy_into(claimed)?,
+            path: target.to_string_lossy().into_owned(),
+        })
     })
     .await?
 }
@@ -454,13 +499,21 @@ pub async fn suggest_free_name(path: String) -> CommandResult<String> {
 /// waits under, and the target.
 type StagedRename = (PathBuf, PathBuf, PathBuf);
 
-/// Rolls back and returns where the files that could not be restored are left. Two passes (back
-/// to staging names, then to originals), because one entry's target can be another's source.
-fn undo_renames(staged: &[StagedRename], committed: usize) -> Vec<PathBuf> {
+/// Rolls back in two passes, because one entry's target can be another's source, and returns the
+/// files left unrestored. A file another program put at a target in `published` is left alone.
+fn undo_renames(staged: &[StagedRename], published: &[Option<FileRevision>]) -> Vec<PathBuf> {
     let mut stuck = vec![false; staged.len()];
 
-    for (i, (_, tmp, target)) in staged[..committed].iter().enumerate().rev() {
-        stuck[i] = std::fs::rename(target, tmp).is_err();
+    for (i, ((_, tmp, target), version)) in staged.iter().zip(published).enumerate().rev() {
+        let returned = version
+            .map_or(Ok(()), |version| {
+                version.ensure_current(target, OwnEdits::Refuse)
+            })
+            .and_then(|()| rename_onto_free_name(target, tmp));
+        if let Err(error) = returned {
+            tracing::warn!("{} not rolled back: {error}", target.display());
+            stuck[i] = true;
+        }
     }
 
     let mut stranded = Vec::new();
@@ -479,13 +532,14 @@ fn undo_renames(staged: &[StagedRename], committed: usize) -> Vec<PathBuf> {
     stranded
 }
 
-/// Renames `from` to `to` unless `to` is taken. A plain Windows `rename` replaces the file
-/// another program may have created there.
-fn rename_onto_free_name(from: &Path, to: &Path) -> CommandResult<()> {
+/// A plain Windows `rename` would replace a file another program may have created at `to`. Returns
+/// the version of the renamed file.
+fn rename_onto_free_name(from: &Path, to: &Path) -> CommandResult<Option<FileRevision>> {
     let reserved = ReservedPath::claim(to.to_path_buf())?;
-    std::fs::rename(from, reserved.path())?;
+    reserved.ensure_placeholder()?;
+    let revision = FileRevision::across_rename(from, || std::fs::rename(from, reserved.path()))?;
     reserved.commit();
-    Ok(())
+    Ok(revision)
 }
 
 /// Adds the paths of files a rollback left under other names to the error.
@@ -520,10 +574,14 @@ impl RenameFailure {
         }
     }
 
-    fn after_undo(error: CommandError, staged: &[StagedRename], committed: usize) -> Self {
+    fn after_undo(
+        error: CommandError,
+        staged: &[StagedRename],
+        published: &[Option<FileRevision>],
+    ) -> Self {
         Self {
             error,
-            stranded: undo_renames(staged, committed),
+            stranded: undo_renames(staged, published),
             across_volumes: false,
         }
     }
@@ -538,24 +596,18 @@ fn existing_path_key(path: &Path) -> String {
     path_compare_key(&canonicalize_normalized(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-/// Adds `.xmp` sidecars ([`crate::xmp::companions`]) to a rename, move or copy set. They travel
-/// in the same permutation as their images, so swaps `A → B`, `B → A` cannot clobber them.
-/// An unclaimed sidecar at the target name conflicts ([`refuse_unclaimed_sidecar`]).
-/// Call under the path lock ([`locked_with_sidecars`]).
+/// Adds `.xmp` sidecars ([`crate::xmp::companions`]) to a set after its images. They travel in the
+/// same permutation, so swaps `A → B`, `B → A` cannot clobber them. Refuses to hand a sidecar to
+/// another image ([`SetLayout`]). Call under the path lock ([`locked_with_sidecars`]).
 fn with_sidecars(
     moves: &[(PathBuf, PathBuf)],
     transfer: Transfer,
 ) -> CommandResult<Vec<(PathBuf, PathBuf)>> {
-    let mut all = Vec::with_capacity(moves.len() * 2);
+    let mut all = moves.to_vec();
     let mut carried_base_sidecars = Vec::new();
     for (source, target) in moves {
-        all.push((source.clone(), target.clone()));
         let target_name = target.to_string_lossy();
-        let companions = crate::xmp::companions(&source.to_string_lossy());
-        let has_own = companions
-            .iter()
-            .any(|(_, naming)| *naming == crate::xmp::SidecarNaming::FullName);
-        for (sidecar, naming) in companions {
+        for (sidecar, naming) in crate::xmp::companions(&source.to_string_lossy()) {
             let destination = naming.path_for(&target_name);
             let unchanged = sidecar.file_name() == destination.file_name()
                 && path_compare_key(&sidecar) == path_compare_key(&destination);
@@ -567,11 +619,8 @@ fn with_sidecars(
             }
             all.push((sidecar, destination));
         }
-        if !has_own {
-            refuse_unclaimed_sidecar(target)?;
-        }
     }
-    refuse_shared_base_sidecars(moves, &carried_base_sidecars, transfer)?;
+    SetLayout::new(moves, &all, transfer).refuse_misplaced_sidecars(&carried_base_sidecars)?;
     Ok(all)
 }
 
@@ -584,52 +633,152 @@ enum Transfer {
     Copy,
 }
 
-/// Fails with `SidecarShared` if a carried `<stem>.xmp` would land next to another image with
-/// that stem once the whole set is in place. Sources a move takes away do not count.
-fn refuse_shared_base_sidecars(
-    moves: &[(PathBuf, PathBuf)],
-    carried: &[(&Path, PathBuf)],
-    transfer: Transfer,
-) -> CommandResult<()> {
-    if carried.is_empty() {
-        return Ok(());
-    }
-    let leaving: std::collections::HashSet<String> = match transfer {
-        Transfer::Move => moves
-            .iter()
-            .map(|(source, _)| existing_path_key(source))
-            .collect(),
-        Transfer::Copy => std::collections::HashSet::new(),
-    };
-    for (image, sidecar) in carried {
-        let (Some(directory), Some(stem)) = (sidecar.parent(), sidecar.file_stem()) else {
-            continue;
+/// Names around the targets once a whole set is in place. Each folder is resolved and listed once.
+/// Images share a `<stem>.xmp` when its [`SetLayout::key`] is the same.
+struct SetLayout<'a> {
+    moves: &'a [(PathBuf, PathBuf)],
+    /// Keys of the images and sidecars that a move takes away. A copy takes nothing.
+    leaving: HashSet<String>,
+    canonical_folders: HashMap<PathBuf, PathBuf>,
+}
+
+impl<'a> SetLayout<'a> {
+    fn new(
+        moves: &'a [(PathBuf, PathBuf)],
+        with_sidecars: &[(PathBuf, PathBuf)],
+        transfer: Transfer,
+    ) -> Self {
+        let mut layout = Self {
+            moves,
+            leaving: HashSet::new(),
+            canonical_folders: HashMap::new(),
         };
-        let stem = stem.to_string_lossy().to_lowercase();
-        let directory_key = path_compare_key(directory);
-        let staying = crate::xmp::images_with_stem(directory, &stem)
-            .map_err(|e| CommandError::from(e).context("Failed to list the destination folder"))?
-            .into_iter()
-            .filter(|path| !leaving.contains(&existing_path_key(path)));
-        let arriving = moves
-            .iter()
-            .map(|(_, target)| target)
-            .filter(|target| {
-                target
-                    .parent()
-                    .is_some_and(|parent| path_compare_key(parent) == directory_key)
-                    && crate::xmp::image_stem(target).as_deref() == Some(stem.as_str())
-            })
-            .cloned();
-        let own = existing_path_key(image);
-        if let Some(neighbor) = staying
-            .chain(arriving)
-            .find(|path| existing_path_key(path) != own)
-        {
-            return Err(sidecar_shared(&neighbor, sidecar));
+        if transfer == Transfer::Move {
+            layout.leaving = with_sidecars
+                .iter()
+                .map(|(source, _)| layout.key(source))
+                .collect();
         }
+        layout
     }
-    Ok(())
+
+    /// Equal for every spelling of the folder.
+    fn key(&mut self, path: &Path) -> String {
+        let Some((folder, name)) = path.parent().zip(path.file_name()) else {
+            return path_compare_key(path);
+        };
+        let folder = self
+            .canonical_folders
+            .entry(folder.to_path_buf())
+            .or_insert_with_key(|folder| {
+                canonicalize_normalized(folder).unwrap_or_else(|_| folder.clone())
+            });
+        path_compare_key(&folder.join(name))
+    }
+
+    fn base_sidecar_key(&mut self, image: &Path) -> Option<String> {
+        let sidecar = crate::xmp::base_sidecar_path(&image.to_string_lossy())?;
+        Some(self.key(&sidecar))
+    }
+
+    fn stays(&mut self, path: &Path) -> bool {
+        let key = self.key(path);
+        !self.leaving.contains(&key) && path.is_file()
+    }
+
+    /// Fails before the first rename with `FileExists` if a target would take over a sidecar left
+    /// in place, and with `SidecarShared` if a carried `<stem>.xmp` would land next to another
+    /// image with its stem.
+    fn refuse_misplaced_sidecars(mut self, carried: &[(&Path, PathBuf)]) -> CommandResult<()> {
+        let mut arriving: HashMap<String, Vec<&(PathBuf, PathBuf)>> = HashMap::new();
+        let mut left_in_place = Vec::new();
+        for image_move in self.moves {
+            let (source, target) = image_move;
+            // An occupied target is refused by the operation itself, naming the image.
+            let occupied = self.stays(target);
+            let own = crate::xmp::sidecar_path(&target.to_string_lossy());
+            let kept = crate::xmp::sidecar_path(&source.to_string_lossy());
+            if !occupied && self.stays(&own) && self.key(&own) != self.key(&kept) {
+                return Err(name_taken(&own));
+            }
+            let Some(base) = crate::xmp::base_sidecar_path(&target.to_string_lossy()) else {
+                continue;
+            };
+            let key = self.key(&base);
+            if !occupied && self.stays(&base) {
+                left_in_place.push((key.clone(), base));
+            }
+            arriving.entry(key).or_default().push(image_move);
+        }
+
+        let contested = left_in_place
+            .iter()
+            .map(|(_, sidecar)| sidecar)
+            .chain(carried.iter().map(|(_, sidecar)| sidecar));
+        let staying = self.staying_images(contested)?;
+
+        for (key, sidecar) in &left_in_place {
+            let mut newcomers = arriving.get(key).into_iter().flatten();
+            let keeps_an_image = staying.contains_key(key)
+                || newcomers.any(|(source, _)| self.base_sidecar_key(source).as_ref() == Some(key));
+            if !keeps_an_image {
+                return Err(name_taken(sidecar));
+            }
+        }
+        for (image, sidecar) in carried {
+            let key = self.key(sidecar);
+            let own = self.key(image);
+            let newcomers = arriving
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|(_, target)| target)
+                .filter(|target| crate::xmp::image_stem(target).is_some());
+            let neighbor = staying
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .chain(newcomers)
+                .find(|path| self.key(path) != own);
+            if let Some(neighbor) = neighbor {
+                return Err(sidecar_shared(neighbor, sidecar));
+            }
+        }
+        Ok(())
+    }
+
+    /// Images the set leaves next to the `<stem>.xmp` of `sidecars`, by the sidecar's key.
+    fn staying_images<'s>(
+        &mut self,
+        sidecars: impl Iterator<Item = &'s PathBuf>,
+    ) -> CommandResult<HashMap<String, Vec<PathBuf>>> {
+        let mut stems_by_folder: HashMap<&Path, HashSet<String>> = HashMap::new();
+        for sidecar in sidecars {
+            if let Some((folder, stem)) = sidecar.parent().zip(sidecar.file_stem()) {
+                stems_by_folder
+                    .entry(folder)
+                    .or_default()
+                    .insert(stem.to_string_lossy().to_lowercase());
+            }
+        }
+
+        let mut images: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for (folder, stems) in stems_by_folder {
+            let entries = std::fs::read_dir(folder).context("Failed to list the target folder")?;
+            for entry in entries.flatten() {
+                let is_wanted = crate::xmp::image_stem(Path::new(&entry.file_name()))
+                    .is_some_and(|stem| stems.contains(&stem));
+                let path = entry.path();
+                if is_wanted
+                    && self.stays(&path)
+                    && let Some(key) = self.base_sidecar_key(&path)
+                {
+                    images.entry(key).or_default().push(path);
+                }
+            }
+        }
+        Ok(images)
+    }
 }
 
 /// [`with_sidecars`] under a lock held while the [`FileEditSet`] lives. The lock covers every
@@ -649,7 +798,7 @@ fn locked_with_sidecars(
 }
 
 /// The path and the names its sidecar may have.
-fn with_sidecar_names(path: &Path) -> impl Iterator<Item = PathBuf> {
+pub(crate) fn with_sidecar_names(path: &Path) -> impl Iterator<Item = PathBuf> {
     let name = path.to_string_lossy();
     [
         Some(path.to_path_buf()),
@@ -660,15 +809,18 @@ fn with_sidecar_names(path: &Path) -> impl Iterator<Item = PathBuf> {
     .flatten()
 }
 
-/// All or nothing. Files move to staging names first, since one target can be another's source.
-/// The up-front check is an optimization; [`ReservedPath`] guarantees the target.
-fn rename_together(moves: &[(PathBuf, PathBuf)]) -> Result<(), RenameFailure> {
-    let sources: std::collections::HashSet<String> = moves
+/// All or nothing. Files move to staging names first, since one target can be another's source. The
+/// up-front check is an optimization, [`ReservedPath`] guarantees the target. Returns the versions
+/// in the order of `moves`.
+fn rename_together(
+    moves: &[(PathBuf, PathBuf)],
+) -> Result<Vec<Option<FileRevision>>, RenameFailure> {
+    let sources: HashSet<String> = moves
         .iter()
         .map(|(source, _)| existing_path_key(source))
         .collect();
 
-    let mut seen_targets = std::collections::HashSet::new();
+    let mut seen_targets = HashSet::new();
     for (_, target) in moves {
         let occupied_by_stranger = target.exists() && !sources.contains(&existing_path_key(target));
         if !seen_targets.insert(path_compare_key(target)) || occupied_by_stranger {
@@ -689,7 +841,7 @@ fn rename_together(moves: &[(PathBuf, PathBuf)]) -> Result<(), RenameFailure> {
                 return Err(RenameFailure::after_undo(
                     e.context("Failed to prepare rename"),
                     &staged,
-                    0,
+                    &[],
                 ));
             }
         };
@@ -706,22 +858,26 @@ fn rename_together(moves: &[(PathBuf, PathBuf)]) -> Result<(), RenameFailure> {
                 CommandError::from(e)
                     .context(format!("Failed to stage '{}'", source.to_string_lossy())),
                 &staged,
-                0,
+                &[],
             ));
         }
         staged.push((source.clone(), tmp, target.clone()));
     }
 
-    for (committed, (source, tmp, target)) in staged.iter().enumerate() {
-        if let Err(e) = rename_onto_free_name(tmp, target) {
-            return Err(RenameFailure::after_undo(
-                e.context(format!("Failed to rename '{}'", source.to_string_lossy())),
-                &staged,
-                committed,
-            ));
+    let mut published = Vec::with_capacity(staged.len());
+    for (source, tmp, target) in &staged {
+        match rename_onto_free_name(tmp, target) {
+            Ok(revision) => published.push(revision),
+            Err(e) => {
+                return Err(RenameFailure::after_undo(
+                    e.context(format!("Failed to rename '{}'", source.to_string_lossy())),
+                    &staged,
+                    &published,
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(published)
 }
 
 #[derive(serde::Deserialize)]
@@ -786,16 +942,18 @@ pub async fn batch_rename(entries: Vec<BatchRenameEntry>) -> CommandResult<Vec<B
         if let Err(e) = current {
             return fail_all(e);
         }
-        if let Err(failure) = rename_together(&moves) {
-            return fail_all(failure.into_error());
-        }
+        let revisions = match rename_together(&moves) {
+            Ok(revisions) => revisions,
+            Err(failure) => return fail_all(failure.into_error()),
+        };
 
         entries
             .iter()
             .zip(resolved)
-            .map(|(entry, (_, target))| BatchRenameResult {
+            .zip(revisions)
+            .map(|((entry, (_, target)), revision)| BatchRenameResult {
                 old_path: entry.path.clone(),
-                revision: FileRevision::of(&target).ok(),
+                revision,
                 new_path: target.to_string_lossy().into_owned(),
                 success: true,
                 error: None,
@@ -886,6 +1044,7 @@ pub(crate) fn set_file_times_sync(
         .custom_flags(0x02000000)
         .open(path)
         .context("Failed to open file")?;
+    let before = FileRevision::of_file(&file).ok();
 
     let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle() as _);
 
@@ -900,6 +1059,7 @@ pub(crate) fn set_file_times_sync(
         )
         .context("Failed to set file time")?;
     }
+    edit.changed_in_place(before, &file);
 
     Ok(())
 }
@@ -935,8 +1095,11 @@ pub async fn set_file_dates(
         let edit = FileEdit::begin(&path);
         let _own = crate::own_writes::begin([&path]);
         edit.publishing();
+        let file = File::open(&path).context("Failed to open file")?;
+        let before = FileRevision::of_file(&file).ok();
         let times = FileTimes::new().set_modified(instant);
-        std::fs::set_times(&path, times).context("Failed to set file times")?;
+        file.set_times(times).context("Failed to set file times")?;
+        edit.changed_in_place(before, &file);
 
         Ok::<_, CommandError>(())
     })
@@ -1526,10 +1689,9 @@ pub(crate) fn write_image_atomic<F>(
 where
     F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
 {
-    edit.publishing();
-    write_file_atomic_checked(edit.path(), Durability::Synced, encode, || {
-        stop.map_or(Ok(()), StopToken::interrupted)
-    })
+    let staged = write_beside(Path::new(edit.path()), Durability::Synced, encode)?;
+    stop.map_or(Ok(()), StopToken::interrupted)?;
+    edit.publish(staged)
 }
 
 /// Atomic write of an image with the source's metadata: ICC, EXIF and XMP carry over where the
@@ -2248,19 +2410,21 @@ pub(crate) fn edit_destination(path: &str) -> CommandResult<FileEdit> {
 }
 
 impl ExistingDestination {
-    /// Reserves the destination name unless a file to replace is already there.
-    fn reserve(self, edit: &FileEdit) -> CommandResult<Option<ReservedPath>> {
-        let path = Path::new(edit.path());
+    /// Reserves the destination name unless a file to replace is already there. The second value
+    /// is what the publication, which can come much later, may replace.
+    fn reserve(self, path: &Path) -> CommandResult<(Option<ReservedPath>, Option<Replaces>)> {
         match self {
-            Self::Overwrite if path.exists() => return Ok(None),
-            Self::Replace(asked) => match FileRevision::of_existing(path)? {
-                Some(current) if asked.leads_to(current, OwnEdits::Accept) => return Ok(None),
-                Some(_) => return Err(name_taken(path)),
-                None => {}
-            },
-            Self::Overwrite | Self::Refuse => {}
+            Self::Overwrite if path.exists() => return Ok((None, None)),
+            Self::Replace(asked) if path.exists() => {
+                let replaces = Replaces::Version(asked);
+                replaces.ensure_held(path)?;
+                return Ok((None, Some(replaces)));
+            }
+            Self::Overwrite | Self::Replace(_) | Self::Refuse => {}
         }
-        ReservedPath::claim(path.to_path_buf()).map(Some)
+        let reserved = ReservedPath::claim(path.to_path_buf())?;
+        let placeholder = reserved.placeholder();
+        Ok((Some(reserved), placeholder))
     }
 }
 
@@ -2294,8 +2458,11 @@ pub(crate) fn refuse_frame_loss_early(source: &str, destination: &Path) -> Comma
 impl ChosenDestination {
     pub(crate) fn claim(path: &str, existing: ExistingDestination) -> CommandResult<Self> {
         let edit = edit_destination(path)?;
-        let reserved = existing.reserve(&edit)?;
-        Ok(Self { reserved, edit })
+        let (reserved, replaces) = existing.reserve(Path::new(path))?;
+        Ok(Self {
+            reserved,
+            edit: edit.replacing(replaces),
+        })
     }
 
     pub(crate) fn edit(&self) -> &FileEdit {
@@ -2932,7 +3099,7 @@ mod tests {
                 staging.clone(),
                 dir.path().join("renamed.png"),
             )],
-            0,
+            &[],
         );
 
         assert_eq!(stranded, std::slice::from_ref(&staging));
@@ -2944,6 +3111,145 @@ mod tests {
             std::fs::read(&staging).expect("read staged file"),
             b"moved aside"
         );
+    }
+
+    /// Saves under `path` the way editors do, by a rename of a new file.
+    fn save_outside(path: &Path, content: &[u8]) {
+        let saved = path.with_file_name("saved-outside");
+        std::fs::write(&saved, content).expect("write outside");
+        std::fs::rename(&saved, path).expect("replace outside");
+    }
+
+    #[test]
+    fn a_rollback_does_not_move_a_file_saved_at_a_target_meanwhile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let in_dir = |name: &str| dir.path().join(name);
+        for name in ["b.png", "d.png"] {
+            std::fs::write(in_dir(name), b"renamed").expect("write renamed file");
+        }
+        let published = ["b.png", "d.png"].map(|name| FileRevision::of(&in_dir(name)).ok());
+        save_outside(&in_dir("b.png"), b"saved outside");
+
+        let stranded = undo_renames(
+            &[
+                (in_dir("a.png"), in_dir(".tmp_a"), in_dir("b.png")),
+                (in_dir("c.png"), in_dir(".tmp_c"), in_dir("d.png")),
+            ],
+            &published,
+        );
+
+        assert_eq!(stranded, [in_dir("b.png")]);
+        assert_eq!(
+            std::fs::read(in_dir("b.png")).expect("read the saved file"),
+            b"saved outside"
+        );
+        assert!(!in_dir("a.png").exists());
+        assert_eq!(
+            std::fs::read(in_dir("c.png")).expect("read the restored file"),
+            b"renamed"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_write_does_not_make_an_outside_replacement_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("photo.png");
+        std::fs::write(&dest, b"original bytes").expect("write original");
+        let copied = FileRevision::of(&dest).expect("revision");
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = StopToken::new(token.clone());
+
+        let edit = FileEdit::begin(dest.to_str().expect("dest"));
+        write_image_atomic(&edit, Some(&stop), |writer| {
+            writer.write_all(b"encoded").context("write")?;
+            save_outside(&dest, b"saved outside");
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+        .expect_err("a stop must prevent publishing");
+        drop(edit);
+
+        let error = copied
+            .ensure_current(&dest, OwnEdits::Accept)
+            .expect_err("the replacement is not this app's edit");
+        assert_eq!(error.code(), ErrorCode::FileOutdated);
+    }
+
+    #[test]
+    fn a_result_neither_replaces_nor_removes_a_file_saved_at_its_destination_meanwhile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let free = dir.path().join("free.png");
+        let asked = dir.path().join("asked.png");
+        std::fs::write(&asked, b"asked about").expect("write asked");
+        let replace = ExistingDestination::Replace(FileRevision::of(&asked).expect("revision"));
+
+        for (dest, existing) in [(&free, ExistingDestination::Refuse), (&asked, replace)] {
+            let destination =
+                ChosenDestination::claim(&dest.to_string_lossy(), existing).expect("claim");
+            let result = write_image_atomic(destination.edit(), None, |writer| {
+                save_outside(dest, b"saved outside");
+                assert!(
+                    !crate::own_writes::is_own(dest),
+                    "the watcher must report the saved file"
+                );
+                writer.write_all(b"encoded").context("write")
+            });
+            drop(destination);
+
+            assert_eq!(
+                result.expect_err("the saved file must stay").code(),
+                ErrorCode::FileExists,
+                "{}",
+                dest.display()
+            );
+            assert_eq!(
+                std::fs::read(dest).expect("read the saved file"),
+                b"saved outside"
+            );
+        }
+        assert!(tmp_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failure_after_publishing_keeps_the_result() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("result.png");
+
+        let destination =
+            ChosenDestination::claim(&dest.to_string_lossy(), ExistingDestination::Refuse)
+                .expect("claim");
+        write_image_atomic(destination.edit(), None, |writer| {
+            writer.write_all(b"encoded").context("write")
+        })
+        .expect("publish");
+        drop(destination);
+
+        assert_eq!(std::fs::read(&dest).expect("read result"), b"encoded");
+    }
+
+    #[test]
+    fn a_copy_reports_its_own_version_even_if_replaced_before_the_set_is_done() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("photo.tif");
+        std::fs::write(&source, b"pixels").expect("write source");
+        std::fs::write(dir.path().join("photo.tif.xmp"), b"marks").expect("write sidecar");
+        let target = dir.path().join("copy.tif");
+        let mut claimed =
+            claim_targets(with_sidecars(&[(source, target.clone())], Transfer::Copy).expect("set"))
+                .expect("claim");
+
+        for (from, reserved) in &mut claimed {
+            copy_onto(from, reserved, Durability::Buffered).expect("copy");
+            if reserved.path() == target {
+                save_outside(&target, b"saved outside");
+            }
+        }
+        let revision = commit_targets(claimed).expect("revision of the copy");
+
+        let error = revision
+            .ensure_current(&target, OwnEdits::Accept)
+            .expect_err("undo must not take the saved file for the copy");
+        assert_eq!(error.code(), ErrorCode::FileOutdated);
     }
 
     /// A cross-volume move cannot be reproduced on one volume, so its branch is called directly.
@@ -3295,7 +3601,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_rejects_empty_name() {
-        let err = rename_file("/tmp/fake.txt".into(), "".into())
+        let err = rename_file("/tmp/fake.txt".into(), "".into(), None)
             .await
             .unwrap_err();
         assert!(
@@ -3306,7 +3612,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_rejects_null_byte() {
-        let err = rename_file("/tmp/fake.txt".into(), "bad\0name".into())
+        let err = rename_file("/tmp/fake.txt".into(), "bad\0name".into(), None)
             .await
             .unwrap_err();
         assert!(
@@ -3318,7 +3624,7 @@ mod tests {
     #[tokio::test]
     async fn rename_rejects_path_separators() {
         for name in ["sub/file.txt", "sub\\file.txt"] {
-            let err = rename_file("/tmp/fake.txt".into(), name.into())
+            let err = rename_file("/tmp/fake.txt".into(), name.into(), None)
                 .await
                 .unwrap_err();
             assert!(
@@ -3330,7 +3636,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_rejects_double_dot() {
-        let err = rename_file("/tmp/fake.txt".into(), "..".into())
+        let err = rename_file("/tmp/fake.txt".into(), "..".into(), None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::FileNameInvalid, "{err}");
@@ -3342,9 +3648,14 @@ mod tests {
         let src = dir.path().join("photo.jpg");
         std::fs::write(&src, b"payload").expect("write src");
 
-        let renamed = rename_file(src.to_string_lossy().into_owned(), "photo..jpg".to_string())
-            .await
-            .expect("two dots in the middle of a name are legal");
+        let renamed = rename_file(
+            src.to_string_lossy().into_owned(),
+            "photo..jpg".to_string(),
+            None,
+        )
+        .await
+        .expect("two dots in the middle of a name are legal")
+        .path;
 
         assert!(dir.path().join("photo..jpg").exists());
         assert!(
@@ -3356,7 +3667,7 @@ mod tests {
     #[tokio::test]
     async fn rename_rejects_trailing_space_and_reserved_names() {
         for name in ["photo.jpg ", "photo.jpg.", "NUL.jpg"] {
-            let err = rename_file("/tmp/fake.txt".into(), name.into())
+            let err = rename_file("/tmp/fake.txt".into(), name.into(), None)
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), ErrorCode::FileNameInvalid, "{name}: {err}");
@@ -3367,7 +3678,7 @@ mod tests {
     async fn rename_rejects_forbidden_chars() {
         for ch in ['<', '>', ':', '"', '|', '?', '*', '\x01'] {
             let name = format!("bad{ch}name");
-            let err = rename_file("/tmp/fake.txt".into(), name.clone())
+            let err = rename_file("/tmp/fake.txt".into(), name.clone(), None)
                 .await
                 .unwrap_err();
             assert!(
@@ -3384,9 +3695,14 @@ mod tests {
         let src = dir.join("original.txt");
         std::fs::write(&src, b"hello").expect("write test file");
 
-        let result = rename_file(src.to_str().unwrap().to_string(), "renamed.txt".into())
-            .await
-            .expect("rename should succeed");
+        let result = rename_file(
+            src.to_str().unwrap().to_string(),
+            "renamed.txt".into(),
+            None,
+        )
+        .await
+        .expect("rename should succeed")
+        .path;
 
         assert!(result.contains("renamed.txt"));
         assert!(Path::new(&result).exists());

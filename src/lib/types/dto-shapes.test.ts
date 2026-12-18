@@ -17,7 +17,8 @@ import type {
     PaperSize,
     StorageInfo
 } from '#lib/services/tauri/index.js';
-import type { DeletedImageInfo, TrashOutcome } from '#lib/services/tauri/trashService.js';
+import type { Copied, Moved, Renamed } from '#lib/services/tauri/fileService.js';
+import type { DeletedImageInfo, Restored, TrashOutcome } from '#lib/services/tauri/trashService.js';
 import type {
     DeleteDuplicatesOutcome,
     DuplicateGroup,
@@ -90,7 +91,8 @@ const samples: Record<string, unknown> = {
         thumbnail: '',
         startedAt: 0,
         deletedAt: 0,
-        size: 0
+        size: 0,
+        revision: ''
     } satisfies DeletedImageInfo,
 
     DuplicateGroup: {
@@ -201,9 +203,31 @@ const samples: Record<string, unknown> = {
     } satisfies BatchEditOutcome,
 
     TrashOutcome: {
-        item: { originalPath: '', name: '', thumbnail: '', startedAt: 0, deletedAt: 0, size: 0 },
+        item: {
+            originalPath: '',
+            name: '',
+            thumbnail: '',
+            startedAt: 0,
+            deletedAt: 0,
+            size: 0,
+            revision: ''
+        },
         sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
     } satisfies TrashOutcome,
+
+    Restored: {
+        revision: '',
+        sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
+    } satisfies Restored,
+
+    Renamed: { path: '', revision: '' } satisfies Renamed,
+
+    Moved: {
+        revision: '',
+        sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
+    } satisfies Moved,
+
+    Copied: { path: '', revision: '' } satisfies Copied,
 
     DeleteDuplicatesOutcome: {
         failed: [''],

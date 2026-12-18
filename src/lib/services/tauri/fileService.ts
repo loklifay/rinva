@@ -141,9 +141,12 @@ export async function checkDirectoryAccessible(
     return await invoke<boolean>('check_directory_accessible', { directory, timeoutMs });
 }
 
-/** `sidecarFailures` are sidecars that stayed at the old location during a cross-volume move. */
+/**
+ * `revision` is `null` if it could not be read: the file is moved, but the move cannot be undone.
+ * `sidecarFailures` are sidecars that stayed at the old location during a cross-volume move.
+ */
 export interface Moved {
-    revision: FileRevision;
+    revision: FileRevision | null;
     sidecarFailures: FileFailure[];
 }
 
@@ -156,7 +159,8 @@ export async function moveFile(from: string, to: string, expected?: FileRevision
 
 export interface Copied {
     path: string;
-    revision: FileRevision;
+    /** `null` if it could not be read: the copy exists, but the copying cannot be undone. */
+    revision: FileRevision | null;
 }
 
 /** An existing destination fails with `file.exists`. */
@@ -178,10 +182,24 @@ export async function suggestFreeName(path: string): Promise<string> {
     return await invoke<string>('suggest_free_name', { path });
 }
 
-export async function renameFile(path: string, newName: string): Promise<string> {
-    const newPath = await invoke<string>('rename_file', { path, newName });
-    reportOwnWrites([path, newPath]);
-    return newPath;
+export interface Renamed {
+    path: string;
+    revision: FileRevision | null;
+}
+
+/** With `expected`, a file that is no longer that version fails with `file.outdated`. */
+export async function renameFile(
+    path: string,
+    newName: string,
+    expected?: FileRevision
+): Promise<Renamed> {
+    const renamed = await invoke<Renamed>('rename_file', {
+        path,
+        newName,
+        expected: expected ?? null
+    });
+    reportOwnWrites([path, renamed.path]);
+    return renamed;
 }
 
 export interface BatchRenameEntry {

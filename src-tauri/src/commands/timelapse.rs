@@ -5,12 +5,11 @@
 //! at the end, under the file edit lock, so a long recording does not block edits of that path.
 
 use super::envelope::unpack_call;
-use crate::atomic_write::{Durability, TempExtension, TempFile, publish_temp};
+use crate::atomic_write::{Durability, TempExtension, TempFile, sync_temp};
 use crate::commands::file_ops::{
     ChosenDestination, ExistingDestination, claim_numbered_sibling, refuse_unclaimed_sidecar,
 };
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::FileEdit;
 use crate::timelapse::{TimelapseEncoder, TimelapseFormat};
 use crate::utils::resolve_output_path;
 use parking_lot::Mutex;
@@ -81,10 +80,10 @@ impl Output {
         } = self;
         encoder.finish().context("Failed to save image")?;
         let size = file.metadata().context("Failed to save image")?.len();
+        sync_temp(file, Durability::Synced)?;
         match ChosenDestination::claim(&destination.to_string_lossy(), existing) {
             Ok(chosen) => {
-                chosen.edit().publishing();
-                publish_temp(temp, file, Durability::Synced, &destination)?;
+                chosen.edit().publish(temp)?;
                 chosen.commit();
                 Ok(Published {
                     path: destination.to_string_lossy().into_owned(),
@@ -95,8 +94,7 @@ impl Output {
             Err(error) if error.code() == ErrorCode::FileExists => {
                 let reserved = claim_numbered_sibling(&destination)?;
                 let path = reserved.path().to_string_lossy().into_owned();
-                let _edit = FileEdit::begin(&path);
-                publish_temp(temp, file, Durability::Synced, reserved.path())?;
+                reserved.edit().publish(temp)?;
                 reserved.commit();
                 Ok(Published {
                     path,
@@ -343,6 +341,10 @@ mod tests {
             let newer = dir.path().join("newer.gif");
             std::fs::write(&newer, b"saved meanwhile").expect("write newer");
             std::fs::rename(&newer, dest).expect("save under the name");
+            assert!(
+                !crate::own_writes::is_own(dest),
+                "the watcher must report the saved file"
+            );
 
             let published = output.publish().expect("the recording must not be lost");
 

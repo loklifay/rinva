@@ -2,6 +2,7 @@
 //! publication by rename. Also sweeps siblings abandoned by crashed processes.
 
 use crate::error::{CommandError, CommandResult, ErrorCode};
+use crate::file_edit::FileRevision;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -114,7 +115,9 @@ fn scratch_owner(name: &str) -> Option<u32> {
         .split_once('.')
         .map_or((tail, None), |(seq, extension)| (seq, Some(extension)));
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    if is_number(pid) && is_number(seq) && extension.is_none_or(crate::utils::is_supported_extension)
+    if is_number(pid)
+        && is_number(seq)
+        && extension.is_none_or(crate::utils::is_supported_extension)
     {
         pid.parse().ok()
     } else {
@@ -196,21 +199,18 @@ fn remove_unless_open(_path: &Path) -> bool {
     false
 }
 
-/// Temporary sibling that deletes itself unless committed; the destination is an own write for
-/// its lifetime.
+/// Temporary sibling that deletes itself unless committed. The destination is an own write only
+/// while it is published, so a file another program puts there meanwhile is reported.
 pub(crate) struct TempFile {
     path: PathBuf,
     committed: bool,
-    _own: crate::own_writes::OwnWrite,
 }
 
 impl TempFile {
     pub(crate) fn beside(dest: &Path, extension: TempExtension) -> CommandResult<Self> {
-        let own = crate::own_writes::begin([dest]);
         Ok(Self {
             path: create_temp_sibling(dest, extension, TempRole::Scratch)?,
             committed: false,
-            _own: own,
         })
     }
 
@@ -218,19 +218,24 @@ impl TempFile {
         &self.path
     }
 
-    /// Refuses a link at `dest`: the rename would replace the link with a separate file and leave
-    /// its target unchanged. Renaming a link itself goes through other paths.
-    pub(crate) fn commit(mut self, dest: &Path) -> CommandResult<()> {
+    /// Refuses a link at `dest`, since the rename would replace the link with a separate file.
+    /// Returns the published version, `None` if it could not be read after the publication.
+    pub(crate) fn commit(mut self, dest: &Path) -> CommandResult<Option<FileRevision>> {
         if std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(CommandError::new(
                 ErrorCode::PathNotAllowed,
                 format!("{} is a link, its target is not rewritten", dest.display()),
             ));
         }
-        std::fs::rename(&self.path, dest)
-            .map_err(|e| CommandError::from(e).context("Failed to finalize output"))?;
+        let _own = crate::own_writes::begin([dest]);
+        let published =
+            FileRevision::across_rename(&self.path, || std::fs::rename(&self.path, dest))
+                .map_err(|e| CommandError::from(e).context("Failed to finalize output"))?;
         self.committed = true;
-        Ok(())
+        if let Some(published) = published {
+            crate::file_edit::note_published(published);
+        }
+        Ok(published)
     }
 }
 
@@ -260,21 +265,21 @@ pub(crate) fn write_file_atomic<F>(
 where
     F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
 {
-    write_file_atomic_checked(dest_path, durability, encode, || Ok(()))
+    let dest = dest_path.as_ref();
+    write_beside(dest, durability, encode)?.commit(dest)?;
+    Ok(())
 }
 
-/// [`write_file_atomic`] that asks `proceed` after the sync, right before publishing.
-pub(crate) fn write_file_atomic_checked<F, P>(
-    dest_path: impl AsRef<Path>,
+/// The first half of [`write_file_atomic`]: a complete temporary sibling of `dest`, synced per
+/// `durability` and not yet published.
+pub(crate) fn write_beside<F>(
+    dest: &Path,
     durability: Durability,
     encode: F,
-    proceed: P,
-) -> CommandResult<()>
+) -> CommandResult<TempFile>
 where
     F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
-    P: FnOnce() -> CommandResult<()>,
 {
-    let dest = dest_path.as_ref();
     let tmp = TempFile::beside(dest, TempExtension::Service)?;
     let file = File::create(tmp.path())
         .map_err(|e| CommandError::from(e).context("Failed to create file"))?;
@@ -291,23 +296,11 @@ where
     })?;
 
     sync_temp(file, durability)?;
-    proceed()?;
-    tmp.commit(dest)
+    Ok(tmp)
 }
 
-/// Syncs per `durability`, then renames `tmp` to `dest`. `file` is a flushed handle to `tmp`.
-pub(crate) fn publish_temp(
-    tmp: TempFile,
-    file: File,
-    durability: Durability,
-    dest: &Path,
-) -> CommandResult<()> {
-    sync_temp(file, durability)?;
-    tmp.commit(dest)
-}
-
-/// Syncs per `durability` and closes `file` before the rename.
-fn sync_temp(file: File, durability: Durability) -> CommandResult<()> {
+/// `file` is a flushed handle to a [`TempFile`] about to be published.
+pub(crate) fn sync_temp(file: File, durability: Durability) -> CommandResult<()> {
     if matches!(durability, Durability::Synced) {
         file.sync_all()
             .map_err(|e| CommandError::from(e).context("Failed to sync output"))?;

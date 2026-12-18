@@ -25,6 +25,11 @@ export function splitExtension(path: string): { stem: string; extension: string 
         : { stem: name, extension: '' };
 }
 
+/** Whether a typed name stays in its folder: `sub\b.jpg` is a path, not a name. */
+export function isBareFileName(name: string): boolean {
+    return fileNameOf(name) === name;
+}
+
 export function withFileName(path: string, name: string): string {
     return path.slice(0, path.length - fileNameOf(path).length) + name;
 }

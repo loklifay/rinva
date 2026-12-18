@@ -4,6 +4,7 @@ import {
     fileNameOf,
     fileUriOf,
     folderOf,
+    isBareFileName,
     joinPath,
     pathKey,
     samePath,
@@ -29,6 +30,12 @@ describe('fileNameOf / withFileName', () => {
         expect(withFileName('D:/Photos\\a.jpg', 'b.jpg')).toBe('D:/Photos\\b.jpg');
         expect(withFileName('C:\\a.jpg', 'b.jpg')).toBe('C:\\b.jpg');
         expect(withFileName('a.jpg', 'b.jpg')).toBe('b.jpg');
+    });
+
+    it('a typed path is not a name', () => {
+        expect(isBareFileName('b.jpg')).toBe(true);
+        expect(isBareFileName('sub\\b.jpg')).toBe(false);
+        expect(isBareFileName('sub/b.jpg')).toBe(false);
     });
 });
 

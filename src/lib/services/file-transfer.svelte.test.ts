@@ -30,7 +30,18 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     moveFile: vi.fn(async (_source: string, target: string) => ({
         revision: `move:${target}`,
         sidecarFailures: movedSidecarFailures
-    }))
+    })),
+    renameFile: vi.fn(async (path: string, name: string) => {
+        const target = path.slice(0, path.lastIndexOf('\\') + 1) + name;
+        if (occupied.has(target) && !trashed.includes(target)) {
+            throw {
+                code: 'file.exists',
+                params: { name, revision: `occupant:${target}` },
+                detail: 'exists'
+            };
+        }
+        return { path: target, revision: `rename:${target}` };
+    })
 }));
 
 /** Destination names taken before the transfer. */
@@ -42,11 +53,21 @@ vi.mock('#lib/services/trash.js', () => ({
         trashed.push(path);
         trashedVersions.push(options?.expected);
         return { originalPath: path, startedAt: trashed.length, deletedAt: trashed.length };
+    }),
+    offerLeftInTrash: vi.fn((deletions: { originalPath: string }[]) => {
+        offered.push(...deletions.map(({ originalPath }) => originalPath));
     })
 }));
 
+const offered: string[] = [];
+let restoreFailure: Error | null = null;
 vi.mock('#lib/stores/trash.svelte.js', () => ({
-    trashStore: { restoreItem: vi.fn() }
+    trashStore: {
+        restoreItem: vi.fn(async ({ originalPath }: { originalPath: string }) => {
+            if (restoreFailure) throw restoreFailure;
+            return `restored:${originalPath}`;
+        })
+    }
 }));
 
 const questions: ConflictQuestion[] = [];
@@ -82,6 +103,7 @@ vi.mock('#lib/stores/toast.svelte.js', () => ({
 
 import {
     chooseSaveTarget,
+    renameResolvingConflict,
     transferFiles,
     writeResolvingConflict,
     type SaveTarget
@@ -172,6 +194,56 @@ describe('writing under a name from the save dialog', () => {
         expect(trashed).toEqual([]);
         expect(written).toEqual([]);
         expect(write).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('undoing a rename that replaced a file', () => {
+    beforeEach(() => {
+        trashed.length = 0;
+        trashedVersions.length = 0;
+        offered.length = 0;
+        restoreFailure = null;
+        answer = { action: 'replace', applyToAll: false };
+    });
+
+    it('each step acts on the versions the previous one left', async () => {
+        const { renameFile } = await import('#lib/services/tauri/index.js');
+        vi.mocked(renameFile).mockClear();
+        const { trashStore } = await import('#lib/stores/trash.svelte.js');
+        vi.mocked(trashStore.restoreItem).mockClear();
+
+        const renamed = await renameResolvingConflict(SOURCE, 'photo.png');
+        await renamed?.undo();
+        await renamed?.redo();
+
+        expect(vi.mocked(renameFile).mock.calls.slice(1)).toEqual([
+            [SOURCE, 'photo.png', undefined],
+            [DESTINATION, 'photo.jpg', `rename:${DESTINATION}`],
+            [SOURCE, 'photo.png', `rename:${SOURCE}`]
+        ]);
+        expect(trashedVersions).toEqual([`occupant:${DESTINATION}`, `restored:${DESTINATION}`]);
+        expect(trashStore.restoreItem).toHaveBeenCalledTimes(1);
+    });
+
+    it('a replaced file that does not come back is offered again', async () => {
+        const renamed = await renameResolvingConflict(SOURCE, 'photo.png');
+        restoreFailure = new Error('trash unavailable');
+
+        await renamed?.undo();
+
+        expect(offered).toEqual([DESTINATION]);
+    });
+
+    it('a write that fails after a replacement offers the file left in the trash', async () => {
+        restoreFailure = new Error('trash unavailable');
+        const write = vi.fn(async () => {
+            if (trashed.length > 0) throw new Error('disk full');
+            throw { code: 'file.exists', params: { name: 'photo.png' }, detail: 'exists' };
+        });
+
+        await expect(writeResolvingConflict(SOURCE, ASKED, write)).rejects.toThrow('disk full');
+
+        expect(offered).toEqual([DESTINATION]);
     });
 });
 

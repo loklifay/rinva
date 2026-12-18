@@ -318,9 +318,12 @@ export async function contentAwareScale(
     return new Uint8ClampedArray(reply);
 }
 
-/** Returns the version written, which the next Save of the document may replace. */
-export async function saveDesignerImage(png: PngBytes, args: SavePayload): Promise<FileRevision> {
-    const written = await invoke<FileRevision>('save_designer_image', packCall(args, [png]));
+/** Returns the version written, `null` if the file is saved but its version could not be read. */
+export async function saveDesignerImage(
+    png: PngBytes,
+    args: SavePayload
+): Promise<FileRevision | null> {
+    const written = await invoke<FileRevision | null>('save_designer_image', packCall(args, [png]));
     reportOwnWrites([args.path]);
     return written;
 }

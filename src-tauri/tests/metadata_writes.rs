@@ -136,7 +136,7 @@ async fn a_rename_waits_for_an_edit_of_the_file() {
     let path = sample_jpeg(dir.path());
 
     let edit = FileEdit::begin(&path);
-    let rename = tokio::spawn(rename_file(path.clone(), "renamed.jpg".to_string()));
+    let rename = tokio::spawn(rename_file(path.clone(), "renamed.jpg".to_string(), None));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
         !rename.is_finished() && Path::new(&path).exists(),
@@ -207,7 +207,7 @@ async fn a_sidecar_published_while_a_rename_waits_moves_with_the_image() {
     let path = path.to_string_lossy().to_string();
 
     let edit = FileEdit::begin(&path);
-    let rename = tokio::spawn(rename_file(path.clone(), "renamed.tiff".to_string()));
+    let rename = tokio::spawn(rename_file(path.clone(), "renamed.tiff".to_string(), None));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     std::fs::write(dir.path().join("photo.tiff.xmp"), "<x:xmpmeta/>").expect("publish sidecar");
     drop(edit);

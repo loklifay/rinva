@@ -1,5 +1,12 @@
-import { isBackendError, isCancelled, isFileExists, isSidecarShared } from '#lib/errors.js';
+import {
+    isCancelled,
+    isFileExists,
+    isFileOutdated,
+    isSidecarShared,
+    type BackendError
+} from '#lib/errors.js';
 import { fileNameOf, samePath, withFileName } from '#lib/paths.js';
+import type { FileRevision } from '#lib/services/tauri/index.js';
 import type {
     ConflictAnswer,
     ConflictOperation,
@@ -18,8 +25,9 @@ export interface TransferDeps {
      */
     perform(source: string, target: string): Promise<string>;
     suggestName(target: string): Promise<string>;
-    trash(target: string): Promise<void>;
-    restore(target: string): Promise<void>;
+    /** With `expected`, fails with `file.outdated` if another file is at `target`. */
+    trash(target: string, expected?: FileRevision): Promise<void>;
+    restore(target: string): Promise<unknown>;
     ask(question: ConflictQuestion): Promise<ConflictAnswer>;
     onProgress?(done: number, total: number): void;
     stopped?(): boolean;
@@ -53,25 +61,30 @@ export interface TransferOutcome {
 type StandingAnswer = 'replace' | 'skip' | 'rename';
 
 /** The target's `.xmp` sidecar can be the occupied file; the backend names it in the `name` param. */
-function occupiedPath(target: string, error: unknown): string {
-    const name = isBackendError(error) ? error.params.name : undefined;
-    return name ? withFileName(target, name) : target;
+function occupiedPath(target: string, { params }: BackendError): string {
+    return params.name ? withFileName(target, params.name) : target;
 }
 
 interface Conflict {
     /** The file in the way: the occupant of the name, or the image the sidecar would be shared with. */
     occupied: string;
-    /** Set for `file.sidecarShared`, which "Replace" cannot resolve. */
-    sharedSidecar?: string;
+    /** Version of the occupant the user is asked about. "Replace" covers no other. */
+    revision?: FileRevision;
+    /** Why "Replace" cannot resolve the conflict, shown by the question. */
+    irreplaceable?: Pick<ConflictQuestion, 'sharedSidecar' | 'folder'>;
 }
 
 /** `null` when the failure is not a question for the user. */
 function conflictOf(target: string, error: unknown): Conflict | null {
-    if (isFileExists(error)) return { occupied: occupiedPath(target, error) };
+    if (isFileExists(error)) {
+        const occupied = occupiedPath(target, error);
+        if (error.params.folder) return { occupied, irreplaceable: { folder: true } };
+        return { occupied, revision: error.params.revision };
+    }
     if (isSidecarShared(error)) {
         return {
             occupied: occupiedPath(target, error),
-            sharedSidecar: error.params.sidecar ?? ''
+            irreplaceable: { sharedSidecar: error.params.sidecar ?? '' }
         };
     }
     return null;
@@ -92,16 +105,20 @@ export async function runTransfer(
     let next = 0;
     let finished = 0;
 
-    /** `null` when the batch was cancelled while the question waited in the queue. */
+    /**
+     * `null` when the batch was cancelled while the question waited in the queue. `askAgain` means
+     * the occupant changed after "Replace", so a standing "Replace" does not cover it.
+     */
     const resolveConflict = (
         index: number,
         source: string,
         target: string,
-        conflict: Conflict
+        conflict: Conflict,
+        askAgain: boolean
     ): Promise<{ action: StandingAnswer; newName: string | null } | null> => {
         const answer = questions.then(async () => {
             if (outcome.cancelled) return null;
-            const replaceable = conflict.sharedSidecar === undefined;
+            const replaceable = conflict.irreplaceable === undefined && !askAgain;
             if (standing && (replaceable || standing !== 'replace')) {
                 return { action: standing, newName: null };
             }
@@ -111,7 +128,7 @@ export async function runTransfer(
                 operation: deps.operation,
                 suggestedName: await deps.suggestName(target).catch(() => fileNameOf(target)),
                 batch: index < steps.length - 1,
-                ...(replaceable ? {} : { sharedSidecar: conflict.sharedSidecar })
+                ...conflict.irreplaceable
             });
             if (reply.action === 'cancel') {
                 outcome.cancelled = true;
@@ -147,6 +164,7 @@ export async function runTransfer(
     const runStep = async (index: number, step: TransferStep): Promise<boolean> => {
         let target = step.target;
         const replaced: string[] = [];
+        let askAgain = false;
 
         /** Restores replaced files from the trash so neither the old nor the new file is lost. */
         const abandon = async (error?: unknown): Promise<void> => {
@@ -170,7 +188,8 @@ export async function runTransfer(
         };
 
         for (;;) {
-            if (deps.stopped?.()) {
+            // Another parallel step may have cancelled the batch while this one awaited `trash`.
+            if (outcome.cancelled || deps.stopped?.()) {
                 await abandon();
                 return false;
             }
@@ -195,7 +214,8 @@ export async function runTransfer(
             }
             const { occupied } = conflict;
 
-            const answer = await resolveConflict(index, step.source, target, conflict);
+            const answer = await resolveConflict(index, step.source, target, conflict, askAgain);
+            askAgain = false;
             if (!answer) {
                 await abandon();
                 return false;
@@ -218,14 +238,18 @@ export async function runTransfer(
                     break;
                 }
             }
-            if (conflict.sharedSidecar !== undefined) {
+            if (conflict.irreplaceable) {
                 await abandon(failure);
                 break;
             }
             try {
-                await deps.trash(occupied);
+                await deps.trash(occupied, conflict.revision);
                 replaced.push(occupied);
             } catch (error) {
+                if (isFileOutdated(error)) {
+                    askAgain = true;
+                    continue;
+                }
                 await abandon(error);
                 break;
             }

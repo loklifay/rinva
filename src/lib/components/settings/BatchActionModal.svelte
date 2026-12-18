@@ -14,7 +14,7 @@
     import { nextBatchId } from '#lib/services/batch-cancel.js';
     import { BatchRun } from '#lib/services/batch-run.svelte.js';
     import { logError } from '#lib/services/diagnostics.js';
-    import { replacedFiles } from '#lib/services/file-transfer.svelte.js';
+    import { replacedFiles, strandedIn } from '#lib/services/file-transfer.svelte.js';
     import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
     import { errorText } from '#lib/errors.js';
     import { fileNameOf } from '#lib/paths.js';
@@ -126,6 +126,7 @@
         run.start(paths.length, $t('batchAction.progress'));
         open = false;
         const sidecarWarnings = new SidecarWarnings();
+        const replaced = replacedFiles(sidecarWarnings);
         try {
             const outcome = await runActionBatch(
                 paths,
@@ -156,7 +157,7 @@
                     nextRequestId: nextBatchId,
                     track: (requestId, work) => run.track(requestId, work),
                     suggestName: suggestFreeName,
-                    ...replacedFiles(sidecarWarnings),
+                    ...replaced,
                     ask: askConflict,
                     onProgress: (done) => (run.progress = done),
                     stopped: () => run.cancelled
@@ -184,6 +185,7 @@
                         : undefined
                 }
             );
+            replaced.offerStranded(strandedIn(outcome.failed));
         } finally {
             releaseDesignerFromBatch();
             run.finish();

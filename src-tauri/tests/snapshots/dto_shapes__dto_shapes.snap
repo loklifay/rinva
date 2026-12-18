@@ -1,6 +1,6 @@
 ---
 source: tests/dto_shapes.rs
-expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateGroup\": duplicate_group, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ConvertSource\": convert_source, \"Converted\": converted,\n    \"FramePreview\": frame_preview, \"ImageMetadata\": image_metadata,\n    \"MetadataPatch\": metadata_patch, \"FileFailure\": file_failure,\n    \"BatchEditOutcome\": batch_edit_outcome, \"TrashOutcome\": trash_outcome,\n    \"DeleteDuplicatesOutcome\": delete_duplicates_outcome, \"DateChangeSet\":\n    date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info, \"PaperSize\": paper_size,\n})"
+expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateGroup\": duplicate_group, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ConvertSource\": convert_source, \"Converted\": converted,\n    \"FramePreview\": frame_preview, \"ImageMetadata\": image_metadata,\n    \"MetadataPatch\": metadata_patch, \"FileFailure\": file_failure,\n    \"BatchEditOutcome\": batch_edit_outcome, \"TrashOutcome\": trash_outcome,\n    \"Restored\": restored, \"Renamed\": renamed, \"Moved\": moved, \"Copied\":\n    copied, \"DeleteDuplicatesOutcome\": delete_duplicates_outcome,\n    \"DateChangeSet\": date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info, \"PaperSize\": paper_size,\n})"
 ---
 {
   "BatchEditOutcome": {
@@ -28,6 +28,10 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
   },
   "Converted": {
     "keptEveryFrame": true
+  },
+  "Copied": {
+    "path": "C:\\photos\\b.jpg",
+    "revision": "1.2.3.4"
   },
   "DateChangeFromModified": {
     "mode": "fromModified"
@@ -68,6 +72,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "deletedAt": 5,
     "name": "a.jpg",
     "originalPath": "C:\\photos\\a.jpg",
+    "revision": "1.2.3.4",
     "size": 6,
     "startedAt": 4,
     "thumbnail": "blob:thumb"
@@ -168,9 +173,43 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "state": null,
     "title": "Sunset"
   },
+  "Moved": {
+    "revision": "1.2.3.4",
+    "sidecarFailures": [
+      {
+        "error": {
+          "code": "exif.dateTakenMissing",
+          "detail": "no date",
+          "params": {
+            "name": "a.jpg"
+          }
+        },
+        "path": "C:\\photos\\a.jpg"
+      }
+    ]
+  },
   "PaperSize": {
     "heightMm": 279.4,
     "widthMm": 215.9
+  },
+  "Renamed": {
+    "path": "C:\\photos\\b.jpg",
+    "revision": "1.2.3.4"
+  },
+  "Restored": {
+    "revision": "1.2.3.4",
+    "sidecarFailures": [
+      {
+        "error": {
+          "code": "exif.dateTakenMissing",
+          "detail": "no date",
+          "params": {
+            "name": "a.jpg"
+          }
+        },
+        "path": "C:\\photos\\a.jpg"
+      }
+    ]
   },
   "ScanProgress": {
     "current": 12,
@@ -194,6 +233,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
       "deletedAt": 5,
       "name": "a.jpg",
       "originalPath": "C:\\photos\\a.jpg",
+      "revision": "1.2.3.4",
       "size": 6,
       "startedAt": 4,
       "thumbnail": "blob:thumb"

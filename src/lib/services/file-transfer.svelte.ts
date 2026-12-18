@@ -14,14 +14,20 @@ import {
 } from '#lib/services/tauri/index.js';
 import { SidecarWarnings } from '#lib/services/sidecar-warnings.js';
 import { BatchRun } from '#lib/services/batch-run.svelte.js';
-import { deleteToTrash } from '#lib/services/trash.js';
+import { deleteToTrash, offerLeftInTrash } from '#lib/services/trash.js';
 import { askConflict, type ConflictOperation } from '#lib/stores/conflict.svelte.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { trashStore, type DeletionRef } from '#lib/stores/trash.svelte.js';
 import { fileNameOf, joinPath, samePath, withFileName } from '#lib/paths.js';
-import { runTransfer, type TransferDeps, type TransferDone, type TransferStep } from './transfer';
+import {
+    runTransfer,
+    type TransferDeps,
+    type TransferDone,
+    type TransferFailure,
+    type TransferStep
+} from './transfer';
 
 export type TransferMode = 'copy' | 'move';
 
@@ -32,22 +38,58 @@ export type TransferMode = 'copy' | 'move';
 export function replacedFiles(batch?: SidecarWarnings): ReplacedFiles {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- not rendered
     const deletions = new Map<string, DeletionRef[]>();
+    const lastDeletion = (target: string) => deletions.get(target)?.at(-1);
+    const restore: ReplacedFiles['restore'] = async (target, restoreBatch = batch) => {
+        const deletion = lastDeletion(target);
+        if (!deletion) throw new Error(`No deletion of ${target} to restore`);
+        const revision = await trashStore.restoreItem(deletion, restoreBatch);
+        deletions.get(target)?.pop();
+        return revision;
+    };
+    const offerStranded: ReplacedFiles['offerStranded'] = (targets) =>
+        offerLeftInTrash(targets.map(lastDeletion).filter((deletion) => deletion !== undefined));
     return {
-        trash: async (target) => {
-            const deletion = await deleteToTrash(target, { batch });
+        trash: async (target, expected) => {
+            const deletion = await deleteToTrash(target, { batch, expected });
             deletions.set(target, [...(deletions.get(target) ?? []), deletion]);
         },
-        restore: async (target, restoreBatch = batch) => {
-            const deletion = deletions.get(target)?.at(-1);
-            if (!deletion) throw new Error(`No deletion of ${target} to restore`);
-            await trashStore.restoreItem(deletion, restoreBatch);
-            deletions.get(target)?.pop();
-        }
+        restore,
+        restoreAll: async (targets, restoreBatch) => {
+            const returned: ReturnedFile[] = [];
+            const stranded: string[] = [];
+            for (const target of [...targets].reverse()) {
+                try {
+                    returned.unshift({ target, revision: await restore(target, restoreBatch) });
+                } catch {
+                    stranded.push(target);
+                }
+            }
+            offerStranded(stranded);
+            return returned;
+        },
+        offerStranded
     };
 }
 
+interface ReturnedFile {
+    target: string;
+    /** Version of the restored file, `null` if it could not be read. */
+    revision: FileRevision | null;
+}
+
 interface ReplacedFiles extends Pick<TransferDeps, 'trash'> {
-    restore(target: string, batch?: SidecarWarnings): Promise<void>;
+    restore(target: string, batch?: SidecarWarnings): Promise<FileRevision | null>;
+    /**
+     * Restores files given in replacement order, each on its own, and offers the ones left in the
+     * trash again. Returns the restored ones in the same order.
+     */
+    restoreAll(targets: readonly string[], batch?: SidecarWarnings): Promise<ReturnedFile[]>;
+    /** Reports files that a failed step left in the trash, with a retry. */
+    offerStranded(targets: readonly string[]): void;
+}
+
+export function strandedIn(failed: readonly TransferFailure[]): string[] {
+    return failed.flatMap(({ stranded }) => stranded);
 }
 
 /**
@@ -73,13 +115,14 @@ async function undoTransfer(
                 const aside = withFileName(item.target, await suggestFreeName(item.target));
                 const moved = await moveFile(item.target, aside, revision);
                 sidecarWarnings.add('leftBehind', moved.sidecarFailures);
-                await deleteToTrash(aside, { ...trashOptions, expected: moved.revision });
+                await deleteToTrash(aside, {
+                    ...trashOptions,
+                    expected: moved.revision ?? undefined
+                });
             } else {
                 await deleteToTrash(item.target, { ...trashOptions, expected: revision });
             }
-            for (const path of [...item.replaced].reverse()) {
-                await replaced.restore(path, sidecarWarnings);
-            }
+            await replaced.restoreAll(item.replaced, sidecarWarnings);
         }
         toast.info(get(t)('toast.undone'));
     } catch (e) {
@@ -124,13 +167,13 @@ export async function transferFiles(
                 if (mode === 'move') {
                     const moved = await moveFile(source, target);
                     sidecarWarnings.add('leftBehind', moved.sidecarFailures);
-                    revisions.set(source, moved.revision);
+                    if (moved.revision) revisions.set(source, moved.revision);
                     return target;
                 }
                 const copy = samePath(source, target)
                     ? await duplicateFile(source)
                     : await copyFile(source, target);
-                revisions.set(source, copy.revision);
+                if (copy.revision) revisions.set(source, copy.revision);
                 return copy.path;
             },
             suggestName: suggestFreeName,
@@ -150,13 +193,17 @@ export async function transferFiles(
     const { done, skipped, failed } = outcome;
     if (done.length > 0) {
         const key = mode === 'copy' ? 'fileTransfer.copied' : 'toast.filesMoved';
-        toast.success(translate(key, { values: { count: done.length } }), {
-            action: {
-                icon: 'undo',
-                label: translate('actions.undo'),
-                run: () => undoTransfer(done, mode, revisions, replaced)
-            }
-        });
+        const undo = {
+            icon: 'undo',
+            label: translate('actions.undo'),
+            run: () => undoTransfer(done, mode, revisions, replaced)
+        } as const;
+        // Without the version of every result, undo could take another program's file.
+        const undoable = done.every(({ source }) => revisions.has(source));
+        toast.success(
+            translate(key, { values: { count: done.length } }),
+            undoable ? { action: undo } : undefined
+        );
     }
     sidecarWarnings.show();
     if (skipped > 0) {
@@ -168,6 +215,7 @@ export async function transferFiles(
                 values: { count: failed.length, error: errorText(failed[0].error) }
             })
         );
+        replaced.offerStranded(strandedIn(failed));
     }
 }
 
@@ -218,36 +266,82 @@ export async function duplicateFiles(paths: readonly string[]): Promise<void> {
 
 /**
  * Runs one operation, asking about a name collision. Returns `null` if the user skipped or
- * cancelled. `replaced` means the previous file went to the trash.
+ * cancelled. Files in the way go to the trash through `replaced`.
  */
 async function performResolvingConflict(
     step: TransferStep,
     operation: ConflictOperation,
-    perform: TransferDeps['perform']
-): Promise<{ path: string; replaced: boolean } | null> {
+    perform: TransferDeps['perform'],
+    replaced = replacedFiles()
+): Promise<TransferDone | null> {
     const outcome = await runTransfer([step], {
         operation,
         perform,
         suggestName: suggestFreeName,
-        ...replacedFiles(),
+        ...replaced,
         ask: askConflict
     });
 
     const [failure] = outcome.failed;
-    if (failure) throw failure.error;
-    const [done] = outcome.done;
-    return done ? { path: done.target, replaced: done.replaced.length > 0 } : null;
+    if (failure) {
+        replaced.offerStranded(failure.stranded);
+        throw failure.error;
+    }
+    return outcome.done.at(0) ?? null;
+}
+
+/** A finished rename. Undo and redo act only on the versions the previous step left. */
+export interface FileRename {
+    path: string;
+    /** Files in the way went to the trash. Undo brings them back. */
+    replaced: boolean;
+    undo(): Promise<void>;
+    redo(): Promise<void>;
 }
 
 export async function renameResolvingConflict(
     path: string,
     newName: string
-): Promise<{ path: string; replaced: boolean } | null> {
-    return await performResolvingConflict(
+): Promise<FileRename | null> {
+    const replaced = replacedFiles();
+    let revision: FileRevision | null = null;
+    const rename = async (source: string, target: string): Promise<string> => {
+        const renamed = await renameFile(source, fileNameOf(target), revision ?? undefined);
+        revision = renamed.revision;
+        return renamed.path;
+    };
+    const done = await performResolvingConflict(
         { source: path, target: withFileName(path, newName) },
         'rename',
-        (source, target) => renameFile(source, fileNameOf(target))
+        rename,
+        replaced
     );
+    if (!done) return null;
+
+    const newPath = done.target;
+    let returned: ReturnedFile[] = [];
+    return {
+        path: newPath,
+        replaced: done.replaced.length > 0,
+        undo: async () => {
+            await rename(newPath, path);
+            returned = await replaced.restoreAll(done.replaced);
+        },
+        redo: async () => {
+            const trashed: string[] = [];
+            try {
+                for (const { target, revision } of returned) {
+                    await replaced.trash(target, revision ?? undefined);
+                    trashed.push(target);
+                }
+                await rename(path, newPath);
+            } catch (error) {
+                const untouched = returned.slice(trashed.length);
+                returned = [...(await replaced.restoreAll(trashed)), ...untouched];
+                throw error;
+            }
+        }
+    };
 }
 
 /** A name to write under and what the write does with a file already there. */
@@ -288,5 +382,5 @@ export async function writeResolvingConflict(
             return target;
         }
     );
-    return done?.path ?? null;
+    return done?.target ?? null;
 }

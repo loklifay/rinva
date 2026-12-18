@@ -17,6 +17,8 @@ export interface ConflictQuestion {
      * same stem. Only another name helps.
      */
     sharedSidecar?: string;
+    /** `target` is a folder, which is never replaced. */
+    folder?: true;
 }
 
 export type ConflictAnswer =

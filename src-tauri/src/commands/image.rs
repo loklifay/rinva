@@ -1,7 +1,6 @@
 use crate::atomic_write::Durability;
 use crate::commands::file_ops::ReservedPath;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::FileEdit;
 use crate::frame_geometry::{header_dimensions, oriented_dimensions};
 use crate::models::ImageData;
 use crate::utils::{
@@ -1887,10 +1886,7 @@ fn crop_image_sync(
         Some(edit) => (edit, None),
         None => {
             let reserved = claim_crop_sibling(path)?;
-            (
-                FileEdit::begin(&reserved.path().to_string_lossy()),
-                Some(reserved),
-            )
+            (reserved.edit(), Some(reserved))
         }
     };
     let metadata = source.metadata.turned(turn);

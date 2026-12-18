@@ -10,10 +10,15 @@ export interface DeletedImageInfo {
     startedAt: number;
     deletedAt: number;
     size: number;
+    /** Version deleted, `null` if it could not be read. */
+    revision: FileRevision | null;
 }
 
-/** Which deletion to restore: a later deletion of the same path is not restored in its place. */
-export type DeletionRef = Pick<DeletedImageInfo, 'originalPath' | 'startedAt' | 'deletedAt'>;
+/** Another deletion of the same path is not restored in its place. */
+export type DeletionRef = Pick<
+    DeletedImageInfo,
+    'originalPath' | 'startedAt' | 'deletedAt' | 'revision'
+>;
 
 /** Result of deleting or restoring an image; `sidecarFailures` are sidecars that did not follow it. */
 export interface TrashOutcome {
@@ -43,14 +48,20 @@ export async function restoreLastDeleted(): Promise<TrashOutcome> {
     return await invoke<TrashOutcome>('restore_last_deleted');
 }
 
+export interface Restored {
+    /** Version of the restored file, `null` if it could not be read. */
+    revision: FileRevision | null;
+    sidecarFailures: FileFailure[];
+}
+
 /**
- * Returns the sidecars that were not restored. Fails with `trash.nothingToRestore` when this
- * deletion has left the recycle bin.
+ * Fails with `trash.nothingToRestore` when this deletion has left the recycle bin, and with
+ * `file.exists` when the image would take over an `.xmp` that has appeared under its name.
  */
-export async function restoreFromTrash(deletion: DeletionRef): Promise<FileFailure[]> {
-    const { originalPath, startedAt, deletedAt } = deletion;
-    return await invoke<FileFailure[]>('restore_from_trash', {
-        deletion: { originalPath, startedAt, deletedAt }
+export async function restoreFromTrash(deletion: DeletionRef): Promise<Restored> {
+    const { originalPath, startedAt, deletedAt, revision } = deletion;
+    return await invoke<Restored>('restore_from_trash', {
+        deletion: { originalPath, startedAt, deletedAt, revision }
     });
 }
 

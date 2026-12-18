@@ -90,11 +90,12 @@ function createTrashStore() {
             });
         },
 
-        restoreItem(deletion: DeletionRef, batch?: SidecarWarnings): Promise<void> {
+        restoreItem(deletion: DeletionRef, batch?: SidecarWarnings): Promise<FileRevision | null> {
             return enqueueRestore(async () => {
-                const sidecarFailures = await restoreFromTrash(deletion);
+                const { revision, sidecarFailures } = await restoreFromTrash(deletion);
                 items = items.filter((i) => !isSameDeletion(i, deletion));
                 warnSidecarFailures('notRestored', sidecarFailures, batch);
+                return revision;
             });
         },
 

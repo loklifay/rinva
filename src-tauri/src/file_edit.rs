@@ -9,6 +9,7 @@
 //! instead of a path. Saving pixels over a file and name operations ([`FileEditSet`]) share the
 //! same queue. Serialization applies within the process only. [`halt`] stops it before exit.
 
+use crate::atomic_write::TempFile;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::utils::path_compare_key;
 use parking_lot::{Condvar, Mutex};
@@ -101,6 +102,53 @@ pub struct FileEdit {
     /// Set by [`FileEdit::publishing`]: the version before this edit's first publication over the
     /// file, `None` when there was no file.
     replaced: OnceLock<Option<FileRevision>>,
+    /// What [`FileEdit::publish`] may replace, anything when `None`.
+    replaces: Option<Replaces>,
+    published: Mutex<Option<FileRevision>>,
+}
+
+/// What must still be at the destination when a result is published over it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Replaces {
+    /// The empty file this process reserved the name with.
+    Placeholder(FileRevision),
+    /// The version the user agreed to replace, or one this app's own edits made from it.
+    Version(FileRevision),
+}
+
+impl Replaces {
+    /// Fails with `FileExists` if another file is at `path`. A name freed meanwhile is accepted.
+    pub(crate) fn ensure_held(self, path: &Path) -> CommandResult<()> {
+        let held = FileRevision::of_existing(path)?.is_none_or(|current| match self {
+            Self::Placeholder(placeholder) => placeholder.is_same_empty_file(current),
+            Self::Version(version) => version.leads_to(current, OwnEdits::Accept),
+        });
+        if held { Ok(()) } else { Err(name_taken(path)) }
+    }
+}
+
+/// The name is taken. `name` is substituted into the translated message, `revision` pins the file
+/// in the way for a later replacement, and `folder` marks a folder, which cannot be replaced.
+pub(crate) fn name_taken(path: &Path) -> CommandError {
+    let error = CommandError::new(
+        ErrorCode::FileExists,
+        format!("Destination already exists: {}", path.display()),
+    )
+    .with("name", file_name_param(path));
+    if path.is_dir() {
+        return error.with("folder", "true");
+    }
+    match FileRevision::of_existing(path) {
+        Ok(Some(revision)) => error.with("revision", revision),
+        _ => error,
+    }
+}
+
+pub(crate) fn file_name_param(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl FileEdit {
@@ -113,7 +161,14 @@ impl FileEdit {
             path: path.to_string(),
             key,
             replaced: OnceLock::new(),
+            replaces: None,
+            published: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn replacing(mut self, replaces: Option<Replaces>) -> Self {
+        self.replaces = replaces;
+        self
     }
 
     pub fn path(&self) -> &str {
@@ -126,13 +181,43 @@ impl FileEdit {
     }
 
     /// Call right before writing over the file: the version it replaces and the one the edit
-    /// leaves are recorded as an own edit ([`OwnEdits::Accept`]).
+    /// publishes are recorded as an own edit ([`OwnEdits::Accept`]).
     pub(crate) fn publishing(&self) {
         self.replaced.get_or_init(|| {
             FileRevision::of_existing(Path::new(&self.path))
                 .ok()
                 .flatten()
         });
+    }
+
+    /// Publishes `staged` over the file. Fails with `FileExists` when the destination holds
+    /// something other than [`FileEdit::replacing`] allows.
+    pub(crate) fn publish(&self, staged: TempFile) -> CommandResult<()> {
+        let path = Path::new(&self.path);
+        if let Some(replaces) = self.replaces
+            && self.published().is_none()
+        {
+            replaces.ensure_held(path)?;
+        }
+        self.publishing();
+        *self.published.lock() = staged.commit(path)?;
+        Ok(())
+    }
+
+    /// Version left by the last [`FileEdit::publish`], `None` if it could not be read.
+    pub(crate) fn published(&self) -> Option<FileRevision> {
+        *self.published.lock()
+    }
+
+    /// Records a change made in place through `file`, whose version was `before`. A file another
+    /// program put under the name is not recorded.
+    pub(crate) fn changed_in_place(&self, before: Option<FileRevision>, file: &std::fs::File) {
+        let Some(before) = before else { return };
+        let is_own =
+            self.replaced.get().copied().flatten() == Some(before) || was_published(before);
+        if is_own && let Ok(after) = FileRevision::of_file(file) {
+            note_published(after);
+        }
     }
 }
 
@@ -142,11 +227,33 @@ impl Drop for FileEdit {
         if let Some(Some(before)) = self.replaced.get()
             && let Ok(after) = FileRevision::of(Path::new(&self.path))
             && after != *before
+            && was_published(after)
         {
             record_own_edit(*before, after);
         }
         QUEUE.release(std::slice::from_ref(&self.key));
     }
+}
+
+/// Versions this process published, oldest first. A file at an edited path that is not among them
+/// was put there by another program.
+static PUBLISHED: LazyLock<Mutex<VecDeque<FileRevision>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+pub(crate) fn note_published(revision: FileRevision) {
+    let mut published = PUBLISHED.lock();
+    if published.len() >= OWN_EDITS_KEPT {
+        published.pop_front();
+    }
+    published.push_back(revision);
+}
+
+fn was_published(revision: FileRevision) -> bool {
+    PUBLISHED
+        .lock()
+        .iter()
+        .rev()
+        .any(|known| *known == revision)
 }
 
 /// How long and how many own edits are remembered. Undo of a transfer lives in a toast, so an
@@ -294,15 +401,11 @@ impl ContentRevision {
         if edit.key != self.key || content_hash(Path::new(edit.path()))? == self.hash {
             return Ok(());
         }
-        let name = Path::new(edit.path()).file_name().map_or_else(
-            || edit.path().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
         Err(CommandError::new(
             ErrorCode::FileChanged,
             format!("{} changed while it was being processed", edit.path()),
         )
-        .with("name", name))
+        .with("name", file_name_param(Path::new(edit.path()))))
     }
 }
 
@@ -372,6 +475,29 @@ impl FileRevision {
         })
     }
 
+    /// Runs `rename` on the file at `path` and returns the version of that very file afterwards,
+    /// even if another program has taken the new name since. `None` if it could not be read.
+    pub(crate) fn across_rename<E>(
+        path: &Path,
+        rename: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        let file = Self::open(path).ok();
+        rename()?;
+        Ok(file.and_then(|file| Self::of_file(&file).ok()))
+    }
+
+    /// Same length and write time, whatever the file index.
+    pub(crate) fn looks_like(self, other: FileRevision) -> bool {
+        (self.length, self.modified) == (other.length, other.modified)
+    }
+
+    /// Whether `current` is this empty file and still empty. Its times may be rounded on closing.
+    pub(crate) fn is_same_empty_file(self, current: FileRevision) -> bool {
+        (self.volume, self.index) == (current.volume, current.index)
+            && self.length == 0
+            && current.length == 0
+    }
+
     /// Whether `current` is this version or, with [`OwnEdits::Accept`], one this process made
     /// from it by its own edits.
     pub(crate) fn leads_to(self, current: FileRevision, own_edits: OwnEdits) -> bool {
@@ -384,15 +510,11 @@ impl FileRevision {
         if self.leads_to(Self::of(path)?, own_edits) {
             return Ok(());
         }
-        let name = path.file_name().map_or_else(
-            || path.to_string_lossy().into_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
         Err(CommandError::new(
             ErrorCode::FileOutdated,
             format!("{} is no longer the expected version", path.display()),
         )
-        .with("name", name))
+        .with("name", file_name_param(path)))
     }
 }
 
@@ -535,6 +657,28 @@ mod tests {
             .ensure_current(&moved, OwnEdits::Accept)
             .expect_err("a same-sized replacement is another file");
         assert_eq!(error.code(), ErrorCode::FileOutdated);
+    }
+
+    #[test]
+    fn a_taken_name_pins_the_file_in_the_way_and_marks_a_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("photo.jpg");
+        std::fs::write(&file, b"pixels").expect("write");
+        let folder = dir.path().join("folder.jpg");
+        std::fs::create_dir(&folder).expect("create folder");
+        let params = |path: &Path| {
+            serde_json::to_value(name_taken(path)).expect("serialize")["params"].clone()
+        };
+
+        let revision = FileRevision::of(&file).expect("revision");
+        assert_eq!(
+            params(&file),
+            serde_json::json!({ "name": "photo.jpg", "revision": revision })
+        );
+        assert_eq!(
+            params(&folder),
+            serde_json::json!({ "name": "folder.jpg", "folder": "true" })
+        );
     }
 
     #[test]

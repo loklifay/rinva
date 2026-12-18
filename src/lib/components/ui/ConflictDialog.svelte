@@ -3,7 +3,7 @@
     import { locale, t } from '#lib/i18n/index.js';
     import { entriesForPaths, generateThumbnail } from '#lib/services/tauri/index.js';
     import { discardThumbUrl } from '#lib/services/thumbnail-cache.js';
-    import { fileNameOf } from '#lib/paths.js';
+    import { fileNameOf, isBareFileName } from '#lib/paths.js';
     import type { ConflictAnswer, ConflictQuestion } from '#lib/stores/conflict.svelte.js';
     import { overlayStore } from '#lib/stores/overlay.svelte.js';
     import { formatDateTimeDisplay, formatFileSize } from '#lib/utils.js';
@@ -46,9 +46,12 @@
     /** The incoming side is unsaved pixels with no file to preview. */
     const changed = $derived(question.operation === 'saveChanged');
     const sharedSidecar = $derived(question.sharedSidecar);
+    const replaceable = $derived(sharedSidecar === undefined && !question.folder);
     const trimmedName = $derived(newName.trim());
     const renameAllowed = $derived(
-        trimmedName.length > 0 && trimmedName.toLowerCase() !== targetName.toLowerCase()
+        trimmedName.length > 0 &&
+            isBareFileName(trimmedName) &&
+            trimmedName.toLowerCase() !== targetName.toLowerCase()
     );
 
     /** The layer mutes viewer and gallery hotkeys below. */
@@ -142,6 +145,8 @@
                 {$t('fileTransfer.sidecarSharedMessage', {
                     values: { name: targetName, sidecar: sharedSidecar }
                 })}
+            {:else if question.folder}
+                {$t('fileTransfer.folderMessage', { values: { name: targetName } })}
             {:else}
                 {$t(changed ? 'fileTransfer.changedMessage' : 'fileTransfer.conflictMessage', {
                     values: { name: targetName }
@@ -174,7 +179,7 @@
             />
         </label>
 
-        {#if sharedSidecar === undefined}
+        {#if replaceable}
             <p class="replace-hint">{$t('fileTransfer.replaceHint')}</p>
         {/if}
 
@@ -188,7 +193,7 @@
     </div>
 
     {#snippet footer()}
-        {#if sharedSidecar === undefined}
+        {#if replaceable}
             <Button
                 variant="danger-ghost"
                 class="footer-start"

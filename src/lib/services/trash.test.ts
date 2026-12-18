@@ -13,7 +13,10 @@ vi.mock('#lib/services/tauri/index.js', () => ({
             throw { code: 'file.exists', params: { name: 'a.jpg' }, detail: 'exists' };
         }
         restored.push(originalPath);
-        return [{ path: `${originalPath}.xmp`, error: 'locked' }];
+        return {
+            revision: `restored:${originalPath}`,
+            sidecarFailures: [{ path: `${originalPath}.xmp`, error: 'locked' }]
+        };
     })
 }));
 
@@ -41,13 +44,14 @@ vi.mock('#lib/stores/toast.svelte.js', () => ({
     }
 }));
 
-import { restoreDeleted, undoBatchDeletion } from './trash';
+import { offerLeftInTrash, restoreDeleted, undoBatchDeletion } from './trash';
 
 function deletionsOf(...names: string[]) {
     return names.map((name) => ({
         originalPath: `C:\\photos\\${name}.jpg`,
         startedAt: 1,
-        deletedAt: 2
+        deletedAt: 2,
+        revision: `deleted:${name}`
     }));
 }
 
@@ -67,7 +71,7 @@ describe('restoring a batch from the trash', () => {
     });
 
     it('companions that did not come back with their images produce one warning per batch', async () => {
-        await restoreDeleted(deletionsOf('a', 'b', 'c', 'd', 'e'));
+        await undoBatchDeletion(deletionsOf('a', 'b', 'c', 'd', 'e'));
 
         expect(warnings).toEqual([
             'Sidecar files could not be restored: a.jpg.xmp, b.jpg.xmp, c.jpg.xmp and 2 more files'
@@ -91,5 +95,21 @@ describe('restoring a batch from the trash', () => {
 
         expect(restored).toEqual(['C:\\photos\\b.jpg', 'C:\\photos\\c.jpg', 'C:\\photos\\a.jpg']);
         expect(errors).toHaveLength(1);
+    });
+
+    it('undo of one deletion returns the version redo may delete', async () => {
+        const [deletion] = deletionsOf('a');
+
+        expect(await restoreDeleted(deletion)).toBe('restored:C:\\photos\\a.jpg');
+    });
+
+    it('files left in the trash are named and restored on request', async () => {
+        offerLeftInTrash(deletionsOf('a', 'b'));
+
+        expect(errors.map(({ message }) => message)).toEqual([
+            'The replaced files are still in the Recycle Bin: C:\\photos\\a.jpg, C:\\photos\\b.jpg'
+        ]);
+        await errors[0].options?.action?.run();
+        expect(restored).toEqual(['C:\\photos\\a.jpg', 'C:\\photos\\b.jpg']);
     });
 });
