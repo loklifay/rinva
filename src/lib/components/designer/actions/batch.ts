@@ -1,5 +1,6 @@
-import { isCancelled, isFileExists } from '#lib/errors.js';
-import { joinPath, splitExtension, withFileName } from '#lib/paths.js';
+import { isFileExists, type BackendError } from '#lib/errors.js';
+import { fileNameOf, joinPath, splitExtension, withFileName } from '#lib/paths.js';
+import type { ExistingDestination, FileRevision } from '#lib/services/tauri/index.js';
 import { runTransfer, type TransferDeps, type TransferFailure } from '#lib/services/transfer.js';
 import type { PngBytes } from '#lib/types/designer.js';
 import type { ExportFormat } from '../exportImage';
@@ -30,7 +31,8 @@ export interface BatchSaveArgs {
     quality: number | null;
     /** Source whose ICC, EXIF and XMP are copied into the result. */
     metadataFrom: string;
-    existing: 'refuse' | 'overwrite';
+    metadataRevision?: FileRevision;
+    existing: ExistingDestination;
     requestId: number;
 }
 
@@ -38,6 +40,8 @@ export interface ActionBatchDeps extends Pick<
     TransferDeps,
     'suggestName' | 'trash' | 'restore' | 'ask'
 > {
+    /** Version of the file, `null` if there is none. */
+    revision(source: string): Promise<FileRevision | null>;
     /** Opens the file, runs the steps and flattens the document to PNG. */
     render(source: string, steps: readonly ActionStep[]): Promise<PngBytes>;
     save(png: PngBytes, args: BatchSaveArgs): Promise<unknown>;
@@ -85,8 +89,7 @@ export async function runActionBatch(
     deps: ActionBatchDeps
 ): Promise<ActionBatchOutcome> {
     /** PNG of the current file, kept for a conflict retry. The next file replaces it. */
-    let rendered: { source: string; png: PngBytes } | null = null;
-    const stop: { halted: TransferFailure | null } = { halted: null };
+    let rendered: { source: string; revision: FileRevision | null; png: PngBytes } | null = null;
     const overwrite = options.destination.kind === 'overwrite';
     const quality =
         options.format === 'png' ? null : Math.round(Math.min(100, Math.max(1, options.quality)));
@@ -100,23 +103,27 @@ export async function runActionBatch(
         operation: 'convert',
         perform: async (source, target) => {
             try {
-                let png = rendered?.source === source ? rendered.png : null;
-                if (!png) {
+                let current = rendered?.source === source ? rendered : null;
+                if (!current) {
                     rendered = null;
-                    png = await deps.render(source, options.steps).catch((error: unknown) => {
+                    // Before the read, so a change during the steps is never missed.
+                    const revision = await deps.revision(source);
+                    const png = await deps.render(source, options.steps).catch((error: unknown) => {
                         throw deps.stopped() ? cancelled() : error;
                     });
-                    rendered = { source, png };
+                    current = { source, revision, png };
+                    rendered = current;
                 }
                 if (deps.stopped()) throw cancelled();
                 const requestId = deps.nextRequestId();
-                const bytes = png;
+                const { png, revision } = current;
                 const save = () =>
-                    deps.save(bytes, {
+                    deps.save(png, {
                         path: target,
                         quality,
                         metadataFrom: source,
-                        existing: overwrite ? 'overwrite' : 'refuse',
+                        ...(revision === null ? {} : { metadataRevision: revision }),
+                        existing: overwrite && revision !== null ? { replace: revision } : 'refuse',
                         requestId
                     });
                 await (deps.track ? deps.track(requestId, save) : save());
@@ -124,9 +131,8 @@ export async function runActionBatch(
                 return target;
             } catch (error) {
                 if (!isFileExists(error)) rendered = null;
-                if (options.onError === 'stop' && !isFileExists(error) && !isCancelled(error)) {
-                    stop.halted = { source, error, stranded: [] };
-                }
+                // Over the source a taken name means another version of it, not a naming conflict.
+                else if (overwrite) throw outdated(source);
                 throw error;
             }
         },
@@ -134,20 +140,31 @@ export async function runActionBatch(
         trash: deps.trash,
         restore: deps.restore,
         ask: deps.ask,
-        stopped: () => deps.stopped() || stop.halted !== null,
+        stopped: deps.stopped,
+        stopOnFailure: options.onError === 'stop',
         onProgress: deps.onProgress
     });
 
+    const stopped = options.onError === 'stop' && !outcome.cancelled;
     return {
         done: outcome.done.length,
         skipped: outcome.skipped,
         failed: outcome.failed,
-        cancelled: outcome.cancelled && stop.halted === null,
-        halted: stop.halted
+        cancelled: outcome.cancelled,
+        halted: stopped ? (outcome.failed[0] ?? null) : null
     };
 }
 
 /** Batch cancellation shaped like a backend error; `runTransfer` recognises it by code. */
-export function cancelled(): { code: string; params: Record<string, string>; detail: string } {
+export function cancelled(): BackendError {
     return { code: 'cancelled', params: {}, detail: 'cancelled' };
+}
+
+/** The backend names the same failure this way. */
+function outdated(source: string): BackendError {
+    return {
+        code: 'file.outdated',
+        params: { name: fileNameOf(source) },
+        detail: `${source} changed during the action`
+    };
 }

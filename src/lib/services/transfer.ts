@@ -31,6 +31,8 @@ export interface TransferDeps {
     ask(question: ConflictQuestion): Promise<ConflictAnswer>;
     onProgress?(done: number, total: number): void;
     stopped?(): boolean;
+    /** The first entry in `failed` starts no further steps. */
+    stopOnFailure?: boolean;
     /**
      * More than one only for CPU-bound operations; parallel copies on an HDD slow each other down.
      */
@@ -144,8 +146,10 @@ export async function runTransfer(
         return answer;
     };
 
+    const halted = () => deps.stopOnFailure === true && outcome.failed.length > 0;
+
     const worker = async (): Promise<void> => {
-        while (!outcome.cancelled && next < steps.length) {
+        while (!outcome.cancelled && !halted() && next < steps.length) {
             if (deps.stopped?.()) {
                 outcome.cancelled = true;
                 return;

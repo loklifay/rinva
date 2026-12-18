@@ -10,7 +10,11 @@
         ToggleGroup,
         ToggleOption
     } from '#lib/components/ui/index.js';
-    import { saveDesignerImage, suggestFreeName } from '#lib/services/tauri/index.js';
+    import {
+        destinationRevision,
+        saveDesignerImage,
+        suggestFreeName
+    } from '#lib/services/tauri/index.js';
     import { nextBatchId } from '#lib/services/batch-cancel.js';
     import { BatchRun } from '#lib/services/batch-run.svelte.js';
     import { logError } from '#lib/services/diagnostics.js';
@@ -23,6 +27,7 @@
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { announceBatchSummary } from '#lib/services/batch-summary.js';
+    import { designerLibrary } from '#lib/components/designer/designerLibrary.svelte.js';
     import { decodeFileImage } from '#lib/components/designer/placeFile.js';
     import { readActionSets } from '#lib/components/designer/actions/actionSets.js';
     import {
@@ -128,10 +133,13 @@
         const sidecarWarnings = new SidecarWarnings();
         const replaced = replacedFiles(sidecarWarnings);
         try {
+            // Steps may draw the user's patterns. Without the library those steps fail.
+            await designerLibrary.load();
             const outcome = await runActionBatch(
                 paths,
                 { steps: action.steps, destination: target, format, quality, onError },
                 {
+                    revision: destinationRevision,
                     render: async (source, steps) => {
                         const image = await decodeFileImage(source);
                         return renderBatchDocument(
@@ -151,6 +159,7 @@
                             format: null,
                             quality: args.quality,
                             metadataFrom: args.metadataFrom,
+                            metadataRevision: args.metadataRevision,
                             existing: args.existing,
                             requestId: args.requestId
                         }),

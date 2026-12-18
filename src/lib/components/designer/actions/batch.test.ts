@@ -41,6 +41,7 @@ function fakeBackend(occupied: string[] = [], answers: ConflictAnswer[] = []) {
     let nextId = 1;
 
     const deps: ActionBatchDeps = {
+        revision: async (source) => `v1 ${source}`,
         render: async (source) => {
             rendered.push(source);
             if (source === stopAfter) stopped = true;
@@ -109,6 +110,7 @@ describe('batch processing with an action', () => {
                 path: 'C:\\src\\a_edited.jpg',
                 quality: 80,
                 metadataFrom: 'C:\\src\\a.jpg',
+                metadataRevision: 'v1 C:\\src\\a.jpg',
                 existing: 'refuse',
                 requestId: 1
             },
@@ -116,6 +118,7 @@ describe('batch processing with an action', () => {
                 path: 'C:\\src\\b_edited.png',
                 quality: 80,
                 metadataFrom: 'C:\\src\\b.png',
+                metadataRevision: 'v1 C:\\src\\b.png',
                 existing: 'refuse',
                 requestId: 2
             },
@@ -123,13 +126,32 @@ describe('batch processing with an action', () => {
                 path: 'C:\\src\\c_edited.jpg',
                 quality: 80,
                 metadataFrom: 'C:\\src\\c.jpg',
+                metadataRevision: 'v1 C:\\src\\c.jpg',
                 existing: 'refuse',
                 requestId: 3
             }
         ]);
     });
 
-    it('over the source it writes a replacement in the source format', async () => {
+    it('a source replaced while its steps run is left alone and not asked about', async () => {
+        const backend = fakeBackend(SOURCES);
+        backend.deps.save = async () => {
+            throw EXISTS;
+        };
+
+        const outcome = await runActionBatch(
+            SOURCES.slice(0, 1),
+            { ...OPTIONS, destination: { kind: 'overwrite' } },
+            backend.deps
+        );
+
+        expect(outcome.done).toBe(0);
+        expect(outcome.failed).toMatchObject([
+            { source: SOURCES[0], error: { code: 'file.outdated', params: { name: 'a.jpg' } } }
+        ]);
+    });
+
+    it('over the source it replaces only the version it opened, in the source format', async () => {
         const backend = fakeBackend(SOURCES);
 
         await runActionBatch(
@@ -139,7 +161,11 @@ describe('batch processing with an action', () => {
         );
 
         expect(backend.saved).toMatchObject([
-            { path: 'C:\\src\\a.jpg', existing: 'overwrite', metadataFrom: 'C:\\src\\a.jpg' }
+            {
+                path: 'C:\\src\\a.jpg',
+                existing: { replace: 'v1 C:\\src\\a.jpg' },
+                metadataFrom: 'C:\\src\\a.jpg'
+            }
         ]);
     });
 
@@ -181,6 +207,26 @@ describe('batch processing with an action', () => {
         expect(outcome.halted?.source).toBe(SOURCES[1]);
         expect(outcome.cancelled).toBe(false);
         expect(backend.rendered).toEqual(SOURCES.slice(0, 2));
+    });
+
+    it('with "stop" chosen, a file that cannot be replaced halts the batch too', async () => {
+        const backend = fakeBackend(
+            ['C:\\src\\a_edited.jpg'],
+            [{ action: 'replace', applyToAll: false }]
+        );
+        backend.deps.trash = async () => {
+            throw new Error('no recycle bin');
+        };
+
+        const outcome = await runActionBatch(
+            SOURCES,
+            { ...OPTIONS, onError: 'stop' },
+            backend.deps
+        );
+
+        expect(outcome).toMatchObject({ done: 0, cancelled: false });
+        expect(outcome.halted?.source).toBe(SOURCES[0]);
+        expect(backend.rendered).toEqual(SOURCES.slice(0, 1));
     });
 
     it('cancelling in the middle of a file writes neither it nor the rest', async () => {
