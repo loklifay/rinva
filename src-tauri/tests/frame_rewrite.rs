@@ -12,6 +12,7 @@ use rinva_lib::commands::file_ops::{
 use rinva_lib::commands::image::crop_image;
 use rinva_lib::date_taken;
 use rinva_lib::error::ErrorCode;
+use rinva_lib::frames::{extract_frame, frame_dimensions, sequential_frame};
 use rinva_lib::utils::apply_view_transform;
 use rinva_lib::xmp::{self, Property, Value};
 use std::borrow::Cow;
@@ -756,6 +757,64 @@ async fn cropping_an_animation_keeps_frames_that_leave_the_box() {
             assert_frames(&path, &after, &expected);
         }
         assert_eq!(plays(&path), PLAYS, "{path:?}");
+    }
+}
+
+/// A little-endian EXIF block with only the `Orientation` tag.
+fn orientation_exif(tag: u8) -> Vec<u8> {
+    let mut exif = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0];
+    exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0]);
+    exif.extend_from_slice(&[0; 4]);
+    exif
+}
+
+#[tokio::test]
+async fn a_turned_animation_is_shown_and_cropped_in_the_same_axes() {
+    let dir = tempfile::tempdir().unwrap();
+    let apng = dir.path().join("turned.png");
+    write_apng_with(&apng, false, |info| {
+        info.exif_metadata = Some(Cow::Owned(orientation_exif(6)));
+    });
+    let webp = dir.path().join("turned.webp");
+    write_webp(&webp);
+    let bytes = webpx::embed_exif(&std::fs::read(&webp).unwrap(), &orientation_exif(6)).unwrap();
+    std::fs::write(&webp, bytes).unwrap();
+
+    for path in [apng, webp] {
+        let shown = edited(&composed(&path), |frame| frame.rotate90());
+
+        for (index, (frame, _)) in shown.iter().enumerate() {
+            let index = index as u32;
+            let direct = extract_frame(&text(&path), index).unwrap().into_rgba8();
+            assert_shows(&direct, frame, &format!("{path:?}: frame {index}"));
+            let paged = sequential_frame(&text(&path), "v1", index).unwrap();
+            assert_eq!(paged.into_rgba8(), direct, "{path:?}: paged frame {index}");
+            assert_eq!(
+                frame_dimensions(&text(&path), index),
+                Some((HEIGHT, WIDTH)),
+                "{path:?}: frame {index}"
+            );
+        }
+
+        crop_image(
+            text(&path),
+            0,
+            1,
+            5,
+            8,
+            0,
+            false,
+            false,
+            false,
+            Some(text(&path)),
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let expected = edited(&shown, |frame| frame.crop_imm(0, 1, 5, 8));
+        assert_frames(&path, &merged(&composed(&path)), &merged(&expected));
     }
 }
 

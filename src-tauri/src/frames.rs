@@ -6,9 +6,10 @@ use crate::commands::cancel::StopToken;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::png_chunks;
 use crate::utils::{MAX_DECODE_ALLOC, MAX_IMAGE_DIMENSIONS, container_ext, decode_limits};
+use image::metadata::Orientation;
 use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, RgbaImage};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::ops::ControlFlow;
 use std::sync::mpsc;
 
@@ -94,7 +95,7 @@ fn count_jxl_frames(path: &str) -> CommandResult<u32> {
 }
 
 /// Frame or page by index. Animation frames decode through all earlier ones, TIFF pages are
-/// read directly. Every frame is turned by its own orientation, JPEG XL ones by the image's.
+/// read directly. A TIFF page is turned by its own orientation, other frames by the file's.
 pub fn extract_frame(path: &str, index: u32) -> CommandResult<DynamicImage> {
     extract_frame_within(path, index, crate::utils::MAX_IMAGE_DIMENSIONS, None)
 }
@@ -147,7 +148,9 @@ pub fn extract_frame_within(
 /// composed on the full canvas, so they all share the header size.
 pub fn frame_dimensions(path: &str, index: u32) -> Option<(u32, u32)> {
     match container_ext(path).as_str() {
-        "gif" | "png" | "webp" => crate::frame_geometry::header_dimensions(path),
+        ext @ ("gif" | "png" | "webp") => {
+            crate::frame_geometry::SourceHeader::read(path, ext).dimensions
+        }
         "tiff" | "tif" => page_dimensions(path, index),
         #[cfg(target_os = "windows")]
         "heic" | "heif" | "avif" => crate::windows_wic::frame_dimensions_within(
@@ -200,8 +203,21 @@ fn page_dimensions(_path: &str, _index: u32) -> Option<(u32, u32)> {
     None
 }
 
-/// Full frames composed on the canvas, with their delays in milliseconds.
+/// Full frames composed on the canvas and turned by the file's EXIF orientation, as the WebView
+/// plays them, with their delays in milliseconds.
 pub(crate) type ComposedFrames = Box<dyn Iterator<Item = CommandResult<(RgbaImage, u32)>>>;
+
+fn upright(frames: ComposedFrames, orientation: Orientation) -> ComposedFrames {
+    if orientation == Orientation::NoTransforms {
+        return frames;
+    }
+    Box::new(frames.map(move |frame| {
+        let (image, delay) = frame?;
+        let mut image = DynamicImage::ImageRgba8(image);
+        image.apply_orientation(orientation);
+        Ok((image.into_rgba8(), delay))
+    }))
+}
 
 /// Frame assembler shared by one-off extraction and the sequential session.
 struct Animation {
@@ -215,20 +231,26 @@ struct Animation {
 impl Animation {
     /// `None` if the format has no animation frames.
     fn open(path: &str) -> CommandResult<Option<Self>> {
-        let (decoder_canvas, frames) = match container_ext(path).as_str() {
+        let (decoder_canvas, orientation, frames) = match container_ext(path).as_str() {
             "gif" => {
                 let mut decoder = image::codecs::gif::GifDecoder::new(open_buffered(path)?)
                     .context("Failed to decode GIF")?;
                 decoder.set_limits(decode_limits())?;
-                (decoder.dimensions(), decoder.into_frames())
+                (
+                    decoder.dimensions(),
+                    Orientation::NoTransforms,
+                    decoder.into_frames(),
+                )
             }
             "png" => {
                 let mut decoder = image::codecs::png::PngDecoder::new(open_buffered(path)?)
                     .context("Failed to decode PNG")?;
                 decoder.set_limits(decode_limits())?;
                 let canvas = decoder.dimensions();
+                let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
                 (
                     canvas,
+                    orientation,
                     decoder
                         .apng()
                         .context("Failed to read APNG frames")?
@@ -247,7 +269,7 @@ impl Animation {
         };
         let (width, height) = decoder_canvas;
         Ok(Some(Self {
-            frames: image_frames(frames),
+            frames: upright(image_frames(frames), orientation),
             canvas_bytes: u64::from(width) * u64::from(height) * 4,
             source_bytes: 0,
         }))
@@ -303,6 +325,10 @@ impl WebPAnimation {
             &limits,
         )
         .context("Failed to decode WebP")?;
+        // libwebp composes the frames as stored.
+        let orientation = image::codecs::webp::WebPDecoder::new(Cursor::new(&data))
+            .and_then(|mut container| container.orientation())
+            .unwrap_or(Orientation::NoTransforms);
         let info = decoder.info();
         let (loops, width, height) = (info.loop_count, info.width, info.height);
         let frames = std::iter::from_fn(move || decoder.next_frame().transpose()).map(|frame| {
@@ -312,7 +338,7 @@ impl WebPAnimation {
             Ok((image, frame.duration_ms))
         });
         Ok(Self {
-            frames: Box::new(frames),
+            frames: upright(Box::new(frames), orientation),
             loops,
             canvas_bytes: u64::from(width) * u64::from(height) * 4,
             source_bytes: data.len() as u64,

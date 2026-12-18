@@ -68,10 +68,10 @@ pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
         });
     }
     if ext == "png" && has_separate_default_image(path) {
-        let (orientation, metadata) = read_oriented_metadata(path);
-        let mut image = crate::frames::extract_frame(path, 0)?;
-        image.apply_orientation(orientation);
-        return Ok(PixelSource { image, metadata });
+        return Ok(PixelSource {
+            image: crate::frames::extract_frame(path, 0)?,
+            metadata: read_metadata(path),
+        });
     }
     if let Ok((reader, _)) = sniffed_reader(path)
         && let Ok((decoder, (orientation, metadata))) =

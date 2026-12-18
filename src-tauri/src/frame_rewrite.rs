@@ -205,7 +205,6 @@ pub(crate) fn rewrite(
                     change,
                     composed_frames(source)?,
                     Recomposed::Gif(header),
-                    image::metadata::Orientation::NoTransforms,
                     stop,
                 )
             }
@@ -230,12 +229,11 @@ pub(crate) fn rewrite(
                 change,
                 composed_frames(source)?,
                 Recomposed::Apng(plays, &metadata, encoding.png_compression),
-                orientation,
                 stop,
             )
         }
         "webp" => {
-            let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
+            let metadata = crate::pixel_source::read_metadata(source);
             metadata.refuse_xmp_loss(edit)?;
             let metadata = metadata.turned(change.turn);
             let webp = WebPAnimation::open(source)?;
@@ -245,7 +243,6 @@ pub(crate) fn rewrite(
                 change,
                 webp.frames,
                 Recomposed::WebP(encoding.webp_quality, webp.loops, &metadata),
-                orientation,
                 stop,
             )
         }
@@ -823,22 +820,19 @@ fn composed_frames(source: &str) -> CommandResult<ComposedFrames> {
     Ok(crate::frames::composed_frames(source)?.ok_or("The file has no animation frames")?)
 }
 
-/// Each composed frame, turned by the file's `orientation`, goes through `change.frame`.
 fn recompose(
     source: &str,
     edit: &FileEdit,
     change: &FrameEdit<'_>,
     frames: ComposedFrames,
     container: Recomposed<'_>,
-    orientation: image::metadata::Orientation,
     stop: Option<&StopToken>,
 ) -> CommandResult<()> {
     let mut edited = frames.map(|frame| -> CommandResult<(RgbaImage, u32)> {
         interrupted(stop)?;
         let (frame, delay) = frame?;
-        let mut image = DynamicImage::ImageRgba8(frame);
-        image.apply_orientation(orientation);
-        Ok(((change.frame)(image)?.into_rgba8(), delay))
+        let edited = (change.frame)(DynamicImage::ImageRgba8(frame))?;
+        Ok((edited.into_rgba8(), delay))
     });
 
     let (first, first_delay) = edited.next().ok_or("The file has no animation frames")??;
@@ -927,7 +921,7 @@ pub(crate) fn convert_animation(
     encoding: Encoding,
     stop: Option<&StopToken>,
 ) -> CommandResult<()> {
-    let (orientation, metadata) = crate::pixel_source::read_oriented_metadata(source);
+    let metadata = crate::pixel_source::read_metadata(source);
     // Every count is in plays: the GIF repeat count is translated on reading and on writing.
     let (plays, frames) = match container_ext(source).as_str() {
         "gif" => (
@@ -962,7 +956,7 @@ pub(crate) fn convert_animation(
         frame: &unchanged,
         same_size_pages: false,
     };
-    recompose(source, edit, &change, frames, container, orientation, stop)
+    recompose(source, edit, &change, frames, container, stop)
 }
 
 fn unconvertible(format: &str) -> CommandError {

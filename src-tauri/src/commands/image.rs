@@ -266,7 +266,7 @@ static RENDERS_IN_FLIGHT: LazyLock<
 
 /// Part of every [`RenderIdentity`]: raising it retires renders of pixels the code now produces
 /// differently, such as a changed orientation rule.
-const RENDER_GENERATION: u32 = 4;
+const RENDER_GENERATION: u32 = 5;
 
 impl RenderIdentity {
     fn new(kind: &str, path: &str, details: std::fmt::Arguments<'_>) -> Self {
@@ -701,8 +701,7 @@ fn sampling_frame(
     Ok(image)
 }
 
-/// Frame zero is read by [`crate::pixel_source::read`] with EXIF applied. Other pages get no
-/// orientation: multi-frame EXIF describes the whole file.
+/// The frame turned upright.
 fn editable_frame(path: &str, frame: u32) -> CommandResult<DynamicImage> {
     if frame > 0 {
         return page_frame(path, frame);
