@@ -359,7 +359,8 @@ let storedSurfaces: ReadonlySet<string> = new Set();
 
 /**
  * Writes the autosave draft unless opening would refuse it. The snapshot is taken at once, only
- * the write is queued. Retries with bytes if files from [`storedSurfaces`] are missing.
+ * the write is queued. Repeats with bytes of files from [`storedSurfaces`] that turn out missing
+ * until the draft is written.
  */
 export function saveRecovery(): Promise<void> {
     const { manifest, blobs } = collectProject(null);
@@ -368,11 +369,13 @@ export function saveRecovery(): Promise<void> {
     return enqueueRecovery(async () => {
         const surfaces = await blobs;
         await checkOpenable(manifest, surfaces);
-        const missing = await saveDesignerRecovery(manifest, surfaces, storedSurfaces);
-        if (missing.length > 0) {
-            const lost = new Set(missing);
-            const kept = new Set([...storedSurfaces].filter((id) => !lost.has(id)));
-            await saveDesignerRecovery(manifest, surfaces, kept);
+        let kept = storedSurfaces;
+        for (;;) {
+            const lost = new Set(await saveDesignerRecovery(manifest, surfaces, kept));
+            if (lost.size === 0) break;
+            const left = new Set([...kept].filter((id) => !lost.has(id)));
+            if (left.size === kept.size) throw new Error('The draft lacks surfaces it was sent');
+            kept = left;
         }
         storedSurfaces = new Set(surfaces.map((surface) => surface.id));
     });

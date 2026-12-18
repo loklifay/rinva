@@ -271,6 +271,32 @@ describe('autosave draft', () => {
         expect(calls[2][1]).toBe(calls[1][1]);
     });
 
+    it('files that go missing one after another are all sent before the draft counts as written', async () => {
+        designerStore.addLayer('Layer 2');
+        await saveRecovery();
+        const [first, second] = lastRecovery().blobs.map((blob) => blob.id);
+        vi.mocked(saveDesignerRecovery)
+            .mockResolvedValueOnce([first])
+            .mockResolvedValueOnce([second]);
+
+        await saveRecovery();
+
+        const [, ...calls] = vi.mocked(saveDesignerRecovery).mock.calls;
+        expect(calls.map(([, , stored]) => [...stored])).toEqual([[first, second], [second], []]);
+    });
+
+    it('a draft the backend keeps refusing is not taken for written', async () => {
+        await saveRecovery();
+        const [lost] = lastRecovery().blobs.map((blob) => blob.id);
+        vi.mocked(saveDesignerRecovery).mockResolvedValue([lost]);
+
+        await expect(saveRecovery()).rejects.toThrow();
+        vi.mocked(saveDesignerRecovery).mockResolvedValue([]);
+        await saveRecovery();
+
+        expect([...vi.mocked(saveDesignerRecovery).mock.lastCall![2]]).toEqual([lost]);
+    });
+
     it('selection, deferred selection and an unedited pattern are taken from the previous snapshot', async () => {
         const pattern = newUserPatternId();
         registerUserPattern({
