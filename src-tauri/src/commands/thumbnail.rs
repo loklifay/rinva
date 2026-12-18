@@ -321,22 +321,42 @@ fn file_stat(path: &str) -> FileStat {
         .unwrap_or((0, 0))
 }
 
-/// `stat` is what the listing already knows; `None` reads the file system. The key has no salt:
-/// the schema version is in the table name ([`THUMBS_TABLE`]).
-fn thumb_cache_key(path: &str, stat: Option<FileStat>, width: u32, height: u32) -> u128 {
-    let (len, modified) = stat.unwrap_or_else(|| file_stat(path));
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    hasher.update(path.as_bytes());
-    hasher.update(&len.to_le_bytes());
-    hasher.update(&modified.to_le_bytes());
-    hasher.update(&width.to_le_bytes());
-    hasher.update(&height.to_le_bytes());
-    // A zero epoch is not mixed in, so an unedited file keeps the key it had without epochs.
-    let epoch = content_epoch(path);
-    if epoch != 0 {
-        hasher.update(&epoch.to_le_bytes());
+/// The file version cache keys are built from, taken once per request, so its thumbnail and its
+/// dimensions are stored for the same content.
+#[derive(Clone, Copy)]
+struct SourceVersion {
+    stat: FileStat,
+    epoch: u64,
+}
+
+impl SourceVersion {
+    /// `stat` is what the listing already knows; `None` reads the file system.
+    fn of(path: &str, stat: Option<FileStat>) -> Self {
+        Self {
+            stat: stat.unwrap_or_else(|| file_stat(path)),
+            epoch: content_epoch(path),
+        }
     }
-    hasher.digest128()
+
+    /// The key has no salt: the schema version is in the table name ([`THUMBS_TABLE`]).
+    fn key(self, path: &str, width: u32, height: u32) -> u128 {
+        let (len, modified) = self.stat;
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(path.as_bytes());
+        hasher.update(&len.to_le_bytes());
+        hasher.update(&modified.to_le_bytes());
+        hasher.update(&width.to_le_bytes());
+        hasher.update(&height.to_le_bytes());
+        // A zero epoch is not mixed in, so an unedited file keeps the key it had without epochs.
+        if self.epoch != 0 {
+            hasher.update(&self.epoch.to_le_bytes());
+        }
+        hasher.digest128()
+    }
+
+    fn dimensions_key(self, path: &str) -> u128 {
+        self.key(path, 0, 0)
+    }
 }
 
 fn content_epoch(path: &str) -> u64 {
@@ -1179,7 +1199,9 @@ fn generate_thumbnail_bytes(
 ) -> CommandResult<(u32, u32, Vec<u8>)> {
     match begin_thumbnail(path, width, height) {
         ThumbStep::Done(result) => result,
-        ThumbStep::FullDecode(decode) => decode.run(path, width, height),
+        ThumbStep::FullDecode(decode) => {
+            decode.run(path, SourceVersion::of(path, None), width, height)
+        }
     }
 }
 
@@ -1341,9 +1363,15 @@ impl FullDecode {
         self.footprint_mib.min(THUMBNAIL_MEMORY_BUDGET_MIB)
     }
 
-    fn run(&self, path: &str, width: u32, height: u32) -> CommandResult<(u32, u32, Vec<u8>)> {
+    fn run(
+        &self,
+        path: &str,
+        version: SourceVersion,
+        width: u32,
+        height: u32,
+    ) -> CommandResult<(u32, u32, Vec<u8>)> {
         if is_raw_format(&self.ext) {
-            return generate_raw_thumbnail(path, width, height);
+            return generate_raw_thumbnail(path, version.dimensions_key(path), width, height);
         }
 
         // A WIC failure (e.g. WebP without the Store codec) falls through to `image`.
@@ -1493,7 +1521,7 @@ pub async fn probe_image_dimensions(
     crate::blocking::spawn(move || {
         let pool = probe_pool(entries.first().map(|entry| entry.path.as_str()));
         run_in_pool(pool, move || {
-            let keys = cache_keys(&entries, 0, 0);
+            let keys = cache_keys(&entries, &cache_versions(&entries), 0, 0);
             let hits = thumb_cache_get_many(&keys);
 
             entries
@@ -1687,7 +1715,7 @@ async fn generate_miss(
         let outcome = if turn.abandoned() {
             None
         } else {
-            let result = decode.run(&miss.path, width, height);
+            let result = decode.run(&miss.path, miss.version, width, height);
             Some(into_outcome(remember_result(&miss.path, miss.key, result)))
         };
         drop(turn);
@@ -1942,36 +1970,53 @@ fn ensure_thumbnail_size(width: u32, height: u32) -> CommandResult<()> {
     Ok(())
 }
 
-/// A cache miss ready for generation; the key was computed during the read.
+/// A cache miss ready for generation, with the key computed from `version` during the read.
 struct ThumbMiss {
     path: String,
+    version: SourceVersion,
     key: u128,
 }
 
-fn cache_keys(entries: &[ThumbSource], width: u32, height: u32) -> Vec<u128> {
+fn cache_versions(entries: &[ThumbSource]) -> Vec<SourceVersion> {
     crate::content_epochs::prefetch(entries.iter().map(|e| std::path::Path::new(&e.path)));
     let pool = probe_pool(entries.first().map(|e| e.path.as_str()));
     run_in_pool(pool, || {
         entries
             .par_iter()
-            .map(|e| thumb_cache_key(&e.path, Some((e.file_size, e.modified)), width, height))
+            .map(|e| SourceVersion::of(&e.path, Some((e.file_size, e.modified))))
             .collect()
     })
+}
+
+fn cache_keys(
+    entries: &[ThumbSource],
+    versions: &[SourceVersion],
+    width: u32,
+    height: u32,
+) -> Vec<u128> {
+    entries
+        .iter()
+        .zip(versions)
+        .map(|(entry, version)| version.key(&entry.path, width, height))
+        .collect()
 }
 
 /// Misses of a set without reading the thumbnails, so each warm-up sweep does not reread the
 /// whole folder from disk.
 fn read_missing(entries: Vec<ThumbSource>, width: u32, height: u32) -> Vec<ThumbMiss> {
-    let keys = cache_keys(&entries, width, height);
+    let versions = cache_versions(&entries);
+    let keys = cache_keys(&entries, &versions, width, height);
     let cached = thumb_cache_contains_many(&keys);
 
     entries
         .into_iter()
+        .zip(versions)
         .zip(keys)
         .zip(cached)
         .filter(|(_, hit)| !hit)
-        .map(|((entry, key), _)| ThumbMiss {
+        .map(|(((entry, version), key), _)| ThumbMiss {
             path: entry.path,
+            version,
             key,
         })
         .collect()
@@ -1983,16 +2028,18 @@ fn read_cached(
     width: u32,
     height: u32,
 ) -> (Vec<(String, ThumbOutcome)>, Vec<ThumbMiss>) {
-    let keys = cache_keys(&entries, width, height);
+    let versions = cache_versions(&entries);
+    let keys = cache_keys(&entries, &versions, width, height);
     let cached = thumb_cache_get_many(&keys);
 
     let mut hits = Vec::new();
     let mut misses = Vec::new();
-    for ((entry, key), hit) in entries.into_iter().zip(keys).zip(cached) {
+    for (((entry, version), key), hit) in entries.into_iter().zip(versions).zip(keys).zip(cached) {
         match hit {
             Some(entry_value) => hits.push((entry.path, cached_outcome(entry_value))),
             None => misses.push(ThumbMiss {
                 path: entry.path,
+                version,
                 key,
             }),
         }
@@ -2026,9 +2073,10 @@ async fn generate_single(
         .context("Semaphore acquire failed")?;
 
     let (slot, miss, hit) = crate::blocking::spawn(move || {
-        let key = thumb_cache_key(&path, None, width, height);
+        let version = SourceVersion::of(&path, None);
+        let key = version.key(&path, width, height);
         let hit = thumb_cache_get(key).map(cached_outcome);
-        (slot, ThumbMiss { path, key }, hit)
+        (slot, ThumbMiss { path, version, key }, hit)
     })
     .await
     .context("Task failed")?;
@@ -2075,31 +2123,20 @@ fn generate_svg_thumbnail(
     encode_thumbnail(crate::utils::svg_pixmap_to_image(pixmap)?)
 }
 
+/// Stores the dimensions of the decoded frame under `dimensions_key`, so
+/// [`read_source_dimensions`] does not parse the RAW again.
 fn generate_raw_thumbnail(
     path: &str,
+    dimensions_key: u128,
     width: u32,
     height: u32,
 ) -> CommandResult<(u32, u32, Vec<u8>)> {
-    if let Some(img) = raw_embedded_image(path) {
-        cache_source_dimensions(path, &img);
-        return resize_and_encode(img, width, height);
-    }
-
-    let img = raw_developed_image(path)?;
-    cache_source_dimensions(path, &img);
-
+    let img = match raw_embedded_image(path) {
+        Some(img) => img,
+        None => raw_developed_image(path)?,
+    };
+    thumb_cache_put(dimensions_key, img.width(), img.height(), &[]);
     resize_and_encode(img, width, height)
-}
-
-/// Stores the dimensions of an already decoded source where the gallery layout reads them, so
-/// [`read_source_dimensions`] does not decode the embedded RAW preview again.
-fn cache_source_dimensions(path: &str, img: &DynamicImage) {
-    thumb_cache_put(
-        thumb_cache_key(path, None, 0, 0),
-        img.width(),
-        img.height(),
-        &[],
-    );
 }
 
 #[cfg(test)]
@@ -2151,6 +2188,10 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn thumb_cache_key(path: &str, stat: Option<FileStat>, width: u32, height: u32) -> u128 {
+        SourceVersion::of(path, stat).key(path, width, height)
     }
 
     fn key_of(path: &str, (width, height): (u32, u32)) -> u128 {
@@ -3062,6 +3103,28 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_replaced_during_its_decode_leaves_the_new_version_without_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.nef");
+        write_raw(&path, 1, 300, 200);
+        let text = path.to_string_lossy();
+        let requested = SourceVersion::of(&text, None);
+        let ThumbStep::FullDecode(decode) = begin_thumbnail(&text, 64, 64) else {
+            panic!("a RAW preview is a full decode");
+        };
+
+        crate::content_epochs::mark_changed([&path]);
+        decode.run(&text, requested, 64, 64).unwrap();
+
+        let current = SourceVersion::of(&text, None);
+        let stored = |version: SourceVersion| {
+            cached_dimensions(thumb_cache_get(version.dimensions_key(&text)))
+        };
+        assert_eq!(stored(requested), Some((300, 200)));
+        assert_eq!(stored(current), None);
+    }
+
+    #[test]
     fn a_turned_raw_preview_weighs_two_frames() {
         let dir = tempfile::tempdir().unwrap();
         let footprint = |orientation| {
@@ -3248,7 +3311,7 @@ mod tests {
                 ThumbStep::FullDecode(decode) => {
                     weighed = format!("weight {} MiB", decode.footprint_mib);
                     decode
-                        .run(path, 256, 256)
+                        .run(path, SourceVersion::of(path, None), 256, 256)
                         .map(|_| ())
                         .map_err(|_| "app failed")
                 }
