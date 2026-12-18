@@ -471,9 +471,14 @@ impl ProfilePolicy {
         }
     }
 
-    /// The profile carried into the intermediate copy.
-    fn profile(self, path: &str, ext: &str) -> Option<Vec<u8>> {
+    /// A TIFF page has its own profile.
+    fn profile(self, path: &str, ext: &str, frame: u32) -> Option<Vec<u8>> {
         match self {
+            Self::Apply if frame > 0 && matches!(ext, "tif" | "tiff") => {
+                crate::frame_rewrite::tiff_page_metadata(path, frame)
+                    .ok()?
+                    .icc
+            }
             Self::Apply => source_icc_profile(path, ext),
             Self::Ignore => None,
         }
@@ -695,7 +700,7 @@ fn sampling_frame(
         return Ok(image);
     }
 
-    let memory = ticket.admit(path)?;
+    let memory = ticket.admit(path, frame)?;
     let image = Arc::new(viewer_frame(path, frame, ticket.stop_token().as_ref())?);
     drop(memory);
     sampling_frames().store(path, frame, signature, Arc::clone(&image));
@@ -1008,10 +1013,11 @@ impl FrameRoute {
             Self::Browser { .. } => return 1,
             Self::Svg => None,
             Self::Oversized { width, height } => Some((width, height)),
-            Self::Recoded { dimensions } => dimensions.or_else(|| decoded_dimensions(path)),
-            Self::Page(_) | Self::Jxl | Self::Raw => decoded_dimensions(path),
+            Self::Recoded { dimensions } => dimensions.or_else(|| decoded_dimensions(path, 0)),
+            Self::Page(index) => decoded_dimensions(path, index),
+            Self::Jxl | Self::Raw => decoded_dimensions(path, 0),
             #[cfg(target_os = "windows")]
-            Self::Heif | Self::Avif => decoded_dimensions(path),
+            Self::Heif | Self::Avif => decoded_dimensions(path, 0),
         };
         frame_footprint_mib(path, dimensions)
     }
@@ -1124,12 +1130,12 @@ fn load_image_routed(
 
     let identity = early.unwrap_or_else(|| RenderIdentity::frame(path, frame, policy));
     identity.ready_or_render(format, || {
-        let memory = ticket.admit(path)?;
+        let memory = ticket.admit(path, frame)?;
         let image = route.decode(path, &ext, ticket.stop_token().as_ref())?;
         ticket.interrupted()?;
         Ok(Rendered {
             image,
-            icc: policy.profile(path, &ext),
+            icc: policy.profile(path, &ext, frame),
             memory,
         })
     })
@@ -1367,7 +1373,7 @@ fn transform_image_sync(
 
     // Without the profile the rotation would change colors too.
     identity.ready_or_render(ext_of(path), || {
-        let memory = ticket.admit(path)?;
+        let memory = ticket.admit(path, frame)?;
         let image = crate::utils::apply_view_transform(
             editable_frame(path, frame, ticket.stop_token().as_ref())?,
             rotation,
@@ -1378,7 +1384,7 @@ fn transform_image_sync(
         ticket.interrupted()?;
         Ok(Rendered {
             image,
-            icc: policy.profile(path, &container_ext(path)),
+            icc: policy.profile(path, &container_ext(path), frame),
             memory,
         })
     })
@@ -1495,12 +1501,16 @@ impl DecodeTicket {
     }
 
     /// Cancellation is checked before, during and after the wait.
-    fn admit(&self, path: &str) -> CommandResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+    fn admit(
+        &self,
+        path: &str,
+        frame: u32,
+    ) -> CommandResult<Option<tokio::sync::OwnedSemaphorePermit>> {
         self.interrupted()?;
         let memory = match self.budget {
             DecodeBudget::Prepaid => None,
             DecodeBudget::Viewer => {
-                let dimensions = decoded_dimensions(path);
+                let dimensions = decoded_dimensions(path, frame);
                 let permits = frame_footprint_mib(path, dimensions).min(VIEWER_MEMORY_BUDGET_MIB);
                 Some(match &self.stop {
                     Some(stop) => acquire_memory_until_cancelled(&VIEWER_MEMORY, permits, stop)?,
@@ -1528,7 +1538,7 @@ static PREFETCH_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(||
 fn prefetch_plan(path: &str) -> (Option<FrameRoute>, u32) {
     if crate::archive::is_archive_entry(path) {
         let dimensions = (ext_of(path) != "svg")
-            .then(|| decoded_dimensions(path))
+            .then(|| decoded_dimensions(path, 0))
             .flatten();
         return (None, frame_footprint_mib(path, dimensions));
     }
@@ -1559,10 +1569,12 @@ fn prefetch_step(path: &str) -> PrefetchStep {
     PrefetchStep::Decode(route, footprint)
 }
 
-/// Dimensions of the frame the viewer decodes. A RAW may be developed from the sensor, while the
-/// gallery layout ([`crate::frame_geometry::read_source_dimensions`]) follows its preview.
-fn decoded_dimensions(path: &str) -> Option<(u32, u32)> {
-    if is_raw_format(&ext_of(path)) {
+/// Dimensions of `frame` as the viewer decodes it. A RAW may be developed from the sensor, while
+/// the gallery layout ([`crate::frame_geometry::read_source_dimensions`]) follows its preview.
+fn decoded_dimensions(path: &str, frame: u32) -> Option<(u32, u32)> {
+    if frame > 0 {
+        crate::frames::frame_dimensions(path, frame)
+    } else if is_raw_format(&ext_of(path)) {
         crate::pixel_source::raw_frame_dimensions(path)
     } else {
         crate::frame_geometry::read_source_dimensions(path)
@@ -2084,6 +2096,45 @@ mod tests {
         assert_ne!(managed.data, plain.data);
         assert!(icc_of_cached(&managed.data).is_some());
         assert_eq!(icc_of_cached(&plain.data), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_tiff_page_brings_its_own_profile_and_size() {
+        use crate::tiff_write::{PageTags, encoder, write_page};
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("pages.tiff");
+        let pages: [((u32, u32), &[u8]); 2] =
+            [((8, 8), b"cover profile"), ((2048, 1024), b"page profile")];
+        let mut file = std::fs::File::create(&path).expect("create tiff");
+        let mut writer = encoder(&mut file).expect("tiff encoder");
+        for ((width, height), icc) in pages {
+            let page = DynamicImage::ImageRgb8(image::RgbImage::new(width, height));
+            let tags = PageTags {
+                icc: Some(icc),
+                xmp: None,
+                resolution: None,
+            };
+            writer = write_page(writer, &page, &tags).expect("write page");
+        }
+        drop(writer);
+        let file = path.to_str().expect("path to str");
+
+        for (index, (size, icc)) in pages.into_iter().enumerate() {
+            let index = index as u32;
+            let shown = load_image_with(
+                file,
+                index,
+                ProfilePolicy::Apply,
+                &DecodeTicket::viewer(None),
+            )
+            .expect("load page");
+
+            assert_eq!((shown.width, shown.height), size);
+            assert_eq!(decoded_dimensions(file, index), Some(size));
+            assert_eq!(icc_of_cached(&shown.data).as_deref(), Some(icc));
+        }
     }
 
     /// AVIF of `items` independent AV1 images. Only the item table the frame count reads is
@@ -3222,11 +3273,11 @@ mod tests {
         write_raw_with_preview(&small, 300, 200);
 
         assert_eq!(
-            decoded_dimensions(usable.to_str().expect("path to str")),
+            decoded_dimensions(usable.to_str().expect("path to str"), 0),
             Some((1200, 800))
         );
         assert_ne!(
-            decoded_dimensions(small.to_str().expect("path to str")),
+            decoded_dimensions(small.to_str().expect("path to str"), 0),
             Some((300, 200))
         );
     }
