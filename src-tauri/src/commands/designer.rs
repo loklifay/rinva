@@ -1,7 +1,7 @@
 use super::envelope::{pack_reply_with, unpack_call, unpack_call_checked};
 use crate::commands::file_ops::{ChosenDestination, ExistingDestination};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::FileRevision;
+use crate::file_edit::{FileEdit, FileRevision, OwnEdits, same_file};
 use crate::lineart;
 use crate::models::settings::{InferenceDevice, LocalModelType};
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder};
@@ -11,6 +11,7 @@ use crate::utils::{
 use image::{DynamicImage, ImageFormat};
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Seek, Write};
+use std::path::Path;
 use std::sync::Arc;
 use tauri::Emitter;
 use tauri::ipc::{Request, Response};
@@ -192,6 +193,10 @@ struct SaveArgs {
     /// Source whose EXIF and XMP carry over to the result; without it the result has no metadata.
     #[serde(default)]
     metadata_from: Option<String>,
+    /// Version of `metadata_from` the pixels were read from. A source this app did not derive
+    /// from it fails the save with [`ErrorCode::FileOutdated`].
+    #[serde(default)]
+    metadata_revision: Option<FileRevision>,
     /// Do not carry capture coordinates from `metadata_from`. An export hands a copy out, so the
     /// location leaves with it only if the user allowed that in settings.
     #[serde(default)]
@@ -334,7 +339,7 @@ fn colorize_area_allowed(width: u32, height: u32) -> CommandResult<()> {
 #[tauri::command]
 pub async fn colorize_lineart(request: Request<'_>) -> CommandResult<Response> {
     let (args, data): (ColorizeArgs, Vec<u8>) =
-        unpack_call_checked(&request, |args: &ColorizeArgs| {
+        unpack_call_checked(&request, |args: &ColorizeArgs, _| {
             colorize_area_allowed(args.width, args.height)
         })?;
     let reply = crate::blocking::spawn(move || {
@@ -598,7 +603,7 @@ pub async fn content_aware_move(
     request: Request<'_>,
 ) -> CommandResult<Response> {
     let (args, data): (ContentAwareMoveArgs, Vec<u8>) =
-        unpack_call_checked(&request, |args: &ContentAwareMoveArgs| {
+        unpack_call_checked(&request, |args: &ContentAwareMoveArgs, _| {
             if !crate::content_move::STRUCTURE_RANGE.contains(&args.structure) {
                 return Err("Structure must be within 1..=7".into());
             }
@@ -678,8 +683,8 @@ pub async fn save_designer_image(
         .context("Task error")?
 }
 
-/// `metadata_from` is read under the destination's edit: when writing over the source it is the
-/// same file, and a rating edit must not slip in between the read and the publish.
+/// Metadata of the file being replaced is read under its edit, so that no rating slips in between.
+/// Another source is read first, as one save never holds two edits.
 fn save_designer_sync(
     data: &[u8],
     args: &SaveArgs,
@@ -688,12 +693,22 @@ fn save_designer_sync(
     let image_format = output_format(&args.format.clone().unwrap_or_else(|| ext_of(&args.path)))?;
 
     let safe_path = resolve_output_path(&args.path)?;
+    let carry = args.metadata();
+    let read_apart = if carry.is_from(&safe_path) {
+        None
+    } else {
+        let _edit = carry.source.map(FileEdit::begin);
+        Some(carry.read()?)
+    };
     let destination = ChosenDestination::claim(&safe_path.to_string_lossy(), args.existing)?;
     // The document is one frame: it does not replace an animation or the pages it came from.
     if let Some(source) = &args.metadata_from {
         crate::commands::file_ops::refuse_frame_loss(source, destination.edit())?;
     }
-    let metadata = args.metadata().read();
+    let metadata = match read_apart {
+        Some(metadata) => metadata,
+        None => carry.read()?,
+    };
     metadata.refuse_xmp_loss(destination.edit())?;
 
     let img = decode_bytes(data).context("Failed to load image")?;
@@ -716,6 +731,7 @@ fn save_designer_sync(
 /// fields stay flat per command: `deny_unknown_fields` does not work with `#[serde(flatten)]`.
 struct MetadataCarry<'a> {
     source: Option<&'a str>,
+    revision: Option<FileRevision>,
     strip_gps: bool,
     strip_place_names: bool,
 }
@@ -728,22 +744,44 @@ impl MetadataCarry<'_> {
         Ok(())
     }
 
-    /// Neither the ICC profile nor the density is carried: the WebView canvas converts to
-    /// sRGB, and the document may be turned or framed unlike the source.
-    fn read(&self) -> CarriedMetadata {
+    fn is_from(&self, path: &Path) -> bool {
+        self.source
+            .is_some_and(|source| same_file(Path::new(source), path))
+    }
+
+    /// Neither the ICC profile nor the density is carried: the canvas converts to sRGB and may be
+    /// turned or framed unlike the source. Fails when the source is outdated or gone.
+    fn read(&self) -> CommandResult<CarriedMetadata> {
         let Some(source) = self.source else {
-            return CarriedMetadata::default();
+            return Ok(CarriedMetadata::default());
         };
         let mut metadata = crate::pixel_source::read_metadata(source)
             .without_profile()
             .without_resolution();
+        // After the read, so a replacement that lands during it is refused too.
+        self.ensure_source_current(source)?;
         if self.strip_gps {
             metadata = metadata.without_gps();
         }
         if self.strip_place_names {
             metadata = metadata.without_place_names();
         }
-        metadata
+        Ok(metadata)
+    }
+
+    fn ensure_source_current(&self, source: &str) -> CommandResult<()> {
+        let Some(revision) = self.revision else {
+            return Ok(());
+        };
+        let path = Path::new(source);
+        if FileRevision::of_existing(path)?.is_some() {
+            return revision.ensure_current(path, OwnEdits::Accept);
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Err(
+            CommandError::new(ErrorCode::FileOutdated, format!("{source} is gone"))
+                .with("name", name.into_owned()),
+        )
     }
 }
 
@@ -751,6 +789,7 @@ impl SaveArgs {
     fn metadata(&self) -> MetadataCarry<'_> {
         MetadataCarry {
             source: self.metadata_from.as_deref(),
+            revision: self.metadata_revision,
             strip_gps: self.strip_gps,
             strip_place_names: self.strip_place_names,
         }
@@ -761,8 +800,17 @@ impl MeasureArgs {
     fn metadata(&self) -> MetadataCarry<'_> {
         MetadataCarry {
             source: self.metadata_from.as_deref(),
+            revision: self.metadata_revision,
             strip_gps: self.strip_gps,
             strip_place_names: self.strip_place_names,
+        }
+    }
+
+    /// An outdated source leaves the export without metadata.
+    fn carried(&self) -> CommandResult<CarriedMetadata> {
+        match self.metadata().read() {
+            Err(error) if error.code() == ErrorCode::FileOutdated => Ok(CarriedMetadata::default()),
+            result => result,
         }
     }
 }
@@ -811,6 +859,8 @@ struct MeasureArgs {
     /// As in a save: metadata counts toward the file size.
     #[serde(default)]
     metadata_from: Option<String>,
+    #[serde(default)]
+    metadata_revision: Option<FileRevision>,
     #[serde(default)]
     strip_gps: bool,
     #[serde(default)]
@@ -862,7 +912,7 @@ pub async fn measure_designer_image(
             Some(image) => image,
             None => Arc::new(decode_measure_source(&data)?),
         };
-        let metadata = args.metadata().read();
+        let metadata = args.carried()?;
         let length = measure_designer_sync(&image, &args.format, args.quality, &metadata)?;
         Ok::<_, CommandError>((image, length))
     })
@@ -958,6 +1008,7 @@ mod tests {
             format,
             quality,
             metadata_from: None,
+            metadata_revision: None,
             strip_gps: false,
             strip_place_names: false,
             existing: ExistingDestination::Overwrite,
@@ -972,6 +1023,7 @@ mod tests {
             format: None,
             quality: Some(90),
             metadata_from: Some(source.to_string_lossy().into_owned()),
+            metadata_revision: None,
             strip_gps: false,
             strip_place_names: false,
             existing: ExistingDestination::Refuse,
@@ -1269,6 +1321,40 @@ mod tests {
 
         assert_eq!(written, Some(FileRevision::of(&source).expect("revision")));
         assert_eq!(crate::marks::read(&path), rerated);
+    }
+
+    #[test]
+    fn a_copy_takes_metadata_only_from_the_version_the_document_was_opened_from() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.jpg");
+        described_jpeg(&source);
+        let opened = FileRevision::of(&source).expect("revision");
+        let rerated = crate::marks::Marks {
+            rating: 2,
+            label: None,
+        };
+        crate::marks::write(&source.to_string_lossy(), &rerated).expect("rate in the app");
+        let args = |name: &str| SaveArgs {
+            metadata_revision: Some(opened),
+            ..batch_args(&dir.path().join(name), &source)
+        };
+
+        save_designer_sync(&visible_frame_png(), &args("rated.jpg"), None).expect("save a copy");
+        let copy = dir.path().join("rated.jpg");
+        assert_eq!(crate::marks::read(&copy.to_string_lossy()), rerated);
+
+        let other = dir.path().join("other.jpg");
+        described_jpeg(&other);
+        std::fs::rename(&other, &source).expect("replace outside");
+        let refuse = || {
+            let error = save_designer_sync(&visible_frame_png(), &args("copy.jpg"), None)
+                .expect_err("metadata of another photo must not be carried");
+            assert_eq!(error.code(), ErrorCode::FileOutdated);
+            assert!(!dir.path().join("copy.jpg").exists());
+        };
+        refuse();
+        std::fs::remove_file(&source).expect("remove the source");
+        refuse();
     }
 
     #[test]
@@ -1631,6 +1717,7 @@ mod tests {
                 format: "jpg".to_string(),
                 quality: Some(90),
                 metadata_from: Some(source.to_string_lossy().into_owned()),
+                metadata_revision: None,
                 strip_gps: strip,
                 strip_place_names: strip,
             };
@@ -1638,7 +1725,7 @@ mod tests {
                 &decode_measure_source(&visible_frame_png()).expect("decode frame"),
                 &measure.format,
                 measure.quality,
-                &measure.metadata().read(),
+                &measure.carried().expect("read metadata"),
             )
             .expect("measure");
 

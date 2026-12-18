@@ -10,7 +10,7 @@ import { defaultAdjustment } from '../adjustments';
 import * as layerOps from '../layerOps.svelte';
 import { findAction, readActionSets, storedActionSets, type ActionRef } from './actionSets';
 import { playSteps, type PlaybackHost } from './playback';
-import { recorder } from './recorder.svelte';
+import { recordOnceDone, recorder } from './recorder.svelte';
 import { recordStep } from './steps';
 import {
     claimDesignerForBatch,
@@ -296,6 +296,19 @@ describe('recording and playback', () => {
         recorder.start(REF);
         ops.cropDocument({ x: 100, y: 0, width: 20, height: 10 });
         expect(recordedSteps()).toEqual([]);
+    });
+
+    it('a save is recorded once it is done, and only into the recording it began in', () => {
+        recorder.start(REF);
+        const done = recordOnceDone();
+        expect(recordedSteps()).toEqual([]);
+        done({ kind: 'save' });
+        expect(recordedSteps().map((step) => step.command)).toEqual([{ kind: 'save' }]);
+
+        const late = recordOnceDone();
+        recorder.start(REF);
+        late({ kind: 'save' });
+        expect(recordedSteps()).toHaveLength(1);
     });
 
     it('a batch does not take over the store of the open designer and closes its own document', () => {

@@ -26,22 +26,42 @@ pub(crate) fn split_payload(body: &[u8]) -> CommandResult<(&[u8], &[u8])> {
 pub(crate) fn unpack_call<T: serde::de::DeserializeOwned>(
     request: &Request<'_>,
 ) -> CommandResult<(T, Vec<u8>)> {
-    unpack_call_checked(request, |_| Ok(()))
+    unpack_call_checked(request, |_, _| Ok(()))
 }
 
-/// Like [`unpack_call`], but `check` validates the params before the tail is copied, so a
-/// rejection by declared sizes does not double the received bytes in memory.
+/// Like [`unpack_call`], but `check` validates the params against the tail before the tail is
+/// copied, so a rejection by declared sizes does not double the received bytes in memory.
 pub(crate) fn unpack_call_checked<T: serde::de::DeserializeOwned>(
     request: &Request<'_>,
-    check: impl FnOnce(&T) -> CommandResult<()>,
+    check: impl FnOnce(&T, &[u8]) -> CommandResult<()>,
 ) -> CommandResult<(T, Vec<u8>)> {
     let InvokeBody::Raw(body) = request.body() else {
         return Err("Designer commands expect a binary payload, got JSON".into());
     };
     let (json, tail) = split_payload(body)?;
     let args = serde_json::from_slice::<T>(json)?;
-    check(&args)?;
+    check(&args, tail)?;
     Ok((args, tail.to_vec()))
+}
+
+/// Cuts a tail into consecutive parts of the declared lengths, which must cover it exactly.
+pub(crate) fn split_parts(
+    tail: &[u8],
+    lengths: impl IntoIterator<Item = usize>,
+) -> CommandResult<Vec<&[u8]>> {
+    let mut rest = tail;
+    let mut parts = Vec::new();
+    for length in lengths {
+        let (part, after) = rest
+            .split_at_checked(length)
+            .ok_or("Designer payload is shorter than its declared parts")?;
+        parts.push(part);
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return Err("Designer payload is longer than its declared parts".into());
+    }
+    Ok(parts)
 }
 
 /// Builds the reply in one buffer; `fill` must append exactly `tail_len` bytes. A failed
@@ -111,6 +131,17 @@ mod tests {
             split_payload(&short).is_err(),
             "the declared parameter length exceeds the envelope itself"
         );
+    }
+
+    #[test]
+    fn parts_must_cover_the_tail_exactly() {
+        assert_eq!(
+            split_parts(b"onetwo", [3, 0, 3]).expect("split"),
+            [&b"one"[..], b"", b"two"]
+        );
+        assert!(split_parts(b"onetwo", [3, 4]).is_err());
+        assert!(split_parts(b"onetwo", [3, 2]).is_err(), "one byte is left");
+        assert!(split_parts(b"onetwo", [3, usize::MAX]).is_err());
     }
 
     #[test]

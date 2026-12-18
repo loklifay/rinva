@@ -374,7 +374,7 @@ describe('project container', () => {
         const layer: PngBytes = new Uint8Array([1, 2, 3, 4]);
         const mask: PngBytes = new Uint8Array([5, 6]);
 
-        await saveDesignerProject('C:/doc.rinva', { version: 1 }, [
+        await saveDesignerProject('C:/doc.rinva', { replace: '1.2.3.4' }, { version: 1 }, [
             { name: 'layers/0.png', bytes: layer },
             { name: 'masks/0.png', bytes: mask }
         ]);
@@ -383,6 +383,7 @@ describe('project container', () => {
         expect(command).toBe('save_designer_project');
         expect(args).toEqual({
             path: 'C:/doc.rinva',
+            existing: { replace: '1.2.3.4' },
             manifest: { version: 1 },
             blobs: [
                 { name: 'layers/0.png', len: 4 },

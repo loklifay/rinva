@@ -6,11 +6,14 @@
 //! The description passes through as `serde_json::Value`; its schema belongs to the frontend.
 
 use crate::atomic_write::{Durability, write_file_atomic};
-use crate::commands::envelope::{pack_reply_with, unpack_call};
+use crate::commands::envelope::{pack_reply_with, split_parts, unpack_call_checked};
+use crate::commands::file_ops::{ExistingDestination, write_image_atomic};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::{FileEdit, FileRevision};
+use crate::utils::resolve_output_path;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use tauri::ipc::{Request, Response};
 use zip::write::SimpleFileOptions;
@@ -57,6 +60,7 @@ struct SaveLibraryArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveProjectArgs {
     path: String,
+    existing: ExistingDestination,
     manifest: serde_json::Value,
     /// Describes the envelope tail, in tail order.
     blobs: Vec<BlobEntry>,
@@ -111,39 +115,64 @@ pub(crate) fn check_container_limits(blobs: usize, bytes: u64, manifest: u64) ->
     Ok(())
 }
 
-fn write_project(args: SaveProjectArgs, payload: Vec<u8>) -> CommandResult<()> {
-    let manifest = serde_json::to_vec(&args.manifest)?;
-    let declared = args
-        .blobs
+/// Pairs the entries with their bytes in the tail. `manifest` is the size of the description.
+fn container_entries<'a>(
+    blobs: &'a [BlobEntry],
+    tail: &'a [u8],
+    manifest: u64,
+) -> CommandResult<Vec<(&'a str, &'a [u8])>> {
+    let declared = blobs.iter().fold(manifest, |total, blob| {
+        total.saturating_add(blob.len as u64)
+    });
+    check_container_limits(blobs.len(), declared, manifest)?;
+    let parts = split_parts(tail, blobs.iter().map(|blob| blob.len))?;
+    blobs
         .iter()
-        .fold(manifest.len() as u64, |total, blob| {
-            total.saturating_add(blob.len as u64)
-        });
-    check_container_limits(args.blobs.len(), declared, manifest.len() as u64)?;
+        .zip(parts)
+        .map(|(blob, bytes)| Ok((safe_entry_name(&blob.name)?, bytes)))
+        .collect()
+}
 
-    write_file_atomic(&args.path, Durability::Synced, |writer| {
-        let mut zip = ZipWriter::new(writer);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+/// [`container_entries`] before the tail is copied. The description's own size counts later.
+fn check_entries(blobs: &[BlobEntry], tail: &[u8]) -> CommandResult<()> {
+    container_entries(blobs, tail, 0).map(|_| ())
+}
 
-        zip.start_file(MANIFEST_NAME, options)?;
-        zip.write_all(&manifest)?;
+fn write_container(
+    writer: &mut BufWriter<File>,
+    manifest: &[u8],
+    entries: &[(&str, &[u8])],
+) -> CommandResult<()> {
+    let mut zip = ZipWriter::new(writer);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file(MANIFEST_NAME, options)?;
+    zip.write_all(manifest)?;
+    for (name, bytes) in entries {
+        zip.start_file(*name, options)?;
+        zip.write_all(bytes)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
 
-        let mut at = 0usize;
-        for blob in &args.blobs {
-            let end = at
-                .checked_add(blob.len)
-                .ok_or("Project payload declares an impossible blob length")?;
-            let bytes = payload
-                .get(at..end)
-                .ok_or("Project payload is shorter than its declared blobs")?;
-            zip.start_file(safe_entry_name(&blob.name)?, options)?;
-            zip.write_all(bytes)?;
-            at = end;
-        }
+/// Returns the version written, `None` if it cannot be read back. An `.xmp` next to the project
+/// does not take its name.
+fn write_project(args: SaveProjectArgs, payload: &[u8]) -> CommandResult<Option<FileRevision>> {
+    let manifest = serde_json::to_vec(&args.manifest)?;
+    let entries = container_entries(&args.blobs, payload, manifest.len() as u64)?;
 
-        zip.finish()?;
-        Ok(())
-    })
+    let path = resolve_output_path(&args.path)?;
+    // Declared before the reservation, so a failure removes the placeholder under the edit.
+    let mut edit = FileEdit::begin(&path.to_string_lossy());
+    let (reserved, replaces) = args.existing.reserve(&path)?;
+    edit = edit.replacing(replaces);
+    write_image_atomic(&edit, None, |writer| {
+        write_container(writer, &manifest, &entries)
+    })?;
+    if let Some(reserved) = reserved {
+        reserved.commit();
+    }
+    Ok(edit.published())
 }
 
 /// Reads an archive entry into `out`, at most the length declared in the directory, which a
@@ -264,16 +293,15 @@ fn read_optional(path: &Path) -> CommandResult<Vec<u8>> {
 
 #[tauri::command]
 pub async fn save_designer_library(request: Request<'_>) -> CommandResult<()> {
-    let (args, payload) = unpack_call::<SaveLibraryArgs>(&request)?;
+    let (args, payload) = unpack_call_checked(&request, |args: &SaveLibraryArgs, tail| {
+        check_entries(&args.blobs, tail)
+    })?;
     crate::blocking::spawn(move || {
-        write_project(
-            SaveProjectArgs {
-                path: library_path()?.to_string_lossy().to_string(),
-                manifest: args.manifest,
-                blobs: args.blobs,
-            },
-            payload,
-        )
+        let manifest = serde_json::to_vec(&args.manifest)?;
+        let entries = container_entries(&args.blobs, &payload, manifest.len() as u64)?;
+        write_file_atomic(library_path()?, Durability::Synced, |writer| {
+            write_container(writer, &manifest, &entries)
+        })
     })
     .await?
 }
@@ -285,10 +313,12 @@ pub async fn load_designer_library() -> CommandResult<Response> {
 }
 
 #[tauri::command]
-pub async fn save_designer_project(request: Request<'_>) -> CommandResult<()> {
-    let (args, payload) = unpack_call::<SaveProjectArgs>(&request)?;
+pub async fn save_designer_project(request: Request<'_>) -> CommandResult<Option<FileRevision>> {
+    let (args, payload) = unpack_call_checked(&request, |args: &SaveProjectArgs, tail| {
+        check_entries(&args.blobs, tail)
+    })?;
     crate::read_only::deny_write(&args.path)?;
-    crate::blocking::spawn(move || write_project(args, payload)).await?
+    crate::blocking::spawn(move || write_project(args, &payload)).await?
 }
 
 #[tauri::command]
@@ -307,10 +337,26 @@ mod tests {
         serde_json::json!({ "version": 1, "layers": ["a", "b"] })
     }
 
+    fn project_args(path: &Path, blobs: Vec<BlobEntry>) -> SaveProjectArgs {
+        SaveProjectArgs {
+            path: path.to_string_lossy().to_string(),
+            existing: ExistingDestination::Overwrite,
+            manifest: manifest(),
+            blobs,
+        }
+    }
+
+    fn one_layer(len: usize) -> Vec<BlobEntry> {
+        vec![BlobEntry {
+            name: "layers/a.png".to_string(),
+            len,
+        }]
+    }
+
     fn round_trip(
         path: &Path,
         args: SaveProjectArgs,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> (serde_json::Value, Vec<(String, Vec<u8>)>) {
         write_project(args, payload).expect("write project");
         let reply = read_project(&path.to_string_lossy()).expect("read project");
@@ -332,14 +378,12 @@ mod tests {
     fn project_round_trips_manifest_and_blobs() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let dest = dir.path().join("doc.rinva");
-        let payload = b"layer-one-bytesmask".to_vec();
 
         let (read_manifest, blobs) = round_trip(
             &dest,
-            SaveProjectArgs {
-                path: dest.to_string_lossy().to_string(),
-                manifest: manifest(),
-                blobs: vec![
+            project_args(
+                &dest,
+                vec![
                     BlobEntry {
                         name: "layers/a.png".to_string(),
                         len: 15,
@@ -349,8 +393,8 @@ mod tests {
                         len: 4,
                     },
                 ],
-            },
-            payload,
+            ),
+            b"layer-one-bytesmask",
         );
 
         assert_eq!(read_manifest, manifest());
@@ -387,23 +431,56 @@ mod tests {
     fn entries_are_stored_uncompressed() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let dest = dir.path().join("doc.rinva");
-        write_project(
-            SaveProjectArgs {
-                path: dest.to_string_lossy().to_string(),
-                manifest: manifest(),
-                blobs: vec![BlobEntry {
-                    name: "layers/a.png".to_string(),
-                    len: 8,
-                }],
-            },
-            b"abcdefgh".to_vec(),
-        )
-        .expect("write project");
+        write_project(project_args(&dest, one_layer(8)), b"abcdefgh").expect("write project");
 
         let file = File::open(&dest).expect("open project");
         let mut archive = ZipArchive::new(BufReader::new(file)).expect("open archive");
         let entry = archive.by_name("layers/a.png").expect("entry");
         assert_eq!(entry.compression(), CompressionMethod::Stored);
+    }
+
+    #[test]
+    fn saving_a_project_replaces_only_the_version_it_was_opened_from() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let dest = dir.path().join("doc.rinva");
+        let save = |existing, payload: &[u8]| {
+            let args = SaveProjectArgs {
+                existing,
+                ..project_args(&dest, one_layer(payload.len()))
+            };
+            write_project(args, payload)
+        };
+        let first = save(ExistingDestination::Refuse, b"first")
+            .expect("write project")
+            .expect("revision");
+        let second = save(ExistingDestination::Replace(first), b"second")
+            .expect("replace the written version")
+            .expect("revision");
+
+        let replacement = dir.path().join("other.rinva");
+        std::fs::write(&replacement, b"another project").expect("write replacement");
+        std::fs::rename(&replacement, &dest).expect("replace outside");
+
+        for existing in [
+            ExistingDestination::Replace(second),
+            ExistingDestination::Refuse,
+        ] {
+            let error = save(existing, b"third").expect_err("an outside file must stay");
+            assert_eq!(error.code(), ErrorCode::FileExists);
+        }
+        assert_eq!(
+            std::fs::read(&dest).expect("re-read project"),
+            b"another project"
+        );
+    }
+
+    #[test]
+    fn a_payload_longer_than_its_blobs_is_refused() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let dest = dir.path().join("doc.rinva");
+
+        assert!(write_project(project_args(&dest, one_layer(4)), b"bytes").is_err());
+        assert!(!dest.exists());
     }
 
     #[test]
@@ -422,17 +499,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
         let dest = dir.path().join("doc.rinva");
 
-        let result = write_project(
-            SaveProjectArgs {
-                path: dest.to_string_lossy().to_string(),
-                manifest: manifest(),
-                blobs: vec![BlobEntry {
-                    name: "layers/a.png".to_string(),
-                    len: 99,
-                }],
-            },
-            b"short".to_vec(),
-        );
+        let result = write_project(project_args(&dest, one_layer(99)), b"short");
 
         assert!(result.is_err(), "the declared length exceeds the envelope");
         assert!(!dest.exists(), "the destination stays untouched");
@@ -523,26 +590,17 @@ mod tests {
         let dest = dir.path().join("doc.rinva");
         let path = dest.to_string_lossy().to_string();
 
-        write_project(
-            SaveProjectArgs {
-                path: path.clone(),
-                manifest: manifest(),
-                blobs: empty_blobs(MAX_PROJECT_ENTRIES),
-            },
-            Vec::new(),
-        )
-        .expect("a project at the exact limit is written");
+        write_project(project_args(&dest, empty_blobs(MAX_PROJECT_ENTRIES)), b"")
+            .expect("a project at the exact limit is written");
         let at_limit = read_project(&path).expect("a project at the exact limit opens");
 
-        let error = write_project(
-            SaveProjectArgs {
-                path: path.clone(),
-                manifest: serde_json::json!({ "version": 2 }),
-                blobs: empty_blobs(MAX_PROJECT_ENTRIES + 1),
-            },
-            Vec::new(),
-        )
-        .expect_err("one blob over the limit");
+        let over = empty_blobs(MAX_PROJECT_ENTRIES + 1);
+        assert!(
+            check_entries(&over, b"").is_err(),
+            "refused before the tail is copied"
+        );
+        let error =
+            write_project(project_args(&dest, over), b"").expect_err("one blob over the limit");
 
         assert_eq!(error.code(), ErrorCode::FileTooLarge);
         assert_eq!(

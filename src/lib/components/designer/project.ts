@@ -9,6 +9,8 @@ import {
     saveDesignerProject,
     saveDesignerRecovery,
     setAsideDesignerRecovery,
+    type ExistingDestination,
+    type FileRevision,
     type ProjectBlob,
     type RecoveryBlob
 } from '#lib/services/tauri/index.js';
@@ -347,13 +349,15 @@ async function checkOpenable(manifest: ProjectManifest, surfaces: RecoveryBlob[]
     );
 }
 
-/** @returns the revision written. The snapshot is taken at call time. */
-export async function saveProject(path: string): Promise<number> {
+/** @returns the revision written and the file's version. The snapshot is taken at call time. */
+export async function saveProject(
+    path: string,
+    existing: ExistingDestination
+): Promise<{ revision: number; file: FileRevision | null }> {
     const { revision, manifest, blobs } = collectProject(path);
     const surfaces = await blobs;
     await checkOpenable(manifest, surfaces);
-    await saveDesignerProject(path, manifest, surfaces);
-    return revision;
+    return { revision, file: await saveDesignerProject(path, existing, manifest, surfaces) };
 }
 
 /** Serializes draft writes, clears and reads; module-level because writes outlive the mode. */

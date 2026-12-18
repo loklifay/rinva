@@ -50,6 +50,11 @@ export interface Colorized {
 export interface CarriedMetadata {
     /** Source whose ICC, EXIF and XMP go into the result. */
     metadataFrom?: string;
+    /**
+     * Version of `metadataFrom` the pixels came from. A save fails with `file.outdated` if the
+     * source changed since, a measurement counts no metadata.
+     */
+    metadataRevision?: FileRevision;
     /** Drops capture coordinates from `metadataFrom` (EXIF GPS and `exif:GPS*` in XMP). */
     stripGps?: boolean;
     /** Drops place names from `metadataFrom` (city, country, IPTC locations in XMP). */
@@ -441,12 +446,17 @@ function unpackProjectReply(reply: ArrayBuffer): { manifest: unknown; blobs: Pro
     return { manifest, blobs: views };
 }
 
+/** Returns the version written, `null` if it is unknown. */
 export async function saveDesignerProject(
     path: string,
+    existing: ExistingDestination,
     manifest: unknown,
     blobs: ProjectBlob[]
-): Promise<void> {
-    await invoke('save_designer_project', packProject({ path, manifest }, blobs));
+): Promise<FileRevision | null> {
+    return await invoke<FileRevision | null>(
+        'save_designer_project',
+        packProject({ path, existing, manifest }, blobs)
+    );
 }
 
 export async function loadDesignerProject(

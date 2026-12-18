@@ -144,12 +144,19 @@ function createDesignerStore() {
      */
     let revisionSource = 0;
     let revision = $state(0);
+    /** Edits outside history: undo returns to an earlier revision, but they stay in the document. */
+    let detachedEdits = 0;
     /** Revision written to disk; `null` when the document matches no file. */
     let savedRevision = $state<number | null>(0);
     /** Revision after each entry, kept outside the entry: it tracks saved state, not content. */
     let entryRevisions = new WeakMap<HistoryEntry, number>();
-    /** Version of the document's file when it was opened or last saved, `null` if it was absent. */
-    let documentFile: { path: string; revision: FileRevision | null } | null = null;
+    interface KnownFile {
+        path: string;
+        /** Version when the document was read from or written to it, `null` if absent or unknown. */
+        revision: FileRevision | null;
+    }
+    let documentFile = $state.raw<KnownFile | null>(null);
+    let projectFile: KnownFile | null = null;
     /** Document geometry the sampling area was marked in. */
     let samplingGeometryId = '';
 
@@ -165,6 +172,7 @@ function createDesignerStore() {
     /** An edit of state that no history entry describes. */
     function detachSaved(): void {
         touch();
+        detachedEdits += 1;
         savedRevision = null;
     }
 
@@ -489,6 +497,7 @@ function createDesignerStore() {
             state.canvasHeight = height;
             state.imagePath = imagePath;
             documentFile = null;
+            projectFile = null;
             state.projectPath = null;
             touch();
             savedRevision = revision;
@@ -531,6 +540,7 @@ function createDesignerStore() {
             replaceOriginal(null);
             state.imagePath = null;
             documentFile = null;
+            projectFile = null;
             state.projectPath = null;
             state.selection = null;
             state.quickMask = false;
@@ -918,17 +928,33 @@ function createDesignerStore() {
             documentFile = { path, revision };
         },
 
+        get documentSource(): { path: string; revision: FileRevision | null } | null {
+            const path = state.imagePath;
+            if (path === null) return null;
+            const known = documentFile && samePath(documentFile.path, path) ? documentFile : null;
+            return { path, revision: known?.revision ?? null };
+        },
+
         /**
          * What Save may replace at `path`: only the version this document read or wrote.
          * Others, unknown ones included, are asked about.
          */
         saveOver(path: string): ExistingDestination {
-            const known = documentFile && samePath(documentFile.path, path) ? documentFile : null;
+            const known = [documentFile, projectFile].find(
+                (file) => file !== null && samePath(file.path, path)
+            );
             return known?.revision ? { replace: known.revision } : 'refuse';
         },
 
-        setProjectPath(path: string) {
+        /** `revision` as in [`setFileRevision`], for the project file. */
+        setProjectFile(path: string, revision: FileRevision | null) {
             state.projectPath = path;
+            projectFile = { path, revision };
+        },
+
+        /** Equal keys mean equal project content, including what history does not describe. */
+        get contentKey(): string {
+            return `${revision}.${detachedEdits}`;
         },
 
         /** An edit outside history; afterwards no entry matches the saved file. */
@@ -984,6 +1010,7 @@ function createDesignerStore() {
             touch();
             savedRevision = origin.saved ? revision : null;
             documentFile = null;
+            projectFile = null;
             state.imagePath = origin.imagePath;
             state.projectPath = origin.projectPath;
             state.active = true;

@@ -63,7 +63,7 @@ pub async fn content_aware_scale_layer(
     request: Request<'_>,
 ) -> CommandResult<Response> {
     let (args, data): (ContentAwareScaleArgs, Vec<u8>) =
-        unpack_call_checked(&request, ContentAwareScaleArgs::check)?;
+        unpack_call_checked(&request, |args: &ContentAwareScaleArgs, _| args.check())?;
     let guard = cancel.begin(args.request_id);
     let cancelled = guard.token();
 

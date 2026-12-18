@@ -339,6 +339,19 @@ describe('saving over the document file', () => {
         expect(designerStore.saveOver('C:/photos/dog.png')).toBe('refuse');
     });
 
+    it('keeps the versions of the image and of the project apart', () => {
+        designerStore.setImagePath('C:/photos/cat.png');
+        designerStore.setFileRevision('C:/photos/cat.png', '1.2.3.4');
+        designerStore.setProjectFile('C:/photos/cat.rinva', '5.6.7.8');
+
+        expect(designerStore.saveOver('C:/photos/cat.rinva')).toEqual({ replace: '5.6.7.8' });
+        expect(designerStore.saveOver('C:/photos/cat.png')).toEqual({ replace: '1.2.3.4' });
+        expect(designerStore.documentSource).toEqual({
+            path: 'C:/photos/cat.png',
+            revision: '1.2.3.4'
+        });
+    });
+
     it('treats a file that was absent when read as foreign', () => {
         designerStore.setFileRevision('C:/photos/cat.png', null);
 

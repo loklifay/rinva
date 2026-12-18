@@ -223,6 +223,7 @@ describe('edits without a history step', () => {
     it('a deferred selection is not removed by history navigation', () => {
         stroke(10);
         save();
+        const before = designerStore.contentKey;
 
         designerStore.saveSelection('Channel', {
             width: WIDTH,
@@ -234,6 +235,9 @@ describe('edits without a history step', () => {
 
         expect(designerStore.state.savedSelections).toHaveLength(1);
         expect(designerStore.state.hasUnsavedChanges).toBe(true);
+        expect(designerStore.contentKey, 'a draft written before lacks the channel').not.toBe(
+            before
+        );
     });
 
     it('resetting the marked sampling area is a document edit', () => {

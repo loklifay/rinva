@@ -1343,6 +1343,7 @@
         "save": "Save",
         "saveAs": "Save as...",
         "saveFormatUnsupported": "Rinva can't write .{format} files, so the original stays untouched. Choose another format to save a copy.",
+        "metadataNotCarried": "The source file has been replaced or removed since, so its captions, date and location were not carried over",
         "unsavedChanges": "You have unsaved changes. Save before exiting?",
         "discardChanges": "Discard",
         "compare": "Compare with original",

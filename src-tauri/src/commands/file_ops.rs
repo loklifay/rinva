@@ -2412,7 +2412,10 @@ pub(crate) fn edit_destination(path: &str) -> CommandResult<FileEdit> {
 impl ExistingDestination {
     /// Reserves the destination name unless a file to replace is already there. The second value
     /// is what the publication, which can come much later, may replace.
-    fn reserve(self, path: &Path) -> CommandResult<(Option<ReservedPath>, Option<Replaces>)> {
+    pub(crate) fn reserve(
+        self,
+        path: &Path,
+    ) -> CommandResult<(Option<ReservedPath>, Option<Replaces>)> {
         match self {
             Self::Overwrite if path.exists() => return Ok((None, None)),
             Self::Replace(asked) if path.exists() => {

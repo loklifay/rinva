@@ -7,7 +7,7 @@
 //! then removal of files it no longer references.
 
 use crate::atomic_write::{Durability, write_file_atomic};
-use crate::commands::envelope::{pack_reply_with, unpack_call};
+use crate::commands::envelope::{pack_reply_with, split_parts, unpack_call_checked};
 use crate::commands::project::{
     BlobEntry, LoadProjectReply, check_container_limits, if_present, read_declared, read_project,
     safe_entry_name,
@@ -86,6 +86,26 @@ fn surface_lengths(surfaces: &[SurfaceRef]) -> CommandResult<HashMap<&str, usize
         }
     }
     Ok(lengths)
+}
+
+fn sent_surfaces<'a>(
+    sent: &'a [String],
+    lengths: &HashMap<&str, usize>,
+    tail: &'a [u8],
+) -> CommandResult<Vec<(&'a str, &'a [u8])>> {
+    let sizes: Vec<usize> = sent
+        .iter()
+        .map(|id| lengths.get(id.as_str()).copied())
+        .collect::<Option<_>>()
+        .ok_or("Recovery payload carries a surface the draft does not use")?;
+    let parts = split_parts(tail, sizes)?;
+    Ok(sent.iter().map(String::as_str).zip(parts).collect())
+}
+
+/// What can be refused before the tail is copied. The description's own size counts later.
+fn check_sent(args: &SaveDraftArgs, tail: &[u8]) -> CommandResult<()> {
+    check_draft_limits(&args.surfaces, 0)?;
+    sent_surfaces(&args.sent, &surface_lengths(&args.surfaces)?, tail).map(|_| ())
 }
 
 /// Same limits as the project container: a saved draft must be openable.
@@ -238,24 +258,7 @@ impl RecoveryDraft {
         check_draft_limits(&draft.surfaces, draft_bytes.len() as u64)?;
         let lengths = surface_lengths(&draft.surfaces)?;
 
-        let mut sent = Vec::with_capacity(args.sent.len());
-        let mut at = 0usize;
-        for id in &args.sent {
-            let len = *lengths
-                .get(id.as_str())
-                .ok_or("Recovery payload carries a surface the draft does not use")?;
-            let end = at
-                .checked_add(len)
-                .ok_or("Recovery payload declares an impossible surface length")?;
-            let bytes = payload
-                .get(at..end)
-                .ok_or("Recovery payload is shorter than its surfaces")?;
-            sent.push((id.as_str(), bytes));
-            at = end;
-        }
-        if at != payload.len() {
-            return Err("Recovery payload is longer than its surfaces".into());
-        }
+        let sent = sent_surfaces(&args.sent, &lengths, payload)?;
         let sent_ids: HashSet<&str> = sent.iter().map(|(id, _)| *id).collect();
         if sent_ids.len() != sent.len() {
             return Err("Recovery payload carries a surface twice".into());
@@ -431,7 +434,7 @@ pub async fn set_aside_designer_recovery() -> CommandResult<bool> {
 /// Returns the surfaces whose bytes must be sent ([`RecoveryDraft::save`]).
 #[tauri::command]
 pub async fn save_designer_recovery(request: Request<'_>) -> CommandResult<Vec<String>> {
-    let (args, payload) = unpack_call::<SaveDraftArgs>(&request)?;
+    let (args, payload) = unpack_call_checked::<SaveDraftArgs>(&request, check_sent)?;
     crate::blocking::spawn(move || recovery_draft()?.save(args, &payload)).await?
 }
 

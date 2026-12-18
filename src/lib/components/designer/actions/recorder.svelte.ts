@@ -13,7 +13,7 @@ import { isReadable, mergedCommand, recordStep, type StepCommand } from './steps
  * Document operations (`documentOps`, `layerOps`) record their own steps once a command is
  * expressed as data, so menus, shortcuts, tools and dialogs record identically.
  */
-const state = $state<{ target: ActionRef | null }>({ target: null });
+let recording = $state.raw<ActionRef | null>(null);
 
 /** Nesting depth of commands. Only the outermost is recorded; a nested one would replay twice. */
 let depth = 0;
@@ -25,22 +25,23 @@ let lastMerge: { stepId: string; key: string } | null = null;
 
 export const recorder = {
     get target(): ActionRef | null {
-        return state.target;
+        return recording;
     },
 
+    /** Each recording holds a reference of its own, which tells it from the next one. */
     start(target: ActionRef): void {
-        state.target = target;
+        recording = { ...target };
         lastMerge = null;
     },
 
     stop(): void {
-        state.target = null;
+        recording = null;
         lastMerge = null;
     }
 };
 
 function append(command: StepCommand, merge: string | null): void {
-    const target = state.target;
+    const target = recording;
     if (!target) return;
     const sets = readActionSets(settingsStore.state.designer.actionSets);
     const action = findAction(sets, target);
@@ -90,15 +91,22 @@ export function recorded<T>(
     } finally {
         depth -= 1;
     }
-    if (outermost && suspended === 0 && state.target && result !== false) {
+    if (outermost && suspended === 0 && recording && result !== false) {
         append(command, merge?.(result) ?? null);
     }
     return result;
 }
 
-/** Records without running, for commands not executed by a document operation. */
-export function recordCommand(command: StepCommand): void {
-    recorded(command, () => undefined);
+/**
+ * For commands whose outcome comes later. The returned callback records the finished command, only
+ * into the recording that ran when it began.
+ */
+export function recordOnceDone(): (command: StepCommand) => void {
+    const began = recording;
+    if (!began || suspended > 0) return () => {};
+    return (command) => {
+        if (recording === began) recorded(command, () => undefined);
+    };
 }
 
 /** Runs `run` without recording any of its commands. */

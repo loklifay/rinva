@@ -6,7 +6,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     loadDesignerProject: vi.fn(),
     loadDesignerRecovery: vi.fn(),
     physicalMemoryBytes: vi.fn().mockResolvedValue(null),
-    saveDesignerProject: vi.fn().mockResolvedValue(undefined),
+    saveDesignerProject: vi.fn().mockResolvedValue(null),
     saveDesignerRecovery: vi.fn().mockResolvedValue([]),
     setAsideDesignerRecovery: vi.fn().mockResolvedValue(true)
 }));
@@ -772,7 +772,7 @@ describe('saving a project', () => {
         designerStore.addLayer('Layer 2');
         vi.mocked(saveDesignerProject).mockClear();
 
-        await expect(saveProject('C:\\work\\poster.rinva')).rejects.toMatchObject({
+        await expect(saveProject('C:\\work\\poster.rinva', 'refuse')).rejects.toMatchObject({
             reason: 'tooLarge'
         });
         expect(saveDesignerProject).not.toHaveBeenCalled();
@@ -898,8 +898,8 @@ describe('file layers in a project', () => {
                 link: { path: FILE }
             }
         });
-        await saveProject('C:\\work\\poster.rinva');
-        const [, manifest, blobs] = vi.mocked(saveDesignerProject).mock.lastCall!;
+        await saveProject('C:\\work\\poster.rinva', 'refuse');
+        const [, , manifest, blobs] = vi.mocked(saveDesignerProject).mock.lastCall!;
         return { manifest: JSON.parse(JSON.stringify(manifest)), blobs };
     }
 
@@ -949,8 +949,8 @@ describe('file layers in a project', () => {
         designerStore.initLayers(WIDTH, HEIGHT, undefined, 'Background');
         designerStore.insertLayer(document.layers[1]);
 
-        await saveProject('D:\\moved\\poster.rinva');
-        const [, resaved] = vi.mocked(saveDesignerProject).mock.lastCall!;
+        await saveProject('D:\\moved\\poster.rinva', 'refuse');
+        const [, , resaved] = vi.mocked(saveDesignerProject).mock.lastCall!;
         expect((resaved as ProjectManifest).layers[1].smart?.link?.relativePath).toBe(
             'art\\logo.png'
         );
@@ -997,9 +997,9 @@ describe('file layers in a project', () => {
         vi.mocked(decodeFileImage).mockResolvedValue(fileImage(4, 2));
         await updateLinkedLayers([FILE], vi.fn());
 
-        await saveProject('C:\\work\\poster.rinva');
+        await saveProject('C:\\work\\poster.rinva', 'refuse');
 
-        const [, manifest, blobs] = vi.mocked(saveDesignerProject).mock.lastCall!;
+        const [, , manifest, blobs] = vi.mocked(saveDesignerProject).mock.lastCall!;
         const sources = (manifest as ProjectManifest).layers.flatMap((layer) =>
             layer.smart ? [layer.smart.source] : []
         );

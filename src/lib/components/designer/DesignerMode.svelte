@@ -17,7 +17,7 @@
         isFramesWouldBeLost,
         isUnsupportedFormat
     } from '#lib/errors.js';
-    import { open, save } from '@tauri-apps/plugin-dialog';
+    import { open } from '@tauri-apps/plugin-dialog';
     import { saveImageFilters } from '#lib/services/extensions.js';
     import { getCurrentWindow } from '@tauri-apps/api/window';
     import {
@@ -25,6 +25,7 @@
         abortTimelapse,
         addTimelapseFrame,
         beginTimelapse,
+        destinationRevision,
         finishTimelapse,
         readClipboardImage,
         saveDesignerImage,
@@ -95,6 +96,7 @@
         GlobalLight,
         Layer,
         LayerStyle,
+        PngBytes,
         SelectionData,
         SmartObjectData
     } from '#lib/types/designer.js';
@@ -142,7 +144,12 @@
         type TimelapsePhase
     } from './timelapse';
     import { drawFitted } from './canvasCompositor';
-    import { carriedMetadata, documentSavePayload, type DocumentWrite } from './documentSave';
+    import {
+        carriedMetadata,
+        documentSavePayload,
+        writeDocumentImage,
+        type DocumentWrite
+    } from './documentSave';
     import type { CanvasResizeOptions } from './documentOps';
     import { isVectorLayer } from './vectorLayers';
     import { arrangeLayers, type ArrangeRequest } from './layerAlign';
@@ -174,7 +181,7 @@
         type Correction,
         type CorrectionKind
     } from './corrections';
-    import { recordCommand, recorder } from './actions/recorder.svelte';
+    import { recordOnceDone, recorder } from './actions/recorder.svelte';
     import {
         executeStep,
         playSteps,
@@ -306,6 +313,17 @@
     const blendedSmartFilter = $derived(
         smartBlendEdit ? smartFilterOf(smartBlendEdit.layerId, smartBlendEdit.filterId) : null
     );
+    /**
+     * A dialog is writing values the user has not accepted yet. The draft must not store them, and
+     * nothing else may edit the layers, since cancelling restores whole objects.
+     */
+    const previewing = $derived(
+        styleLayerId !== null ||
+            adjustmentLayerId !== null ||
+            adjustmentKind !== null ||
+            smartFilterEdit !== null ||
+            smartBlendEdit !== null
+    );
     /** Project that opens if the user agrees to discard the current one. */
     let pendingProject = $state<string | null>(null);
     /** Time the found autosave draft was written; `null` when there is no draft. */
@@ -313,8 +331,8 @@
     let autosaveTimer: ReturnType<typeof setInterval> | null = null;
     /** A draft write is in progress, so a slow document does not stack writes. */
     let autosaveBusy = false;
-    /** Revision stored in the draft; an untouched document does not rewrite it every interval. */
-    let autosavedRevision: number | null = null;
+    /** `contentKey` stored in the draft, so an untouched document is not rewritten. */
+    let autosavedContent: string | null = null;
     /** Downscaled document copy for the navigator and histogram. */
     let navigatorPreview = $state.raw<OffscreenCanvas | null>(null);
 
@@ -615,14 +633,17 @@
     async function openProject(path: string) {
         await runExclusive(async () => {
             try {
+                // Before the read, so a race makes a save ask needlessly but never miss a change.
+                const opened = await destinationRevision(path).catch(() => null);
                 const document = await readProject(path);
                 canvasApi?.loadProject(document, {
                     imagePath: null,
                     projectPath: path,
                     saved: true
                 });
+                designerStore.setProjectFile(path, opened);
                 // The draft belongs to the replaced document, whose edits were discarded.
-                void dropRecovery(designerStore.state.revision, true);
+                void dropRecovery(true);
                 toast.success($t('designer.project.opened'));
             } catch (error) {
                 logError('Open project failed', error);
@@ -635,7 +656,7 @@
     async function handleSaveProject(): Promise<boolean> {
         const path = designerStore.state.projectPath;
         if (!path) return handleSaveProjectAs();
-        return writeProject(path);
+        return writeProject({ path, existing: designerStore.saveOver(path) }, 'saveChanged');
     }
 
     /** Autosave failures are reported to the user once per run of failures. */
@@ -647,12 +668,13 @@
         if (draftKeeper.holding) return;
         // The next tick saves it: settling here would cut the user's stroke or close their frame.
         if (canvasApi?.editInProgress()) return;
-        const revision = designerStore.state.revision;
-        if (revision === autosavedRevision) return;
+        if (previewing) return;
+        const content = designerStore.contentKey;
+        if (content === autosavedContent) return;
         autosaveBusy = true;
         try {
             await saveRecovery();
-            autosavedRevision = revision;
+            autosavedContent = content;
             autosaveFailing = false;
         } catch (error) {
             logError('Autosave failed', error);
@@ -677,21 +699,17 @@
     );
 
     /**
-     * Deletes the draft through its queue when `clean` ([`createDraftKeeper`]). `covered` is the
-     * revision it is no longer needed for. Autosave resumes after it.
+     * Deletes the draft through its queue when `clean` ([`createDraftKeeper`]). The document as
+     * it is now needs no draft. Autosave resumes after the next edit.
      */
-    function dropRecovery(covered: number, clean: boolean): Promise<void> {
+    function dropRecovery(clean: boolean): Promise<void> {
         const dropping = draftKeeper.dropIfCovered(clean);
         if (!dropping) return Promise.resolve();
-        autosavedRevision = covered;
+        autosavedContent = designerStore.contentKey;
         return dropping;
     }
 
-    $effect(() =>
-        registerDraftCleanup(() =>
-            dropRecovery(designerStore.state.revision, !designerStore.state.hasUnsavedChanges)
-        )
-    );
+    $effect(() => registerDraftCleanup(() => dropRecovery(!designerStore.state.hasUnsavedChanges)));
 
     async function restoreRecovery() {
         const stamp = recoverySavedAt;
@@ -722,25 +740,45 @@
     function dismissRecovery() {
         recoverySavedAt = null;
         draftKeeper.decided();
-        void dropRecovery(designerStore.state.revision, true);
+        void dropRecovery(true);
     }
 
     async function handleSaveProjectAs(): Promise<boolean> {
-        const destPath = await save({
-            defaultPath: designerStore.state.projectPath ?? defaultProjectPath(),
-            filters: projectFilters()
-        });
-        return destPath ? writeProject(destPath) : false;
+        let destination: SaveTarget | null;
+        try {
+            destination = await chooseSaveTarget({
+                defaultPath: designerStore.state.projectPath ?? defaultProjectPath(),
+                filters: projectFilters()
+            });
+        } catch (error) {
+            logError('Save project dialog failed', error);
+            toast.error($t('designer.project.saveFailed'));
+            return false;
+        }
+        return destination ? writeProject(destination) : false;
     }
 
-    async function writeProject(path: string): Promise<boolean> {
+    async function writeProject(
+        destination: SaveTarget,
+        operation: ConflictOperation = 'save'
+    ): Promise<boolean> {
         if (!(await canvasApi?.settleEdits())) return false;
         const saved = await runExclusive(async () => {
             try {
-                const written = await saveProject(path);
-                designerStore.setProjectPath(path);
-                designerStore.markSaved(written);
-                void dropRecovery(written, !designerStore.state.hasUnsavedChanges);
+                let written: Awaited<ReturnType<typeof saveProject>> | null = null;
+                const path = await writeResolvingConflict(
+                    destination.path,
+                    destination,
+                    async (target, existing) => {
+                        written = await saveProject(target, existing);
+                    },
+                    operation
+                );
+                if (!path || !written) return false;
+                const { revision, file }: Awaited<ReturnType<typeof saveProject>> = written;
+                designerStore.setProjectFile(path, file);
+                designerStore.markSaved(revision);
+                void dropRecovery(!designerStore.state.hasUnsavedChanges);
                 toast.success($t('designer.project.saved'));
                 return true;
             } catch (error) {
@@ -1429,7 +1467,7 @@
 
     /** Quitting the app waits for the queued cleanup (`designerSession.draftSettled`). */
     function doExit() {
-        void dropRecovery(designerStore.state.revision, true);
+        void dropRecovery(true);
         designerStore.deactivate();
         onExit?.();
     }
@@ -1466,7 +1504,7 @@
             doExit();
             return;
         }
-        await dropRecovery(designerStore.state.revision, true);
+        await dropRecovery(true);
         answer(true);
     }
 
@@ -1481,7 +1519,13 @@
 
     /** @returns whether saving succeeded; having nothing to save also counts as success. */
     async function handleSave(): Promise<boolean> {
-        recordCommand({ kind: 'save' });
+        const confirmStep = recordOnceDone();
+        const saved = await saveDocument();
+        if (saved) confirmStep({ kind: 'save' });
+        return saved;
+    }
+
+    async function saveDocument(): Promise<boolean> {
         if (canvasApi && !(await canvasApi.settleEdits())) return false;
         if (!designerStore.state.hasUnsavedChanges || !canvasApi) {
             return true;
@@ -1510,6 +1554,32 @@
         return destination ? writeImage(destination) : false;
     }
 
+    /** Writes the flattened document, asking about a taken name. `null` if the user declined. */
+    async function writeDocument(
+        png: PngBytes,
+        destination: SaveTarget,
+        write: DocumentWrite,
+        quality: number | null,
+        operation: ConflictOperation = 'save'
+    ): Promise<{ path: string; file: FileRevision | null } | null> {
+        const source = designerStore.documentSource;
+        let file: FileRevision | null = null;
+        const path = await writeResolvingConflict(
+            source?.path ?? destination.path,
+            destination,
+            async (target, existing) => {
+                const written = await writeDocumentImage(
+                    { ...documentSavePayload(source, target, write, quality), existing },
+                    (payload) => saveDesignerImage(png, payload)
+                );
+                file = written.file;
+                if (written.metadataLost) toast.warning($t('designer.metadataNotCarried'));
+            },
+            operation
+        );
+        return path ? { path, file } : null;
+    }
+
     /**
      * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC, SVG and
      * files with several frames or pages cannot be written in place and fall back to Save As.
@@ -1525,26 +1595,19 @@
             try {
                 const revision = designerStore.state.revision;
                 const png = await api.getCanvasPng();
-                const imagePath = designerStore.state.imagePath;
-
-                let written: FileRevision | null = null;
-                const saved = await writeResolvingConflict(
-                    imagePath ?? destination.path,
+                const saved = await writeDocument(
+                    png,
                     destination,
-                    async (target, existing) => {
-                        written = await saveDesignerImage(png, {
-                            ...documentSavePayload(imagePath, target, { kind: 'save' }),
-                            existing
-                        });
-                    },
+                    { kind: 'save' },
+                    null,
                     operation
                 );
                 if (!saved) return false;
 
-                designerStore.setImagePath(saved);
-                designerStore.setFileRevision(saved, written);
+                designerStore.setImagePath(saved.path);
+                designerStore.setFileRevision(saved.path, saved.file);
                 designerStore.markSaved(revision);
-                void dropRecovery(revision, !designerStore.state.hasUnsavedChanges);
+                void dropRecovery(!designerStore.state.hasUnsavedChanges);
                 toast.success($t('toast.imageSaved'));
                 return true;
             } catch (error) {
@@ -1574,7 +1637,7 @@
     ): Promise<boolean> {
         const api = canvasApi;
         if (!api) return false;
-        recordCommand({ kind: 'export', ...options });
+        const confirmStep = recordOnceDone();
         let chosen: SaveTarget | null;
         try {
             chosen = await chooseSaveTarget({
@@ -1598,22 +1661,14 @@
                 const png = await exportPng(snapshot, designerStore.state.revision, () =>
                     api.getCanvasPng(size)
                 );
-                const imagePath = designerStore.state.imagePath;
-                const written = await writeResolvingConflict(
-                    imagePath ?? destination.path,
+                const written = await writeDocument(
+                    png,
                     destination,
-                    (target, existing) =>
-                        saveDesignerImage(png, {
-                            ...documentSavePayload(
-                                imagePath,
-                                target,
-                                exportWrite(),
-                                exportQuality(options)
-                            ),
-                            existing
-                        })
+                    exportWrite(),
+                    exportQuality(options)
                 );
                 if (!written) return false;
+                confirmStep({ kind: 'export', ...options });
                 toast.success($t('designer.export.done'));
                 return true;
             } catch (error) {
@@ -2193,7 +2248,8 @@
     function updateChangedLinks() {
         linkRetry = null;
         if (changedLinks.length === 0) return;
-        if (designerStore.state.isDrawing || designerStore.state.isProcessing) {
+        const { isDrawing, isProcessing } = designerStore.state;
+        if (isDrawing || isProcessing || previewing || canvasApi?.editInProgress()) {
             linkRetry = setTimeout(updateChangedLinks, LINK_RETRY_MS);
             return;
         }
@@ -2549,7 +2605,7 @@
     height={designerStore.state.canvasHeight}
     getPng={(size) => canvasApi?.getCanvasPng(size) ?? Promise.reject(new Error('no canvas'))}
     revision={designerStore.state.revision}
-    metadata={carriedMetadata(designerStore.state.imagePath, exportWrite())}
+    metadata={carriedMetadata(designerStore.documentSource, exportWrite())}
     initial={exportInitial}
     onexport={(options, size, snapshot) => {
         if (pendingStep?.dialog === 'export') pendingStep.applying = true;
