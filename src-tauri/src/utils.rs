@@ -347,14 +347,10 @@ pub fn render_svg(
     Ok(pixmap)
 }
 
-/// Converts a resvg pixmap to an image, undoing tiny-skia's alpha premultiplication.
-pub fn svg_pixmap_to_image(pixmap: &resvg::tiny_skia::Pixmap) -> CommandResult<DynamicImage> {
-    let mut rgba = Vec::with_capacity(pixmap.data().len());
-    for pixel in pixmap.pixels() {
-        let color = pixel.demultiply();
-        rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
-    }
-    let image = image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), rgba)
+/// Undoes tiny-skia's alpha premultiplication in the pixmap's own buffer.
+pub fn svg_pixmap_to_image(pixmap: resvg::tiny_skia::Pixmap) -> CommandResult<DynamicImage> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let image = image::RgbaImage::from_raw(width, height, pixmap.take_demultiplied())
         .ok_or("Failed to create image from SVG data")?;
     Ok(DynamicImage::ImageRgba8(image))
 }

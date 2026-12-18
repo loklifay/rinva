@@ -1212,10 +1212,12 @@ fn begin_thumbnail(path: &str, width: u32, height: u32) -> ThumbStep {
 
     #[cfg(windows)]
     {
+        // For a GIF this walks the whole file.
+        let opaque = !header.has_alpha(path, &ext);
         // The shell cache misses edits that keep the mtime and would return the old preview.
         if crate::windows_thumbnail::supports_shell_thumbnail(&ext)
             && content_epoch(path) == 0
-            && !header.has_alpha(path, &ext)
+            && opaque
             && let Ok(img) =
                 crate::windows_thumbnail::get_shell_thumbnail_image(path, width, height)
         {
@@ -1223,7 +1225,6 @@ fn begin_thumbnail(path: &str, width: u32, height: u32) -> ThumbStep {
         }
 
         // Transparent BMP and PNG stay with `image`; WIC alpha handling is unverified.
-        let opaque = !header.has_alpha(path, &ext);
         let large_opaque_png = ext == "png"
             && opaque
             && header
@@ -2068,16 +2069,7 @@ fn generate_svg_thumbnail(
         resvg::tiny_skia::Transform::from_scale(scale, scale),
     )?;
 
-    // tiny_skia pixels are premultiplied; the encoder expects straight RGBA.
-    let rgba: Vec<u8> = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-    encode_rgba_thumbnail(&rgba, pixmap.width(), pixmap.height())
+    encode_thumbnail(crate::utils::svg_pixmap_to_image(pixmap)?)
 }
 
 fn generate_raw_thumbnail(

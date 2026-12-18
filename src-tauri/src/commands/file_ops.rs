@@ -2700,7 +2700,7 @@ fn render_svg_to_image(
         resvg::tiny_skia::Transform::from_scale(scale_x, scale_y),
     )?;
 
-    crate::utils::svg_pixmap_to_image(&pixmap)
+    crate::utils::svg_pixmap_to_image(pixmap)
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];

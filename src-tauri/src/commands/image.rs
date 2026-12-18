@@ -1209,7 +1209,7 @@ pub(crate) fn foreign_codec_frame(path: &str, ext: &str) -> Option<CommandResult
 
 /// The SVG raster at the dimensions [`load_svg_sync`] reported to the frontend.
 fn svg_frame(path: &str) -> CommandResult<DynamicImage> {
-    crate::utils::svg_pixmap_to_image(&ViewerSvg::read(path)?.render()?)
+    crate::utils::svg_pixmap_to_image(ViewerSvg::read(path)?.render()?)
 }
 
 pub(crate) fn jxl_frame(path: &str) -> CommandResult<DynamicImage> {
@@ -3049,7 +3049,7 @@ mod tests {
     fn a_decode_that_outlives_its_session_is_not_kept() {
         let mut cache = SamplingFrames::new(MAX_CACHED_BYTES);
         let path = "test://closed-eyedropper";
-        let mut decoded = |cache: &mut SamplingFrames, session| {
+        let decoded = |cache: &mut SamplingFrames, session| {
             let image = solid_frame([1, 2, 3, 255]);
             cache.store_in_session(session, path, 0, "sig".to_string(), image);
             cache.get(path, 0, "sig").is_some()
