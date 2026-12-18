@@ -132,6 +132,13 @@ describe('timelapse frames', () => {
         expect(timelapseDelays(2, { fps: 4, holdSeconds: 0 })).toEqual([250, 250]);
     });
 
+    it('last a whole second per second of frames at any rate', () => {
+        for (const fps of [24, 30, 48]) {
+            const delays = timelapseDelays(fps * 2, { fps, holdSeconds: 0 });
+            expect(delays.reduce((sum, delay) => sum + delay, 0)).toBe(2000);
+        }
+    });
+
     it('take a number from the dialog field within the parameter limits', () => {
         expect(clampTimelapseValue('fps', '120')).toBe(50);
         expect(clampTimelapseValue('maxFrames', '12.6')).toBe(13);

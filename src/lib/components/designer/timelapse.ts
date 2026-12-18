@@ -90,14 +90,21 @@ export function timelapseSize(
     };
 }
 
-/** Duration of each of `count` frames in milliseconds; the last is held longer. */
+/**
+ * The last frame is held longer. Frame times are rounded, not frame lengths, so rounding does not
+ * add up over the clip.
+ */
 export function timelapseDelays(
     count: number,
     options: Pick<TimelapseOptions, 'fps' | 'holdSeconds'>
 ): number[] {
-    const frame = Math.round(1000 / options.fps);
-    const hold = Math.max(frame, Math.round(options.holdSeconds * 1000));
-    return Array.from({ length: count }, (_, index) => (index === count - 1 ? hold : frame));
+    const at = (index: number) => Math.round((index * 1000) / options.fps);
+    return Array.from({ length: count }, (_, index) => {
+        const frame = at(index + 1) - at(index);
+        return index === count - 1
+            ? Math.max(frame, Math.round(options.holdSeconds * 1000))
+            : frame;
+    });
 }
 
 /** Suggested dialog path: document name plus suffix. APNG uses `.png`. */
