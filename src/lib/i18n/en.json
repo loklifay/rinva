@@ -410,6 +410,7 @@
             "correction": "adjustments and filters without a GPU version",
             "blendMode": "an unknown blend mode",
             "blurRadius": "a large blur radius",
+            "colorize": "a colorize mask",
             "unknownProperty": "new layer properties"
         },
         "designerSnapToPixels": "Snap to pixels",

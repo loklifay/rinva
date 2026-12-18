@@ -11,7 +11,8 @@ import type { UnitRun } from '../compositePlan';
 import { ADJUST_KIND, GPU_BLEND_MODES } from './shaders';
 
 /** Why a plan unit goes to the canvas. One unsupported layer sends its whole series there. */
-export type CpuReason = 'style' | 'correction' | 'blendMode' | 'blurRadius' | 'unknownProperty';
+export type CpuReason =
+    'style' | 'correction' | 'blendMode' | 'blurRadius' | 'colorize' | 'unknownProperty';
 
 /** Largest box pass radius that the GPU computes directly over the window. */
 export const MAX_GPU_BOX_RADIUS = 64;
@@ -43,6 +44,7 @@ const KNOWN_LAYER_FIELDS: ReadonlySet<string> = new Set([
     'shape',
     'smart',
     'clone',
+    'colorize',
     'clipped',
     'style'
 ]);
@@ -186,6 +188,7 @@ function knownFields(value: object, known: ReadonlySet<string>): boolean {
 /** Why a layer goes to the canvas; `null` means the GPU composites it itself. */
 export function layerCpuReason(layer: Layer): CpuReason | null {
     if (!knownFields(layer, KNOWN_LAYER_FIELDS)) return 'unknownProperty';
+    if (layer.colorize) return 'colorize';
     if (!KNOWN_MODES.has(layer.blendMode)) return 'blendMode';
     if (layer.kind === 'adjustment') {
         if (!layer.adjustment) return null;

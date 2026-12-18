@@ -103,6 +103,13 @@ describe('what the GPU composites itself', () => {
         expect(layerCpuReason(unknown)).toBe('unknownProperty');
     });
 
+    it('only a layer with a colorize mask goes through the canvas, not one with an empty field', () => {
+        const colorize = { result: null, showHints: true, gap: 0, transparent: null, colors: [] };
+
+        expect(layerCpuReason(layer('a', { colorize: null }))).toBeNull();
+        expect(layerCpuReason(layer('a', { colorize }))).toBe('colorize');
+    });
+
     it('the GPU places an adjustment with the Dissolve mode itself', () => {
         const dissolved = layer('i', {
             kind: 'adjustment',
