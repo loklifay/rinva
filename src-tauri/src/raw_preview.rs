@@ -732,14 +732,17 @@ pub fn orientation(path: &str) -> Orientation {
 
 /// Dimensions of the largest embedded preview, already rotated as shown. Pixels are not read.
 pub fn preview_dimensions(path: &str) -> Option<(u32, u32)> {
+    preview_geometry(path).map(|(dimensions, _)| dimensions)
+}
+
+/// [`preview_dimensions`] and the rotation they already include.
+pub fn preview_geometry(path: &str) -> Option<((u32, u32), Orientation)> {
     let survey = collect(path);
     let candidate = largest(survey.candidates)?;
     let orientation = shown_orientation(survey.orientation, path, Some(&candidate));
-    Some(crate::frame_geometry::oriented_dimensions(
-        orientation,
-        candidate.width,
-        candidate.height,
-    ))
+    let dimensions =
+        crate::frame_geometry::oriented_dimensions(orientation, candidate.width, candidate.height);
+    Some((dimensions, orientation))
 }
 
 /// Largest embedded preview with its bytes. The length is clamped to the end of the file, since

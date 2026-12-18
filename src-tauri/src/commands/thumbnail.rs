@@ -1,6 +1,6 @@
 use crate::commands::image::BACKGROUND_DECODE_SLOTS;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::frame_geometry::{SourceHeader, raw_dimensions, read_source_dimensions};
+use crate::frame_geometry::{SourceHeader, read_source_dimensions, swaps_axes};
 use crate::key_turns::{Holder, KeyTurns, Ticket};
 use crate::utils::{ext_of, is_raw_format, raw_developed_image, raw_embedded_image};
 use fast_image_resize as fir;
@@ -1198,14 +1198,7 @@ fn begin_thumbnail(path: &str, width: u32, height: u32) -> ThumbStep {
     }
 
     if is_raw_format(&ext) {
-        // The embedded RAW preview is an RGB JPEG.
-        let dimensions = raw_dimensions(path);
-        let header = SourceHeader {
-            color_type: dimensions.map(|_| image::ColorType::Rgb8),
-            dimensions,
-            quarter_turn: false,
-        };
-        return ThumbStep::FullDecode(FullDecode::new(path, ext, &header));
+        return ThumbStep::FullDecode(FullDecode::new(path, ext, &raw_header(path)));
     }
 
     let header = SourceHeader::read(path, &ext);
@@ -1242,6 +1235,16 @@ fn begin_thumbnail(path: &str, width: u32, height: u32) -> ThumbStep {
     }
 
     ThumbStep::FullDecode(FullDecode::new(path, ext, &header))
+}
+
+/// Header of the embedded RAW preview, an RGB JPEG that the decode turns upright.
+fn raw_header(path: &str) -> SourceHeader {
+    let preview = crate::raw_preview::preview_geometry(path);
+    SourceHeader {
+        color_type: preview.map(|_| image::ColorType::Rgb8),
+        dimensions: preview.map(|(dimensions, _)| dimensions),
+        quarter_turn: preview.is_some_and(|(_, orientation)| swaps_axes(orientation)),
+    }
 }
 
 /// Area from which an opaque PNG is scaled through WIC instead of decoded by `image`. Measured
@@ -3030,6 +3033,47 @@ mod tests {
         assert_eq!(quarters("avif", None, false), 8);
         assert_eq!(quarters("heic", None, false), 10);
         assert_eq!(quarters("jxl", None, false), 28);
+    }
+
+    /// A little-endian TIFF whose only directory holds `Orientation` and a JPEG preview.
+    fn write_raw(path: &std::path::Path, orientation: u32, width: u32, height: u32) {
+        let mut preview = Vec::new();
+        image::RgbImage::from_pixel(width, height, image::Rgb([9, 8, 7]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut preview),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let offset = 8 + 2 + 3 * 12 + 4;
+        let mut bytes = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        for (tag, kind, value) in [
+            (0x0112u16, 3u16, orientation),
+            (0x0201, 4, offset),
+            (0x0202, 4, preview.len() as u32),
+        ] {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&preview);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_turned_raw_preview_weighs_two_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let footprint = |orientation| {
+            let path = dir.path().join(format!("turned{orientation}.nef"));
+            write_raw(&path, orientation, 2048, 1024);
+            let path = path.to_string_lossy();
+            FullDecode::new(&path, "nef".to_string(), &raw_header(&path)).footprint_mib
+        };
+
+        assert_eq!(footprint(1), 6);
+        assert_eq!(footprint(3), 6);
+        assert_eq!(footprint(6), 12);
     }
 
     #[cfg(windows)]
