@@ -172,7 +172,8 @@ export interface DocumentOps {
     invertColors(): void;
     strokeSelection(): void;
     transformDocument(options: { quarterTurns?: number; flipX?: boolean; flipY?: boolean }): void;
-    cropDocument(rect: PixelRect, angle?: number): void;
+    /** @returns `false` when the frame leaves nothing of the document. */
+    cropDocument(rect: PixelRect, angle?: number): boolean;
     perspectiveCropDocument(quad: readonly Point[]): void;
     selectionFromPath(pathId: string): void;
     strokePath(pathId: string): void;
@@ -445,11 +446,11 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
      * Crop with a tilted frame: rotation and cropping in one drawing, so one interpolation. The
      * frame is not clamped to the document; the part outside stays transparent.
      */
-    function cropRotated(rect: PixelRect, angle: number): void {
+    function cropRotated(rect: PixelRect, angle: number): boolean {
         const { width: oldWidth, height: oldHeight } = deps.docSize();
         const width = Math.round(rect.width);
         const height = Math.round(rect.height);
-        if (width < 1 || height < 1) return;
+        if (width < 1 || height < 1) return false;
 
         const center = rotateAround(
             { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 },
@@ -472,6 +473,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
             layerIds: designerStore.state.layers.map((l) => l.id),
             values: { angle }
         });
+        return true;
     }
 
     function perspectiveCrop(quad: readonly Point[]): void {
@@ -906,17 +908,14 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         },
 
         /** Crop layer by layer: each layer is cropped on its own canvas. */
-        cropDocument(rect, angle = 0): void {
-            if (angle % 360 !== 0) {
-                cropRotated(rect, angle);
-                return;
-            }
+        cropDocument(rect, angle = 0): boolean {
+            if (angle % 360 !== 0) return cropRotated(rect, angle);
             const { width: oldWidth, height: oldHeight } = deps.docSize();
             const x = Math.max(0, Math.round(rect.x));
             const y = Math.max(0, Math.round(rect.y));
             const width = Math.min(Math.round(rect.width), oldWidth - x);
             const height = Math.min(Math.round(rect.height), oldHeight - y);
-            if (width < 1 || height < 1) return;
+            if (width < 1 || height < 1) return false;
 
             transformDocumentBy(translation(-x, -y), width, height);
             remapGuides((guide) => {
@@ -928,6 +927,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
 
             deps.composite();
             deps.saveHistory('crop', { layerIds: designerStore.state.layers.map((l) => l.id) });
+            return true;
         },
 
         /**

@@ -73,7 +73,10 @@ function append(command: StepCommand, merge: string | null): void {
     });
 }
 
-/** Runs and records the command; an equal `merge` key replaces the previous step. */
+/**
+ * An equal `merge` key replaces the previous step. A command that returns `false` did not apply and
+ * leaves no step.
+ */
 export function recorded<T>(
     command: StepCommand,
     run: () => T,
@@ -87,7 +90,9 @@ export function recorded<T>(
     } finally {
         depth -= 1;
     }
-    if (outermost && suspended === 0 && state.target) append(command, merge?.(result) ?? null);
+    if (outermost && suspended === 0 && state.target && result !== false) {
+        append(command, merge?.(result) ?? null);
+    }
     return result;
 }
 

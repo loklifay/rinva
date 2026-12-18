@@ -74,8 +74,7 @@ export async function executeStep(command: StepCommand, host: PlaybackHost): Pro
             );
             return true;
         case 'crop':
-            ops.cropDocument(command, command.angle);
-            return true;
+            return ops.cropDocument(command, command.angle);
         case 'selectAll':
             ops.selectAll();
             return true;

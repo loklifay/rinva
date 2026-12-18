@@ -285,6 +285,19 @@ describe('recording and playback', () => {
         ]);
     });
 
+    it('a crop past the edge of the document stops the action and is not recorded', async () => {
+        const crop = recordStep({ kind: 'crop', x: 100, y: 0, width: 20, height: 10, angle: 0 });
+
+        const outcome = await playSteps([crop, recordStep({ kind: 'newLayer' })], host());
+
+        expect(outcome).toMatchObject({ status: 'failed', step: { id: crop.id } });
+        expect(designerStore.state.layers).toHaveLength(1);
+
+        recorder.start(REF);
+        ops.cropDocument({ x: 100, y: 0, width: 20, height: 10 });
+        expect(recordedSteps()).toEqual([]);
+    });
+
     it('a batch does not take over the store of the open designer and closes its own document', () => {
         expect(claimDesignerForBatch()).toBe(false);
 

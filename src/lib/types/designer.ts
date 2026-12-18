@@ -961,11 +961,14 @@ export interface CanvasApi {
         flipX?: boolean;
         flipY?: boolean;
     }) => void;
-    /** With `angle` (degrees), `rect` is in the box frame rotated around the document center. */
+    /**
+     * With `angle` (degrees), `rect` is in the box frame rotated around the document center.
+     * Returns `false` when the frame leaves nothing of the document.
+     */
     cropDocument: (
         rect: { x: number; y: number; width: number; height: number },
         angle?: number
-    ) => void;
+    ) => boolean;
     /** Stretches the quad (corners clockwise from top-left) into a rectangle. */
     perspectiveCropDocument: (quad: readonly Point[]) => void;
     resampleDocument: (options: { width: number; height: number; smooth: boolean }) => void;
