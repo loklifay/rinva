@@ -7,21 +7,49 @@
         ToggleOption
     } from '#lib/components/ui/index.js';
     import { t } from '#lib/i18n/index.js';
-    import { onMount } from 'svelte';
+    import { errorText } from '#lib/errors.js';
+    import { logError } from '#lib/services/diagnostics.js';
+    import { toast } from '#lib/stores/toast.svelte.js';
+    import { onMount, untrack } from 'svelte';
     import { fade } from 'svelte/transition';
     import { devicePixelRatio } from 'svelte/reactivity/window';
     import { initialFocus, trapTab } from '#lib/components/ui/focusTrap.js';
     import { isPixelated, screenScale } from '#lib/components/viewer/fit.js';
     import { motionDuration } from '#lib/motion.js';
     import { designerStore } from '#lib/stores/designer.svelte.js';
+    import { releaseImageUrl } from './imageLoader';
     import { zoomReference, type ReferenceView, type ZoomLimits } from './referenceView';
 
     interface Props {
-        currentData: string;
+        /** Blob URL of the document as it is now, freed by the window. */
+        loadCurrent: () => Promise<string>;
         onClose: () => void;
     }
 
-    let { currentData, onClose }: Props = $props();
+    let { loadCurrent, onClose }: Props = $props();
+
+    /** `null` while the document is being encoded. */
+    let currentData = $state<string | null>(null);
+
+    $effect(() => {
+        let closed = false;
+        untrack(loadCurrent).then(
+            (url) => {
+                if (closed) releaseImageUrl(url);
+                else currentData = url;
+            },
+            (error: unknown) => {
+                logError('Compare failed to encode the document', error);
+                if (closed) return;
+                toast.error(errorText(error));
+                onClose();
+            }
+        );
+        return () => {
+            closed = true;
+            releaseImageUrl(untrack(() => currentData));
+        };
+    });
 
     const originalData = $derived(designerStore.state.originalImageData);
 
@@ -312,12 +340,14 @@
             {/if}
             <div class="compare-pane" style="clip-path: inset(0 0 0 {splitPosition}%)">
                 <div class="compare-stage" style:transform={stageTransform}>
-                    <img
-                        src={currentData}
-                        alt={$t('compare.current')}
-                        class="compare-img"
-                        draggable="false"
-                    />
+                    {#if currentData}
+                        <img
+                            src={currentData}
+                            alt={$t('compare.current')}
+                            class="compare-img"
+                            draggable="false"
+                        />
+                    {/if}
                 </div>
             </div>
 
@@ -353,13 +383,15 @@
                             draggable="false"
                         />
                     {/if}
-                    <img
-                        src={currentData}
-                        alt={$t('compare.current')}
-                        class="compare-img overlay"
-                        style="opacity: {overlayOpacity / 100}"
-                        draggable="false"
-                    />
+                    {#if currentData}
+                        <img
+                            src={currentData}
+                            alt={$t('compare.current')}
+                            class="compare-img overlay"
+                            style="opacity: {overlayOpacity / 100}"
+                            draggable="false"
+                        />
+                    {/if}
                 </div>
             </div>
         {/if}

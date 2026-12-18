@@ -896,8 +896,8 @@ export interface DocumentOrigin {
 export type PastePlacement = 'paste' | 'inPlace' | 'into';
 
 export interface CanvasApi {
-    /** Data URL for the UI (compare mode); designer commands use `getCanvasPng`. */
-    getCanvasDataUrl: () => string;
+    /** Blob URL for the UI (compare mode), freed by the caller. Commands use `getCanvasPng`. */
+    getCanvasBlobUrl: () => Promise<string>;
     /** Downscaled flattened document without PNG encoding, taken next frame; `null` if none. */
     getThumbnail: () => Promise<OffscreenCanvas | null>;
     /** Flattened document; `size` scales it for export. */

@@ -991,16 +991,6 @@ function resampled(source: HTMLCanvasElement, width: number, height: number): HT
     return target;
 }
 
-/** Data URL for display in the UI (compare mode). For IPC use `getCompositePng`. */
-export function getCompositeDataUrl(
-    mainCanvas: HTMLCanvasElement | undefined,
-    canvasWidth: number,
-    canvasHeight: number
-): string {
-    const composite = buildComposite(mainCanvas, canvasWidth, canvasHeight);
-    return composite ? composite.toDataURL() : '';
-}
-
 /**
  * PNG bytes for designer commands, without base64. `size` is the result size for a scaled
  * export; downscaling here keeps the transferred PNG small.

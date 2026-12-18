@@ -42,7 +42,6 @@
     import {
         compositeLayersToMain,
         getCompositeBlobUrl,
-        getCompositeDataUrl,
         getCompositePng,
         type CompositeDamage
     } from './canvasCompositor';
@@ -1831,7 +1830,7 @@
 
         untrack(() => {
             canvasApi = {
-                getCanvasDataUrl: () => getCompositeDataUrl(mainCanvas, canvasWidth, canvasHeight),
+                getCanvasBlobUrl: () => getCompositeBlobUrl(mainCanvas, canvasWidth, canvasHeight),
                 getThumbnail,
                 getCanvasPng: (size) =>
                     getCompositePng(mainCanvas, canvasWidth, canvasHeight, size),

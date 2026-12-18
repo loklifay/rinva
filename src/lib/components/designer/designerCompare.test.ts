@@ -64,15 +64,33 @@ describe('comparison with the original', () => {
         vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(area.height);
     }
 
-    function render() {
+    function render(loadCurrent = async () => PIXEL) {
         // Without `intro: false` the dialog would call `element.animate`, missing in jsdom.
         instance = mount(DesignerCompare, {
             target,
             intro: false,
-            props: { currentData: PIXEL, onClose: vi.fn() }
+            props: { loadCurrent, onClose: vi.fn() }
         });
         flushSync();
     }
+
+    it('the encoded document is shown when ready and freed with the window', async () => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+        render(async () => 'blob:shown');
+        const shown = () => target.querySelector('img[src="blob:shown"]');
+        expect(shown()).toBeNull();
+        await vi.waitFor(() => expect(shown()).not.toBeNull());
+
+        if (instance) unmount(instance);
+        expect(revoke).toHaveBeenCalledWith('blob:shown');
+
+        let finish: (url: string) => void = () => {};
+        render(() => new Promise<string>((resolve) => (finish = resolve)));
+        if (instance) unmount(instance);
+        instance = undefined;
+        finish('blob:late');
+        await vi.waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:late'));
+    });
 
     function viewport(): HTMLElement {
         return target.querySelector('.compare-viewport') as HTMLElement;
@@ -162,10 +180,11 @@ describe('comparison with the original', () => {
         expect(zoomValue()).toBe('100%');
     });
 
-    it('pixels become crisp above the threshold, accounting for screen density', () => {
+    it('pixels become crisp above the threshold, accounting for screen density', async () => {
         Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 });
         layout({ width: 400, height: 300 });
         render();
+        await vi.waitFor(() => expect(target.querySelectorAll('.compare-img')).toHaveLength(2));
         const dialog = target.querySelector('[role="dialog"]') as HTMLElement;
         const pixelated = () => viewport().classList.contains('pixelated');
 

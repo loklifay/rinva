@@ -2518,7 +2518,7 @@
 
     {#if showCompare && canvasApi}
         <DesignerCompare
-            currentData={canvasApi.getCanvasDataUrl()}
+            loadCurrent={canvasApi.getCanvasBlobUrl}
             onClose={() => (showCompare = false)}
         />
     {/if}

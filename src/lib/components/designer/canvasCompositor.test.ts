@@ -32,7 +32,7 @@ import {
     createCompositePool,
     pruneLayerCaches,
     documentSource,
-    getCompositeDataUrl,
+    getCompositeBlobUrl,
     getCompositePng,
     type CompositeDamage,
     type CompositePool,
@@ -56,28 +56,30 @@ describe('snapshot of an uninitialized document', () => {
     }
 
     /** jsdom does not draw, so this checks the flatten aborts before a surface is created. */
-    function snapshot(main: HTMLCanvasElement | undefined, width: number, height: number) {
+    async function expectNothing(
+        main: HTMLCanvasElement | undefined,
+        width: number,
+        height: number
+    ) {
         const createElement = vi.spyOn(document, 'createElement');
         try {
-            return {
-                url: getCompositeDataUrl(main, width, height),
-                drawn: createElement.mock.calls.length > 0
-            };
+            await expect(getCompositeBlobUrl(main, width, height)).rejects.toThrow('not ready');
+            expect(createElement).not.toHaveBeenCalled();
         } finally {
             createElement.mockRestore();
         }
     }
 
-    it('a zero-sized document has nothing to composite', () => {
-        expect(snapshot(emptyCanvas(), 0, 0)).toEqual({ url: '', drawn: false });
+    it('a zero-sized document has nothing to composite', async () => {
+        await expectNothing(emptyCanvas(), 0, 0);
     });
 
-    it('the document size is known but the canvas is still empty, so there is nothing to composite', () => {
-        expect(snapshot(emptyCanvas(), 1000, 1000)).toEqual({ url: '', drawn: false });
+    it('the document size is known but the canvas is still empty, so there is nothing to composite', async () => {
+        await expectNothing(emptyCanvas(), 1000, 1000);
     });
 
-    it('there is no canvas at all, so there is nothing to composite', () => {
-        expect(snapshot(undefined, 1000, 1000)).toEqual({ url: '', drawn: false });
+    it('there is no canvas at all, so there is nothing to composite', async () => {
+        await expectNothing(undefined, 1000, 1000);
     });
 });
 
