@@ -81,6 +81,14 @@ export function createCompositePool(): CompositePool {
     return { canvases: [], styleScratch: [], readback: true, checkpoints: [], masks: new Map() };
 }
 
+export function pruneLayerCaches(pool: CompositePool, layers: readonly Layer[]): void {
+    pruneVectorRasters(layers);
+    pruneSmartContents(layers);
+    for (const id of pool.masks.keys()) {
+        if (!layers.some((layer) => layer.id === id && refinesMask(layer))) pool.masks.delete(id);
+    }
+}
+
 /**
  * What changed since the last flatten into the same target. Outside `rect` the target is
  * current. `layerIds` are layers whose pixels or mask changed inside it.
@@ -662,8 +670,7 @@ export function compositeLayers(
 
     const state = designerStore.state;
     const pool = options.pool ?? documentPool;
-    pruneVectorRasters(state.layers);
-    pruneSmartContents(state.layers);
+    pruneLayerCaches(pool, state.layers);
 
     const needsReadback =
         state.layers.some(
@@ -697,11 +704,6 @@ export function compositeLayers(
         damaged: new Set(damage?.layerIds ?? []),
         masks: new Map()
     };
-    for (const id of pool.masks.keys()) {
-        if (!state.layers.some((layer) => layer.id === id && refinesMask(layer))) {
-            pool.masks.delete(id);
-        }
-    }
     const root = buffer(render, 0);
 
     const layers = options.maskView === false ? withoutMaskView(state.layers) : state.layers;

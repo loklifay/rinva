@@ -1,9 +1,45 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import { installFakeCanvas } from '../history/fakeCanvas';
-import { memoryKey } from './gpuPresenter';
+import { GpuCompositor } from './gpuCompositor';
+import { createGpuPresenter, memoryKey } from './gpuPresenter';
+
+const MAX_SIZE = 128;
+
+vi.mock('./gpuDevice', () => ({
+    GpuDevice: class {
+        maxSize = MAX_SIZE;
+        gl: unknown;
+        constructor(gl: unknown) {
+            this.gl = gl;
+        }
+        warm() {}
+    }
+}));
 
 installFakeCanvas();
+
+describe('a document larger than the GPU accepts', () => {
+    it('frees the previous frame and composites on the GPU again once it fits', () => {
+        const render = vi.spyOn(GpuCompositor.prototype, 'render').mockImplementation(() => {});
+        const unload = vi.spyOn(GpuCompositor.prototype, 'unload').mockImplementation(() => {});
+        const gl = { drawingBufferWidth: 64, drawingBufferHeight: 64 };
+        const canvas = { getContext: () => gl, addEventListener: () => {} };
+        const presenter = createGpuPresenter(canvas as unknown as HTMLCanvasElement, {
+            onRestored: () => {},
+            onLost: () => {}
+        });
+
+        expect(presenter.render(64, 64, {})).toBe(true);
+        expect(unload).not.toHaveBeenCalled();
+        expect(presenter.render(MAX_SIZE + 1, 64, {})).toBe(false);
+        expect(unload).toHaveBeenCalledTimes(1);
+        expect(presenter.render(64, 64, {})).toBe(true);
+
+        render.mockRestore();
+        unload.mockRestore();
+    });
+});
 
 describe('video memory overflow key', () => {
     let layerId: string;

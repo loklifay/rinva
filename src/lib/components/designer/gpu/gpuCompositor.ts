@@ -8,6 +8,7 @@ import {
     documentSource,
     layerContentFor,
     layerMaskFor,
+    pruneLayerCaches,
     styleContextFor,
     styledLayerFor,
     type CompositeDamage,
@@ -32,9 +33,10 @@ import {
 import { layerBounds } from '../layerBounds';
 import { bodyIsPlain, hasStyle } from '../layerStyles';
 import { contentRevision } from '../cloneLayers';
+import { context2d } from '../canvas2d';
 import { grownRect, intersectRect, unionRect } from '../pixelRect';
 import { atOrigin, type PlacedPixels } from '../placedPixels';
-import { isVectorLayer, pruneVectorRasters } from '../vectorLayers';
+import { isVectorLayer } from '../vectorLayers';
 import { GpuDevice, type Sampled, type Surface, type Uniform } from './gpuDevice';
 import { cameraRawOnGpu, surfaceBlurOnGpu } from './gpuFilters';
 import { GpuMemoryError } from './gpuMemory';
@@ -135,8 +137,7 @@ export class GpuCompositor {
         } catch (error) {
             if (!(error instanceof GpuMemoryError) || this.trimAll) throw error;
             this.trimAll = true;
-            this.forget();
-            this.device.resize(0, 0);
+            this.unload();
             this.renderFrame(width, height, { ...options, damage: undefined });
         }
     }
@@ -148,7 +149,7 @@ export class GpuCompositor {
     ): void {
         const { device } = this;
         const state = designerStore.state;
-        pruneVectorRasters(state.layers);
+        pruneLayerCaches(this.cpuPool, state.layers);
         device.memory.beginFrame();
         if (device.width !== width || device.height !== height) this.forget();
         device.resize(width, height);
@@ -228,23 +229,32 @@ export class GpuCompositor {
     thumbnail(width: number, height: number): OffscreenCanvas | null {
         const { device } = this;
         if (!this.result || width <= 0 || height <= 0) return null;
-        const small = device.acquire();
-        const rect = { x: 0, y: 0, width, height };
-        device.pass(
-            'downscale',
-            small,
-            {
-                source: { texture: this.result.texture },
-                ratio: { vec2: [device.width / width, device.height / height] },
-                sourceSize: { ivec2: [device.width, device.height] }
-            },
-            rect
-        );
         const canvas = new OffscreenCanvas(width, height);
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) device.download(small, ctx, rect);
-        device.release(small);
-        return canvas;
+        const ctx = context2d(canvas, { willReadFrequently: true });
+        const rect = { x: 0, y: 0, width, height };
+        const planes: Surface[] = [];
+        const plane = () => {
+            const surface = device.plane(width, height, device.gl.RGBA8);
+            planes.push(surface);
+            return surface;
+        };
+        try {
+            const small = plane();
+            device.pass(
+                'downscale',
+                small,
+                {
+                    source: { texture: this.result.texture },
+                    ratio: { vec2: [device.width / width, device.height / height] },
+                    sourceSize: { ivec2: [device.width, device.height] }
+                },
+                rect
+            );
+            device.download(small, ctx, rect, plane());
+            return canvas;
+        } finally {
+            for (const surface of planes) device.discard(surface);
+        }
     }
 
     /** Straight colour of a last-composite pixel, for the Info panel and hover eyedropper. */
@@ -267,6 +277,13 @@ export class GpuCompositor {
         this.checkpoints = [];
         if (this.result) this.device.release(this.result);
         this.result = null;
+    }
+
+    /** Frees every document-sized buffer and keeps the programs. The next render starts afresh. */
+    unload(): void {
+        this.forget();
+        this.device.resize(0, 0);
+        this.cpuPool = createCompositePool();
     }
 
     private wholeRect(): PixelRect {

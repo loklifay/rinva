@@ -213,6 +213,7 @@ export class GpuDevice {
         this.all = [];
         this.free = [];
         this.freeFloat = [];
+        this.readback = null;
         this.memory.free(DRAWING_BUFFER);
         this.width = 0;
         this.height = 0;
@@ -520,21 +521,40 @@ export class GpuDevice {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     }
 
-    /** Writes only `rect` of the surface into a CPU canvas as straight colour. */
-    download(surface: Surface, target: OffscreenCanvasRenderingContext2D, rect: PixelRect): void {
-        const pixels = this.readStraight(surface, rect);
+    /** Writes only `rect` of the surface into a CPU canvas as straight colour ([`readStraight`]). */
+    download(
+        surface: Surface,
+        target: OffscreenCanvasRenderingContext2D,
+        rect: PixelRect,
+        via?: Surface
+    ): void {
+        const pixels = this.readStraight(surface, rect, via);
         target.putImageData(new ImageData(pixels, rect.width, rect.height), rect.x, rect.y);
     }
 
-    /** Straight colour of the surface in bytes, as `getImageData` would return it. */
-    readStraight(surface: Surface, rect: PixelRect): Uint8ClampedArray<ArrayBuffer> {
+    /**
+     * Straight colour of the surface in bytes, as `getImageData` would return it. `via` is an
+     * intermediate that holds `rect`, a document-sized one from the pool by default.
+     */
+    readStraight(surface: Surface, rect: PixelRect, via?: Surface): Uint8ClampedArray<ArrayBuffer> {
         const { gl } = this;
-        const straight = this.acquire();
-        this.pass('unpremultiply', straight, { source: { texture: surface.texture } }, rect);
         const pixels = new Uint8ClampedArray(rect.width * rect.height * 4);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, straight.framebuffer);
-        gl.readPixels(rect.x, rect.y, rect.width, rect.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-        this.release(straight);
+        const straight = via ?? this.acquire();
+        try {
+            this.pass('unpremultiply', straight, { source: { texture: surface.texture } }, rect);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, straight.framebuffer);
+            gl.readPixels(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                pixels
+            );
+        } finally {
+            if (!via) this.release(straight);
+        }
         return pixels;
     }
 
@@ -570,7 +590,6 @@ export class GpuDevice {
             if (fragment) this.gl.deleteShader(fragment);
         }
         this.programs.clear();
-        this.readback = null;
     }
 
     private scissor(rect: PixelRect = this.area, flipped = false): void {

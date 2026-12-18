@@ -30,6 +30,7 @@ import { translation } from './vectorLayers';
 import {
     compositeLayers,
     createCompositePool,
+    pruneLayerCaches,
     documentSource,
     getCompositeDataUrl,
     getCompositePng,
@@ -1243,6 +1244,21 @@ describe('partial recomposition', () => {
             expect(pixels(screen)).toEqual(fullComposite());
         }
     );
+
+    it('refined masks are kept only for layers that still refine theirs', () => {
+        const ids = buildDocument();
+        designerStore.setLayerMaskProperties(ids.multiply, { density: 70, feather: 3 });
+        designerStore.setLayerMaskProperties(ids.shapeAbove, { density: 40, feather: 2 });
+        const pool = createCompositePool();
+        compositeLayers(target(), WIDTH, HEIGHT, { pool });
+        expect([...pool.masks.keys()].sort()).toEqual([ids.multiply, ids.shapeAbove].sort());
+
+        designerStore.setLayerMaskProperties(ids.multiply, { density: 100, feather: 0 });
+        designerStore.removeLayer(ids.shapeAbove);
+        pruneLayerCaches(pool, designerStore.state.layers);
+
+        expect(pool.masks.size).toBe(0);
+    });
 
     /// The rebuild rectangle must cover where the clone draws the edit, and a checkpoint above an
     /// adjustment containing the clone must reset though the clone's pixels were never marked.

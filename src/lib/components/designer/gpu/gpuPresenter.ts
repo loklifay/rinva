@@ -108,8 +108,8 @@ export function createGpuPresenter(
         try {
             return reader(compositor);
         } catch (error) {
-            if (!(error instanceof GpuMemoryError)) throw error;
-            return null;
+            if (error instanceof GpuMemoryError || error instanceof CanvasContextError) return null;
+            throw error;
         }
     }
 
@@ -144,6 +144,7 @@ export function createGpuPresenter(
                     current.device.gl.drawingBufferWidth !== width ||
                     current.device.gl.drawingBufferHeight !== height);
             if (!current || tooLarge) {
+                current?.unload();
                 lastActive = false;
                 publish();
                 return false;
