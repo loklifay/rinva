@@ -3,6 +3,7 @@
     import { t } from '#lib/i18n/index.js';
     import { isImageSide } from '#lib/limits.js';
     import { untrack } from 'svelte';
+    import CheckboxRow from './CheckboxRow.svelte';
     import DocumentSizeForm from './DocumentSizeForm.svelte';
     import { fieldPixels, type SizeUnit } from './documentSize';
 
@@ -17,8 +18,6 @@
     }
 
     let { open = $bindable(false), width, height, initial = null, onapply }: Props = $props();
-
-    const uid = $props.id();
 
     let unit = $state<SizeUnit>('px');
     let linked = $state(true);
@@ -100,15 +99,8 @@
             </ToggleGroup>
         </div>
 
-        <label class="checkbox-row" for="{uid}-linked">
-            <input id="{uid}-linked" type="checkbox" bind:checked={linked} />
-            <span>{$t('resize.linkAspect')}</span>
-        </label>
-
-        <label class="checkbox-row" for="{uid}-smooth">
-            <input id="{uid}-smooth" type="checkbox" bind:checked={smooth} />
-            <span>{$t('designer.imageSize.smooth')}</span>
-        </label>
+        <CheckboxRow bind:checked={linked} label={$t('resize.linkAspect')} />
+        <CheckboxRow bind:checked={smooth} label={$t('designer.imageSize.smooth')} />
     </DocumentSizeForm>
 
     {#snippet footer()}
@@ -130,14 +122,5 @@
     .units-label {
         font-size: var(--font-md);
         color: var(--text-secondary);
-    }
-
-    .checkbox-row {
-        display: flex;
-        align-items: center;
-        gap: var(--space-xs);
-        font-size: var(--font-md);
-        color: var(--text-primary);
-        cursor: pointer;
     }
 </style>

@@ -18,6 +18,7 @@
     import { formatFileSize } from '#lib/utils.js';
     import type { PngBytes } from '#lib/types/designer.js';
     import { untrack } from 'svelte';
+    import CheckboxRow from './CheckboxRow.svelte';
     import {
         EXPORT_FORMATS,
         defaultExportOptions,
@@ -62,8 +63,6 @@
         initial = null,
         onexport
     }: Props = $props();
-
-    const uid = $props.id();
 
     let options = $state<ExportOptions>(defaultExportOptions());
     let scaleInput = $state('100');
@@ -206,10 +205,7 @@
         </div>
 
         {#if options.format === 'webp'}
-            <label class="checkbox-row" for="{uid}-lossless">
-                <input id="{uid}-lossless" type="checkbox" bind:checked={options.lossless} />
-                <span>{$t('designer.export.lossless')}</span>
-            </label>
+            <CheckboxRow bind:checked={options.lossless} label={$t('designer.export.lossless')} />
         {/if}
 
         {#if usesQuality(options)}
@@ -270,15 +266,6 @@
     .row-label {
         font-size: var(--font-md);
         color: var(--text-secondary);
-    }
-
-    .checkbox-row {
-        display: flex;
-        align-items: center;
-        gap: var(--space-xs);
-        font-size: var(--font-md);
-        color: var(--text-primary);
-        cursor: pointer;
     }
 
     .summary {

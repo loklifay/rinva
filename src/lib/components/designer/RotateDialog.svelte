@@ -3,6 +3,7 @@
     import { t } from '#lib/i18n/index.js';
     import { MAX_IMAGE_SIDE, isImageSide } from '#lib/limits.js';
     import { untrack } from 'svelte';
+    import CheckboxRow from './CheckboxRow.svelte';
     import { rotatedCanvasSize } from './documentSize';
 
     interface Props {
@@ -15,8 +16,6 @@
     }
 
     let { open = $bindable(false), width, height, initial = null, onapply }: Props = $props();
-
-    const uid = $props.id();
 
     let angle = $state(0);
     let smooth = $state(true);
@@ -74,10 +73,11 @@
         </p>
 
         <!-- A multiple of 90° only permutes pixels, so there is nothing to smooth. -->
-        <label class="checkbox-row" class:muted={exact} for="{uid}-smooth">
-            <input id="{uid}-smooth" type="checkbox" bind:checked={smooth} disabled={exact} />
-            <span>{$t('designer.imageSize.smooth')}</span>
-        </label>
+        <CheckboxRow
+            bind:checked={smooth}
+            label={$t('designer.imageSize.smooth')}
+            disabled={exact}
+        />
 
         <p class="hint">{$t('designer.rotate.hint')}</p>
     </div>
@@ -102,20 +102,6 @@
         margin: 0;
         font-size: var(--font-sm);
         color: var(--text-secondary);
-    }
-
-    .checkbox-row {
-        display: flex;
-        align-items: center;
-        gap: var(--space-xs);
-        font-size: var(--font-md);
-        color: var(--text-primary);
-        cursor: pointer;
-    }
-
-    .checkbox-row.muted {
-        opacity: 0.5;
-        cursor: default;
     }
 
     .hint {

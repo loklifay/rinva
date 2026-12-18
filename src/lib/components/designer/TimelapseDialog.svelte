@@ -9,6 +9,7 @@
     import { locale, t } from '#lib/i18n/index.js';
     import { designerStore } from '#lib/stores/designer.svelte.js';
     import { untrack } from 'svelte';
+    import CheckboxRow from './CheckboxRow.svelte';
     import {
         TIMELAPSE_FORMATS,
         TIMELAPSE_LIMITS,
@@ -41,8 +42,6 @@
         onrecord,
         oncancel
     }: Props = $props();
-
-    const uid = $props.id();
 
     type NumericKey = keyof typeof TIMELAPSE_LIMITS;
     const NUMERIC_KEYS: NumericKey[] = ['longSide', 'fps', 'holdSeconds', 'maxFrames'];
@@ -173,10 +172,7 @@
             onchange={(value) => (inputs.maxFrames = value)}
         />
 
-        <label class="checkbox-row" for="{uid}-skip">
-            <input id="{uid}-skip" type="checkbox" bind:checked={skipIdle} />
-            <span>{$t('designer.timelapse.skipIdle')}</span>
-        </label>
+        <CheckboxRow bind:checked={skipIdle} label={$t('designer.timelapse.skipIdle')} />
 
         {#if chosen && steps.length <= 1}
             <p class="hint">{$t('designer.timelapse.empty')}</p>
@@ -241,15 +237,6 @@
     .row-label {
         font-size: var(--font-md);
         color: var(--text-secondary);
-    }
-
-    .checkbox-row {
-        display: flex;
-        align-items: center;
-        gap: var(--space-xs);
-        font-size: var(--font-md);
-        color: var(--text-primary);
-        cursor: pointer;
     }
 
     .summary {
