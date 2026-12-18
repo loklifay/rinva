@@ -22,7 +22,7 @@
         EXPORT_FORMATS,
         defaultExportOptions,
         exportQuality,
-        scaledSize,
+        exportSize,
         usesQuality,
         type CompositeSnapshot,
         type ExportFormat,
@@ -70,7 +70,7 @@
     let estimate = $state<{ bytes: number } | { failed: true } | null>(null);
 
     const scale = $derived(Number(scaleInput));
-    const size = $derived(scaledSize(width, height, scale));
+    const size = $derived(exportSize(width, height, { ...options, scale }));
 
     /**
      * Flatten for the last size; a quality or format change only re-encodes. Only one size is

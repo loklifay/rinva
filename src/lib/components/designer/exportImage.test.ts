@@ -1,6 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
+import { MAX_IMAGE_SIDE, MAX_WEBP_SIDE } from '#lib/limits.js';
 import type { PngBytes } from '#lib/types/designer.js';
-import { EXPORT_MAX_SIDE, exportPath, exportPng, exportQuality, scaledSize } from './exportImage';
+import { exportPath, exportPng, exportQuality, exportSize } from './exportImage';
+
+const PNG = { format: 'png', lossless: false, scale: 100 } as const;
 
 describe('image export', () => {
     it('quality is sent to the backend only for lossy formats', () => {
@@ -16,13 +19,22 @@ describe('image export', () => {
     });
 
     it('the scale is computed from the document size and never reduces a side to zero', () => {
-        expect(scaledSize(4000, 3000, 25)).toEqual({ width: 1000, height: 750 });
-        expect(scaledSize(10, 10, 1)).toEqual({ width: 1, height: 1 });
+        expect(exportSize(4000, 3000, { ...PNG, scale: 25 })).toEqual({ width: 1000, height: 750 });
+        expect(exportSize(10, 10, { ...PNG, scale: 1 })).toEqual({ width: 1, height: 1 });
     });
 
     it('a scale beyond the side limit and a non-positive one are rejected', () => {
-        expect(scaledSize(EXPORT_MAX_SIDE, 10, 101)).toBeNull();
-        expect(scaledSize(100, 100, 0)).toBeNull();
+        expect(exportSize(MAX_IMAGE_SIDE, 10, { ...PNG, scale: 101 })).toBeNull();
+        expect(exportSize(100, 100, { ...PNG, scale: 0 })).toBeNull();
+    });
+
+    it('lossy WebP stops one pixel short of the side limit of other formats', () => {
+        const webp = { format: 'webp', scale: 100 } as const;
+
+        expect(exportSize(MAX_IMAGE_SIDE, 8, PNG)).not.toBeNull();
+        expect(exportSize(MAX_IMAGE_SIDE, 8, { ...webp, lossless: true })).not.toBeNull();
+        expect(exportSize(MAX_IMAGE_SIDE, 8, { ...webp, lossless: false })).toBeNull();
+        expect(exportSize(MAX_WEBP_SIDE, 8, { ...webp, lossless: false })).not.toBeNull();
     });
 
     it('the path is suggested next to the document with the format extension', () => {

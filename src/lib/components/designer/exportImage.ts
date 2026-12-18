@@ -1,4 +1,4 @@
-import { MAX_IMAGE_SIDE } from '#lib/limits.js';
+import { MAX_IMAGE_SIDE, MAX_WEBP_SIDE } from '#lib/limits.js';
 import type { PngBytes } from '#lib/types/designer.js';
 
 /** Formats of the "Export As" dialog: only those the backend writes (it has no AVIF encoder). */
@@ -6,8 +6,10 @@ export const EXPORT_FORMATS = ['png', 'jpg', 'webp'] as const;
 
 export type ExportFormat = (typeof EXPORT_FORMATS)[number];
 
-/** Longest output side, the backend encoder's limit; a larger document is exported downscaled. */
-export const EXPORT_MAX_SIDE = MAX_IMAGE_SIDE;
+/** Longest output side the encoder accepts. A larger document is exported downscaled. */
+export function exportMaxSide(options: Pick<ExportOptions, 'format' | 'lossless'>): number {
+    return options.format === 'webp' && !options.lossless ? MAX_WEBP_SIDE : MAX_IMAGE_SIDE;
+}
 
 export interface ExportOptions {
     format: ExportFormat;
@@ -51,18 +53,19 @@ export function exportQuality(options: ExportOptions): number | null {
     return usesQuality(options) ? Math.round(Math.min(100, Math.max(1, options.quality))) : null;
 }
 
-/** Output size in pixels, or `null` if the scale is out of range. */
-export function scaledSize(
+/** Output size in pixels, or `null` if the scale is out of range for the format. */
+export function exportSize(
     width: number,
     height: number,
-    percent: number
+    options: Pick<ExportOptions, 'format' | 'lossless' | 'scale'>
 ): { width: number; height: number } | null {
-    if (!Number.isFinite(percent) || percent <= 0) return null;
+    const { scale } = options;
+    if (!Number.isFinite(scale) || scale <= 0) return null;
     const scaled = {
-        width: Math.max(1, Math.round((width * percent) / 100)),
-        height: Math.max(1, Math.round((height * percent) / 100))
+        width: Math.max(1, Math.round((width * scale) / 100)),
+        height: Math.max(1, Math.round((height * scale) / 100))
     };
-    return scaled.width > EXPORT_MAX_SIDE || scaled.height > EXPORT_MAX_SIDE ? null : scaled;
+    return Math.max(scaled.width, scaled.height) > exportMaxSide(options) ? null : scaled;
 }
 
 /** Path suggested to the dialog: the document name with a suffix and the format extension. */

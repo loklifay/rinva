@@ -121,7 +121,7 @@
         exportPath,
         exportPng,
         exportQuality,
-        scaledSize,
+        exportSize,
         type CompositeSnapshot,
         type ExportOptions
     } from './exportImage';
@@ -1718,10 +1718,10 @@
     /** Export step without a dialog: options from the recording, path from a system dialog. */
     function exportRecorded(command: ExportCommand): Promise<boolean> {
         const { format, quality, lossless, scale } = command;
-        const size = scaledSize(
+        const size = exportSize(
             designerStore.state.canvasWidth,
             designerStore.state.canvasHeight,
-            scale
+            command
         );
         if (!size) return Promise.resolve(false);
         return exportImage({ format, quality, lossless, scale }, size);
