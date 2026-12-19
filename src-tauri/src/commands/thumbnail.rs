@@ -863,12 +863,33 @@ fn thumb_cache_put(key: u128, w: u32, h: u32, thumbnail: &[u8]) {
 /// Waits for the writer to commit everything durably. Called on exit, since the queue and
 /// non-durable commits after the last durable one would be lost.
 pub fn flush_thumb_cache() {
-    let Some(tx) = THUMB_WRITER.as_ref() else {
+    let deadline = std::time::Instant::now() + THUMB_FLUSH_TIMEOUT;
+    if LazyLock::get(&THUMB_WRITER).is_none() && !crate::content_epochs::has_unsaved() {
         return;
+    }
+    let flushed = match opened_until(deadline, || THUMB_WRITER.as_ref()) {
+        Some(Some(tx)) => flush_until(tx, deadline),
+        Some(None) => return,
+        None => false,
     };
-    if !flush_until(tx, std::time::Instant::now() + THUMB_FLUSH_TIMEOUT) {
+    if !flushed {
         tracing::warn!("thumb cache: the last writes were not committed in time");
     }
+}
+
+/// The result of `open`, or `None` past `deadline`. The first access to the cache may recover its
+/// file, which has no bound of its own.
+fn opened_until<T: Send + 'static>(
+    deadline: std::time::Instant,
+    open: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = opened_tx.send(open());
+    });
+    opened_rx
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok()
 }
 
 const THUMB_FLUSH_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
@@ -2957,6 +2978,19 @@ mod tests {
             started.elapsed() < timeout * 20,
             "the flush outlived its deadline"
         );
+    }
+
+    #[test]
+    fn a_stuck_cache_opening_is_abandoned_at_the_deadline() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let timeout = std::time::Duration::from_millis(50);
+
+        let started = std::time::Instant::now();
+        let opened = opened_until(started + timeout, move || held.recv().is_ok());
+
+        assert_eq!(opened, None);
+        assert!(started.elapsed() < timeout * 20);
+        drop(release);
     }
 
     #[test]

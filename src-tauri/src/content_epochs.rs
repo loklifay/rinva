@@ -173,6 +173,10 @@ pub(crate) fn take_unsaved() -> Vec<(u128, u64)> {
     STATE.write().unsaved.drain().collect()
 }
 
+pub(crate) fn has_unsaved() -> bool {
+    !STATE.read().unsaved.is_empty()
+}
+
 /// Returns marks that could not be persisted. A newer mark of the same path made meanwhile is
 /// not overwritten.
 pub(crate) fn keep_unsaved(epochs: Vec<(u128, u64)>) {
