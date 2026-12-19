@@ -636,7 +636,8 @@ enum ThumbWrite {
 
 /// Closes the batch: everything queued before it is committed durably first.
 enum Barrier {
-    Flush(std::sync::mpsc::Sender<()>),
+    /// Answers whether the batch was committed.
+    Flush(std::sync::mpsc::Sender<bool>),
     /// Then deletes every thumbnail and compacts the file ([`clear_database`]).
     Clear(std::sync::mpsc::Sender<Result<(), redb::Error>>),
 }
@@ -752,7 +753,8 @@ fn run_thumb_writer(
         }
 
         let durable = barrier.is_some() || last_durable.elapsed() >= DURABLE_COMMIT_INTERVAL;
-        match commit_batch(&db.db.read(), &batch, durable) {
+        let committed = commit_batch(&db.db.read(), &batch, durable);
+        match &committed {
             Ok(()) if durable => last_durable = std::time::Instant::now(),
             Ok(()) => {}
             Err(e) => tracing::warn!(
@@ -764,7 +766,7 @@ fn run_thumb_writer(
 
         match barrier {
             Some(Barrier::Flush(sender)) => {
-                let _ = sender.send(());
+                let _ = sender.send(committed.is_ok());
             }
             Some(Barrier::Clear(sender)) => {
                 let _ = sender.send(clear_database(db, unix_now_secs()));
@@ -864,39 +866,33 @@ pub fn flush_thumb_cache() {
     let Some(tx) = THUMB_WRITER.as_ref() else {
         return;
     };
-    if !flush_within(tx, THUMB_FLUSH_TIMEOUT) {
-        tracing::warn!("thumb cache: the write was not acknowledged in time");
+    if !flush_until(tx, std::time::Instant::now() + THUMB_FLUSH_TIMEOUT) {
+        tracing::warn!("thumb cache: the last writes were not committed in time");
     }
 }
 
-/// How often a flush retries a full queue.
 const THUMB_FLUSH_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Queues a flush and waits for its acknowledgement, both within `timeout`. A blocking send on a
-/// full queue would wait for the disk without a bound. Returns whether the flush was acknowledged.
-fn flush_within(
-    tx: &std::sync::mpsc::SyncSender<ThumbWrite>,
-    timeout: std::time::Duration,
-) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    let mut flush = ThumbWrite::Barrier(Barrier::Flush(ack_tx));
+/// Queues a flush and waits for its commit, both until `deadline`, and returns whether everything
+/// was committed. A failed commit is retried, since it keeps the content epochs for the next one.
+fn flush_until(tx: &std::sync::mpsc::SyncSender<ThumbWrite>, deadline: std::time::Instant) -> bool {
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
     loop {
-        match tx.try_send(flush) {
-            Ok(()) => break,
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        match tx.try_send(ThumbWrite::Barrier(Barrier::Flush(ack_tx))) {
+            Ok(()) => match ack_rx.recv_timeout(left()) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            },
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
-            Err(std::sync::mpsc::TrySendError::Full(rejected)) => {
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                flush = rejected;
-                std::thread::sleep(THUMB_FLUSH_RETRY);
-            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {}
         }
+        if left().is_zero() {
+            return false;
+        }
+        std::thread::sleep(THUMB_FLUSH_RETRY);
     }
-    ack_rx
-        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        .is_ok()
 }
 
 enum ThumbOutcome {
@@ -2887,9 +2883,7 @@ mod tests {
 
         run_thumb_writer(&db, &rx, &pending);
 
-        ack_rx
-            .try_recv()
-            .expect("the write acknowledgement did not arrive");
+        assert_eq!(ack_rx.try_recv(), Ok(true), "the write was not committed");
         let db = db.db.read();
         assert_eq!(read_stored(&db, &[42]), vec![Some((4, 4, vec![1, 2, 3]))]);
         assert_eq!(live_bytes(&db).unwrap(), entry.len() as u64);
@@ -2958,11 +2952,45 @@ mod tests {
         let timeout = std::time::Duration::from_millis(50);
 
         let started = std::time::Instant::now();
-        assert!(!flush_within(&tx, timeout));
+        assert!(!flush_until(&tx, started + timeout));
         assert!(
             started.elapsed() < timeout * 20,
             "the flush outlived its deadline"
         );
+    }
+
+    #[test]
+    fn a_flush_repeats_a_failed_commit_until_it_succeeds() {
+        const BLOCKING: TableDefinition<u128, &str> = TableDefinition::new("thumbs_v10");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ThumbDb::new(Database::create(dir.path().join("thumbs.redb")).unwrap());
+        // A table of another value type under the same name fails every commit.
+        let txn = db.db.read().begin_write().unwrap();
+        txn.open_table(BLOCKING).unwrap();
+        txn.commit().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbWrite>(THUMB_WRITE_QUEUE);
+        let deadline = |timeout| std::time::Instant::now() + timeout;
+        std::thread::scope(|scope| {
+            let db = &db;
+            scope.spawn(move || run_thumb_writer(db, &rx, &PendingWrites::default()));
+            assert!(!flush_until(
+                &tx,
+                deadline(std::time::Duration::from_millis(50))
+            ));
+
+            scope.spawn(|| {
+                let txn = db.db.read().begin_write().unwrap();
+                txn.delete_table(BLOCKING).unwrap();
+                txn.commit().unwrap();
+            });
+            assert!(flush_until(
+                &tx,
+                deadline(std::time::Duration::from_secs(20))
+            ));
+            drop(tx);
+        });
     }
 
     #[test]
