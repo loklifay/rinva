@@ -367,6 +367,18 @@ describe('galleryStore', () => {
             expect(galleryStore.currentImage?.name).toBe('d.webp');
         });
 
+        it('several images removed at once keep the current file or move to its successor', () => {
+            galleryStore.state.currentIndex = 3;
+            const [a, b, , d] = sampleImages.map((image) => image.path);
+
+            galleryStore.removeImages(new Set([a, b]));
+            expect(galleryStore.currentImage?.name).toBe('d.webp');
+
+            galleryStore.removeImages(new Set([d]));
+            expect(galleryStore.currentImage?.name).toBe('e.bmp');
+            expect(galleryStore.state.totalCount).toBe(2);
+        });
+
         it('clamps currentIndex when removing last image', () => {
             galleryStore.state.currentIndex = 4;
             galleryStore.removeImage('C:\\test\\e.bmp');

@@ -275,6 +275,9 @@
         setSelection(new Set());
     }
 
+    /** Deleted files leave the list in groups, since each new list is filtered and laid out again. */
+    const REMOVAL_INTERVAL = 100;
+
     /** A single file is deleted without confirmation, as in the viewer; a batch is confirmed. */
     async function deletePaths(pathsToDelete: string[]) {
         if (pathsToDelete.length === 0 || galleryStore.readOnly || deleteRun.running) return;
@@ -293,6 +296,14 @@
 
         const deleted: DeletionRef[] = [];
         const sidecarWarnings = new SidecarWarnings();
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local to the run, not read by markup
+        let unlisted = new Set<string>();
+        let publishedAt = performance.now();
+        const publishRemoved = () => {
+            galleryStore.removeImages(unlisted);
+            unlisted = new Set();
+            publishedAt = performance.now();
+        };
 
         deleteRun.start(pathsToDelete.length, $t('toast.deleting'));
         const previewFrom = pathsToDelete.length - settingsStore.state.trash.maxItems;
@@ -304,14 +315,16 @@
                         withPreview: index >= previewFrom,
                         batch: sidecarWarnings
                     });
-                    galleryStore.removeImage(path);
+                    unlisted.add(path);
                     deleted.push(info);
                 } catch {
                     deleteRun.failed++;
                 }
                 deleteRun.progress++;
+                if (performance.now() - publishedAt >= REMOVAL_INTERVAL) publishRemoved();
             }
         } finally {
+            publishRemoved();
             deleteRun.finish();
         }
         const failed = deleteRun.failed;

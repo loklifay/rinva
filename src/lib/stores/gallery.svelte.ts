@@ -1755,15 +1755,25 @@ function createGalleryStore() {
         },
 
         removeImage(path: string) {
-            const index = state.images.findIndex((img) => img.path === path);
+            this.removeImages(new Set([path]));
+        },
 
-            if (index >= 0) {
-                state.images = state.images.filter((_, i) => i !== index);
-                state.totalCount = state.images.length;
+        /** One pass and one new list however many files are removed. */
+        removeImages(paths: ReadonlySet<string>) {
+            const previous = state.images;
+            const kept = previous.filter((image) => !paths.has(image.path));
+            if (kept.length === previous.length) return;
 
-                if (index < state.currentIndex) state.currentIndex -= 1;
-                else if (index === state.currentIndex) replaceCurrent(path, index);
+            const current = previous[state.currentIndex];
+            let keptBefore = 0;
+            for (let index = 0; index < state.currentIndex && index < previous.length; index += 1) {
+                if (!paths.has(previous[index].path)) keptBefore += 1;
             }
+            state.images = kept;
+            state.totalCount = kept.length;
+
+            if (current && paths.has(current.path)) replaceCurrent(current.path, keptBefore);
+            else state.currentIndex = keptBefore;
         },
 
         updateImagePath(oldPath: string, newPath: string, newName: string) {
