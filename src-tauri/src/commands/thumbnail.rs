@@ -1048,14 +1048,22 @@ pub(crate) fn fast_resize(
     if src_width <= dst_width && src_height <= dst_height {
         return Ok(img);
     }
+    resize_to(img, (dst_width, dst_height), use_fast_filter)
+}
 
+/// Resizes the frame to exactly `target`.
+pub(crate) fn resize_to(
+    img: DynamicImage,
+    target: (u32, u32),
+    use_fast_filter: bool,
+) -> CommandResult<DynamicImage> {
     let algorithm = if use_fast_filter {
         fir::ResizeAlg::Nearest
     } else {
         fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3)
     };
-    let source = (src_width, src_height);
-    let target = (dst_width, dst_height);
+    let source = (img.width(), img.height());
+    let (dst_width, dst_height) = target;
     let missing = || CommandError::from("Failed to create result image");
 
     // 8-bit frames are resized in their own pixel type, without a copy to RGBA.

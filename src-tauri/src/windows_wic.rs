@@ -37,8 +37,10 @@ pub enum FrameSize {
     /// Unscaled; a side over [`MAX_IMAGE_DIMENSIONS`] fails with [`DecodeError::TooLarge`] before
     /// any buffer is allocated.
     Native,
-    /// Downscaled during decoding so that no side exceeds the given value.
+    /// Reduced to [`fit`] the given side, the size [`frame_dimensions_within`] tells.
     Within(u32),
+    /// The scaling step of the codec closest to [`Self::Within`], which may exceed it.
+    Closest(u32),
 }
 
 impl From<String> for DecodeError {
@@ -113,7 +115,7 @@ fn open_frame(
 /// Decodes with downscaling: JPEG scales in the DCT domain (1/2^n), about 2x faster; other codecs
 /// use a full decode and a Fant scaler. A side is >= `target`; the caller does the exact fit.
 pub fn decode_scaled(path: &str, target: u32) -> Result<DynamicImage, String> {
-    decode_frame(path, 0, target)
+    decode_frame_detailed(path, 0, FrameSize::Closest(target)).map_err(|e| e.to_string())
 }
 
 /// First frame at native size, for formats only the system decodes (HEIC/HEIF, AVIF). Pixels
@@ -143,8 +145,8 @@ pub fn exif_orientation(path: &str) -> Option<image::metadata::Orientation> {
     image::metadata::Orientation::from_exif(value as u8)
 }
 
-/// [`decode_scaled`] that reports the failure reason; RAW development shows different messages
-/// for a missing codec and a failed one.
+/// First frame [`FrameSize::Within`] `target`, with the failure reason: RAW development shows
+/// different messages for a missing codec and a failed one.
 pub fn decode_scaled_detailed(path: &str, target: u32) -> Result<DynamicImage, DecodeError> {
     decode_frame_detailed(path, 0, FrameSize::Within(target))
 }
@@ -164,8 +166,8 @@ pub fn frame_count(path: &str) -> Result<u32, String> {
     }
 }
 
-/// [`decode_scaled`] for a given frame. Multi-page TIFF scans can exceed the size limit and must
-/// be downscaled like a single image.
+/// Frame `index` [`FrameSize::Within`] `target`. Multi-page TIFF scans can exceed the size limit
+/// and must be downscaled like a single image.
 pub fn decode_frame(path: &str, index: u32, target: u32) -> Result<DynamicImage, String> {
     decode_frame_detailed(path, index, FrameSize::Within(target)).map_err(|e| e.to_string())
 }
@@ -184,7 +186,7 @@ pub fn decode_frame_detailed(
     // dimensions and passed together with its stride.
     unsafe {
         let target = match size {
-            FrameSize::Within(target) => target,
+            FrameSize::Within(target) | FrameSize::Closest(target) => target,
             FrameSize::Native => {
                 if ow > MAX_IMAGE_DIMENSIONS || oh > MAX_IMAGE_DIMENSIONS {
                     return Err(DecodeError::TooLarge {
@@ -205,6 +207,7 @@ pub fn decode_frame_detailed(
             }
         };
         let (tw, th) = fit(ow, oh, target);
+        let exact = matches!(size, FrameSize::Within(_));
 
         if let Ok(transform) = frame.cast::<IWICBitmapSourceTransform>() {
             let (mut cw, mut ch) = (tw, th);
@@ -212,6 +215,7 @@ pub fn decode_frame_detailed(
                 && cw >= 1
                 && ch >= 1
                 && (cw < ow || ch < oh)
+                && (!exact || (cw >= tw && ch >= th))
                 // Codecs scale in steps, so the closest size can exceed the requested one.
                 && crate::utils::fits_decode_budget(cw, ch)
             {
@@ -230,7 +234,12 @@ pub fn decode_frame_detailed(
                     )
                     .is_ok()
                 {
-                    return bgra_to_image(cw, ch, buf).map_err(DecodeError::from);
+                    let step = bgra_to_image(cw, ch, buf)?;
+                    if !exact || (cw, ch) == (tw, th) {
+                        return Ok(step);
+                    }
+                    return crate::commands::thumbnail::resize_to(step, (tw, th), false)
+                        .map_err(|e| DecodeError::Failed(e.to_string()));
                 }
             }
         }
@@ -351,6 +360,26 @@ unsafe fn profile_bytes(context: &IWICColorContext) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// JPEG scales only by powers of two, so none of these sides is a step of the codec.
+    #[test]
+    fn a_frame_within_a_side_has_the_announced_size() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("photo.jpg");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([200, 100, 50]))
+            .save(&path)
+            .expect("write jpeg");
+        let path = path.to_str().expect("path to str");
+
+        for side in [700, 333, 150] {
+            let frame = decode_frame(path, 0, side).expect("decode frame");
+            assert_eq!(
+                Ok((frame.width(), frame.height())),
+                frame_dimensions_within(path, 0, side),
+                "side {side}"
+            );
+        }
+    }
 
     #[test]
     fn a_native_frame_keeps_its_size_and_channels() {
