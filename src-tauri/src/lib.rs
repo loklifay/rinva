@@ -321,21 +321,7 @@ pub fn run() {
 
             // Decode runs in parallel with WebView2 startup; `load_image` picks up the result.
             if let Some(path) = boot_file {
-                let task_path = path.clone();
-                let handle = tauri::async_runtime::spawn(async move {
-                    match crate::blocking::spawn(move || {
-                        commands::image::load_image_sync(&task_path)
-                    })
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => Err(format!("Task join error: {}", e).into()),
-                    }
-                });
-                app.state::<commands::image::PreheatState>()
-                    .0
-                    .lock()
-                    .replace((path, handle));
+                app.state::<commands::image::PreheatState>().start(path);
             }
             Ok(())
         })

@@ -2,6 +2,7 @@ use crate::atomic_write::Durability;
 use crate::commands::cancel::StopToken;
 use crate::commands::file_ops::ReservedPath;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::FileRevision;
 use crate::frame_geometry::{header_dimensions, oriented_dimensions};
 use crate::models::ImageData;
 use crate::utils::{
@@ -787,14 +788,40 @@ impl ViewerSvg {
 /// Preheating of an image opened via file association: decoding starts with the process, in
 /// parallel with WebView2 initialization.
 #[derive(Default)]
-pub struct PreheatState(
-    pub  parking_lot::Mutex<
-        Option<(
-            String,
-            tauri::async_runtime::JoinHandle<CommandResult<ImageData>>,
-        )>,
-    >,
-);
+pub struct PreheatState(parking_lot::Mutex<Option<(String, PreheatHandle)>>);
+
+/// `revision` is that of the file the preheat read, `None` if it could not be opened.
+struct Preheated {
+    revision: Option<FileRevision>,
+    result: CommandResult<ImageData>,
+}
+
+impl Preheated {
+    fn load(path: &str) -> Self {
+        Self {
+            revision: FileRevision::of(Path::new(path)).ok(),
+            result: load_image_sync(path),
+        }
+    }
+}
+
+impl PreheatState {
+    pub fn start(&self, path: String) {
+        let task_path = path.clone();
+        let handle = tauri::async_runtime::spawn_blocking(move || Preheated::load(&task_path));
+        self.0.lock().replace((path, handle));
+    }
+}
+
+/// The preheat's result if the file is still the one it read.
+async fn preheated_result(path: &str, handle: PreheatHandle) -> Option<CommandResult<ImageData>> {
+    let Preheated { revision, result } = handle.await.ok()?;
+    let path = path.to_string();
+    let current = crate::blocking::spawn(move || FileRevision::of(Path::new(&path)).ok())
+        .await
+        .ok()??;
+    (revision == Some(current)).then_some(result)
+}
 
 #[tauri::command]
 pub async fn load_image(
@@ -815,7 +842,7 @@ pub async fn load_image(
 /// Covers the whole load: archive unpack, a preheat started at launch and the decode.
 const LOAD_IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-type PreheatHandle = tauri::async_runtime::JoinHandle<CommandResult<ImageData>>;
+type PreheatHandle = tauri::async_runtime::JoinHandle<Preheated>;
 
 /// [`load_image`] after its registration: `stop` and `timeout` bound every step, and the timeout
 /// raises `stop` for the blocking work still running.
@@ -828,7 +855,7 @@ async fn load_shown_image(
     let shown = async {
         crate::archive::ensure_ready_cancellable(&path, Some(&stop)).await?;
         if let Some(handle) = preheated
-            && let Ok(result) = handle.await
+            && let Some(result) = preheated_result(&path, handle).await
         {
             return result;
         }
@@ -943,7 +970,7 @@ fn recoded_frame(path: &str) -> CommandResult<DynamicImage> {
 
 /// Load whose memory is already paid by the caller: prefetch pays [`PREFETCH_MEMORY`], and the
 /// startup preheat decodes a single frame.
-pub(crate) fn load_image_sync(path: &str) -> CommandResult<ImageData> {
+fn load_image_sync(path: &str) -> CommandResult<ImageData> {
     load_image_with(path, 0, ProfilePolicy::Apply, &DecodeTicket::prepaid())
 }
 
@@ -2903,6 +2930,40 @@ mod tests {
             cancelled.map_err(|e| e.code()).err(),
             Some(ErrorCode::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_preheat_of_a_replaced_file_is_not_shown() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("opened.tiff");
+        let file = path.to_str().expect("path to str").to_string();
+        let shown_color = |preheated: Preheated| {
+            let shown = tauri::async_runtime::block_on(load_shown_image(
+                file.clone(),
+                Some(tauri::async_runtime::spawn(async { preheated })),
+                crate::commands::cancel::CancelSignal::new(),
+                LOAD_IMAGE_TIMEOUT,
+            ))
+            .expect("load");
+            let rendered = image::open(cached_path(&shown.data)).expect("decode render");
+            rendered.to_rgb8().get_pixel(0, 0).0
+        };
+
+        std::fs::write(&path, b"not finished yet").expect("write partial file");
+        let failed = Preheated::load(&file);
+        assert!(failed.result.is_err());
+        write_flat_tiff(&path, [255, 255, 255]);
+        assert_eq!(shown_color(failed), [255, 255, 255]);
+
+        let white = Preheated::load(&file);
+        write_flat_tiff(&path, [0, 0, 0]);
+        crate::content_epochs::mark_changed([&path]);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+            .expect("set mtime");
+        assert_eq!(shown_color(white), [0, 0, 0]);
     }
 
     #[test]
