@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
     DATE_GROUPS,
     DIGITS_GROUP,
@@ -39,6 +39,21 @@ describe('date ranges', () => {
     it('the Monday of the week is already "earlier this week"', () => {
         expect(groupOf(2026, 7, 17)).toBe('earlierThisWeek');
         expect(groupOf(2026, 7, 16)).toBe('lastWeek');
+    });
+
+    describe('on a day that changes the clock', () => {
+        afterEach(() => vi.unstubAllEnvs());
+
+        it.each([
+            ['spring', 2, 30],
+            ['autumn', 9, 26]
+        ])('yesterday stays yesterday in %s', (_season, month, day) => {
+            vi.stubEnv('TZ', 'Europe/Berlin');
+            const today = new Date(2026, month, day, 12);
+            const seconds = new Date(2026, month, day - 1, 12).getTime() / 1000;
+
+            expect(DATE_GROUPS[dateGroupIndex(seconds, today, WEEK_START_DAY)]).toBe('yesterday');
+        });
     });
 });
 

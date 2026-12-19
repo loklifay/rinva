@@ -54,8 +54,6 @@ export interface GroupableEntry {
     modified: number;
 }
 
-const DAY_MS = 86_400_000;
-
 /** First day of the week from the locale, in `Date.getDay` numbering (0 is Sunday). */
 export function firstDayOfWeek(): number {
     try {
@@ -78,16 +76,17 @@ export function firstDayOfWeek(): number {
  */
 export function dateGroupIndex(modifiedSec: number, now: Date, weekStartDay: number): number {
     const stamp = new Date(modifiedSec * 1000);
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    // Counted in calendar days: a day that changes the clock is 23 or 25 hours long.
+    const midnight = (daysAgo: number) =>
+        new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).getTime();
     const day = new Date(stamp.getFullYear(), stamp.getMonth(), stamp.getDate()).getTime();
 
-    if (day >= today) return 0;
-    if (day === today - DAY_MS) return 1;
+    if (day >= midnight(0)) return 0;
+    if (day === midnight(1)) return 1;
 
     const daysSinceWeekStart = (now.getDay() - weekStartDay + 7) % 7;
-    const weekStart = today - daysSinceWeekStart * DAY_MS;
-    if (day >= weekStart) return 2;
-    if (day >= weekStart - 7 * DAY_MS) return 3;
+    if (day >= midnight(daysSinceWeekStart)) return 2;
+    if (day >= midnight(daysSinceWeekStart + 7)) return 3;
 
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
     if (day >= monthStart) return 4;
