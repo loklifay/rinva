@@ -61,6 +61,22 @@ function createMarksStore() {
      */
     let latestImages: readonly { path: string }[] = [];
     let loadGeneration = 0;
+    /** Bumped by a reset only. A new folder pass keeps single reads and the rollback of edits valid. */
+    let storeGeneration = 0;
+
+    /** Edits waiting for the marks of an unread file. Later edits of the file join the same read. */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal queue, not read by markup
+    const editReads = new Map<string, Promise<Marks>>();
+
+    /** Accepted edits not yet written, including those waiting for a read. */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal queue, not read by markup
+    const unwritten = new Set<Promise<void>>();
+
+    function track(edit: Promise<void>): Promise<void> {
+        unwritten.add(edit);
+        void edit.finally(() => unwritten.delete(edit));
+        return edit;
+    }
 
     /**
      * Per-file write queue: last edit number, the marks the accepted edits add up to, whether an
@@ -69,7 +85,7 @@ function createMarksStore() {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal queue, not read by markup
     const writes = new Map<
         string,
-        { latest: number; written: Marks | undefined; failed: boolean; tail: Promise<void> }
+        { latest: number; written: Marks; failed: boolean; tail: Promise<void> }
     >();
 
     /** Edit clock: a read does not overwrite an edit made after it started. */
@@ -77,9 +93,25 @@ function createMarksStore() {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal marks, not read by markup
     const editedAt = new Map<string, number>();
 
-    /** A read cancelled in the backend returns empty marks, which must not overwrite loaded ones. */
-    function isFresh(path: string, generation: number, startedAt: number) {
-        return generation === loadGeneration && (editedAt.get(path) ?? 0) <= startedAt;
+    function editedSince(path: string, startedAt: number) {
+        return (editedAt.get(path) ?? 0) > startedAt;
+    }
+
+    /** The result is returned even if a reset outdated it. */
+    async function readOne(path: string): Promise<Marks> {
+        const generation = storeGeneration;
+        const startedAt = editClock;
+        let marks: Marks;
+        try {
+            marks = await getMarks(path);
+        } catch (e) {
+            logError('Failed to read marks', e);
+            marks = NO_MARKS;
+        }
+        if (generation === storeGeneration && !editedSince(path, startedAt) && put(path, marks)) {
+            bumpRevision();
+        }
+        return marks;
     }
 
     async function loadPaths(paths: string[], generation: number) {
@@ -95,10 +127,11 @@ function createMarksStore() {
             } finally {
                 if (requestId === id) requestId = null;
             }
+            // A read cancelled in the backend returns empty marks, which must not overwrite loaded ones.
             if (generation !== loadGeneration) return;
             let ratingsChanged = false;
             chunk.forEach((path, index) => {
-                if (isFresh(path, generation, startedAt)) {
+                if (!editedSince(path, startedAt)) {
                     ratingsChanged = put(path, results[index] ?? NO_MARKS) || ratingsChanged;
                 }
             });
@@ -146,50 +179,43 @@ function createMarksStore() {
 
         /** Marks of a single file, for the viewer, where the folder is not read. */
         async ensure(path: string) {
-            if (entries.has(path)) return;
-            const generation = loadGeneration;
-            const startedAt = editClock;
-            let marks: Marks;
-            try {
-                marks = await getMarks(path);
-            } catch (e) {
-                logError('Failed to read marks', e);
-                marks = NO_MARKS;
-            }
-            if (!isFresh(path, generation, startedAt)) return;
-            if (put(path, marks)) bumpRevision();
+            if (!entries.has(path)) await readOne(path);
+        },
+
+        /** Resolves once every accepted edit has been written or has failed. */
+        async settled() {
+            while (unwritten.size > 0) await Promise.all(unwritten);
         },
 
         /**
          * Updates the in-memory value at once and writes only the changed mark. After a failure
          * the last edit in the queue restores what was written. Writes per file run in order.
          */
-        apply(path: string, change: MarkEdit): Promise<void> {
+        apply(path: string, change: MarkEdit, known: Marks): Promise<void> {
             const queue = writes.get(path) ?? {
                 latest: 0,
-                written: entries.get(path),
+                written: known,
                 failed: false,
                 tail: Promise.resolve()
             };
             writes.set(path, queue);
             const revisionOfWrite = ++queue.latest;
-            const generation = loadGeneration;
+            const generation = storeGeneration;
             editedAt.set(path, ++editClock);
-            if (put(path, { ...this.of(path), ...change })) bumpRevision();
+            if (put(path, { ...known, ...change })) bumpRevision();
 
             queue.tail = queue.tail.then(async () => {
                 try {
                     await setMark(path, change);
-                    queue.written = { ...(queue.written ?? NO_MARKS), ...change };
+                    queue.written = { ...queue.written, ...change };
                 } catch (e) {
                     queue.failed = true;
                     toast.error(get(t)('toast.marksFailed', { values: { error: errorText(e) } }));
                 }
                 if (queue.latest !== revisionOfWrite) return;
                 writes.delete(path);
-                if (queue.failed && generation === loadGeneration) {
-                    const ratingRestored = queue.written ? put(path, queue.written) : drop(path);
-                    if (ratingRestored) bumpRevision();
+                if (queue.failed && generation === storeGeneration && put(path, queue.written)) {
+                    bumpRevision();
                 }
             });
             return queue.tail;
@@ -213,11 +239,24 @@ function createMarksStore() {
             }));
         },
 
-        /** Unread marks are read first: the edit may depend on them and a failure restores them. */
+        /**
+         * Unread marks are read first: the edit may depend on them and a failure restores them.
+         * Edits of one file apply in the order they were made.
+         */
         editKnown(path: string, edit: (current: Marks) => MarkEdit): Promise<void> {
             const known = entries.get(path);
-            if (known) return this.apply(path, edit(known));
-            return this.ensure(path).then(() => this.apply(path, edit(this.of(path))));
+            let read = editReads.get(path);
+            if (known && !read) return track(this.apply(path, edit(known), known));
+            if (!read) {
+                read = readOne(path).finally(() => editReads.delete(path));
+                editReads.set(path, read);
+            }
+            return track(
+                read.then((marks) => {
+                    const current = entries.get(path) ?? marks;
+                    return this.apply(path, edit(current), current);
+                })
+            );
         },
 
         /** The file was renamed, deleted or rewritten; its marks are reread immediately. */
@@ -232,6 +271,7 @@ function createMarksStore() {
             loadingDirectory = null;
             latestImages = [];
             loadGeneration++;
+            storeGeneration++;
             editedAt.clear();
             entries.clear();
             bumpRevision();

@@ -234,6 +234,72 @@ describe('marksStore', () => {
             expect(marksStore.of(unread)).toEqual({ rating: 4, label: 'Red' });
         });
 
+        it('edits of an unread file are written in the order they were made', async () => {
+            const unread = 'C:\\dir\\unread-order.jpg';
+            const read = pending<Marks>();
+            vi.mocked(getMarks).mockReturnValueOnce(read.promise);
+            vi.mocked(getMarksBatch).mockResolvedValueOnce([{ rating: 1, label: 'Red' }]);
+
+            const first = marksStore.applyRating(unread, 2);
+            await marksStore.loadDirectory('C:\\dir', [{ path: unread }]);
+            const second = marksStore.applyRating(unread, 5);
+            read.resolve({ rating: 1, label: 'Red' });
+            await Promise.all([first, second]);
+
+            expect(vi.mocked(setMark).mock.calls).toEqual([
+                [unread, { rating: 2 }],
+                [unread, { rating: 5 }]
+            ]);
+            expect(marksStore.of(unread)).toEqual({ rating: 5, label: 'Red' });
+        });
+
+        it('a reset during the read does not turn a toggle into a new mark', async () => {
+            const unread = 'C:\\dir\\unread-reset.jpg';
+            const read = pending<Marks>();
+            vi.mocked(getMarks).mockReturnValueOnce(read.promise);
+
+            const editing = marksStore.setRating(unread, 3);
+            marksStore.reset();
+            read.resolve({ rating: 3, label: 'Red' });
+            await editing;
+
+            expect(setMark).toHaveBeenCalledWith(unread, { rating: 0 });
+            expect(marksStore.of(unread)).toEqual({ rating: 0, label: 'Red' });
+        });
+
+        it('settles only after edits waiting for a read or an earlier write', async () => {
+            const unread = 'C:\\dir\\unread-settled.jpg';
+            const read = pending<Marks>();
+            const write = pending<void>();
+            vi.mocked(getMarks).mockReturnValueOnce(read.promise);
+            vi.mocked(setMark).mockReturnValueOnce(write.promise);
+            const settled = vi.fn();
+
+            void marksStore.applyRating(unread, 2);
+            void marksStore.applyRating(unread, 5);
+            const settling = marksStore.settled().then(settled);
+            read.resolve({ rating: 0, label: null });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(settled).not.toHaveBeenCalled();
+            write.resolve();
+            await settling;
+
+            expect(setMark).toHaveBeenLastCalledWith(unread, { rating: 5 });
+        });
+
+        it('a failed write is rolled back after the folder is read again', async () => {
+            await marksStore.applyRating(path, 1);
+            const write = pending<void>();
+            vi.mocked(setMark).mockReturnValueOnce(write.promise);
+
+            const writing = marksStore.applyRating(path, 5);
+            await marksStore.loadDirectory('C:\\dir', [{ path }]);
+            write.reject(new Error('disk busy'));
+            await writing;
+
+            expect(marksStore.of(path).rating).toBe(1);
+        });
+
         it('a label is written without the rating', async () => {
             await marksStore.applyRating(path, 3);
 
