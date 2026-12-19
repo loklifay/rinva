@@ -17,6 +17,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     startWatching: vi.fn().mockResolvedValue(undefined),
     stopWatching: vi.fn().mockResolvedValue(undefined),
     checkDirectoryAccessible: vi.fn().mockResolvedValue(true),
+    isDirectory: vi.fn().mockResolvedValue(false),
     getMarks: vi.fn().mockResolvedValue({ rating: 0, label: null }),
     getMarksBatch: vi.fn().mockResolvedValue([]),
     setMark: vi.fn().mockResolvedValue(undefined),
@@ -1729,6 +1730,26 @@ describe('galleryStore', () => {
             expect(galleryStore.state.images).toEqual([page]);
             expect(galleryStore.state.loading).toBe(false);
             expect(startWatching).not.toHaveBeenCalled();
+        });
+
+        it('a folder named like an archive opens as a folder', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            vi.mocked(tauri.isDirectory).mockResolvedValueOnce(true);
+            vi.mocked(tauri.listArchiveImages).mockClear();
+            vi.mocked(tauri.listImagesStreaming).mockResolvedValue(0);
+
+            const opened = await galleryStore.openDirectory('D:\\Photos.zip');
+
+            expect(opened).toBe(true);
+            expect(tauri.listArchiveImages).not.toHaveBeenCalled();
+            expect(galleryStore.state.source).toBe('folder');
+        });
+
+        it('an archive that cannot be read is not reported as opened', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            vi.mocked(tauri.listArchiveImages).mockRejectedValueOnce(new Error('broken'));
+
+            expect(await galleryStore.openDirectory('D:\\books\\vol1.cbz')).toBe(false);
         });
 
         it('an archive tile in a folder is not opened by browsing', () => {

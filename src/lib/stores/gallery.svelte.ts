@@ -12,6 +12,7 @@ import {
     startWatching,
     stopWatching,
     checkDirectoryAccessible,
+    isDirectory,
     type ListingEvent
 } from '#lib/services/tauri/index.js';
 import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
@@ -1089,13 +1090,16 @@ function createGalleryStore() {
         return true;
     }
 
-    /** Shared path for opening a folder or file and toggling subfolder mode; the caller prepares pre-listing state. */
+    /**
+     * Shared by opening a folder or file and toggling subfolder mode. The caller prepares
+     * pre-listing state. `false` when the listing failed or was superseded.
+     */
     async function loadFolder(
         directory: string,
         opId: number,
         select: string | null,
         failureKey: string
-    ) {
+    ): Promise<boolean> {
         const movesAtStart = userMoves;
         const settle = (images: ImageEntry[]) => {
             // Without a move the index into the partial list is only the start position, not a choice.
@@ -1130,7 +1134,7 @@ function createGalleryStore() {
         } catch (e) {
             logWarning('Failed to start file watcher', e);
         }
-        if (opId !== currentOperationId) return;
+        if (opId !== currentOperationId) return false;
 
         let loaded = false;
         try {
@@ -1138,15 +1142,15 @@ function createGalleryStore() {
                 settle(images);
                 finishLoading(opId);
             });
-            if (!finished) return;
+            if (!finished) return false;
             loaded = true;
         } catch (e) {
-            if (opId !== currentOperationId) return;
+            if (opId !== currentOperationId) return false;
             logError('Failed to list folder with streaming, falling back', e);
 
             try {
                 const images = await listImages(directory, state.recursive);
-                if (opId !== currentOperationId) return;
+                if (opId !== currentOperationId) return false;
                 settle(images);
                 loaded = true;
             } catch (fallbackError) {
@@ -1157,14 +1161,11 @@ function createGalleryStore() {
             finishLoading(opId);
         }
 
-        if (loaded && opId === currentOperationId) {
-            settingsStore.addRecentFolder(directory);
-        }
-
-        if (opId === currentOperationId) {
-            state.pendingPath = null;
-            cleanupListeners();
-        }
+        if (opId !== currentOperationId) return false;
+        if (loaded) settingsStore.addRecentFolder(directory);
+        state.pendingPath = null;
+        cleanupListeners();
+        return loaded;
     }
 
     const store = {
@@ -1230,7 +1231,8 @@ function createGalleryStore() {
             return intent === latestOpen;
         },
 
-        async openDirectory(directory: string) {
+        /** `false` when the open failed or a later one superseded it. */
+        async openDirectory(directory: string): Promise<boolean> {
             latestOpen += 1;
             cleanupListeners();
             customPaths = null;
@@ -1246,15 +1248,13 @@ function createGalleryStore() {
 
             clearThumbnailCache();
 
-            if (await isArchivePath(directory)) {
-                if (opId !== currentOperationId) return;
-                await this.openArchive(directory, opId);
-                return;
-            }
-            if (opId !== currentOperationId) return;
+            // A folder may be named like an archive.
+            const archive = (await isArchivePath(directory)) && !(await isDirectory(directory));
+            if (opId !== currentOperationId) return false;
+            if (archive) return this.openArchive(directory, opId);
             state.source = 'folder';
 
-            await loadFolder(directory, opId, null, 'toast.directoryLoadFailed');
+            return loadFolder(directory, opId, null, 'toast.directoryLoadFailed');
         },
 
         /**
@@ -1280,13 +1280,13 @@ function createGalleryStore() {
         },
 
         /** The entry paths do not exist on disk yet; files are extracted on first access. */
-        async openArchive(path: string, opId: number) {
+        async openArchive(path: string, opId: number): Promise<boolean> {
             state.source = 'archive';
             stopWatching().catch((e) => logWarning('Failed to stop file watcher', e));
 
             try {
                 const images = await listArchiveImages(path);
-                if (opId !== currentOperationId) return;
+                if (opId !== currentOperationId) return false;
 
                 state.images = sortImages(
                     images,
@@ -1298,10 +1298,12 @@ function createGalleryStore() {
                 state.totalCount = images.length;
                 void this.refreshNameRanks(opId);
                 settingsStore.addRecentFolder(path);
+                return true;
             } catch (e) {
-                if (opId !== currentOperationId) return;
+                if (opId !== currentOperationId) return false;
                 logError('Failed to open archive', e);
                 toast.error(get(t)('toast.archiveOpenFailed'));
+                return false;
             } finally {
                 if (opId === currentOperationId) state.loading = false;
             }
@@ -1639,12 +1641,13 @@ function createGalleryStore() {
 
         /**
          * Entries are fetched per path, not by listing folders. All folders of the set are watched.
+         * Returns how many files the set shows, `0` when it was not opened as a set.
          */
-        async openPaths(filePaths: string[]) {
-            if (filePaths.length === 0) return;
+        async openPaths(filePaths: string[]): Promise<number> {
+            if (filePaths.length === 0) return 0;
             if (filePaths.length === 1) {
                 await this.openFile(filePaths[0]);
-                return;
+                return 0;
             }
 
             latestOpen += 1;
@@ -1661,7 +1664,7 @@ function createGalleryStore() {
             try {
                 // `state.directory` is the first file's folder, which avoids an IPC round trip per path.
                 const directory = await getDirectoryFromFile(filePaths[0]);
-                if (opId !== currentOperationId) return;
+                if (opId !== currentOperationId) return 0;
 
                 // As in `loadFolder`: subscribe before the snapshot and replay changes after it.
                 deferredFor = opId;
@@ -1671,14 +1674,14 @@ function createGalleryStore() {
                 } catch (e) {
                     logWarning('Failed to start file watcher', e);
                 }
-                if (opId !== currentOperationId) return;
+                if (opId !== currentOperationId) return 0;
 
                 const entries = await entriesForPaths(filePaths);
-                if (opId !== currentOperationId) return;
+                if (opId !== currentOperationId) return 0;
 
                 if (entries.length === 0) {
                     await this.openFile(filePaths[0]);
-                    return;
+                    return 0;
                 }
 
                 // All requested files, so one that was unavailable joins the list when it returns.
@@ -1698,6 +1701,7 @@ function createGalleryStore() {
                 state.currentIndex = firstIndex >= 0 ? firstIndex : 0;
 
                 void this.refreshNameRanks(opId);
+                return entries.length;
             } finally {
                 if (customPaths === null && deferredFor === opId) deferredFor = null;
                 finishLoading(opId);
@@ -1806,8 +1810,7 @@ function createGalleryStore() {
                     return false;
                 }
 
-                await this.openDirectory(directory);
-                return true;
+                return await this.openDirectory(directory);
             } catch (e) {
                 logError('Failed to open directory', e);
                 toast.error(get(t)('toast.directoryLoadFailed'));
