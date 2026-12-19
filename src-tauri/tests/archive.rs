@@ -479,6 +479,37 @@ fn a_long_read_keeps_the_open_book_within_the_limit() {
     );
 }
 
+/// Nine other archives drop the book from the registry before the second reopening.
+#[test]
+fn pages_unpacked_before_a_reopening_stay_within_the_limit() {
+    let (fixture, pages) = long_book(std::time::Duration::ZERO);
+    let on_disk = || pages.iter().filter(|page| Path::new(page).exists()).count();
+    let others = fixture.cache.parent().expect("fixture root");
+
+    for dropped in [false, true] {
+        for page in &pages[..2] {
+            rinva_lib::archive::ensure_ready_blocking(page).expect("unpack page");
+        }
+        if dropped {
+            for index in 0..9 {
+                let other = others.join(format!("other-{index}.cbz"));
+                build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
+                rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
+                    .expect("open other archive");
+            }
+        }
+
+        open(&fixture);
+        rinva_lib::archive::ensure_ready_blocking(&pages[4]).expect("unpack a later page");
+
+        assert!(
+            on_disk() <= 2,
+            "{} pages on disk exceed the limit, dropped: {dropped}",
+            on_disk()
+        );
+    }
+}
+
 /// The WebView or WIC may still be reading a page requested a moment ago.
 #[test]
 fn pages_read_a_moment_ago_are_not_evicted() {

@@ -550,20 +550,53 @@ pub fn open_with_limit(
     remember_unpack_root(cache_root);
     // Register before writing the marker: cleanup may delete an unregistered directory with it.
     let marker_root = root.clone();
-    register(Arc::new(Opened {
-        source: source.to_path_buf(),
-        root,
-        cache_root: cache_root.to_path_buf(),
-        budget: budget_for(cache_root, limit),
-        modified,
-        entries,
-        ready: RwLock::new(HashSet::new()),
-        zip: Mutex::new(zip),
-        gate: ExtractGate::default(),
-    }));
+    let opened = match registered(&root) {
+        Some(opened) => {
+            if let Some(mut stale) = opened.zip.try_lock() {
+                *stale = zip;
+            }
+            opened
+        }
+        None => Arc::new(Opened {
+            source: source.to_path_buf(),
+            ready: RwLock::new(unpacked_entries(&root, &entries)),
+            root,
+            cache_root: cache_root.to_path_buf(),
+            budget: budget_for(cache_root, limit),
+            modified,
+            entries,
+            zip: Mutex::new(zip),
+            gate: ExtractGate::default(),
+        }),
+    };
+    register(opened);
     write_source_marker(&marker_root, source);
 
     Ok(images)
+}
+
+fn unpacked_entries(root: &Path, entries: &[EntryRef]) -> HashSet<usize> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let key = path_compare_key(file.path());
+            let slot = entries
+                .binary_search_by(|entry| entry.key.as_str().cmp(&key))
+                .ok()?;
+            let metadata = file.metadata().ok()?;
+            (metadata.is_file() && metadata.len() == entries[slot].size).then_some(slot)
+        })
+        .collect()
+}
+
+fn registered(root: &Path) -> Option<Arc<Opened>> {
+    let key = path_compare_key(root);
+    REGISTRY
+        .read()
+        .iter()
+        .find(|opened| path_compare_key(&opened.root) == key)
+        .cloned()
 }
 
 fn register(opened: Arc<Opened>) {
