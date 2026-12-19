@@ -1119,7 +1119,7 @@ fn load_image_routed(
         None => FrameRoute::select(path, &ext, frame)?,
     };
     let format = match route {
-        FrameRoute::Svg => return load_svg_sync(path),
+        FrameRoute::Svg => return load_svg_sync(path, ticket),
         #[cfg(target_os = "windows")]
         FrameRoute::Avif => return load_avif_sync(path),
         FrameRoute::Browser {
@@ -1295,7 +1295,7 @@ fn load_avif_sync(path: &str) -> CommandResult<ImageData> {
     })
 }
 
-fn load_svg_sync(path: &str) -> CommandResult<ImageData> {
+fn load_svg_sync(path: &str, ticket: &DecodeTicket) -> CommandResult<ImageData> {
     let file_size = std::fs::metadata(path)
         .context("Failed to read SVG metadata")?
         .len();
@@ -1306,10 +1306,14 @@ fn load_svg_sync(path: &str) -> CommandResult<ImageData> {
         return RenderIdentity::new("svg", path, format_args!("")).ready_or_render(
             "svg".to_string(),
             || {
+                let svg = ViewerSvg::read(path)?;
+                let memory = ticket.admit_canvas((svg.width, svg.height))?;
+                let image = crate::utils::svg_pixmap_to_image(svg.render()?)?;
+                ticket.interrupted()?;
                 Ok(Rendered {
-                    image: svg_frame(path)?,
+                    image,
                     icc: None,
-                    memory: None,
+                    memory,
                 })
             },
         );
@@ -1493,7 +1497,9 @@ struct DecodeTicket {
 enum DecodeBudget {
     /// A [`VIEWER_MEMORY`] share is taken for the decode itself.
     Viewer,
-    /// The caller already paid from its own budget (prefetch).
+    /// The caller holds this many MiB of [`PREFETCH_MEMORY`], estimated before the decode.
+    Prefetch(u32),
+    /// Nothing is taken: the startup preheat decodes a single frame.
     Prepaid,
 }
 
@@ -1502,6 +1508,13 @@ impl DecodeTicket {
         Self {
             budget: DecodeBudget::Prepaid,
             stop: None,
+        }
+    }
+
+    fn prefetch(paid_mib: u32, stop: crate::commands::cancel::CancelSignal) -> Self {
+        Self {
+            budget: DecodeBudget::Prefetch(paid_mib),
+            stop: Some(stop),
         }
     }
 
@@ -1529,16 +1542,47 @@ impl DecodeTicket {
         frame: u32,
     ) -> CommandResult<Option<tokio::sync::OwnedSemaphorePermit>> {
         self.interrupted()?;
-        let memory = match self.budget {
-            DecodeBudget::Prepaid => None,
+        match self.budget {
+            DecodeBudget::Prefetch(_) | DecodeBudget::Prepaid => Ok(None),
             DecodeBudget::Viewer => {
                 let dimensions = decoded_dimensions(path, frame);
-                let permits = frame_footprint_mib(path, dimensions).min(VIEWER_MEMORY_BUDGET_MIB);
-                Some(match &self.stop {
-                    Some(stop) => acquire_memory_until_cancelled(&VIEWER_MEMORY, permits, stop)?,
-                    None => acquire_memory_blocking(&VIEWER_MEMORY, permits)?,
-                })
+                self.viewer_share(frame_footprint_mib(path, dimensions))
+                    .map(Some)
             }
+        }
+    }
+
+    /// [`Self::admit`] for a raster whose size the header does not tell. Prefetch gives the frame
+    /// up if the rest of its weight is taken: waiting while holding a share could deadlock.
+    fn admit_canvas(
+        &self,
+        (width, height): (u32, u32),
+    ) -> CommandResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.interrupted()?;
+        let footprint = rgba_mib(width, height);
+        match self.budget {
+            DecodeBudget::Prepaid => Ok(None),
+            DecodeBudget::Viewer => self.viewer_share(footprint).map(Some),
+            DecodeBudget::Prefetch(paid) => {
+                let missing = footprint
+                    .min(PREFETCH_MEMORY_BUDGET_MIB)
+                    .saturating_sub(paid);
+                if missing == 0 {
+                    return Ok(None);
+                }
+                Arc::clone(&PREFETCH_MEMORY)
+                    .try_acquire_many_owned(missing)
+                    .map(Some)
+                    .map_err(|_| "No prefetch memory left for the canvas".into())
+            }
+        }
+    }
+
+    fn viewer_share(&self, footprint: u32) -> CommandResult<tokio::sync::OwnedSemaphorePermit> {
+        let permits = footprint.min(VIEWER_MEMORY_BUDGET_MIB);
+        let memory = match &self.stop {
+            Some(stop) => acquire_memory_until_cancelled(&VIEWER_MEMORY, permits, stop)?,
+            None => acquire_memory_blocking(&VIEWER_MEMORY, permits)?,
         };
         self.interrupted()?;
         Ok(memory)
@@ -1556,14 +1600,8 @@ static PREFETCH_MEMORY: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(||
 });
 
 /// Route and prefetch weight (MiB) from one header read. File size is no weight: a 1 MB
-/// compressed TIFF decodes to hundreds. Archive entries get no route; the decode picks it.
+/// compressed TIFF decodes to hundreds.
 fn prefetch_plan(path: &str) -> (Option<FrameRoute>, u32) {
-    if crate::archive::is_archive_entry(path) {
-        let dimensions = (ext_of(path) != "svg")
-            .then(|| decoded_dimensions(path, 0))
-            .flatten();
-        return (None, frame_footprint_mib(path, dimensions));
-    }
     match FrameRoute::select(path, &container_ext(path), 0) {
         Ok(route) => (Some(route), route.footprint_mib(path)),
         Err(_) => (None, frame_footprint_mib(path, None)),
@@ -1579,10 +1617,9 @@ enum PrefetchStep {
 }
 
 /// Looks up a ready render before reading the header (a head seek on an HDD), as
-/// [`load_image_routed`] does. Archive entries are left to the decode.
+/// [`load_image_routed`] does. An archive entry must be unpacked.
 fn prefetch_step(path: &str) -> PrefetchStep {
-    if !crate::archive::is_archive_entry(path)
-        && !may_show_source(&ext_of(path))
+    if !may_show_source(&ext_of(path))
         && let Some(ready) = RenderIdentity::frame(path, 0, ProfilePolicy::Apply).ready()
     {
         return PrefetchStep::Ready(ready);
@@ -1606,16 +1643,8 @@ fn decoded_dimensions(path: &str, frame: u32) -> Option<(u32, u32)> {
 /// MiB of a decoded frame, counted as RGBA8 like [`crate::utils::MAX_DECODE_ALLOC`]. Without
 /// dimensions the estimate falls back to file size.
 pub(crate) fn frame_footprint_mib(path: &str, dimensions: Option<(u32, u32)>) -> u32 {
-    const MIB: u64 = 1024 * 1024;
     match dimensions {
-        Some((width, height)) => {
-            let bytes = u64::from(width)
-                .saturating_mul(u64::from(height))
-                .saturating_mul(4);
-            u32::try_from(bytes.div_ceil(MIB))
-                .unwrap_or(u32::MAX)
-                .max(1)
-        }
+        Some((width, height)) => rgba_mib(width, height),
         None => {
             let file_mib = std::fs::metadata(path).map_or(0, |metadata| metadata.len() / MIB);
             u32::try_from(file_mib.saturating_mul(16))
@@ -1623,6 +1652,17 @@ pub(crate) fn frame_footprint_mib(path: &str, dimensions: Option<(u32, u32)>) ->
                 .max(16)
         }
     }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn rgba_mib(width: u32, height: u32) -> u32 {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    u32::try_from(bytes.div_ceil(MIB))
+        .unwrap_or(u32::MAX)
+        .max(1)
 }
 
 /// Prefetch of neighboring frames, cancellable by `request_id` (see [`cancel_batches`]).
@@ -1646,6 +1686,13 @@ pub async fn load_images_batch(
     for path in paths {
         if guard.is_cancelled() {
             break;
+        }
+        // A page is weighed by its own header, so it is unpacked before any share is taken.
+        if let Err(error) = crate::archive::ensure_ready_in_background(&path, &guard.signal()).await
+        {
+            tracing::debug!("prefetch of {path} skipped: {error}");
+            results.push((path, None));
+            continue;
         }
         let step = {
             let path = path.clone();
@@ -1677,24 +1724,9 @@ pub async fn load_images_batch(
         };
         let path_key = path.clone();
         // Checked again inside the task: the prefetch window moves on while the slot is awaited.
-        let cancelled = guard.token();
+        let ticket = DecodeTicket::prefetch(permits, guard.signal());
         join_set.spawn_blocking(move || {
-            let result = if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                None
-            } else {
-                crate::archive::ensure_ready_blocking(&path)
-                    .ok()
-                    .and_then(|()| {
-                        load_image_routed(
-                            &path,
-                            0,
-                            ProfilePolicy::Apply,
-                            &DecodeTicket::prepaid(),
-                            route,
-                        )
-                        .ok()
-                    })
-            };
+            let result = load_image_routed(&path, 0, ProfilePolicy::Apply, &ticket, route).ok();
             drop(slot);
             drop(permit);
             (path_key, result)
@@ -2129,8 +2161,8 @@ mod tests {
         let path = dir.path().join("pages.tiff");
         let pages: [((u32, u32), &[u8]); 2] =
             [((8, 8), b"cover profile"), ((2048, 1024), b"page profile")];
-        let mut file = std::fs::File::create(&path).expect("create tiff");
-        let mut writer = encoder(&mut file).expect("tiff encoder");
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        let mut writer = encoder(&mut encoded).expect("tiff encoder");
         for ((width, height), icc) in pages {
             let page = DynamicImage::ImageRgb8(image::RgbImage::new(width, height));
             let tags = PageTags {
@@ -2141,6 +2173,7 @@ mod tests {
             writer = write_page(writer, &page, &tags).expect("write page");
         }
         drop(writer);
+        std::fs::write(&path, encoded.into_inner()).expect("write tiff");
         let file = path.to_str().expect("path to str");
 
         for (index, (size, icc)) in pages.into_iter().enumerate() {
@@ -2907,6 +2940,35 @@ mod tests {
                 .err(),
             Some(ErrorCode::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_heavy_svg_pays_for_its_canvas() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("heavy.svg");
+        let padding = " ".repeat(3 * 1024 * 1024);
+        std::fs::write(
+            &path,
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8192" height="1024">{padding}</svg>"#
+            ),
+        )
+        .expect("write svg");
+        let file = path.to_str().expect("path to str");
+        let load = |ticket: &DecodeTicket| {
+            load_image_with(file, 0, ProfilePolicy::Apply, ticket).map(|data| data.width)
+        };
+        let prefetch =
+            |paid| DecodeTicket::prefetch(paid, crate::commands::cancel::CancelSignal::new());
+
+        let held = acquire_memory_blocking(&PREFETCH_MEMORY, PREFETCH_MEMORY_BUDGET_MIB)
+            .expect("hold prefetch budget");
+        assert!(
+            load(&prefetch(16)).is_err(),
+            "the canvas needs 32 MiB, half of which nobody paid for"
+        );
+        assert_eq!(load(&prefetch(32)).ok(), Some(8192));
+        drop(held);
     }
 
     #[test]
