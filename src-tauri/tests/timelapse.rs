@@ -161,6 +161,25 @@ fn gif_merges_a_repeated_frame_into_a_longer_one() {
     assert_eq!(delays, [200, 2100]);
 }
 
+/// The numerator of an APNG delay is 16-bit, so at a millisecond denominator it ends at 65.535 s.
+#[test]
+fn apng_keeps_delays_longer_than_a_minute() {
+    let delays = [40, 65_535, 65_536, 90_000, 90_001, 3_600_000];
+    let frames: Vec<(RgbaImage, u32)> = delays
+        .iter()
+        .enumerate()
+        .map(|(index, delay)| (canvas([index as u8 * 40, 0, 0, 255]), *delay))
+        .collect();
+
+    let shown = played(
+        TimelapseFormat::Apng,
+        &encode(TimelapseFormat::Apng, &frames),
+    );
+
+    let kept: Vec<u32> = shown.iter().map(|(_, delay)| *delay).collect();
+    assert_eq!(kept, delays);
+}
+
 /// 40 fps is 2.5 cs a frame: rounding each frame alone would stretch the clip by a fifth.
 #[test]
 fn gif_lasts_as_long_as_the_delays_sent() {

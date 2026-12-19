@@ -302,7 +302,8 @@ impl<W: Write> TimelapseEncoder<W> {
                     ),
                     None => (EMPTY_FRAME, png::BlendOp::Over, CLEAR.to_vec()),
                 };
-                writer.set_frame_delay(u16::try_from(frame.delay_ms).unwrap_or(u16::MAX), 1000)?;
+                let (numerator, denominator) = apng_delay(frame.delay_ms);
+                writer.set_frame_delay(numerator, denominator)?;
                 writer.set_blend_op(blend)?;
                 writer.set_dispose_op(png::DisposeOp::None)?;
                 writer.reset_frame_position()?;
@@ -314,6 +315,27 @@ impl<W: Write> TimelapseEncoder<W> {
         }
         Ok(())
     }
+}
+
+/// A delay as the fraction of a second APNG stores: exact if its reduced form fits, else with
+/// the largest denominator that keeps the numerator in range.
+fn apng_delay(delay_ms: u32) -> (u16, u16) {
+    let (mut divisor, mut rest) = (1000, delay_ms);
+    while rest != 0 {
+        (divisor, rest) = (rest, divisor % rest);
+    }
+    if let (Ok(numerator), Ok(denominator)) = (
+        u16::try_from(delay_ms / divisor),
+        u16::try_from(1000 / divisor),
+    ) {
+        return (numerator, denominator);
+    }
+    let denominator = (u64::from(u16::MAX) * 1000 / u64::from(delay_ms.max(1))).clamp(1, 1000);
+    let numerator = (u64::from(delay_ms) * denominator + 500) / 1000;
+    (
+        u16::try_from(numerator).unwrap_or(u16::MAX),
+        u16::try_from(denominator).unwrap_or(1),
+    )
 }
 
 fn dimension(value: usize) -> CommandResult<u32> {
