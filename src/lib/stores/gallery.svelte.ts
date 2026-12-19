@@ -27,7 +27,7 @@ import { clearThumbnailCache } from '#lib/services/thumbnail-cache.js';
 import { invalidateThumbnails } from '#lib/services/thumbnail-loader.js';
 import { matchesTypeFilter, NO_TYPE_FILTER, type TypeFilter } from '#lib/utils.js';
 import { coalesceFrame } from '#lib/frameThrottle.js';
-import { fileNameOf, folderOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
+import { folderOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
 import { captureDatesStore } from '#lib/stores/captureDates.svelte.js';
 import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
 import { imageStore } from '#lib/stores/image.svelte.js';
@@ -469,6 +469,16 @@ function inFolders(folders: readonly string[], recursive: boolean): (path: strin
     };
 }
 
+/**
+ * Whether two paths with one [`pathKey`] below `rootKey` are spelled alike from there down. A
+ * case-sensitive folder may hold both spellings as different files.
+ */
+function sameSpellingBelow(rootKey: string, a: string, b: string): boolean {
+    const tailLength = pathKey(a).length - rootKey.length;
+    const tail = (path: string) => path.slice(-tailLength).replaceAll('/', '\\');
+    return tail(a) === tail(b);
+}
+
 /** Adds the [`pathKey`] folders of the entries below `rootKey` (exclusive) to `folders`. */
 function addFoldersBelow(
     folders: Set<string>,
@@ -499,23 +509,22 @@ interface ListingIndex {
     byStem: Map<string, Set<string>>;
     /** `null` when not needed yet or outdated after a removal. */
     folders: Set<string> | null;
-    /** Only a unique-key index can be edited in place. */
-    unique: boolean;
+    /** Keys shared by several entries. Only an index without them can be edited in place. */
+    ambiguous: ReadonlySet<string>;
 }
 
 function buildListingIndex(images: readonly ImageEntry[], rootKey: string): ListingIndex {
     const byKey = new Map<string, ImageEntry>();
 
     const byStem = new Map<string, Set<string>>();
-    for (const image of images) indexEntry(byKey, byStem, image);
-    return {
-        images,
-        rootKey,
-        byKey,
-        byStem,
-        folders: null,
-        unique: byKey.size === images.length
-    };
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by store operations
+    const ambiguous = new Set<string>();
+    for (const image of images) {
+        const known = byKey.size;
+        indexEntry(byKey, byStem, image);
+        if (byKey.size === known) ambiguous.add(pathKey(image.path));
+    }
+    return { images, rootKey, byKey, byStem, folders: null, ambiguous };
 }
 
 function indexEntry(
@@ -861,7 +870,9 @@ function createGalleryStore() {
         if (customPaths) {
             for (const path of customPaths) {
                 const key = pathKey(path);
-                if (reported.has(key) || touchesMetadata(path)) query.set(key, path);
+                if (!reported.has(key) && !touchesMetadata(path)) continue;
+                if (query.has(key)) return false;
+                query.set(key, path);
             }
         } else {
             // The same entries `touchesMetadata` selects, found through the index.
@@ -877,11 +888,12 @@ function createGalleryStore() {
             }
             for (const [key, path] of reported) {
                 const listedPath = index.byKey.get(key)?.path;
-                if (listedPath !== undefined && fileNameOf(listedPath) !== fileNameOf(path)) {
+                if (listedPath !== undefined && !sameSpellingBelow(rootKey, listedPath, path)) {
                     return false;
                 }
                 query.set(key, listedPath ?? path);
             }
+            for (const key of query.keys()) if (index.ambiguous.has(key)) return false;
         }
         if (query.size === 0) return true;
 
@@ -950,7 +962,7 @@ function createGalleryStore() {
                       )
                   );
 
-        if (index.unique) {
+        if (index.ambiguous.size === 0) {
             for (const image of removed) unindexEntry(index, image);
             for (const next of replaced.values()) index.byKey.set(pathKey(next.path), next);
             for (const image of added) indexEntry(index.byKey, index.byStem, image);
@@ -1660,8 +1672,9 @@ function createGalleryStore() {
                     return;
                 }
 
+                // All requested files, so one that was unavailable joins the list when it returns.
                 // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by store operations
-                customPaths = new Set(entries.map((e) => e.path));
+                customPaths = new Set(filePaths);
                 state.directory = directory;
                 state.images = sortImages(
                     entries,

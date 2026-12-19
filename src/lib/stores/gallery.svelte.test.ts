@@ -1065,6 +1065,21 @@ describe('galleryStore', () => {
             );
         });
 
+        it('files of subfolders that differ only in case are told apart', async () => {
+            const upper = { ...file('a.png', 5, 5), path: 'C:\\test\\Sub\\a.png' };
+            const lower = { ...file('a.png', 6, 6), path: 'C:\\test\\sub\\a.png' };
+            galleryStore.state.recursive = true;
+            galleryStore.state.images = [upper];
+
+            await mockDisk([upper, lower]);
+            await galleryStore.syncDirectory([lower.path]);
+            expect(galleryStore.state.images).toHaveLength(2);
+
+            await mockDisk([lower]);
+            await galleryStore.syncDirectory([upper.path]);
+            expect(galleryStore.state.images).toEqual([lower]);
+        });
+
         // An event for a folder already in the list is only a changed modification time.
         it('in subfolder mode a new or removed branch makes the folder be re-read', async () => {
             const nested = { ...file('deep.png', 5, 5), path: 'C:\\test\\2026\\deep.png' };
@@ -1549,6 +1564,44 @@ describe('galleryStore', () => {
             await galleryStore.syncDirectory([second.path]);
 
             expect(galleryStore.state.images.map((image) => image.path)).toEqual([first.path]);
+        });
+
+        it('a file missing at the open joins the set when it appears', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            vi.mocked(tauri.getDirectoryFromFile).mockResolvedValueOnce('D:\\a');
+            vi.mocked(tauri.entriesForPaths).mockResolvedValueOnce([first]);
+            await galleryStore.openPaths([first.path, second.path]);
+            vi.mocked(tauri.entriesForPaths).mockImplementationOnce(async (paths) =>
+                [first, second].filter((entry) => paths.includes(entry.path))
+            );
+
+            await galleryStore.syncDirectory([second.path]);
+
+            expect(galleryStore.state.images.map((image) => image.path)).toEqual([
+                first.path,
+                second.path
+            ]);
+        });
+
+        it.each([
+            ['first', 0],
+            ['second', 1]
+        ])('of two names that differ only in case the %s leaves alone', async (_name, gone) => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            const upper = { ...first, path: 'D:\\a\\A.jpg', name: 'A.jpg' };
+            const lower = { ...first, path: 'D:\\a\\a.jpg', name: 'a.jpg' };
+            const pair = [upper, lower];
+            vi.mocked(tauri.getDirectoryFromFile).mockResolvedValueOnce('D:\\a');
+            vi.mocked(tauri.entriesForPaths).mockResolvedValueOnce(pair);
+            await galleryStore.openPaths(pair.map((image) => image.path));
+            const left = pair[1 - gone];
+            vi.mocked(tauri.entriesForPaths).mockImplementationOnce(async (paths) =>
+                [left].filter((entry) => paths.includes(entry.path))
+            );
+
+            await galleryStore.syncDirectory([pair[gone].path]);
+
+            expect(galleryStore.state.images.map((image) => image.path)).toEqual([left.path]);
         });
 
         it('watches each folder of the set exactly once', async () => {
