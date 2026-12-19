@@ -431,12 +431,15 @@ pub fn open_with_limit(
     let metadata = file.metadata().context("Failed to read archive metadata")?;
     let modified = crate::utils::modified_unix_secs(&metadata);
     let created = crate::utils::created_unix_secs(&metadata);
-    let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|e| unreadable(source, e))?;
+    let zip = ZipArchive::new(BufReader::new(file)).map_err(|e| unreadable(source, e))?;
 
     let mut candidates = Vec::new();
     let mut entries_version = xxhash_rust::xxh3::Xxh3::new();
     for index in 0..zip.len() {
-        let entry = zip.by_index_raw(index).map_err(|e| unreadable(source, e))?;
+        // `by_index_raw` would seek to the local header of every entry.
+        let entry = zip
+            .by_index_data(index)
+            .map_err(|e| unreadable(source, e))?;
         if entry.is_dir() {
             continue;
         }
