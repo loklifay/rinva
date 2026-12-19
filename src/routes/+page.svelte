@@ -688,7 +688,7 @@
 
     /** Capture date sort, like the rating sort, is also available from the viewer. */
     $effect(() => {
-        if (galleryStore.state.sortBy !== 'taken') {
+        if (galleryStore.effectiveSortBy !== 'taken') {
             captureDatesStore.stop('sort');
             return;
         }
@@ -1135,7 +1135,8 @@
 {#if showSortMenu && !showGallery}
     {#await import('#lib/components/viewer/SortFilterMenu.svelte') then { default: SortFilterMenu }}
         <SortFilterMenu
-            sortBy={galleryStore.state.sortBy}
+            sortBy={galleryStore.effectiveSortBy}
+            contentUnread={galleryStore.extractsPagesLazily}
             sortOrder={galleryStore.state.sortOrder}
             groupBy={galleryStore.state.groupBy}
             groupOrder={galleryStore.state.groupOrder}

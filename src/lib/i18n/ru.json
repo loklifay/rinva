@@ -1058,6 +1058,7 @@
         "sizeToPlaceholder": "до, напр. 10 МБ",
         "filterByDate": "Дата съёмки",
         "dateHint": "Без даты съёмки — по дате изменения",
+        "unavailableInArchive": "Недоступно в архиве: страницы распаковываются при просмотре",
         "dateFrom": "С",
         "dateTo": "По"
     },

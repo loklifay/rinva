@@ -1185,6 +1185,19 @@ function createGalleryStore() {
             return state.source !== 'folder';
         },
 
+        /**
+         * Archive pages are extracted on first access, so sorting or filtering by what is inside
+         * a file (dimensions, capture date) is unavailable: it would unpack the whole archive.
+         */
+        get extractsPagesLazily(): boolean {
+            return state.source === 'archive';
+        },
+
+        /** The order in use: an archive is sorted by name while the capture date is chosen. */
+        get effectiveSortBy(): SortBy {
+            return this.extractsPagesLazily && state.sortBy === 'taken' ? 'name' : state.sortBy;
+        },
+
         get hasNext(): boolean {
             return seek(state.currentIndex, 1, false) !== null;
         },
@@ -1290,7 +1303,7 @@ function createGalleryStore() {
 
                 state.images = sortImages(
                     images,
-                    state.sortBy,
+                    this.effectiveSortBy,
                     state.sortOrder,
                     state.groupBy,
                     state.groupOrder
@@ -1513,7 +1526,7 @@ function createGalleryStore() {
             const current = state.images;
             const resorted = resortImages(
                 current,
-                state.sortBy,
+                this.effectiveSortBy,
                 state.sortOrder,
                 state.groupBy,
                 state.groupOrder

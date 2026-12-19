@@ -2456,6 +2456,7 @@
         "sizeToPlaceholder": "to, e.g. 10 MB",
         "filterByDate": "Date taken",
         "dateHint": "Without a capture date, the modified date is used",
+        "unavailableInArchive": "Unavailable in an archive: pages are extracted when viewed",
         "dateFrom": "From",
         "dateTo": "To"
     },

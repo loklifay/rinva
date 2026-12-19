@@ -112,6 +112,7 @@
 {#if sortMenu.open}
     <SortFilterMenu
         {sortBy}
+        contentUnread={galleryStore.extractsPagesLazily}
         {sortOrder}
         {groupBy}
         {groupOrder}

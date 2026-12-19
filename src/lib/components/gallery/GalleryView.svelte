@@ -27,6 +27,7 @@
     import {
         filterByProperties,
         isPropertyFilterActive,
+        listedProperties,
         needsCaptureDates,
         needsDimensions,
         NO_PROPERTY_FILTER,
@@ -102,7 +103,7 @@
         | undefined = $state();
 
     // The type filter lives in the store because the viewer navigates by it too.
-    let sortBy = $derived(galleryStore.state.sortBy);
+    let sortBy = $derived(galleryStore.effectiveSortBy);
     let sortOrder = $derived(galleryStore.state.sortOrder);
     let groupBy = $derived(galleryStore.state.groupBy);
     let groupOrder = $derived(galleryStore.state.groupOrder);
@@ -170,7 +171,19 @@
 
     let scale = $derived(settingsStore.state.gallery.scale);
 
-    let propertyFilter = $state<PropertyFilter>(NO_PROPERTY_FILTER);
+    let chosenPropertyFilter = $state<PropertyFilter>(NO_PROPERTY_FILTER);
+    /** The criteria an archive cannot answer are kept for the next folder. */
+    let propertyFilter = $derived(
+        galleryStore.extractsPagesLazily
+            ? listedProperties(chosenPropertyFilter)
+            : chosenPropertyFilter
+    );
+
+    function changePropertyFilter(next: PropertyFilter) {
+        chosenPropertyFilter = galleryStore.extractsPagesLazily
+            ? { ...chosenPropertyFilter, minSize: next.minSize, maxSize: next.maxSize }
+            : next;
+    }
 
     $effect(() => {
         if (needsCaptureDates(propertyFilter)) {
@@ -198,11 +211,7 @@
                 labels: activeLabels,
                 marksOf: (path) => marksStore.of(path)
             }),
-            {
-                ...NO_PROPERTY_FILTER,
-                minSize: propertyFilter.minSize,
-                maxSize: propertyFilter.maxSize
-            },
+            listedProperties(propertyFilter),
             propertyLookups
         )
     );
@@ -462,9 +471,7 @@
         labelFilter = value;
     }}
     {propertyFilter}
-    onPropertyFilterChange={(value) => {
-        propertyFilter = value;
-    }}
+    onPropertyFilterChange={changePropertyFilter}
     {sortBy}
     {sortOrder}
     {groupBy}

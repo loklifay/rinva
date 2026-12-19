@@ -90,6 +90,11 @@ export const NO_PROPERTY_FILTER: PropertyFilter = {
     takenTo: ''
 };
 
+/** The part of the filter that a listing answers without reading the files. */
+export function listedProperties(filter: PropertyFilter): PropertyFilter {
+    return { ...NO_PROPERTY_FILTER, minSize: filter.minSize, maxSize: filter.maxSize };
+}
+
 export function needsDimensions(filter: PropertyFilter): boolean {
     return filter.aspects.size > 0;
 }

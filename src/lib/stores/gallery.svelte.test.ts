@@ -1744,6 +1744,25 @@ describe('galleryStore', () => {
             expect(startWatching).not.toHaveBeenCalled();
         });
 
+        it('are sorted by name while the capture date is the chosen order', async () => {
+            const tauri = await import('#lib/services/tauri/index.js');
+            const later = { ...page, path: 'C:\\cache\\ab12\\002.png', name: '002.png' };
+            vi.mocked(tauri.listArchiveImages).mockResolvedValueOnce([
+                { ...later, modified: 1 },
+                page
+            ]);
+            galleryStore.setSortBy('taken');
+
+            await galleryStore.openDirectory('D:\\books\\vol1.cbz');
+
+            expect(galleryStore.effectiveSortBy).toBe('name');
+            expect(galleryStore.state.sortBy).toBe('taken');
+            expect(galleryStore.state.images.map((image) => image.name)).toEqual([
+                '001.png',
+                '002.png'
+            ]);
+        });
+
         it('a folder named like an archive opens as a folder', async () => {
             const tauri = await import('#lib/services/tauri/index.js');
             vi.mocked(tauri.isDirectory).mockResolvedValueOnce(true);

@@ -34,6 +34,8 @@
          */
         propertyFilter?: PropertyFilter;
         onPropertyFilterChange?: (filter: PropertyFilter) => void;
+        /** Archive pages are not read ahead, so criteria that depend on their content are off. */
+        contentUnread?: boolean;
         onSortByChange: (sortBy: SortBy) => void;
         onSortOrderChange: (sortOrder: SortOrder) => void;
         onGroupByChange: (groupBy: GroupBy) => void;
@@ -54,6 +56,7 @@
         onLabelsChange,
         propertyFilter = NO_PROPERTY_FILTER,
         onPropertyFilterChange,
+        contentUnread = false,
         onSortByChange,
         onSortOrderChange,
         onGroupByChange,
@@ -211,7 +214,13 @@
                 <ToggleOption value="name">{$t('sort.byName')}</ToggleOption>
                 <ToggleOption value="date">{$t('sort.byDate')}</ToggleOption>
                 <ToggleOption value="created">{$t('sort.byDateCreated')}</ToggleOption>
-                <ToggleOption value="taken">{$t('sort.byDateTaken')}</ToggleOption>
+                <ToggleOption
+                    value="taken"
+                    disabled={contentUnread}
+                    title={contentUnread ? $t('sort.unavailableInArchive') : undefined}
+                >
+                    {$t('sort.byDateTaken')}
+                </ToggleOption>
                 <ToggleOption value="type">{$t('sort.byType')}</ToggleOption>
                 <ToggleOption value="size">{$t('sort.bySize')}</ToggleOption>
                 {#if showRatings}
@@ -328,11 +337,15 @@
 
         <div class="sort-menu-section">
             <div class="sort-menu-label">
-                {$t('sort.filterByAspect')} <span class="sort-hint">{$t('sort.aspectHint')}</span>
+                {$t('sort.filterByAspect')}
+                <span class="sort-hint">
+                    {contentUnread ? $t('sort.unavailableInArchive') : $t('sort.aspectHint')}
+                </span>
             </div>
             <div class="sort-menu-row" role="group" aria-label={$t('sort.filterByAspect')}>
                 <ToggleOption
                     active={propertyFilter.aspects.size === 0}
+                    disabled={contentUnread}
                     onclick={() => patchProperties({ aspects: new Set() })}
                 >
                     {$t('sort.all')}
@@ -341,6 +354,7 @@
                     {@const labelKey = ASPECT_LABELS[preset]}
                     <ToggleOption
                         active={propertyFilter.aspects.has(preset)}
+                        disabled={contentUnread}
                         onclick={() => toggleAspect(preset)}
                     >
                         {labelKey ? $t(labelKey) : preset}
@@ -384,13 +398,17 @@
 
         <div class="sort-menu-section">
             <div class="sort-menu-label">
-                {$t('sort.filterByDate')} <span class="sort-hint">{$t('sort.dateHint')}</span>
+                {$t('sort.filterByDate')}
+                <span class="sort-hint">
+                    {contentUnread ? $t('sort.unavailableInArchive') : $t('sort.dateHint')}
+                </span>
             </div>
             <div class="range-row">
                 <input
                     class="range-input underline-field"
                     type="date"
                     value={propertyFilter.takenFrom}
+                    disabled={contentUnread}
                     aria-label={$t('sort.dateFrom')}
                     title={$t('sort.dateFrom')}
                     onchange={(e) => patchProperties({ takenFrom: e.currentTarget.value })}
@@ -400,6 +418,7 @@
                     class="range-input underline-field"
                     type="date"
                     value={propertyFilter.takenTo}
+                    disabled={contentUnread}
                     aria-label={$t('sort.dateTo')}
                     title={$t('sort.dateTo')}
                     onchange={(e) => patchProperties({ takenTo: e.currentTarget.value })}
@@ -607,6 +626,10 @@
         padding: var(--space-xs) var(--space-2xs);
         color: var(--text-primary);
         font-size: var(--font-sm);
+    }
+
+    .range-input:disabled {
+        opacity: 0.4;
     }
 
     .range-input[aria-invalid='true'] {
