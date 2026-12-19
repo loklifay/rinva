@@ -1757,8 +1757,24 @@ enum MissTurn {
     Wait(Ticket<'static>),
 }
 
-/// Queues a batch miss on its key and spawns its generation. Waits for a slot only when the
-/// queue is free, since waiting for another decode would hold the whole set behind one file.
+impl MissTurn {
+    /// Waits for a slot only when the queue is free, since waiting for another decode would hold a
+    /// whole set behind one file.
+    async fn enter(key: u128, cancelled: Arc<AtomicBool>) -> CommandResult<Self> {
+        Ok(match MISS_TURNS.enter(key, cancelled).try_take() {
+            Ok(turn) => {
+                let slot = BACKGROUND_DECODE_SLOTS
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .context("Semaphore acquire failed")?;
+                Self::Lead(turn, slot)
+            }
+            Err(ticket) => Self::Wait(ticket),
+        })
+    }
+}
+
 async fn spawn_batch_miss(
     join_set: &mut tokio::task::JoinSet<MissResult>,
     miss: ThumbMiss,
@@ -1766,17 +1782,7 @@ async fn spawn_batch_miss(
     height: u32,
     cancelled: Arc<AtomicBool>,
 ) -> CommandResult<()> {
-    let turn = match MISS_TURNS.enter(miss.key, cancelled).try_take() {
-        Ok(turn) => {
-            let slot = BACKGROUND_DECODE_SLOTS
-                .clone()
-                .acquire_owned()
-                .await
-                .context("Semaphore acquire failed")?;
-            MissTurn::Lead(turn, slot)
-        }
-        Err(ticket) => MissTurn::Wait(ticket),
-    };
+    let turn = MissTurn::enter(miss.key, cancelled).await?;
     join_set.spawn(resolve_miss(
         turn,
         miss,
@@ -2083,17 +2089,11 @@ async fn generate_single(
 ) -> CommandResult<(String, ThumbOutcome)> {
     ensure_thumbnail_size(width, height)?;
 
-    let slot = BACKGROUND_DECODE_SLOTS
-        .clone()
-        .acquire_owned()
-        .await
-        .context("Semaphore acquire failed")?;
-
-    let (slot, miss, hit) = crate::blocking::spawn(move || {
+    let (miss, hit) = crate::blocking::spawn(move || {
         let version = SourceVersion::of(&path, None);
         let key = version.key(&path, width, height);
         let hit = thumb_cache_get(key).map(cached_outcome);
-        (slot, ThumbMiss { path, version, key }, hit)
+        (ThumbMiss { path, version, key }, hit)
     })
     .await
     .context("Task failed")?;
@@ -2101,16 +2101,7 @@ async fn generate_single(
     if let Some(outcome) = hit {
         return Ok((miss.path, outcome));
     }
-    let turn = match MISS_TURNS
-        .enter(miss.key, Arc::new(AtomicBool::new(false)))
-        .try_take()
-    {
-        Ok(turn) => MissTurn::Lead(turn, slot),
-        Err(ticket) => {
-            drop(slot);
-            MissTurn::Wait(ticket)
-        }
-    };
+    let turn = MissTurn::enter(miss.key, Arc::new(AtomicBool::new(false))).await?;
     let (path, outcome) = resolve_miss(turn, miss, width, height, UnfinishedFile::Generate).await?;
     Ok((path, outcome.unwrap_or(ThumbOutcome::Dropped)))
 }
@@ -2409,6 +2400,24 @@ mod tests {
         assert_eq!(warmed.unwrap(), 0, "the warm-up deferred the file");
         assert!(matches!(single.unwrap(), (_, ThumbOutcome::Ok(..))));
         assert_eq!(counted(&GENERATED, key), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cached_single_thumbnail_does_not_wait_for_a_decode_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settled_png(dir.path(), "cached.png");
+        thumb_cache_put(key_of(&file, TILE), 7, 5, &[1, 2, 3]);
+
+        let slots = hold_slots().await;
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            generate_single(file, TILE.0, TILE.1),
+        )
+        .await;
+        drop(slots);
+
+        let (_, outcome) = answered.expect("waited for a slot").unwrap();
+        assert!(matches!(outcome, ThumbOutcome::Ok(7, 5, _)));
     }
 
     #[tokio::test]
