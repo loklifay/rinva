@@ -662,10 +662,18 @@ function createGalleryStore() {
 
     let typeNamesLoad: Promise<void> | null = null;
 
-    let syncInFlight = false;
-    let queuedSync: SyncRequest | null = null;
-    /** Settles after the running reconcile and everything queued behind it. */
-    let syncRun: Promise<void> = Promise.resolve();
+    /**
+     * The running reconcile and the requests queued behind it. It belongs to one listing: a slow
+     * reply for a previous folder neither holds back nor feeds the reconciles of the next one.
+     */
+    interface SyncSlot {
+        opId: number;
+        queued: SyncRequest | null;
+        /** Settles after the running reconcile and everything queued behind it. */
+        run: Promise<void>;
+    }
+
+    let activeSync: SyncSlot | null = null;
 
     let listingIndex: ListingIndex | null = null;
 
@@ -714,29 +722,31 @@ function createGalleryStore() {
 
         if (state.source === 'archive') return;
 
-        if (syncInFlight) {
-            queuedSync = mergeSync(queuedSync, request);
-            return syncRun;
+        if (activeSync?.opId === currentOperationId) {
+            activeSync.queued = mergeSync(activeSync.queued, request);
+            return activeSync.run;
         }
 
-        syncRun = runSync(directory, request);
-        return syncRun;
+        const slot: SyncSlot = {
+            opId: currentOperationId,
+            queued: null,
+            run: Promise.resolve()
+        };
+        activeSync = slot;
+        slot.run = runSync(slot, directory, request);
+        return slot.run;
     }
 
-    async function runSync(directory: string, request: SyncRequest) {
-        const opId = currentOperationId;
-        syncInFlight = true;
-
+    async function runSync(slot: SyncSlot, directory: string, request: SyncRequest) {
+        const { opId } = slot;
         try {
             const settled = !request.full && (await syncPaths(directory, request.paths, opId));
             if (!settled) await syncAll(directory, request.paths, opId, request.lostIn);
         } catch (e) {
             logWarning('Failed to sync directory', e);
         } finally {
-            syncInFlight = false;
-            const next = queuedSync;
-            queuedSync = null;
-            if (next) await reconcile(next);
+            if (activeSync === slot) activeSync = null;
+            if (slot.queued && opId === currentOperationId) await reconcile(slot.queued);
         }
     }
 

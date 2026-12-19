@@ -1011,6 +1011,30 @@ describe('galleryStore', () => {
             expect(galleryStore.state.images).toEqual([]);
         });
 
+        it('a pending response for the previous folder does not hold back the open one', async () => {
+            const other = { ...file('g.png', 1, 1), path: 'C:\\other\\g.png' };
+            const tauri = await mockDisk([other]);
+            let answer: (
+                probe: Awaited<ReturnType<typeof tauri.probeListingPaths>>
+            ) => void = () => {};
+            vi.mocked(tauri.probeListingPaths).mockImplementationOnce(
+                () => new Promise((resolve) => (answer = resolve))
+            );
+            vi.mocked(tauri.listImagesStreaming).mockResolvedValue(0);
+            const syncing = galleryStore.syncDirectory(['C:\\test\\f.png']);
+            const queued = galleryStore.syncDirectory(['C:\\test\\a.png']);
+
+            await galleryStore.openDirectory('C:\\other');
+            await galleryStore.syncDirectory([other.path]);
+            expect(galleryStore.state.images).toEqual([other]);
+
+            vi.mocked(tauri.probeListingPaths).mockClear();
+            answer({ entries: [], folders: [], uncertain: false });
+            await Promise.all([syncing, queued]);
+
+            expect(tauri.probeListingPaths).not.toHaveBeenCalled();
+        });
+
         it('an unread path and differing spellings of one file make the folder be re-read', async () => {
             const tauri = await mockDisk(sampleImages);
             vi.mocked(tauri.probeListingPaths).mockResolvedValueOnce({
