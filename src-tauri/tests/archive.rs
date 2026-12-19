@@ -305,25 +305,13 @@ fn a_write_to_the_unpack_cache_through_another_spelling_is_refused() {
     assert_eq!(error.code(), ErrorCode::ArchiveReadOnly);
 }
 
-/// Nine other archives evict the first from the registry, which keeps only a few.
 #[test]
 fn an_evicted_archive_is_reopened_on_request() {
     let red = png([200, 0, 0, 255]);
     let fixture = fixture("book.cbz", &[("001.png", red.clone())]);
     let page = open(&fixture).remove(0);
 
-    let others = fixture.cache.parent().expect("fixture root");
-    for index in 0..9 {
-        let other = others.join(format!("other-{index}.cbz"));
-        build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
-        rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
-            .expect("open other archive");
-    }
-    assert_eq!(
-        rinva_lib::archive::owner_of(&page.path),
-        None,
-        "the first archive must be evicted from the registry"
-    );
+    push_out_of_registry(&fixture, &page.path);
 
     assert!(
         rinva_lib::read_only::deny_write(&page.path).is_err(),
@@ -479,24 +467,33 @@ fn a_long_read_keeps_the_open_book_within_the_limit() {
     );
 }
 
-/// Nine other archives drop the book from the registry before the second reopening.
+/// Opens nine other archives: the registry keeps only a few, so the owner of `page` leaves it.
+fn push_out_of_registry(fixture: &Fixture, page: &str) {
+    let others = fixture.cache.parent().expect("fixture root");
+    for index in 0..9 {
+        let other = others.join(format!("other-{index}.cbz"));
+        build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
+        rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
+            .expect("open other archive");
+    }
+    assert_eq!(
+        rinva_lib::archive::owner_of(page),
+        None,
+        "the first archive must be evicted from the registry"
+    );
+}
+
 #[test]
 fn pages_unpacked_before_a_reopening_stay_within_the_limit() {
     let (fixture, pages) = long_book(std::time::Duration::ZERO);
     let on_disk = || pages.iter().filter(|page| Path::new(page).exists()).count();
-    let others = fixture.cache.parent().expect("fixture root");
 
     for dropped in [false, true] {
         for page in &pages[..2] {
             rinva_lib::archive::ensure_ready_blocking(page).expect("unpack page");
         }
         if dropped {
-            for index in 0..9 {
-                let other = others.join(format!("other-{index}.cbz"));
-                build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
-                rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
-                    .expect("open other archive");
-            }
+            push_out_of_registry(&fixture, &pages[0]);
         }
 
         open(&fixture);
@@ -540,40 +537,52 @@ fn a_held_page_survives_the_unpacking_of_later_pages() {
     drop(held);
 }
 
-/// Nine other archives push the printed one out of the registry while its page is read.
+/// The archive leaves the registry while its page is read, or before an unpacked page is held.
 #[test]
 fn a_held_page_survives_the_sweep_after_its_archive_leaves_the_registry() {
     let red = png([200, 0, 0, 255]);
+    for held_first in [true, false] {
+        let fixture = fixture("book.cbz", &[("001.png", red.clone())]);
+        let page = open(&fixture).remove(0);
+        let hold = || rinva_lib::archive::hold_blocking(&page.path).expect("hold page");
+
+        let held = if held_first {
+            let held = hold();
+            push_out_of_registry(&fixture, &page.path);
+            held
+        } else {
+            rinva_lib::archive::ensure_ready_blocking(&page.path).expect("unpack page");
+            push_out_of_registry(&fixture, &page.path);
+            hold()
+        };
+        rinva_lib::archive::gc_at(&fixture.cache, 0);
+
+        assert_eq!(
+            std::fs::read(&page.path).expect("read held page"),
+            red,
+            "a held page must stay on disk, held first: {held_first}"
+        );
+        drop(held);
+        rinva_lib::archive::gc_at(&fixture.cache, 0);
+        assert!(
+            !Path::new(&page.path).exists(),
+            "a released page is swept like any other"
+        );
+    }
+}
+
+#[test]
+fn a_page_deleted_from_outside_is_unpacked_again() {
+    let red = png([200, 0, 0, 255]);
     let fixture = fixture("book.cbz", &[("001.png", red.clone())]);
     let page = open(&fixture).remove(0);
+    rinva_lib::archive::ensure_ready_blocking(&page.path).expect("unpack page");
 
+    std::fs::remove_file(&page.path).expect("delete the unpacked page");
     let held = rinva_lib::archive::hold_blocking(&page.path).expect("hold page");
-    let others = fixture.cache.parent().expect("fixture root");
-    for index in 0..9 {
-        let other = others.join(format!("other-{index}.cbz"));
-        build_archive(&other, &[("001.png", png([0, 0, 200, 255]))]);
-        rinva_lib::archive::open_at(&other.to_string_lossy(), &fixture.cache)
-            .expect("open other archive");
-    }
-    assert_eq!(
-        rinva_lib::archive::owner_of(&page.path),
-        None,
-        "the printed archive must be evicted from the registry"
-    );
 
-    rinva_lib::archive::gc_at(&fixture.cache, 0);
-
-    assert_eq!(
-        std::fs::read(&page.path).expect("read held page"),
-        red,
-        "a held page must stay on disk"
-    );
+    assert_eq!(std::fs::read(&page.path).expect("read page"), red);
     drop(held);
-    rinva_lib::archive::gc_at(&fixture.cache, 0);
-    assert!(
-        !Path::new(&page.path).exists(),
-        "a released page is swept like any other"
-    );
 }
 
 #[test]

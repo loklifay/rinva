@@ -656,15 +656,8 @@ pub async fn ensure_ready_cancellable(
     path: &str,
     stop: Option<&CancelSignal>,
 ) -> CommandResult<()> {
-    match locate(path) {
-        Some((opened, slot)) => {
-            opened.entries[slot].touch();
-            if opened.ready.read().contains(&slot) {
-                return Ok(());
-            }
-        }
-        None if is_archive_entry(path) => {}
-        None => return Ok(()),
+    if !is_archive_entry(path) {
+        return Ok(());
     }
     // The watch lives in the blocking task: a caller that stops awaiting may cancel only later.
     let watch = stop.map(wake_queues_on_cancel);
@@ -722,10 +715,15 @@ fn ready_entry(
     stop: Option<&CancelSignal>,
 ) -> CommandResult<()> {
     opened.entries[slot].touch();
-    if opened.ready.read().contains(&slot) {
+    if is_unpacked(opened, slot) {
         return Ok(());
     }
     extract(opened, slot, urgency, stop)
+}
+
+/// Checks the disk too: another program may clean the unpack directory.
+fn is_unpacked(opened: &Opened, slot: usize) -> bool {
+    opened.ready.read().contains(&slot) && opened.entries[slot].destination.is_file()
 }
 
 /// An archive entry kept on disk past [`CacheLimit::protected_for`] until dropped. Empty for a
@@ -814,12 +812,17 @@ fn extract(
     // Recheck under the queue: a waiting thread usually waited for this same entry.
     let _turn = opened.gate.enter(urgency, stop)?;
     let mut zip = opened.zip.lock();
-    if opened.ready.read().contains(&slot) {
+    if is_unpacked(opened, slot) {
         return Ok(());
     }
     interrupted(stop)?;
 
     let expected = &opened.entries[slot];
+    if opened.ready.write().remove(&slot)
+        && let Some(used) = opened.budget.used.lock().as_mut()
+    {
+        *used = used.saturating_sub(expected.size);
+    }
     // Unpacked by an earlier open; the size check rejects an unrelated file of the same name.
     if std::fs::metadata(&expected.destination).is_ok_and(|m| m.len() == expected.size) {
         opened.ready.write().insert(slot);
