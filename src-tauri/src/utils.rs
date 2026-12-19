@@ -31,13 +31,6 @@ pub fn decode_limits() -> image::Limits {
     limits
 }
 
-/// [`ImageReader`] with [`decode_limits`] applied.
-pub fn limited_reader(path: &str) -> image::ImageResult<ImageReader<BufReader<File>>> {
-    let mut reader = ImageReader::open(path)?;
-    reader.limits(decode_limits());
-    Ok(reader)
-}
-
 /// Decoder of `reader` under `limits`, with `read_tags` run before the limits apply:
 /// `TiffDecoder::set_limits` caps tag values at the page's pixel bytes and loses a small page's ICC.
 pub fn decoder_with_tags<T>(
@@ -830,26 +823,35 @@ pub fn raw_developed_image(path: &str) -> CommandResult<DynamicImage> {
     ))
 }
 
+/// Decodes under [`decode_limits`] by the signature, then by the extension and the signatures only
+/// `image` knows. The file is streamed, and the error is that of the first attempt.
 pub fn try_decode_with_formats(path: &str) -> CommandResult<DynamicImage> {
-    let mut by_extension_tried = false;
-    if let Ok((mut reader, sniffed)) = sniffed_reader(path) {
-        by_extension_tried =
-            sniffed.is_none_or(|format| ImageFormat::from_path(path).ok() == Some(format));
+    let (mut reader, _) = sniffed_reader(path).context("Failed to read file")?;
+    let mut tried = vec![reader.format()];
+    reader.limits(decode_limits());
+    let error = match reader.decode() {
+        Ok(image) => return Ok(image),
+        Err(error) => error,
+    };
+
+    let guessed = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .ok()
+        .and_then(|reader| reader.format());
+    let named = ImageFormat::from_path(path).ok();
+    for format in [named, guessed].into_iter().flatten() {
+        if tried.contains(&Some(format)) {
+            continue;
+        }
+        tried.push(Some(format));
+        let mut reader = ImageReader::open(path).context("Failed to read file")?;
+        reader.set_format(format);
         reader.limits(decode_limits());
-        if let Ok(img) = reader.decode() {
-            return Ok(img);
+        if let Ok(image) = reader.decode() {
+            return Ok(image);
         }
     }
-
-    if !by_extension_tried
-        && let Ok(reader) = limited_reader(path)
-        && let Ok(img) = reader.decode()
-    {
-        return Ok(img);
-    }
-
-    let data = std::fs::read(path).context("Failed to read file")?;
-    decode_bytes(&data).context("Failed to decode image")
+    Err(error).context("Failed to decode image")
 }
 
 #[cfg(test)]
@@ -868,6 +870,36 @@ mod tests {
 
     fn sniffed_format(path: &str) -> Option<ImageFormat> {
         sniffed_reader(path).ok().and_then(|(_, format)| format)
+    }
+
+    #[test]
+    fn the_container_follows_the_signature_except_for_raw_and_svg() {
+        const GIF: &[u8] = b"GIF89a0000000000";
+        const TIFF: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0";
+        for (name, bytes, expected) in [
+            ("container_gif.png", GIF, "gif"),
+            ("container_gif.bmp", GIF, "gif"),
+            ("container_tiff.png", TIFF, "tif"),
+            ("container_tiff.tiff", TIFF, "tiff"),
+            ("container_raw.nef", TIFF, "nef"),
+            ("container_vector.svg", GIF, "svg"),
+            ("container_unknown.png", b"no signature", "png"),
+        ] {
+            let path = write_magic_temp(name, bytes);
+            assert_eq!(container_ext(&path.to_string_lossy()), expected, "{name}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_failed_fallback_decode_tells_the_reason_of_the_real_format() {
+        let path = write_magic_temp("cut_animation.jpg", b"GIF89a");
+
+        let error = try_decode_with_formats(&path.to_string_lossy())
+            .expect_err("a header without a frame must not decode");
+
+        let _ = std::fs::remove_file(&path);
+        assert!(error.to_string().contains("Gif"), "{error}");
     }
 
     /// A PNG consisting of a header that claims the dimensions, with no pixels.
