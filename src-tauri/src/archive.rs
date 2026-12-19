@@ -745,20 +745,20 @@ impl Drop for EntryHold {
     }
 }
 
-/// Unpacks `path` for a long read on a blocking thread (printing) and keeps it until the hold
-/// drops. The hold is taken before the readiness check, so eviction cannot slip between them.
+/// Unpacks `path` on a blocking thread and keeps it until the hold drops. The hold is taken first,
+/// so eviction cannot slip in between.
 pub fn hold_blocking(path: &str) -> CommandResult<EntryHold> {
-    let Some((opened, slot)) = locate_or_reopen(path)? else {
+    let Some(directory) = unpack_directory_of(Path::new(path)) else {
         return Ok(EntryHold(None));
     };
-    let key = opened.entries[slot].key.clone();
+    let key = path_compare_key(Path::new(path));
     HOLDS
         .lock()
         .entry(key.clone())
-        .or_insert_with(|| (path_compare_key(&opened.root), 0))
+        .or_insert_with(|| (path_compare_key(&directory), 0))
         .1 += 1;
     let hold = EntryHold(Some(key));
-    ready_entry(&opened, slot, Urgency::Shown, None)?;
+    ensure_ready_as(path, Urgency::Shown, None)?;
     Ok(hold)
 }
 
