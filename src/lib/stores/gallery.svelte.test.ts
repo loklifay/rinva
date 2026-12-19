@@ -2093,6 +2093,31 @@ describe('galleryStore', () => {
             expect(galleryStore.currentImage?.path).toBe('C:\\test\\a.png');
         });
 
+        it('sorting during listing does not switch to another file', async () => {
+            let showFrame = () => {};
+            vi.stubGlobal('requestAnimationFrame', (cb: () => void) => (showFrame = cb));
+            vi.stubGlobal('cancelAnimationFrame', () => {});
+            const { emit, finish, opening } = await openFileStreaming('C:\\test\\d.webp');
+
+            emit({ kind: 'batch', data: [sampleImages[3], sampleImages[0]] });
+            galleryStore.setSortBy('name');
+            emit({ kind: 'batch', data: [sampleImages[1]] });
+            showFrame();
+            vi.unstubAllGlobals();
+            expect(galleryStore.state.images).toHaveLength(3);
+            expect(galleryStore.currentImage?.path).toBe('C:\\test\\d.webp');
+            emit({ kind: 'complete', data: 3 });
+            finish(3);
+            await opening;
+
+            expect(galleryStore.currentImage?.path).toBe('C:\\test\\d.webp');
+            expect(galleryStore.state.images.map((image) => image.name)).toEqual([
+                'a.png',
+                'b.jpg',
+                'd.webp'
+            ]);
+        });
+
         it('without a step a folder opens at the first file of the final order', async () => {
             await mockStreaming(
                 (batch) => batch({ kind: 'batch', data: [sampleImages[3], sampleImages[0]] }),

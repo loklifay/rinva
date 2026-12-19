@@ -1417,6 +1417,8 @@ function createGalleryStore() {
                 logError('Failed to resolve the folder of a file', e);
                 toast.error(get(t)('toast.fileLoadFailed'));
                 state.loading = false;
+                // The previous list stays open, and its order may have been changed meanwhile.
+                this.resort();
                 return;
             }
             if (opId !== currentOperationId) return;
@@ -1501,8 +1503,11 @@ function createGalleryStore() {
 
         /**
          * An unchanged order leaves the list untouched, so a call from `$effect` cannot loop.
+         * A streaming listing keeps its arrival order, which `currentIndex` points into, and is
+         * sorted once it ends.
          */
         resort() {
+            if (state.loading) return;
             const current = state.images;
             const resorted = resortImages(
                 current,
