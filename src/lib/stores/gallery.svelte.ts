@@ -1593,9 +1593,13 @@ function createGalleryStore() {
             galleryCache.setGroupsCollapsed(state.groupBy, keys, collapsed);
         },
 
-        /** Does not write back to settings. */
+        /** For the startup load, which an Explorer order read earlier outranks. */
         initFromSettings(behavior: BehaviorSettings) {
-            if (explorerOrderingApplied) return;
+            if (!explorerOrderingApplied) this.followSettings(behavior);
+        },
+
+        /** Takes the order of an imported or reset profile. Does not write back to settings. */
+        followSettings(behavior: BehaviorSettings) {
             state.sortBy = behavior.sortBy;
             state.sortOrder = behavior.sortOrder;
             state.groupBy = behavior.groupBy;

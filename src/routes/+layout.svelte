@@ -117,6 +117,9 @@
 
         const listeners = createListeners();
         const stopOwnWrites = onOwnWrites((paths) => void galleryStore.syncOwnWrites(paths));
+        const stopProfile = settingsStore.onReplaced(({ behavior }) =>
+            galleryStore.followSettings(behavior)
+        );
         const appClose = createAppClose({
             window: {
                 hide: () => getCurrentWindow().hide(),
@@ -186,6 +189,7 @@
             window.removeEventListener('beforeunload', onBeforeUnload);
             listeners.dispose();
             stopOwnWrites();
+            stopProfile();
         };
     });
 </script>

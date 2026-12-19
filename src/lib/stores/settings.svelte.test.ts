@@ -499,6 +499,18 @@ describe('deferred settings saving', () => {
             expect(saveSettingsMock).not.toHaveBeenCalled();
         });
 
+        it('an import and a section reset report the new settings, a single edit does not', async () => {
+            await importedWith((settings) => (settings.behavior.groupBy = 'type'));
+            const groupings: string[] = [];
+            settingsStore.onReplaced(({ behavior }) => groupings.push(behavior.groupBy));
+
+            settingsStore.setSorting('size', 'desc', 'size', 'asc');
+            await settingsStore.importFrom('D:/backup.json');
+            settingsStore.resetSections(['behavior']);
+
+            expect(groupings).toEqual(['type', 'none']);
+        });
+
         it('a failed import keeps the earlier edits waiting for a save', async () => {
             importSettingsMock.mockRejectedValueOnce('Failed to parse settings');
             settingsStore.setSlideshowInterval(3000);

@@ -1298,6 +1298,25 @@ describe('galleryStore', () => {
             expect(names()).toEqual(['a-old.png', 'z-today.png']);
         });
 
+        it('of an imported profile stays when only the direction changes', async () => {
+            const { settingsStore } = await import('./settings.svelte');
+            const { defaultSettings } = await import('#lib/types/index.js');
+            galleryStore.applyOrdering({ sortBy: 'name', groupBy: 'none' });
+
+            galleryStore.followSettings({
+                ...defaultSettings.behavior,
+                sortBy: 'size',
+                groupBy: 'type'
+            });
+            galleryStore.setSortOrder('desc');
+
+            expect(settingsStore.state.behavior).toMatchObject({
+                sortBy: 'size',
+                sortOrder: 'desc',
+                groupBy: 'type'
+            });
+        });
+
         it('by size uses Explorer ranges, not bytes', () => {
             // a and b are "small" (16 KB to 1 MB): one group, ordered by name.
             galleryStore.state.images = [

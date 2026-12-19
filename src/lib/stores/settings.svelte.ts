@@ -383,6 +383,14 @@ function createSettingsStore() {
         }
     }
 
+    /** Stores that keep their own copy of settings take the new values here. */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal subscribers, not read by markup
+    const replacedListeners = new Set<(settings: AppSettings) => void>();
+
+    function notifyReplaced() {
+        for (const listener of replacedListeners) listener(state);
+    }
+
     /**
      * For commands that write the settings file in Rust and return the result. Edits made after
      * the call are laid over the result, earlier ones stay pending on failure.
@@ -400,6 +408,7 @@ function createSettingsStore() {
                 applyTheme(state.appearance.theme);
                 syncAppIcon(state.appearance.appIcon);
             }
+            notifyReplaced();
         });
         writeQueue = replaced.catch(() => {});
         return replaced;
@@ -429,6 +438,14 @@ function createSettingsStore() {
         },
 
         load,
+
+        /** Called after an import or a reset, not after the load or single edits. */
+        onReplaced(listener: (settings: AppSettings) => void): () => void {
+            replacedListeners.add(listener);
+            return () => {
+                replacedListeners.delete(listener);
+            };
+        },
 
         /**
          * Rejects when the file cannot be imported. The backend checks the .svg thumbnail
@@ -470,6 +487,7 @@ function createSettingsStore() {
                 syncResidentMode(state.window.residentMode);
                 syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
             }
+            notifyReplaced();
             debouncedSave();
         },
 
