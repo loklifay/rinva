@@ -7,6 +7,7 @@ import {
     registerDraftCleanup,
     trackDraftWork
 } from '#lib/stores/designerSession.svelte.js';
+import { marksStore } from '#lib/stores/marks.svelte.js';
 import { createAppClose, type AppCloseDeps } from './app-close';
 import { registerDesignerLeave } from './designer-leave';
 
@@ -128,6 +129,23 @@ describe('quitting from the tray', () => {
         await quitting;
 
         expect(quit).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for accepted rating edits', async () => {
+        let finishWrites: () => void = () => {};
+        const settled = vi
+            .spyOn(marksStore, 'settled')
+            .mockReturnValueOnce(new Promise<void>((resolve) => (finishWrites = resolve)));
+        const { quit, appClose } = closer();
+
+        const quitting = appClose.onQuit(1);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(quit).not.toHaveBeenCalled();
+        finishWrites();
+        await quitting;
+
+        expect(quit).toHaveBeenCalledTimes(1);
+        settled.mockRestore();
     });
 
     it('lets the open designer delete the draft of its clean document before quitting', async () => {

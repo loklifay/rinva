@@ -3,6 +3,7 @@ import { t } from '#lib/i18n/index.js';
 import type { IconName } from '#lib/icons.js';
 import { confirm } from '#lib/stores/confirm.svelte.js';
 import { designerSession } from '#lib/stores/designerSession.svelte.js';
+import { marksStore } from '#lib/stores/marks.svelte.js';
 import { mayLeaveDesignerDocument } from './designer-leave.js';
 
 export interface AppCloseDeps {
@@ -25,6 +26,7 @@ export async function prepareAppExit(
 ): Promise<boolean> {
     if (!(await mayLeaveDesignerDocument())) return false;
     await designerSession.draftSettled();
+    await marksStore.settled();
 
     const labels = get(t);
     const leaveWithout = async (title: string, message: string, icon: IconName) => {
