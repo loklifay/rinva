@@ -223,6 +223,38 @@ enum Urgency {
     Background,
 }
 
+#[derive(Clone, Copy)]
+enum Abort<'a> {
+    Never,
+    /// Waiters recheck it when [`ExtractGate::wake`] runs.
+    Signal(&'a CancelSignal),
+    /// A condition that wakes nobody, so waiters poll it.
+    Polled(&'a dyn Fn() -> bool),
+}
+
+impl<'a> Abort<'a> {
+    fn of(stop: Option<&'a CancelSignal>) -> Self {
+        stop.map_or(Self::Never, Self::Signal)
+    }
+
+    fn raised(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Signal(stop) => stop.is_cancelled(),
+            Self::Polled(abandoned) => abandoned(),
+        }
+    }
+
+    fn interrupted(self) -> CommandResult<()> {
+        if self.raised() {
+            return Err(crate::commands::cancel::cancelled_error());
+        }
+        Ok(())
+    }
+}
+
+const ABORT_POLL: Duration = Duration::from_millis(50);
+
 /// Per-archive unpack queue, one at a time; display unpacks go before background ones.
 #[derive(Default)]
 struct ExtractGate {
@@ -256,12 +288,7 @@ impl ExtractGate {
         Some(ExtractTurn(self))
     }
 
-    /// A cancelled `stop` leaves the queue once [`ExtractGate::wake`] runs.
-    fn enter(
-        &self,
-        urgency: Urgency,
-        stop: Option<&CancelSignal>,
-    ) -> CommandResult<ExtractTurn<'_>> {
+    fn enter(&self, urgency: Urgency, abort: Abort<'_>) -> CommandResult<ExtractTurn<'_>> {
         let mut state = self.state.lock();
         let shown = urgency == Urgency::Shown;
         if shown {
@@ -274,11 +301,16 @@ impl ExtractGate {
         }
         let mut cancelled = false;
         while state.busy || (!shown && state.shown_waiting > 0) {
-            if stop.is_some_and(CancelSignal::is_cancelled) {
+            if abort.raised() {
                 cancelled = true;
                 break;
             }
-            self.released.wait(&mut state);
+            match abort {
+                Abort::Polled(_) => {
+                    self.released.wait_for(&mut state, ABORT_POLL);
+                }
+                Abort::Never | Abort::Signal(_) => self.released.wait(&mut state),
+            }
         }
         #[cfg(test)]
         {
@@ -659,12 +691,28 @@ pub async fn ensure_ready_cancellable(
     if !is_archive_entry(path) {
         return Ok(());
     }
+    spawn_ready(path, Urgency::Shown, stop).await
+}
+
+/// [`ensure_ready_cancellable`] for prefetch: display unpacks go first.
+pub async fn ensure_ready_in_background(path: &str, stop: &CancelSignal) -> CommandResult<()> {
+    if !is_archive_entry(path) {
+        return Ok(());
+    }
+    spawn_ready(path, Urgency::Background, Some(stop)).await
+}
+
+async fn spawn_ready(
+    path: &str,
+    urgency: Urgency,
+    stop: Option<&CancelSignal>,
+) -> CommandResult<()> {
     // The watch lives in the blocking task: a caller that stops awaiting may cancel only later.
     let watch = stop.map(wake_queues_on_cancel);
     let (path, stop) = (path.to_string(), stop.cloned());
     crate::blocking::spawn(move || {
         let _watch = watch;
-        ensure_ready_as(&path, Urgency::Shown, stop.as_ref())
+        ensure_ready_as(&path, urgency, Abort::of(stop.as_ref()))
     })
     .await
     .context("Archive task failed")?
@@ -691,12 +739,17 @@ fn wake_queues_on_cancel(stop: &CancelSignal) -> tokio_util::sync::DropGuard {
 /// [`ensure_ready`] for background work on a blocking thread (thumbnails, prefetch); display
 /// unpacks go first.
 pub fn ensure_ready_blocking(path: &str) -> CommandResult<()> {
-    ensure_ready_as(path, Urgency::Background, None)
+    ensure_ready_as(path, Urgency::Background, Abort::Never)
 }
 
-fn ensure_ready_as(path: &str, urgency: Urgency, stop: Option<&CancelSignal>) -> CommandResult<()> {
+/// [`ensure_ready_blocking`] that fails with [`ErrorCode::Cancelled`] once `abandoned` holds.
+pub fn ensure_ready_unless(path: &str, abandoned: &dyn Fn() -> bool) -> CommandResult<()> {
+    ensure_ready_as(path, Urgency::Background, Abort::Polled(abandoned))
+}
+
+fn ensure_ready_as(path: &str, urgency: Urgency, abort: Abort<'_>) -> CommandResult<()> {
     match locate_or_reopen(path)? {
-        Some((opened, slot)) => ready_entry(&opened, slot, urgency, stop),
+        Some((opened, slot)) => ready_entry(&opened, slot, urgency, abort),
         None => Ok(()),
     }
 }
@@ -712,13 +765,13 @@ fn ready_entry(
     opened: &Opened,
     slot: usize,
     urgency: Urgency,
-    stop: Option<&CancelSignal>,
+    abort: Abort<'_>,
 ) -> CommandResult<()> {
     opened.entries[slot].touch();
     if is_unpacked(opened, slot) {
         return Ok(());
     }
-    extract(opened, slot, urgency, stop)
+    extract(opened, slot, urgency, abort)
 }
 
 /// Checks the disk too: another program may clean the unpack directory.
@@ -756,7 +809,7 @@ pub fn hold_blocking(path: &str) -> CommandResult<EntryHold> {
         .or_insert_with(|| (path_compare_key(&directory), 0))
         .1 += 1;
     let hold = EntryHold(Some(key));
-    ensure_ready_as(path, Urgency::Shown, None)?;
+    ensure_ready_as(path, Urgency::Shown, Abort::Never)?;
     Ok(hold)
 }
 
@@ -784,43 +837,34 @@ fn reopen(path: &str) -> CommandResult<Option<(Arc<Opened>, usize)>> {
         .ok_or_else(|| lost(&"the archive has changed since it was opened"))
 }
 
-fn interrupted(stop: Option<&CancelSignal>) -> CommandResult<()> {
-    stop.map_or(Ok(()), CancelSignal::interrupted)
-}
-
-/// Fails the read once `stop` fires, which aborts the atomic write of an unpack.
+/// Fails the read once `abort` is raised, which aborts the atomic write of an unpack.
 struct Interruptible<'a, R> {
     inner: R,
-    stop: Option<&'a CancelSignal>,
+    abort: Abort<'a>,
 }
 
 impl<R: Read> Read for Interruptible<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.stop.is_some_and(CancelSignal::is_cancelled) {
+        if self.abort.raised() {
             return Err(std::io::Error::other("archive unpack cancelled"));
         }
         self.inner.read(buffer)
     }
 }
 
-fn extract(
-    opened: &Opened,
-    slot: usize,
-    urgency: Urgency,
-    stop: Option<&CancelSignal>,
-) -> CommandResult<()> {
+fn extract(opened: &Opened, slot: usize, urgency: Urgency, abort: Abort<'_>) -> CommandResult<()> {
     // Recheck under the queue: a waiting thread usually waited for this same entry.
-    let _turn = opened.gate.enter(urgency, stop)?;
+    let _turn = opened.gate.enter(urgency, abort)?;
     let mut zip = opened.zip.lock();
     if is_unpacked(opened, slot) {
         return Ok(());
     }
-    interrupted(stop)?;
+    abort.interrupted()?;
 
     let expected = &opened.entries[slot];
-    if opened.ready.write().remove(&slot)
-        && let Some(used) = opened.budget.used.lock().as_mut()
-    {
+    // Not in the condition below: eviction locks the budget first, then `ready`.
+    let disappeared = opened.ready.write().remove(&slot);
+    if disappeared && let Some(used) = opened.budget.used.lock().as_mut() {
         *used = used.saturating_sub(expected.size);
     }
     // Unpacked by an earlier open; the size check rejects an unrelated file of the same name.
@@ -861,12 +905,13 @@ fn extract(
     // The decompression stream can yield more than the declared size.
     let mut limited = Interruptible {
         inner: Read::take(&mut entry, MAX_ENTRY_BYTES),
-        stop,
+        abort,
     };
     let mut written = 0;
     write_file_atomic(&expected.destination, Durability::Buffered, |writer| {
         written = std::io::copy(&mut limited, writer).map_err(|e| {
-            interrupted(stop)
+            abort
+                .interrupted()
                 .err()
                 .unwrap_or_else(|| CommandError::from(e).context("Failed to unpack archive entry"))
         })?;
@@ -1062,12 +1107,12 @@ mod tests {
     fn a_shown_entry_is_unpacked_before_waiting_background_ones() {
         let gate = Arc::new(ExtractGate::default());
         let order = Arc::new(Mutex::new(Vec::new()));
-        let running = gate.enter(Urgency::Background, None);
+        let running = gate.enter(Urgency::Background, Abort::Never);
 
         let waiter = |urgency: Urgency| {
             let (gate, order) = (Arc::clone(&gate), Arc::clone(&order));
             std::thread::spawn(move || {
-                let _turn = gate.enter(urgency, None);
+                let _turn = gate.enter(urgency, Abort::Never);
                 order.lock().push(urgency);
             })
         };
@@ -1086,13 +1131,13 @@ mod tests {
     fn a_cancelled_waiter_leaves_the_queue_without_waiting_for_the_unpack() {
         let gate = Arc::new(ExtractGate::default());
         let running = gate
-            .enter(Urgency::Background, None)
+            .enter(Urgency::Background, Abort::Never)
             .expect("enter free queue");
         let stop = CancelSignal::new();
         let waiter = {
             let (gate, stop) = (Arc::clone(&gate), stop.clone());
             std::thread::spawn(move || {
-                gate.enter(Urgency::Shown, Some(&stop))
+                gate.enter(Urgency::Shown, Abort::Signal(&stop))
                     .map(drop)
                     .map_err(|error| error.code())
             })
@@ -1101,6 +1146,33 @@ mod tests {
 
         stop.cancel();
         gate.wake();
+
+        assert_eq!(
+            waiter.join().expect("join waiter"),
+            Err(ErrorCode::Cancelled)
+        );
+        drop(running);
+    }
+
+    #[test]
+    fn a_background_waiter_nobody_needs_leaves_the_queue_by_itself() {
+        let gate = Arc::new(ExtractGate::default());
+        let running = gate
+            .enter(Urgency::Background, Abort::Never)
+            .expect("enter free queue");
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let (gate, abandoned) = (Arc::clone(&gate), Arc::clone(&abandoned));
+            std::thread::spawn(move || {
+                let abandoned = || abandoned.load(Ordering::Relaxed);
+                gate.enter(Urgency::Background, Abort::Polled(&abandoned))
+                    .map(drop)
+                    .map_err(|error| error.code())
+            })
+        };
+        gate.await_waiters(1);
+
+        abandoned.store(true, Ordering::Relaxed);
 
         assert_eq!(
             waiter.join().expect("join waiter"),

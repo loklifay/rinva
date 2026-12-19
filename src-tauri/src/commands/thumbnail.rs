@@ -1679,8 +1679,10 @@ fn first_miss_step(
     if matches!(unfinished, UnfinishedFile::Defer) && is_being_written(&miss.path) {
         return MissStep::Settled(Some(ThumbOutcome::Deferred));
     }
-    if let Err(error) = crate::archive::ensure_ready_blocking(&miss.path) {
-        return MissStep::Settled(Some(ThumbOutcome::Fail(error.to_string())));
+    match crate::archive::ensure_ready_unless(&miss.path, &|| turn.abandoned()) {
+        Ok(()) => {}
+        Err(error) if error.code() == ErrorCode::Cancelled => return MissStep::Settled(None),
+        Err(error) => return MissStep::Settled(Some(ThumbOutcome::Fail(error.to_string()))),
     }
     match begin_thumbnail(&miss.path, width, height) {
         ThumbStep::Done(result) => MissStep::Settled(Some(into_outcome(remember_result(
