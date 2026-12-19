@@ -50,41 +50,64 @@ pub(crate) struct CarriedMetadata {
 /// RAW frames ([`raw_frame`]) and SVG come without metadata.
 pub(crate) fn read(path: &str) -> CommandResult<PixelSource> {
     let ext = container_ext(path);
-    if is_raw_format(&ext) {
-        return Ok(PixelSource {
-            image: raw_frame(path)?,
-            metadata: CarriedMetadata::default(),
-        });
-    }
     if ext == "jxl" {
         let file = std::fs::File::open(path).context("Failed to open JXL file")?;
         return read_jxl(path, file);
     }
-    if let Some(image) = crate::commands::image::foreign_codec_frame(path, &ext) {
-        let image = image?;
+    if let Some(image) = routed_frame(path, &ext) {
         return Ok(PixelSource {
-            image,
-            metadata: foreign_codec_metadata(path, &ext).unwrap_or_default(),
-        });
-    }
-    if ext == "png" && has_separate_default_image(path) {
-        return Ok(PixelSource {
-            image: crate::frames::extract_frame(path, 0)?,
+            image: image?,
             metadata: read_metadata(path),
         });
     }
-    if let Ok((reader, _)) = sniffed_reader(path)
-        && let Ok((decoder, (orientation, metadata))) =
-            decoder_with_tags(reader, decode_limits(), |decoder| carried_by(path, decoder))
-        && let Ok(mut image) = DynamicImage::from_decoder(decoder)
-    {
-        image.apply_orientation(orientation);
-        return Ok(PixelSource { image, metadata });
+    let (image, metadata) = match decoded_upright(path, |decoder| carried_by(path, decoder)) {
+        Some(decoded) => decoded,
+        None => (try_decode_with_formats(path)?, CarriedMetadata::default()),
+    };
+    Ok(PixelSource { image, metadata })
+}
+
+/// The frame of [`read`] without looking for its metadata.
+pub(crate) fn read_pixels(path: &str) -> CommandResult<DynamicImage> {
+    let ext = container_ext(path);
+    if ext == "jxl" {
+        return crate::commands::image::jxl_frame(path);
     }
-    Ok(PixelSource {
-        image: try_decode_with_formats(path)?,
-        metadata: CarriedMetadata::default(),
-    })
+    if let Some(image) = routed_frame(path, &ext) {
+        return image;
+    }
+    let orientation = |decoder: &mut dyn ImageDecoder| {
+        let orientation = decoder.orientation();
+        (orientation.unwrap_or(Orientation::NoTransforms), ())
+    };
+    match decoded_upright(path, orientation) {
+        Some((image, ())) => Ok(image),
+        None => try_decode_with_formats(path),
+    }
+}
+
+/// The frame of a file whose pixels do not come from the `image` decoder of the whole file.
+fn routed_frame(path: &str, ext: &str) -> Option<CommandResult<DynamicImage>> {
+    if is_raw_format(ext) {
+        return Some(raw_frame(path));
+    }
+    if ext == "png" && has_separate_default_image(path) {
+        return Some(crate::frames::extract_frame(path, 0));
+    }
+    crate::commands::image::foreign_codec_frame(path, ext)
+}
+
+/// The frame turned by the orientation `read_tags` returns, and the rest of its answer.
+fn decoded_upright<T>(
+    path: &str,
+    read_tags: impl FnOnce(&mut dyn ImageDecoder) -> (Orientation, T),
+) -> Option<(DynamicImage, T)> {
+    let (reader, _) = sniffed_reader(path).ok()?;
+    let (decoder, (orientation, tags)) =
+        decoder_with_tags(reader, decode_limits(), read_tags).ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some((image, tags))
 }
 
 /// Whether the PNG is an animation whose `IDAT` image is only a fallback, never shown.
@@ -1255,6 +1278,34 @@ mod tests {
         let with_thumbnail = exif_with_thumbnail(&[]);
         for length in 0..with_thumbnail.len() {
             let _ = upright_exif(with_thumbnail[..length].to_vec());
+        }
+    }
+
+    #[test]
+    fn pixels_alone_match_the_frame_read_with_its_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frame =
+            image::RgbImage::from_fn(6, 4, |x, y| image::Rgb([x as u8 * 40, y as u8 * 60, 90]));
+        for (name, format) in [
+            ("turned.jpg", ImageFormat::Jpeg),
+            ("turned.png", ImageFormat::Png),
+        ] {
+            let path = dir.path().join(name);
+            let metadata = CarriedMetadata {
+                exif: Some(sample_exif()),
+                ..CarriedMetadata::default()
+            };
+            let mut file = std::fs::File::create(&path).expect("create source");
+            metadata
+                .encode(&DynamicImage::ImageRgb8(frame.clone()), format, &mut file)
+                .expect("encode source");
+            drop(file);
+            let path = path.to_string_lossy();
+
+            let pixels = read_pixels(&path).expect("read pixels");
+
+            assert_eq!((pixels.width(), pixels.height()), (4, 6), "{name}");
+            assert_eq!(pixels, read(&path).expect("read source").image, "{name}");
         }
     }
 

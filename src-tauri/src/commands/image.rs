@@ -7,7 +7,7 @@ use crate::frame_geometry::{header_dimensions, oriented_dimensions};
 use crate::models::ImageData;
 use crate::utils::{
     MAX_IMAGE_DIMENSIONS, container_ext, dimensions_too_large, exceeds_max_dimensions, ext_of,
-    is_raw_format, output_format, sniffed_reader, try_decode_with_formats,
+    is_raw_format, output_format, sniffed_reader,
 };
 use image::ImageReader;
 use image::metadata::Orientation;
@@ -746,7 +746,7 @@ fn page_frame(path: &str, frame: u32, stop: Option<&StopToken>) -> CommandResult
 }
 
 pub(crate) fn decode_oriented(path: &str) -> CommandResult<DynamicImage> {
-    crate::pixel_source::read(path).map(|source| source.image)
+    crate::pixel_source::read_pixels(path)
 }
 
 /// An SVG tree and the dimensions the viewer shows it at: the logical size reduced to
@@ -957,25 +957,6 @@ fn is_browser_native(ext: &str) -> bool {
     BROWSER_NATIVE_EXTENSIONS.contains(&ext)
 }
 
-/// Decode of a format the WebView cannot show, turned upright here: the re-encoded copy carries
-/// no EXIF. Crop, rotation and saving read the same upright frame through [`decode_oriented`].
-fn recoded_frame(path: &str) -> CommandResult<DynamicImage> {
-    let (mut reader, _) = sniffed_reader(path)?;
-    reader.limits(crate::utils::decode_limits());
-    let mut decoder = reader.into_decoder();
-    let orientation = decoder
-        .as_mut()
-        .ok()
-        .and_then(|decoder| decoder.orientation().ok())
-        .unwrap_or(Orientation::NoTransforms);
-    let mut image = match decoder.and_then(DynamicImage::from_decoder) {
-        Ok(image) => image,
-        Err(_) => return try_decode_with_formats(path),
-    };
-    image.apply_orientation(orientation);
-    Ok(image)
-}
-
 /// Load of the startup preheat, which takes no memory share.
 fn load_image_sync(path: &str) -> CommandResult<ImageData> {
     load_image_with(path, 0, ProfilePolicy::Apply, &DecodeTicket::prepaid())
@@ -1012,7 +993,7 @@ enum FrameRoute {
         width: u32,
         height: u32,
     },
-    /// A re-encoded copy, turned upright by [`recoded_frame`]. Dimensions come from the header if
+    /// A re-encoded copy, turned upright, as it carries no EXIF. Dimensions come from the header if
     /// it was readable, before the turn.
     Recoded {
         dimensions: Option<(u32, u32)>,
@@ -1110,9 +1091,8 @@ impl FrameRoute {
             Self::Raw => crate::pixel_source::raw_frame(path),
             #[cfg(target_os = "windows")]
             Self::Heif | Self::Avif => wic_frame(path, ext),
-            Self::Browser { .. } => decode_oriented(path),
+            Self::Browser { .. } | Self::Recoded { .. } => decode_oriented(path),
             Self::Oversized { width, height } => oversized_frame(path, width, height),
-            Self::Recoded { .. } => recoded_frame(path),
         }
     }
 }
@@ -2222,7 +2202,6 @@ mod tests {
             };
             writer = write_page(writer, &page, &tags).expect("write page");
         }
-        drop(writer);
         std::fs::write(&path, encoded.into_inner()).expect("write tiff");
         let file = path.to_str().expect("path to str");
 
