@@ -214,6 +214,37 @@ fn entries_differing_only_in_case_unpack_into_separate_files() {
     }
 }
 
+/// `source.txt` is the file in the unpack directory that names the archive.
+#[test]
+fn a_file_named_as_a_directory_of_other_pages_unpacks_beside_them() {
+    let pages = [
+        ("a.png", png([200, 0, 0, 255])),
+        ("a.png/01.png", png([0, 0, 200, 255])),
+        ("source.txt/02.png", png([0, 200, 0, 255])),
+    ];
+    let mut expected: Vec<Vec<u8>> = pages.iter().map(|(_, bytes)| bytes.clone()).collect();
+    expected.sort();
+
+    for reversed in [false, true] {
+        let fixture = fixture("book.cbz", &pages);
+        for pass in ["first open", "repeated open"] {
+            let mut entries = open(&fixture);
+            if reversed {
+                entries.reverse();
+            }
+            let mut shown: Vec<Vec<u8>> = entries
+                .iter()
+                .map(|entry| {
+                    rinva_lib::archive::ensure_ready_blocking(&entry.path).expect("unpack entry");
+                    std::fs::read(&entry.path).expect("read unpacked entry")
+                })
+                .collect();
+            shown.sort();
+            assert!(shown == expected, "{pass}: every page must be readable");
+        }
+    }
+}
+
 /// The thumbnail cache key uses size and date, so they must match before and after unpacking.
 #[test]
 fn entry_size_and_date_are_known_before_unpacking() {

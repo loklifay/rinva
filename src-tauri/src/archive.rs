@@ -372,13 +372,28 @@ struct Candidate {
     size: u64,
 }
 
-/// Path for an entry whose unpack path is taken (ZIP allows `A.png` and `a.png`, Windows does
-/// not): a `~index` directory, with paths in `natural` skipped.
+fn directories_above<'a>(
+    destinations: impl IntoIterator<Item = &'a PathBuf>,
+    root: &Path,
+) -> HashSet<String> {
+    let mut directories = HashSet::new();
+    for destination in destinations {
+        for directory in destination.ancestors().skip(1) {
+            if directory == root || !directories.insert(path_compare_key(directory)) {
+                break;
+            }
+        }
+    }
+    directories
+}
+
+/// Path for an entry whose unpack path is taken: a `~index` directory, with paths in `reserved`
+/// skipped. ZIP allows `A.png` beside `a.png` and `a.png` beside `a.png/01.png`, Windows does not.
 fn collision_destination(
     root: &Path,
     index: usize,
     file_name: &str,
-    natural: &HashSet<String>,
+    reserved: &HashSet<String>,
     claimed: &mut HashSet<String>,
 ) -> (PathBuf, String) {
     let mut attempt = 0usize;
@@ -390,7 +405,7 @@ fn collision_destination(
         };
         let destination = root.join(directory).join(file_name);
         let key = path_compare_key(&destination);
-        if !natural.contains(&key) && claimed.insert(key.clone()) {
+        if !reserved.contains(&key) && claimed.insert(key.clone()) {
             return (destination, key);
         }
         attempt += 1;
@@ -477,10 +492,17 @@ pub fn open_with_limit(
         candidate.destination = root.join(&candidate.destination);
     }
 
-    let natural: HashSet<String> = candidates
-        .iter()
-        .map(|candidate| path_compare_key(&candidate.destination))
-        .collect();
+    let marker = root.join(SOURCE_MARKER);
+    let directories = directories_above(
+        candidates.iter().map(|candidate| &candidate.destination),
+        &root,
+    );
+    let mut reserved = directories.clone();
+    reserved.extend(
+        candidates
+            .iter()
+            .map(|candidate| path_compare_key(&candidate.destination)),
+    );
     let mut claimed = HashSet::with_capacity(candidates.len());
     let mut entries = Vec::with_capacity(candidates.len());
     let mut images = Vec::with_capacity(candidates.len());
@@ -493,9 +515,12 @@ pub fn open_with_limit(
             size,
         } = candidate;
         let mut key = path_compare_key(&destination);
-        if !claimed.insert(key.clone()) {
+        if directories.contains(&key)
+            || crate::utils::is_within(&destination, &marker)
+            || !claimed.insert(key.clone())
+        {
             (destination, key) =
-                collision_destination(&root, index, &file_name, &natural, &mut claimed);
+                collision_destination(&root, index, &file_name, &reserved, &mut claimed);
         }
 
         images.push(ImageEntry {
