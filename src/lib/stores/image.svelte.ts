@@ -85,15 +85,15 @@ let activeLoad: InFlightLoad | null = null;
 
 /**
  * A forced load skips the cache but joins one in flight at the same revision, since both
- * the watcher and the writer request a reread after an edit.
+ * the watcher and the writer request a reread after an edit. A rebuild joins none.
  */
-function fetchImage(path: string, force: boolean): InFlightLoad {
+function fetchImage(path: string, force: boolean, rebuild: boolean): InFlightLoad {
     const revision = revisionOf(path);
     const existing = inFlightLoads.get(path);
-    if (existing && (!force || existing.revision === revision)) return existing;
+    if (existing && !rebuild && (!force || existing.revision === revision)) return existing;
 
     const requestId = nextBatchId();
-    const promise = loadImage(path, requestId);
+    const promise = loadImage(path, requestId, rebuild);
     const entry = { path, promise, revision, requestId };
     inFlightLoads.set(path, entry);
 
@@ -546,8 +546,8 @@ function createImageStore() {
         },
 
         /**
-         * A decode failure from `<img>`, such as a truncated file. A frame from the
-         * trimmed render cache is rebuilt once before the failure is shown.
+         * A decode failure from `<img>`, such as a truncated file. A missing or damaged file of
+         * the render cache is rebuilt once before the failure is shown.
          */
         setDecodeError(src: string | null, message: string) {
             if (!src || src !== state.data) return;
@@ -555,7 +555,7 @@ function createImageStore() {
             if (path && path !== rebuiltPath && imageCache.get(path)?.data === src) {
                 rebuiltPath = path;
                 imageCache.delete(path);
-                void this.load(path, { force: true });
+                void this.load(path, { rebuild: true });
                 return;
             }
             state.error = message;
@@ -572,8 +572,9 @@ function createImageStore() {
         },
 
         /** Re-requesting the shown file resets nothing; after a failure it retries. */
-        async load(path: string, opts?: { force?: boolean }) {
-            const force = opts?.force ?? false;
+        async load(path: string, opts?: { force?: boolean; rebuild?: boolean }) {
+            const rebuild = opts?.rebuild ?? false;
+            const force = rebuild || (opts?.force ?? false);
             if (!force && path === requestedPath && !state.error) return;
 
             const token = ++loadToken;
@@ -592,7 +593,7 @@ function createImageStore() {
                 if (result) {
                     follow(null);
                 } else {
-                    entry = fetchImage(path, force);
+                    entry = fetchImage(path, force, rebuild);
                     follow(entry);
                     result = await entry.promise;
 

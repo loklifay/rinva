@@ -3,11 +3,16 @@ import type { ImageData, ThumbnailResult } from '#lib/types/index.js';
 import { withAssetSrc } from './asset';
 
 /**
- * `requestId` comes from `nextBatchId()`; `cancelBatch` uses it to abort a stale load
- * before decoding, which then fails with `cancelled`.
+ * `requestId` comes from `nextBatchId()`. `cancelBatch` uses it to abort a stale load before
+ * decoding, which then fails with `cancelled`. `rebuild` skips a ready render that the WebView
+ * failed to show.
  */
-export async function loadImage(path: string, requestId?: number): Promise<ImageData> {
-    return withAssetSrc(await invoke<ImageData>('load_image', { path, requestId }));
+export async function loadImage(
+    path: string,
+    requestId?: number,
+    rebuild: boolean = false
+): Promise<ImageData> {
+    return withAssetSrc(await invoke<ImageData>('load_image', { path, requestId, rebuild }));
 }
 
 /**

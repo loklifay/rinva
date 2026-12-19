@@ -340,9 +340,11 @@ impl RenderIdentity {
         })
     }
 
-    /// The ready frame or a new render from `render`, at most one per key at a time.
+    /// The ready frame or a new render from `render`, at most one per key at a time. A
+    /// ticket with [`DecodeTicket::rebuild`] always renders.
     fn ready_or_render(
         &self,
+        ticket: &DecodeTicket,
         format: String,
         render: impl FnOnce() -> CommandResult<Rendered>,
     ) -> CommandResult<ImageData> {
@@ -350,7 +352,7 @@ impl RenderIdentity {
         let turn = Arc::clone(RENDERS_IN_FLIGHT.lock().entry(key).or_default());
         let result = {
             let _turn = turn.lock();
-            match self.ready() {
+            match ticket.reusable(self) {
                 Some(ready) => Ok(ready),
                 None => render().and_then(|rendered| {
                     let published = self.publish(&rendered.image, rendered.icc, format);
@@ -823,20 +825,26 @@ async fn preheated_result(path: &str, handle: PreheatHandle) -> Option<CommandRe
     (revision == Some(current)).then_some(result)
 }
 
+/// `rebuild` renders the frame anew, for a render cache file the WebView failed to show.
 #[tauri::command]
 pub async fn load_image(
     path: String,
     request_id: Option<u64>,
+    rebuild: Option<bool>,
     preheat: tauri::State<'_, PreheatState>,
     cancel: tauri::State<'_, crate::commands::cancel::BatchCancelState>,
 ) -> CommandResult<ImageData> {
     let guard = request_id.map(|id| cancel.begin(id));
-    let stop = guard.as_ref().map_or_else(
-        Default::default,
-        crate::commands::cancel::CancelGuard::signal,
-    );
-    let preheated = take_preheated(&preheat, &path);
-    load_shown_image(path, preheated, stop, LOAD_IMAGE_TIMEOUT).await
+    let stop = guard
+        .as_ref()
+        .map(crate::commands::cancel::CancelGuard::signal);
+    let rebuild = rebuild.unwrap_or(false);
+    let ticket = DecodeTicket {
+        rebuild,
+        ..DecodeTicket::viewer(stop)
+    };
+    let preheated = take_preheated(&preheat, &path).filter(|_| !rebuild);
+    load_shown_image(path, preheated, ticket, LOAD_IMAGE_TIMEOUT).await
 }
 
 /// Covers the whole load: archive unpack, a preheat started at launch and the decode.
@@ -844,14 +852,15 @@ const LOAD_IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 
 type PreheatHandle = tauri::async_runtime::JoinHandle<Preheated>;
 
-/// [`load_image`] after its registration: `stop` and `timeout` bound every step, and the timeout
-/// raises `stop` for the blocking work still running.
+/// [`load_image`] after its registration: the ticket's cancellation and `timeout` bound every
+/// step, and the timeout cancels the blocking work still running.
 async fn load_shown_image(
     path: String,
     preheated: Option<PreheatHandle>,
-    stop: crate::commands::cancel::CancelSignal,
+    mut ticket: DecodeTicket,
     timeout: std::time::Duration,
 ) -> CommandResult<ImageData> {
+    let stop = ticket.stop.get_or_insert_default().clone();
     let shown = async {
         crate::archive::ensure_ready_cancellable(&path, Some(&stop)).await?;
         if let Some(handle) = preheated
@@ -859,7 +868,6 @@ async fn load_shown_image(
         {
             return result;
         }
-        let ticket = DecodeTicket::viewer(Some(stop.clone()));
         let path = path.clone();
         crate::blocking::spawn(move || load_image_with(&path, 0, ProfilePolicy::Apply, &ticket))
             .await
@@ -968,8 +976,7 @@ fn recoded_frame(path: &str) -> CommandResult<DynamicImage> {
     Ok(image)
 }
 
-/// Load whose memory is already paid by the caller: prefetch pays [`PREFETCH_MEMORY`], and the
-/// startup preheat decodes a single frame.
+/// Load of the startup preheat, which takes no memory share.
 fn load_image_sync(path: &str) -> CommandResult<ImageData> {
     load_image_with(path, 0, ProfilePolicy::Apply, &DecodeTicket::prepaid())
 }
@@ -1137,7 +1144,10 @@ fn load_image_routed(
     let named = ext_of(path);
     let early =
         (frame > 0 || !may_show_source(&named)).then(|| RenderIdentity::frame(path, frame, policy));
-    if let Some(ready) = early.as_ref().and_then(RenderIdentity::ready) {
+    if let Some(ready) = early
+        .as_ref()
+        .and_then(|identity| ticket.reusable(identity))
+    {
         return Ok(ready);
     }
     let ext = container_ext(path);
@@ -1178,7 +1188,7 @@ fn load_image_routed(
     };
 
     let identity = early.unwrap_or_else(|| RenderIdentity::frame(path, frame, policy));
-    identity.ready_or_render(format, || {
+    identity.ready_or_render(ticket, format, || {
         let memory = ticket.admit(path, frame)?;
         let image = route.decode(path, &ext, ticket.stop_token().as_ref())?;
         ticket.interrupted()?;
@@ -1331,6 +1341,7 @@ fn load_svg_sync(path: &str, ticket: &DecodeTicket) -> CommandResult<ImageData> 
 
     if file_size > VECTOR_MAX_BYTES {
         return RenderIdentity::new("svg", path, format_args!("")).ready_or_render(
+            ticket,
             "svg".to_string(),
             || {
                 let svg = ViewerSvg::read(path)?;
@@ -1425,7 +1436,7 @@ fn transform_image_sync(
     } = transform;
 
     // Without the profile the rotation would change colors too.
-    identity.ready_or_render(ext_of(path), || {
+    identity.ready_or_render(ticket, ext_of(path), || {
         let memory = ticket.admit(path, frame)?;
         let image = crate::utils::apply_view_transform(
             editable_frame(path, frame, ticket.stop_token().as_ref())?,
@@ -1518,6 +1529,8 @@ fn acquire_memory_until_cancelled(
 struct DecodeTicket {
     budget: DecodeBudget,
     stop: Option<crate::commands::cancel::CancelSignal>,
+    /// Ready renders are not reused: the caller found one broken, which its length does not tell.
+    rebuild: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1535,6 +1548,7 @@ impl DecodeTicket {
         Self {
             budget: DecodeBudget::Prepaid,
             stop: None,
+            rebuild: false,
         }
     }
 
@@ -1542,6 +1556,7 @@ impl DecodeTicket {
         Self {
             budget: DecodeBudget::Prefetch(paid_mib),
             stop: Some(stop),
+            rebuild: false,
         }
     }
 
@@ -1549,7 +1564,15 @@ impl DecodeTicket {
         Self {
             budget: DecodeBudget::Viewer,
             stop,
+            rebuild: false,
         }
+    }
+
+    fn reusable(&self, identity: &RenderIdentity) -> Option<ImageData> {
+        if self.rebuild {
+            return None;
+        }
+        identity.ready()
     }
 
     fn interrupted(&self) -> CommandResult<()> {
@@ -2910,7 +2933,7 @@ mod tests {
         let timed_out = tauri::async_runtime::block_on(load_shown_image(
             path.clone(),
             stuck(),
-            crate::commands::cancel::CancelSignal::new(),
+            DecodeTicket::viewer(None),
             std::time::Duration::from_millis(50),
         ));
         assert_eq!(
@@ -2923,13 +2946,40 @@ mod tests {
         let cancelled = tauri::async_runtime::block_on(load_shown_image(
             path,
             stuck(),
-            stop,
+            DecodeTicket::viewer(Some(stop)),
             std::time::Duration::from_secs(60),
         ));
         assert_eq!(
             cancelled.map_err(|e| e.code()).err(),
             Some(ErrorCode::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_rebuild_replaces_a_ready_render_with_broken_bytes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("shown.tiff");
+        write_flat_tiff(&path, [255, 255, 255]);
+        let file = path.to_str().expect("path to str");
+        let load = |rebuild| {
+            let ticket = DecodeTicket {
+                rebuild,
+                ..DecodeTicket::viewer(None)
+            };
+            let shown =
+                load_image_with(file, 0, ProfilePolicy::Apply, &ticket).expect("load frame");
+            cached_path(&shown.data)
+        };
+
+        let render = load(false);
+        let length = std::fs::metadata(&render).expect("render metadata").len();
+        let zeros = vec![0u8; usize::try_from(length).expect("length")];
+        std::fs::write(&render, zeros).expect("break render");
+        assert_eq!(load(false), render);
+        assert!(image::open(&render).is_err());
+
+        assert_eq!(load(true), render);
+        assert!(image::open(&render).is_ok());
     }
 
     #[test]
@@ -2941,7 +2991,7 @@ mod tests {
             let shown = tauri::async_runtime::block_on(load_shown_image(
                 file.clone(),
                 Some(tauri::async_runtime::spawn(async { preheated })),
-                crate::commands::cancel::CancelSignal::new(),
+                DecodeTicket::viewer(None),
                 LOAD_IMAGE_TIMEOUT,
             ))
             .expect("load");

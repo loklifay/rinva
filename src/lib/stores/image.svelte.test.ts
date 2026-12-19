@@ -358,7 +358,7 @@ describe('imageStore', () => {
         });
 
         describe('a frame the WebView cannot decode', () => {
-            it('a cached frame removed by the backend is rebuilt once', async () => {
+            it('a missing or damaged cached frame is rebuilt once', async () => {
                 mockLoadImage
                     .mockResolvedValueOnce(frame('rendered-1'))
                     .mockResolvedValueOnce(frame('rendered-2'));
@@ -367,7 +367,10 @@ describe('imageStore', () => {
                 imageStore.setDecodeError('rendered-1', 'decode failed');
                 await vi.waitFor(() => expect(imageStore.state.loading).toBe(false));
 
-                expect(mockLoadImage).toHaveBeenCalledTimes(2);
+                expect(mockLoadImage.mock.calls.map(([, , rebuild]) => rebuild)).toEqual([
+                    false,
+                    true
+                ]);
                 expect(imageStore.state.data).toMatch(/^rendered-2\?t=/);
                 expect(imageStore.state.error).toBeNull();
             });
