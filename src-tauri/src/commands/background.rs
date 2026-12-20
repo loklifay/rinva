@@ -4,7 +4,7 @@
 use crate::commands::cancel::{BatchCancelState, CancelSignal};
 use crate::commands::file_ops::{ChosenDestination, ExistingDestination};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::ContentRevision;
+use crate::file_edit::{ContentRevision, FileRevision};
 use crate::models::image_info::ImageData;
 use crate::models::settings::{BackgroundRemovalProvider, InferenceDevice, LocalModelType};
 use crate::onnx_bridge;
@@ -800,6 +800,7 @@ pub async fn remove_background(
     model_type: Option<LocalModelType>,
     custom_model_path: Option<String>,
     device: Option<InferenceDevice>,
+    previewed: Option<FileRevision>,
     output_path: String,
     existing: Option<ExistingDestination>,
 ) -> CommandResult<ImageData> {
@@ -817,6 +818,7 @@ pub async fn remove_background(
     let request = RemovalRequest {
         id: request_id,
         source: path,
+        previewed,
         destination: output_path,
         existing: existing.unwrap_or(ExistingDestination::Refuse),
         cancel: signal.clone(),
@@ -830,6 +832,8 @@ pub async fn remove_background(
 pub struct RemovalRequest {
     pub id: u64,
     pub source: String,
+    /// The version the user saw cut out. Another one is refused before the provider is asked.
+    pub previewed: Option<FileRevision>,
     pub destination: String,
     pub existing: ExistingDestination,
     pub cancel: CancelSignal,
@@ -844,13 +848,16 @@ pub async fn remove_background_with(
     let RemovalRequest {
         id,
         source,
+        previewed,
         destination,
         existing,
         cancel,
     } = request;
     let cut_out = match held.take(id) {
         Some(cut_out) => cut_out,
-        None => std::sync::Arc::new(cut_out(source, destination.clone(), provider).await?),
+        None => {
+            std::sync::Arc::new(cut_out(source, previewed, destination.clone(), provider).await?)
+        }
     };
 
     let writing = std::sync::Arc::clone(&cut_out);
@@ -879,6 +886,7 @@ pub async fn remove_background_with(
 /// [`CutOut::write`] rechecks.
 async fn cut_out(
     source: String,
+    previewed: Option<FileRevision>,
     destination: String,
     provider: impl AsyncFnOnce(DynamicImage) -> CommandResult<image::RgbaImage>,
 ) -> CommandResult<CutOut> {
@@ -889,7 +897,17 @@ async fn cut_out(
         crate::commands::file_ops::refuse_frame_loss_early(&path, &destination)?;
         let revision = ContentRevision::read(&path)?;
         let pixels = crate::pixel_source::read(&path).context("Failed to open image")?;
-        Ok::<_, CommandError>((pixels, revision))
+        let source = Path::new(&path);
+        if let Some(previewed) = previewed
+            && previewed != FileRevision::of(source)?
+        {
+            return Err(CommandError::new(
+                ErrorCode::FileChanged,
+                format!("{path} changed after its preview"),
+            )
+            .with("name", crate::file_edit::file_name_param(source)));
+        }
+        Ok((pixels, revision))
     })
     .await
     .context("Task failed")??;
@@ -912,6 +930,13 @@ async fn cut_out(
     .context("Task failed")?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutOutPreview {
+    pub data: String,
+    pub revision: FileRevision,
+}
+
 /// Default and minimum preview side. The minimum keeps the cut-out boundary still visible.
 const DEFAULT_PREVIEW_SIZE: u32 = 800;
 const MIN_PREVIEW_SIZE: u32 = 64;
@@ -928,7 +953,7 @@ pub async fn preview_remove_background(
     custom_model_path: Option<String>,
     device: Option<InferenceDevice>,
     max_preview_size: Option<u32>,
-) -> CommandResult<String> {
+) -> CommandResult<CutOutPreview> {
     crate::archive::ensure_ready(&path).await?;
 
     let cancel = cancel_state.begin(request_id);
@@ -938,7 +963,9 @@ pub async fn preview_remove_background(
         .clamp(MIN_PREVIEW_SIZE, crate::utils::MAX_IMAGE_DIMENSIONS);
 
     let token = cancel.token();
-    let preview_img = crate::blocking::spawn(move || -> CommandResult<DynamicImage> {
+    let (preview_img, revision) = crate::blocking::spawn(move || {
+        // Taken before the pixels, so a race refuses the save instead of missing the change.
+        let revision = FileRevision::of(Path::new(&path))?;
         let img = preview_frame(&path, max_size)?;
         if token.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CommandError::new(
@@ -947,12 +974,13 @@ pub async fn preview_remove_background(
             ));
         }
         let (width, height) = img.dimensions();
-        Ok(match preview_size(width, height, max_size) {
+        let fitted = match preview_size(width, height, max_size) {
             Some((new_w, new_h)) => {
                 img.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle)
             }
             None => img,
-        })
+        };
+        Ok((fitted, revision))
     })
     .await
     .context("Task failed")??;
@@ -968,7 +996,12 @@ pub async fn preview_remove_background(
 
     crate::blocking::spawn(move || {
         let png = encode_cut_out(result_rgba, &CarriedMetadata::default())?;
-        crate::commands::image::save_bytes_to_cache(&png, xxhash_rust::xxh3::xxh3_64(&png), "png")
+        let data = crate::commands::image::save_bytes_to_cache(
+            &png,
+            xxhash_rust::xxh3::xxh3_64(&png),
+            "png",
+        )?;
+        Ok(CutOutPreview { data, revision })
     })
     .await
     .context("Task failed")?

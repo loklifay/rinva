@@ -30,6 +30,11 @@ export function isFileOutdated(error: unknown): boolean {
     return isBackendError(error) && error.code === 'file.outdated';
 }
 
+/** The file changed since it was read or previewed, so the result was not written. */
+export function isFileChanged(error: unknown): boolean {
+    return isBackendError(error) && error.code === 'file.changed';
+}
+
 /**
  * The name is free, but a carried `<stem>.xmp` would be shared with another image, named in
  * `params.name`. Only another name resolves it.

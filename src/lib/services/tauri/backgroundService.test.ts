@@ -35,6 +35,7 @@ describe('background removal', () => {
             requestId: 1,
             path: 'C:/a.jpg',
             provider: 'local',
+            previewed: '1.2.3.4',
             outputPath: 'C:/a_nobg.png'
         });
 
@@ -42,7 +43,7 @@ describe('background removal', () => {
     });
 
     it('reports nothing for a preview', async () => {
-        mockedInvoke.mockResolvedValue('cache.png');
+        mockedInvoke.mockResolvedValue({ data: 'cache.png', revision: '1.2.3.4' });
         await previewRemoveBackground({ requestId: 1, path: 'C:/a.jpg', provider: 'local' });
 
         expect(reported).toEqual([]);

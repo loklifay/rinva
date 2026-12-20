@@ -17,7 +17,8 @@
         releaseRemovedBackground,
         removeBackground,
         listDownloadedModels,
-        isLocalProcessingAvailable
+        isLocalProcessingAvailable,
+        type CutOutPreview
     } from '#lib/services/tauri/backgroundService.js';
     import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
     import {
@@ -36,7 +37,7 @@
     import { createListeners } from '#lib/services/listeners.js';
     import { logError } from '#lib/services/diagnostics.js';
     import { toast } from '#lib/stores/toast.svelte.js';
-    import { errorText, isCancelled } from '#lib/errors.js';
+    import { errorText, isCancelled, isFileChanged } from '#lib/errors.js';
     import type { BackgroundRemovalProvider, InferenceDevice } from '#lib/types/settings.js';
 
     interface Props {
@@ -47,7 +48,7 @@
 
     let processing = $state(false);
     let error = $state('');
-    let preview = $state<{ data: string; params: RemovalParams } | null>(null);
+    let preview = $state<(CutOutPreview & { params: RemovalParams }) | null>(null);
     let showProcessed = $state(false);
     let downloadedModels = $state<{ id: string; name: string; localPath?: string | null }[]>([]);
     let localAvailable = $state<boolean | null>(null);
@@ -231,7 +232,7 @@
             });
 
             if (closed) return;
-            preview = { data: result, params };
+            preview = { ...result, params };
             showProcessed = true;
         } catch (e) {
             if (closed) return;
@@ -247,8 +248,8 @@
 
     async function handleSaveAs() {
         const currentImage = galleryStore.currentImage;
-        const params = previewData !== null ? preview?.params : undefined;
-        if (!currentImage || !params) return;
+        if (!currentImage || !preview || previewData === null) return;
+        const { params, revision: previewed } = preview;
 
         processing = true;
         error = '';
@@ -269,7 +270,13 @@
                     params.path,
                     destination,
                     (target, existing) =>
-                        removeBackground({ ...params, requestId, outputPath: target, existing })
+                        removeBackground({
+                            ...params,
+                            requestId,
+                            previewed,
+                            outputPath: target,
+                            existing
+                        })
                 );
 
                 if (closed || !removed) return;
@@ -277,6 +284,8 @@
                 toast.success($t('toast.backgroundRemoved'));
             }
         } catch (e) {
+            // The preview shows a picture the file no longer holds.
+            if (isFileChanged(e)) preview = null;
             if (!isCancelled(e)) {
                 error = errorText(e);
                 toast.error($t('toast.backgroundRemovalFailed'));

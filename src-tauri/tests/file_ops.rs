@@ -3441,6 +3441,7 @@ fn removal(source: &Path, destination: &Path, existing: ExistingDestination) -> 
     RemovalRequest {
         id: 1,
         source: source.to_string_lossy().to_string(),
+        previewed: None,
         destination: destination.to_string_lossy().to_string(),
         existing,
         cancel: CancelSignal::new(),
@@ -3494,6 +3495,40 @@ async fn background_removal_reports_the_size_of_the_provider_result() {
 
     assert_eq!((result.width, result.height), (10, 20));
     assert_eq!(decoded_facts(&dest).0, (10, 20));
+}
+
+#[tokio::test]
+async fn background_removal_of_a_source_replaced_after_its_preview_is_refused() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    let dest = dir.path().join("photo_nobg.png");
+    let previewed = FileRevision::of(&source).expect("revision");
+    std::fs::remove_file(&source).expect("remove source");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255]))
+        .save(&source)
+        .expect("replace source");
+    let asked = std::sync::atomic::AtomicBool::new(false);
+
+    let error = remove_background_with(
+        &HeldCutOut::default(),
+        RemovalRequest {
+            previewed: Some(previewed),
+            ..removal(&source, &dest, ExistingDestination::Refuse)
+        },
+        async |frame| {
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(frame.to_rgba8())
+        },
+    )
+    .await
+    .expect_err("another picture than the previewed one must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileChanged);
+    assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!dest.exists());
 }
 
 /// A cloud request is paid, so the answer to a name conflict must not repeat it.

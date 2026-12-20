@@ -241,6 +241,7 @@ async fn background_removal_over_the_original_keeps_a_rotation_saved_meanwhile()
         RemovalRequest {
             id: 1,
             source: path.clone(),
+            previewed: None,
             destination: path.clone(),
             existing: overwrite,
             cancel: rinva_lib::commands::cancel::CancelSignal::new(),

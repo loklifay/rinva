@@ -7,7 +7,7 @@ import type {
     InferenceDevice
 } from '#lib/types/settings.js';
 import type { ImageData } from '#lib/types/index.js';
-import type { ExistingDestination } from './fileService';
+import type { ExistingDestination, FileRevision } from './fileService';
 
 export type { ImageData };
 
@@ -31,7 +31,14 @@ export interface CutOutOptions {
     device?: InferenceDevice;
 }
 
+export interface CutOutPreview {
+    data: string;
+    revision: FileRevision;
+}
+
 export interface RemoveBackgroundOptions extends CutOutOptions {
+    /** Version the user saw. Another one fails with `file.changed`. */
+    previewed: FileRevision;
     outputPath: string;
     /** What writing to `outputPath` does with a file already there, `refuse` when omitted. */
     existing?: ExistingDestination;
@@ -58,6 +65,7 @@ export async function removeBackground(options: RemoveBackgroundOptions): Promis
         modelType: options.modelType,
         customModelPath: options.customModelPath,
         device: options.device,
+        previewed: options.previewed,
         outputPath: options.outputPath,
         existing: options.existing
     });
@@ -72,8 +80,8 @@ export async function releaseRemovedBackground(requestId: number): Promise<void>
 
 export async function previewRemoveBackground(
     options: PreviewRemoveBackgroundOptions
-): Promise<string> {
-    const result = await invoke<string>('preview_remove_background', {
+): Promise<CutOutPreview> {
+    const result = await invoke<CutOutPreview>('preview_remove_background', {
         requestId: options.requestId,
         path: options.path,
         provider: options.provider,
@@ -83,7 +91,7 @@ export async function previewRemoveBackground(
         maxPreviewSize: options.maxPreviewSize ?? 800
     });
 
-    return assetSrc(result);
+    return { ...result, data: assetSrc(result.data) };
 }
 
 export async function downloadModel(requestId: number, modelId: string): Promise<string> {
