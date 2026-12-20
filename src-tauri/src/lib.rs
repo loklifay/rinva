@@ -70,14 +70,8 @@ use tauri::{Emitter, Manager};
 /// Brings the window forward for a forwarded file and signals the frontend to take it
 /// ([`open_requests::take_open_files`]).
 fn handle_file_open(app: &tauri::AppHandle) {
+    resident::show_window(app);
     if let Some(window) = app.get_webview_window("main") {
-        startup::move_hidden_window_to_cursor_monitor(&window);
-        // `notify_first_frame` shows the window; showing it earlier flashes white.
-        if app.state::<startup::MainWindowShown>().shown() {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-        }
         let _ = window.emit(open_requests::OPEN_FILES_EVENT, ());
     }
 }

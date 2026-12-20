@@ -7,7 +7,8 @@
 //! window works in every launch model.
 
 use parking_lot::Mutex;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -23,7 +24,7 @@ pub const OPEN_FILES_EVENT: &str = "open-files";
 /// listens is lost.
 #[derive(Default)]
 struct Burst {
-    files: Vec<String>,
+    files: FileList,
     /// Incremented on every addition; only the most recently scheduled timer fires.
     generation: u64,
     /// The latest request the frontend has not taken: the first file of a burst or its finished list.
@@ -32,18 +33,20 @@ struct Burst {
 
 impl Burst {
     /// Returns whether the files start a burst, so the first one is offered at once.
-    fn forward(&mut self, files: Vec<String>) -> bool {
-        let starts_burst = self.files.is_empty();
+    fn forward(&mut self, files: Vec<String>, canonical: &CanonicalPaths) -> bool {
+        let starts_burst = self.files.paths.is_empty();
         if starts_burst && let Some(first) = files.first() {
             self.pending = Some(vec![first.clone()]);
         }
+        self.join(files, canonical);
+        starts_burst
+    }
+
+    fn join(&mut self, files: Vec<String>, canonical: &CanonicalPaths) {
         for file in files {
-            if !contains(&self.files, &file) {
-                self.files.push(file);
-            }
+            self.files.insert(file, canonical);
         }
         self.generation += 1;
-        starts_burst
     }
 
     /// Closes the burst if no file joined since `generation` and returns whether several files are
@@ -52,7 +55,7 @@ impl Burst {
         if self.generation != generation {
             return false;
         }
-        let files = std::mem::take(&mut self.files);
+        let files = std::mem::take(&mut self.files).paths;
         let several = files.len() > 1;
         if several {
             self.pending = Some(files);
@@ -65,8 +68,73 @@ impl Burst {
     }
 }
 
+/// Canonical paths by spelling. A spelling the file system could not resolve is absent.
+type CanonicalPaths = HashMap<String, PathBuf>;
+
+fn key_of(path: &str) -> String {
+    crate::utils::path_compare_key(Path::new(path))
+}
+
+#[derive(Default)]
+struct FileList {
+    paths: Vec<String>,
+    /// Spellings by comparison key. Spellings that differ only in case may name two files of a
+    /// case-sensitive folder, which only their [`CanonicalPaths`] tell apart.
+    spellings: HashMap<String, Vec<String>>,
+}
+
+impl FileList {
+    fn insert(&mut self, file: String, canonical: &CanonicalPaths) {
+        let known = self.spellings.entry(key_of(&file)).or_default();
+        let repeated = known.iter().any(|spelling| {
+            *spelling == file
+                || canonical
+                    .get(spelling)
+                    .is_some_and(|path| canonical.get(&file) == Some(path))
+        });
+        if !repeated {
+            known.push(file.clone());
+            self.paths.push(file);
+        }
+    }
+
+    /// The spellings that share a key with another one, among the listed files and `incoming`.
+    fn ambiguous(&self, incoming: &[String]) -> HashSet<String> {
+        let mut spellings: HashMap<String, HashSet<&str>> = HashMap::new();
+        for file in incoming {
+            let key = key_of(file);
+            let known = self.spellings.get(&key).into_iter().flatten();
+            spellings
+                .entry(key)
+                .or_insert_with(|| known.map(String::as_str).collect())
+                .insert(file);
+        }
+        spellings
+            .into_values()
+            .filter(|same_key| same_key.len() > 1)
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct OpenRequests(Mutex<Burst>);
+
+impl OpenRequests {
+    /// What [`FileList::insert`] needs for `incoming`. The file system is read without the lock,
+    /// which the window thread takes in [`take_open_files`].
+    fn canonical_spellings(&self, incoming: &[String]) -> CanonicalPaths {
+        let ambiguous = self.0.lock().files.ambiguous(incoming);
+        ambiguous
+            .into_iter()
+            .filter_map(|path| {
+                let canonical = std::fs::canonicalize(&path).ok()?;
+                Some((path, canonical))
+            })
+            .collect()
+    }
+}
 
 /// Image files among the arguments, as absolute paths. Relative ones are resolved against
 /// `cwd`, which a second instance forwards.
@@ -89,19 +157,16 @@ pub fn image_arguments(args: &[String], cwd: &Path) -> Vec<String> {
 }
 
 /// Files the process itself was launched with. The boot payload already opens the first one, so
-/// here it only starts the burst that forwarded files join.
+/// here it only starts the burst that forwarded files join. Runs before [`receive`].
 pub fn seed(app: &AppHandle, files: Vec<String>) {
     if files.is_empty() {
         return;
     }
+    let requests = app.state::<OpenRequests>();
+    let canonical = requests.canonical_spellings(&files);
     let generation = {
-        let state = app.state::<OpenRequests>();
-        let mut burst = state.0.lock();
-        let mut seeded = files;
-        seeded.retain(|file| !contains(&burst.files, file));
-        seeded.append(&mut burst.files);
-        burst.files = seeded;
-        burst.generation += 1;
+        let mut burst = requests.0.lock();
+        burst.join(files, &canonical);
         burst.generation
     };
     schedule_flush(app, generation);
@@ -109,31 +174,33 @@ pub fn seed(app: &AppHandle, files: Vec<String>) {
 
 /// Files forwarded by a second instance. The first file of a burst opens at once without waiting
 /// for the window; if more files follow, the burst then opens as a list.
-pub fn forward(app: &AppHandle, files: Vec<String>) {
-    if files.is_empty() {
-        return;
-    }
+fn forward(app: &AppHandle, files: Vec<String>) {
+    let requests = app.state::<OpenRequests>();
+    let canonical = requests.canonical_spellings(&files);
     let (starts_burst, generation) = {
-        let state = app.state::<OpenRequests>();
-        let mut burst = state.0.lock();
-        (burst.forward(files), burst.generation)
+        let mut burst = requests.0.lock();
+        (burst.forward(files, &canonical), burst.generation)
     };
     if starts_burst {
-        crate::handle_file_open(app);
+        on_main_thread(app, crate::handle_file_open);
     }
     schedule_flush(app, generation);
 }
 
-/// Forwards the launches of later processes for the life of the application.
+/// Files are checked on the receiving thread. Without files a launch only raises the window.
 pub fn receive(app: AppHandle, requests: mpsc::Receiver<crate::single_instance::Request>) {
     let spawned = std::thread::Builder::new()
         .name("open-requests".into())
         .spawn(move || {
             for request in requests {
                 let files = image_arguments(&request.args, Path::new(&request.cwd));
-                let handle = app.clone();
-                if let Err(error) = app.run_on_main_thread(move || forward(&handle, files)) {
-                    tracing::warn!("failed to open forwarded files: {error}");
+                if files.is_empty() {
+                    if request.args.len() > 1 {
+                        tracing::warn!("no argument of a forwarded launch is an available image");
+                    }
+                    on_main_thread(&app, crate::resident::show_window);
+                } else {
+                    forward(&app, files);
                 }
             }
         });
@@ -142,23 +209,10 @@ pub fn receive(app: AppHandle, requests: mpsc::Receiver<crate::single_instance::
     }
 }
 
-fn contains(files: &[String], file: &str) -> bool {
-    files.iter().any(|known| same_file(known, file))
-}
-
-/// Spellings that differ only in case may name two files of a case-sensitive folder, which only
-/// the file system can tell: canonical paths carry the on-disk spelling.
-fn same_file(known: &str, file: &str) -> bool {
-    if known == file {
-        return true;
-    }
-    let (known, file) = (Path::new(known), Path::new(file));
-    if crate::utils::path_compare_key(known) != crate::utils::path_compare_key(file) {
-        return false;
-    }
-    match (std::fs::canonicalize(known), std::fs::canonicalize(file)) {
-        (Ok(known), Ok(file)) => known == file,
-        _ => false,
+fn on_main_thread(app: &AppHandle, action: fn(&AppHandle)) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || action(&handle)) {
+        tracing::warn!("failed to handle a forwarded launch: {error}");
     }
 }
 
@@ -230,21 +284,49 @@ mod tests {
         let other = dir.path().join("b.png");
         std::fs::write(&image, b"png").expect("write image");
         std::fs::write(&other, b"png").expect("write other");
-        let known = vec![image.to_string_lossy().to_string()];
+        let known = image.to_string_lossy().to_string();
+        let other = other.to_string_lossy().to_string();
+        let respelled = known.to_uppercase().replace('\\', "/");
+        let requests = OpenRequests::default();
 
-        assert!(contains(&known, &known[0]));
-        assert!(contains(
-            &known,
-            &known[0].to_uppercase().replace('\\', "/")
-        ));
-        assert!(!contains(&known, &other.to_string_lossy()));
+        join(&requests, &[&known, &respelled, &known]);
+        join(&requests, &[&respelled, &other]);
+
+        assert_eq!(requests.0.lock().files.paths, [known, other]);
+    }
+
+    #[test]
+    fn a_large_selection_keeps_its_order_without_repeats() {
+        let files: Vec<String> = (0..10_000)
+            .map(|index| format!("C:/p/{index}.png"))
+            .collect();
+        let requests = OpenRequests::default();
+
+        for half in files.chunks(5_000) {
+            let half: Vec<&str> = half.iter().map(String::as_str).collect();
+            join(&requests, &half);
+            join(&requests, &half);
+        }
+
+        assert_eq!(requests.0.lock().files.paths, files);
+    }
+
+    fn join(requests: &OpenRequests, files: &[&str]) {
+        let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+        let canonical = requests.canonical_spellings(&files);
+        requests.0.lock().join(files, &canonical);
+    }
+
+    fn forward(burst: &mut Burst, files: &[&str]) -> bool {
+        let files = files.iter().map(|file| file.to_string()).collect();
+        burst.forward(files, &CanonicalPaths::new())
     }
 
     #[test]
     fn a_single_forwarded_file_waits_until_the_frontend_takes_it() {
         let mut burst = Burst::default();
 
-        assert!(burst.forward(vec!["C:/p/a.png".to_string()]));
+        assert!(forward(&mut burst, &["C:/p/a.png"]));
         assert!(!burst.finish(burst.generation));
 
         assert_eq!(burst.take(), Some(vec!["C:/p/a.png".to_string()]));
@@ -255,8 +337,8 @@ mod tests {
     fn a_list_replaces_the_first_file_it_contains() {
         let mut burst = Burst::default();
 
-        assert!(burst.forward(vec!["C:/p/a.png".to_string()]));
-        assert!(!burst.forward(vec!["C:/p/b.png".to_string()]));
+        assert!(forward(&mut burst, &["C:/p/a.png"]));
+        assert!(!forward(&mut burst, &["C:/p/b.png"]));
         assert!(burst.finish(burst.generation));
 
         assert_eq!(
@@ -269,11 +351,11 @@ mod tests {
     #[test]
     fn a_later_burst_replaces_a_list_the_frontend_has_not_taken() {
         let mut burst = Burst::default();
-        burst.forward(vec!["C:/p/a.png".to_string()]);
-        burst.forward(vec!["C:/p/b.png".to_string()]);
+        forward(&mut burst, &["C:/p/a.png"]);
+        forward(&mut burst, &["C:/p/b.png"]);
         assert!(burst.finish(burst.generation));
 
-        assert!(burst.forward(vec!["C:/p/c.png".to_string()]));
+        assert!(forward(&mut burst, &["C:/p/c.png"]));
         assert!(!burst.finish(burst.generation));
 
         assert_eq!(burst.take(), Some(vec!["C:/p/c.png".to_string()]));
@@ -283,11 +365,11 @@ mod tests {
     #[test]
     fn a_later_list_replaces_a_list_the_frontend_has_not_taken() {
         let mut burst = Burst::default();
-        burst.forward(vec!["C:/p/a.png".to_string(), "C:/p/b.png".to_string()]);
+        forward(&mut burst, &["C:/p/a.png", "C:/p/b.png"]);
         assert!(burst.finish(burst.generation));
 
-        burst.forward(vec!["C:/p/c.png".to_string()]);
-        burst.forward(vec!["C:/p/d.png".to_string()]);
+        forward(&mut burst, &["C:/p/c.png"]);
+        forward(&mut burst, &["C:/p/d.png"]);
         assert!(burst.finish(burst.generation));
 
         assert_eq!(
@@ -301,10 +383,11 @@ mod tests {
     fn a_case_folded_spelling_without_a_file_is_not_merged() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let missing = dir.path().join("a.png").to_string_lossy().to_string();
+        let respelled = missing.to_uppercase();
+        let requests = OpenRequests::default();
 
-        assert!(!contains(
-            std::slice::from_ref(&missing),
-            &missing.to_uppercase()
-        ));
+        join(&requests, &[&missing, &respelled]);
+
+        assert_eq!(requests.0.lock().files.paths, [missing, respelled]);
     }
 }

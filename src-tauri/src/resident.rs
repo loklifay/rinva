@@ -23,12 +23,15 @@ pub struct TrayLabels {
     pub quit: String,
 }
 
-fn show_window(app: &AppHandle) {
+pub fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         crate::startup::move_hidden_window_to_cursor_monitor(&window);
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        // `notify_first_frame` shows the window first, showing it earlier flashes white.
+        if app.state::<crate::startup::MainWindowShown>().shown() {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
     }
 }
 
