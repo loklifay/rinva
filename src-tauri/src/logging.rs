@@ -94,12 +94,13 @@ impl LazyLogFile {
 
     fn open_day(&self, day: i64) -> Option<File> {
         std::fs::create_dir_all(&self.directory).ok()?;
+        let name = log_file_name(day);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.directory.join(log_file_name(day)))
+            .open(self.directory.join(&name))
             .ok()?;
-        prune_old_logs(&self.directory);
+        prune_old_logs(&self.directory, &name);
         Some(file)
     }
 }
@@ -140,9 +141,30 @@ impl Write for DayWriter<'_> {
     }
 }
 
-/// Keeps the [`MAX_LOG_FILES`] newest log files, ordered by modification time because the name
-/// starts with the build version.
-fn prune_old_logs(directory: &Path) {
+/// Whether the name follows the scheme of [`log_file_name`]. Any other file is not ours to delete.
+fn is_log_file_name(name: &str) -> bool {
+    let numbers = |text: &str, widths: Option<[usize; 3]>| {
+        let parts: Vec<&str> = text.split('.').collect();
+        parts.len() == 3
+            && parts.iter().enumerate().all(|(index, part)| {
+                !part.is_empty()
+                    && part.bytes().all(|byte| byte.is_ascii_digit())
+                    && widths.is_none_or(|widths| part.len() == widths[index])
+            })
+    };
+    name.strip_prefix(LOG_FILE_PREFIX)
+        .and_then(|name| name.strip_prefix('-'))
+        .and_then(|name| name.strip_suffix(".log"))
+        .and_then(|name| name.rsplit_once('-'))
+        .is_some_and(|(version, date)| {
+            let release = version.split(['-', '+']).next().unwrap_or_default();
+            numbers(release, None) && numbers(date, Some([4, 2, 2]))
+        })
+}
+
+/// Keeps `active` and the newest other log files, [`MAX_LOG_FILES`] in total, ordered by
+/// modification time because the name starts with the build version.
+fn prune_old_logs(directory: &Path, active: &str) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -152,7 +174,7 @@ fn prune_old_logs(directory: &Path) {
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.starts_with(LOG_FILE_PREFIX) && name.ends_with(".log")
+            is_log_file_name(&name) && name != active
         })
         .filter_map(|entry| {
             let modified = entry.metadata().ok()?.modified().ok()?;
@@ -160,12 +182,8 @@ fn prune_old_logs(directory: &Path) {
         })
         .collect();
 
-    if files.len() <= MAX_LOG_FILES {
-        return;
-    }
-
     files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    for (_, path) in files.into_iter().skip(MAX_LOG_FILES) {
+    for (_, path) in files.into_iter().skip(MAX_LOG_FILES - 1) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -376,9 +394,23 @@ mod tests {
             std::fs::set_times(&path, std::fs::FileTimes::new().set_modified(stamp))
                 .expect("set mtime");
         }
-        std::fs::write(dir.join("readme.txt"), b"not a log").expect("write stranger");
+        let strangers = [
+            "readme.txt",
+            "rinva-diagnostics-copy.log",
+            "rinva-0.0.1-2026.08.01-copy.log",
+        ];
+        for name in strangers {
+            let path = dir.join(name);
+            std::fs::write(&path, b"not a log").expect("write stranger");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH))
+                .expect("set mtime");
+        }
 
-        prune_old_logs(dir);
+        // The clock may be behind the files on disk, so the active file is not always the newest.
+        prune_old_logs(dir, &names[0]);
 
         let mut left: Vec<String> = std::fs::read_dir(dir)
             .expect("read dir")
@@ -387,8 +419,9 @@ mod tests {
             .collect();
         left.sort();
 
-        let mut expected: Vec<String> = names[names.len() - MAX_LOG_FILES..].to_vec();
-        expected.push("readme.txt".to_string());
+        let mut expected: Vec<String> = names[names.len() - (MAX_LOG_FILES - 1)..].to_vec();
+        expected.push(names[0].clone());
+        expected.extend(strangers.map(str::to_string));
         expected.sort();
 
         assert_eq!(left, expected);
