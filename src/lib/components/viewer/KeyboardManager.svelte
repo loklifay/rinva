@@ -269,7 +269,7 @@
     function rateCurrent(rating: number) {
         rateViewerFile(
             settingsStore.state.viewMode,
-            galleryStore.currentImage?.path,
+            galleryStore.readOnly ? undefined : galleryStore.currentImage?.path,
             rating,
             (path, value) => void marksStore.applyRating(path, value)
         );

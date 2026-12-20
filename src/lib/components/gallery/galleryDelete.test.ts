@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import GalleryView from './GalleryView.svelte';
+import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { marksStore } from '#lib/stores/marks.svelte.js';
 import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
 import type { ImageEntry } from '#lib/types/index.js';
 
@@ -217,6 +219,119 @@ describe('deleting from the gallery with the key', () => {
                 'b.jpg'
             );
         });
+    });
+});
+
+describe('opening an archive from the gallery', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+    const onClose = vi.fn();
+    const openDirectory = vi.spyOn(galleryStore, 'openDirectory');
+
+    beforeEach(() => {
+        onClose.mockClear();
+        openDirectory.mockReset().mockResolvedValue(true);
+        target = document.createElement('div');
+        document.body.append(target);
+        galleryStore.state.images = [{ ...entry('C:/photos/vol1.cbz'), isArchive: true }];
+        galleryStore.state.currentIndex = 0;
+        instance = mount(GalleryView, { target, props: { onClose } });
+        flushSync();
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        contextMenuStore.close();
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+        galleryCache.clear();
+    });
+
+    afterAll(() => openDirectory.mockRestore());
+
+    function pressInGrid(key: string) {
+        target
+            .querySelector('.gallery-view')
+            ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        flushSync();
+    }
+
+    it.each([
+        ['a click', () => target.querySelector<HTMLElement>('.gallery-item')?.click()],
+        [
+            'Enter',
+            () => {
+                pressInGrid('Home');
+                pressInGrid('Enter');
+            }
+        ],
+        [
+            'Space',
+            () => {
+                pressInGrid('Home');
+                pressInGrid(' ');
+            }
+        ],
+        [
+            'the menu',
+            async () => {
+                target
+                    .querySelector('.gallery-item')
+                    ?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+                await vi.waitFor(() => expect(contextMenuStore.state.visible).toBe(true));
+                const open = contextMenuStore.state.items.find(
+                    (item) => 'id' in item && item.id === 'open'
+                );
+                if (open && 'action' in open) open.action?.();
+            }
+        ]
+    ])('%s lists its pages and stays in the gallery', async (_way, activate) => {
+        await activate();
+
+        expect(openDirectory.mock.calls).toEqual([['C:/photos/vol1.cbz']]);
+        expect(onClose).not.toHaveBeenCalled();
+    });
+});
+
+describe('rating from the gallery with the key', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+    const applyRating = vi.spyOn(marksStore, 'applyRating');
+
+    beforeEach(() => {
+        applyRating.mockReset().mockResolvedValue();
+        target = document.createElement('div');
+        document.body.append(target);
+        galleryStore.state.images = PATHS.map(entry);
+        galleryStore.state.currentIndex = 0;
+        instance = mount(GalleryView, { target });
+        flushSync();
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+        galleryStore.state.source = 'folder';
+        galleryCache.clear();
+    });
+
+    afterAll(() => applyRating.mockRestore());
+
+    it.each([
+        ['folder', 1],
+        ['archive', 0]
+    ] as const)('a file of a %s gets %i ratings', (source, ratings) => {
+        galleryStore.state.source = source;
+        const grid = target.querySelector('.gallery-view');
+        for (const init of [{ key: 'Home' }, { key: '3', code: 'Digit3' }]) {
+            grid?.dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true }));
+            flushSync();
+        }
+
+        expect(applyRating).toHaveBeenCalledTimes(ratings);
     });
 });
 

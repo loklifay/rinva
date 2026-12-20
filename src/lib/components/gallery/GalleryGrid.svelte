@@ -10,7 +10,7 @@
     import { observeSize } from '#lib/services/observe-size.js';
     import { trailingThumbnailSize } from '#lib/components/thumbnails/trailingThumbnailSize.svelte.js';
     import { buildGalleryFileMenu } from './galleryContextMenu';
-    import { openImage, openImageInViewer } from '#lib/services/open-image.js';
+    import { openImageInViewer } from '#lib/services/open-image.js';
     import {
         requestThumbnails,
         reconcileWanted,
@@ -55,7 +55,6 @@
         selectedImages: Set<string>;
         isSelectionMode: boolean;
         onClose?: () => void;
-        onImageSelect?: () => void;
         onSelectionChange: (selected: Set<string>, selectionMode: boolean) => void;
         onDelete: (paths: string[]) => void;
         onPreviewImage: (image: ImageEntry) => void;
@@ -75,7 +74,6 @@
         selectedImages,
         isSelectionMode,
         onClose,
-        onImageSelect,
         onSelectionChange,
         onDelete,
         onPreviewImage,
@@ -410,11 +408,16 @@
         }
 
         if (outcome.clearSelection) onSelectionChange(new Set(), false);
+        openEntry(image);
+    }
+
+    /** An archive opens in place, as a folder. */
+    function openEntry(image: ImageEntry) {
         if (image.isArchive) {
             void galleryStore.openDirectory(image.path);
             return;
         }
-        openImageInViewer(outcome.path);
+        openImageInViewer(image.path);
         onClose?.();
     }
 
@@ -423,7 +426,7 @@
         return buildGalleryFileMenu({
             path: image.path,
             targets,
-            onOpen: () => handleOpen(image),
+            onOpen: () => openEntry(image),
             onDelete: () => onDelete(targets),
             readOnly: galleryStore.readOnly
         });
@@ -535,6 +538,7 @@
         if (e.button !== 0) return;
 
         longPressTriggered = false;
+        if (image.isArchive) return;
         longPressTimer = setTimeout(() => {
             longPressTriggered = true;
             contextMenuStore.close();
@@ -554,11 +558,6 @@
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
-    }
-
-    function handleOpen(image: ImageEntry) {
-        openImage(image.path);
-        onImageSelect?.();
     }
 
     /**
@@ -660,7 +659,10 @@
             rateGridTargets(
                 e,
                 settingsStore.state.shortcuts,
-                () => commandTargets(selectedImages, shown.paths, focusedPath),
+                () =>
+                    galleryStore.readOnly
+                        ? []
+                        : commandTargets(selectedImages, shown.paths, focusedPath),
                 (path, rating) => void marksStore.applyRating(path, rating)
             )
         ) {
@@ -683,8 +685,7 @@
             if (focusedIndex < 0) return;
             e.preventDefault();
             e.stopPropagation();
-            openImageInViewer(shown.paths[focusedIndex]);
-            onClose?.();
+            openEntry(filteredImages[shown.indices?.[focusedIndex] ?? focusedIndex]);
         }
     }
 

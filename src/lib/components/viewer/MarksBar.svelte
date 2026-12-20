@@ -6,9 +6,10 @@
 
     interface Props {
         path: string;
+        readOnly?: boolean;
     }
 
-    let { path }: Props = $props();
+    let { path, readOnly = false }: Props = $props();
 
     let marks = $derived(marksStore.of(path));
     let showRatings = $derived(settingsStore.state.behavior.showRatings);
@@ -30,6 +31,7 @@
                         aria-checked={star === marks.rating}
                         aria-label={$t('marks.ratingValue', { values: { count: star } })}
                         title={$t('marks.ratingValue', { values: { count: star } })}
+                        disabled={readOnly}
                         onclick={() => marksStore.setRating(path, star)}
                     >
                         <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
@@ -53,6 +55,7 @@
                         aria-checked={marks.label === label}
                         aria-label={$t(`marks.labels.${label.toLowerCase()}`)}
                         title={$t(`marks.labels.${label.toLowerCase()}`)}
+                        disabled={readOnly}
                         onclick={() => marksStore.setLabel(path, label as MarkLabel)}
                     ></button>
                 {/each}
@@ -95,13 +98,18 @@
         fill: currentColor;
     }
 
+    .star:disabled,
+    .label:disabled {
+        cursor: default;
+    }
+
     /* Hover fills every star up to the one under the cursor. */
-    .stars:hover .star {
+    .stars:hover .star:enabled {
         color: var(--accent);
         fill: currentColor;
     }
 
-    .stars .star:hover ~ .star {
+    .stars .star:enabled:hover ~ .star {
         color: var(--fullscreen-text-muted);
         fill: none;
     }
@@ -117,7 +125,7 @@
         cursor: pointer;
     }
 
-    .label:hover,
+    .label:enabled:hover,
     .label.selected {
         opacity: 1;
     }

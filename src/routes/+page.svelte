@@ -148,10 +148,6 @@
         settingsStore.setViewMode('viewer');
     }
 
-    function handleGalleryImageSelect() {
-        closeGalleryView();
-    }
-
     async function openSearch(): Promise<boolean> {
         if (showGallery) {
             gallerySearchTrigger++;
@@ -965,7 +961,6 @@
             <div class="gallery-wrapper" transition:fade={{ duration: motionDuration(150) }}>
                 <GalleryView
                     onClose={closeGalleryView}
-                    onImageSelect={handleGalleryImageSelect}
                     onOpenSettings={() => {
                         showLayer('settings');
                     }}
@@ -1077,7 +1072,7 @@
 
     {#if galleryStore.currentImage && !(showSidebar && settingsStore.state.appearance.detailsPanelPosition === 'bottom-left') && !showGallery}
         <div class="image-info">
-            <MarksBar path={galleryStore.currentImage.path} />
+            <MarksBar path={galleryStore.currentImage.path} readOnly={galleryStore.readOnly} />
             <div class="info-row">
                 <span class="info-name">{galleryStore.currentImage.name}</span>
                 {#if imageStore.state.width && imageStore.state.height}
