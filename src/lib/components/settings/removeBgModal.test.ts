@@ -36,7 +36,10 @@ vi.mock('#lib/i18n/index.js', () => {
 vi.mock('#lib/stores/settings.svelte.js', async () => {
     const { defaultSettings } = await import('#lib/types/settings.js');
     return {
-        settingsStore: { state: structuredClone(defaultSettings) }
+        settingsStore: {
+            state: structuredClone(defaultSettings),
+            flush: vi.fn().mockResolvedValue(true)
+        }
     };
 });
 
@@ -148,6 +151,21 @@ describe('background removal dialog', () => {
             expect(cancelBatch).toHaveBeenCalledTimes(2);
         }
     );
+
+    it('sends nothing to a cloud provider while its key is not in the settings file', async () => {
+        vi.mocked(previewRemoveBackground).mockResolvedValue(PREVIEW);
+        vi.mocked(settingsStore.flush).mockResolvedValueOnce(false);
+        open('remove-bg');
+
+        (await enabled('removeBg.apply')).click();
+        const retry = await enabled('removeBg.apply');
+        expect(document.body.textContent).toContain('toast.settingsSaveFailed');
+        expect(previewRemoveBackground).not.toHaveBeenCalled();
+
+        retry.click();
+        await enabled('removeBg.saveAs');
+        expect(previewRemoveBackground).toHaveBeenCalledTimes(1);
+    });
 
     it('asks for a new preview when the source changed after the shown one', async () => {
         vi.mocked(previewRemoveBackground).mockResolvedValue(PREVIEW);

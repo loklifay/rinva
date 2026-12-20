@@ -95,6 +95,8 @@ type PlainAppearanceSettings = Pick<
     | 'breadcrumbsVisibility'
 >;
 
+export type ApiKeyField = 'removeBgApiKey' | 'carvePhotosApiKey';
+
 /** Width limits of the details panel, in CSS pixels. */
 export const DETAILS_PANEL_WIDTH = { min: 280, max: 560 } as const;
 
@@ -286,6 +288,37 @@ function createSettingsStore() {
         }, 1000);
     }
 
+    /** Counts the values given to each key: encryption takes time, and only the latest one lands. */
+    const apiKeyGeneration: Record<ApiKeyField, number> = {
+        removeBgApiKey: 0,
+        carvePhotosApiKey: 0
+    };
+    /** Settles when no key is being encrypted. `flush()` awaits it. */
+    let encrypting: Promise<void> | null = null;
+
+    /** Keys still being encrypted belong to settings that are being replaced. */
+    function forgetPendingApiKeys() {
+        apiKeyGeneration.removeBgApiKey += 1;
+        apiKeyGeneration.carvePhotosApiKey += 1;
+    }
+
+    async function storeApiKey(field: ApiKeyField, plain: string | null) {
+        const generation = ++apiKeyGeneration[field];
+        const superseded = () => apiKeyGeneration[field] !== generation;
+        let cipher: string | null = null;
+        if (plain) {
+            try {
+                cipher = await encryptSecret(plain);
+            } catch (e) {
+                if (superseded()) return;
+                throw e;
+            }
+        }
+        if (superseded()) return;
+        state.backgroundRemoval[field] = cipher;
+        debouncedSave();
+    }
+
     /**
      * Drops items with an unknown id and duplicates, which would break the panel render
      * (`getAction()` is undefined). `true` means the settings must be rewritten.
@@ -400,6 +433,7 @@ function createSettingsStore() {
         const before = snapshotForSave(state);
         const replaced = writeQueue.then(async () => {
             const settings = await write();
+            forgetPendingApiKeys();
             savedRevision = Math.max(savedRevision, replacedRevision);
             const later = editRevision === replacedRevision ? null : snapshotForSave(state);
             chosenViewMode = null;
@@ -857,14 +891,13 @@ function createSettingsStore() {
          * The key is stored encrypted and decrypted only by Rust when calling the provider.
          * An empty string means no key.
          */
-        async setBackgroundRemovalRemoveBgApiKey(plain: string | null): Promise<void> {
-            state.backgroundRemoval.removeBgApiKey = plain ? await encryptSecret(plain) : null;
-            debouncedSave();
-        },
-
-        async setBackgroundRemovalCarvePhotosApiKey(plain: string | null): Promise<void> {
-            state.backgroundRemoval.carvePhotosApiKey = plain ? await encryptSecret(plain) : null;
-            debouncedSave();
+        setBackgroundRemovalApiKey(field: ApiKeyField, plain: string | null): Promise<void> {
+            const stored = storeApiKey(field, plain);
+            const settled: Promise<void> = Promise.allSettled([encrypting, stored]).then(() => {
+                if (encrypting === settled) encrypting = null;
+            });
+            encrypting = settled;
+            return stored;
         },
 
         updateBackgroundRemoval(settings: Partial<BackgroundRemovalSettings>) {
@@ -1024,6 +1057,7 @@ function createSettingsStore() {
          * are not in the file.
          */
         async flush(): Promise<boolean> {
+            if (encrypting) await encrypting;
             if (saveTimeout) {
                 clearTimeout(saveTimeout);
                 saveTimeout = null;

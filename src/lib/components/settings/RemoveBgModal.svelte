@@ -214,6 +214,13 @@
         localModel = pickLocalModel(availableModels, localModel)?.choice ?? localModel;
     }
 
+    /** The backend reads the provider key from the settings file, so a cloud request waits for it. */
+    async function keySaved(params: RemovalParams): Promise<boolean> {
+        if (params.provider === 'local' || (await settingsStore.flush())) return true;
+        error = $t('toast.settingsSaveFailed');
+        return false;
+    }
+
     async function handleProcess() {
         const params = currentParams;
         if (!params || !canProcess()) return;
@@ -225,6 +232,7 @@
         activeRequestId = requestId;
 
         try {
+            if (!(await keySaved(params))) return;
             const result = await previewRemoveBackground({
                 ...params,
                 requestId,
@@ -265,7 +273,7 @@
                 filters: [{ name: 'PNG Image', extensions: ['png'] }]
             });
 
-            if (destination) {
+            if (destination && (await keySaved(params))) {
                 const removed = await writeResolvingConflict(
                     params.path,
                     destination,

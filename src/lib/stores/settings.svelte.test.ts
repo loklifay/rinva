@@ -6,6 +6,7 @@ const saveSettingsMock = vi.fn().mockResolvedValue(undefined);
 const setSvgExplorerThumbnailsMock = vi.fn().mockResolvedValue(undefined);
 const exportSettingsMock = vi.fn().mockResolvedValue(undefined);
 const importSettingsMock = vi.fn();
+const encryptSecretMock = vi.fn((plaintext: string) => Promise.resolve(plaintext));
 
 /** Order in which the locale and the tray menu reach the outside world. */
 const languageCalls: string[] = [];
@@ -16,7 +17,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     resetSettings: vi.fn().mockResolvedValue({}),
     exportSettings: (...args: unknown[]) => exportSettingsMock(...args),
     importSettings: (...args: unknown[]) => importSettingsMock(...args),
-    encryptSecret: vi.fn((v: string) => Promise.resolve(v)),
+    encryptSecret: (plaintext: string) => encryptSecretMock(plaintext),
     setResidentMode: vi.fn(async (enabled: boolean) => {
         languageCalls.push(`tray:${enabled}`);
     }),
@@ -458,6 +459,39 @@ describe('deferred settings saving', () => {
         expect(settingsStore.state.window.svgExplorerThumbnails).toBe(false);
         const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
         expect(written.window.svgExplorerThumbnails).toBe(false);
+    });
+
+    describe('provider key', () => {
+        let finishEncryption: (cipher: string) => void = () => {};
+
+        beforeEach(() => {
+            encryptSecretMock.mockImplementationOnce(
+                () => new Promise((resolve) => (finishEncryption = resolve))
+            );
+        });
+
+        it('a cleared key does not come back from a slower encryption', async () => {
+            const saving = settingsStore.setBackgroundRemovalApiKey('removeBgApiKey', 'secret');
+            await settingsStore.setBackgroundRemovalApiKey('removeBgApiKey', null);
+            finishEncryption('cipher');
+            await saving;
+            await settingsStore.flush();
+
+            expect(settingsStore.state.backgroundRemoval.removeBgApiKey).toBeNull();
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.backgroundRemoval.removeBgApiKey).toBeNull();
+        });
+
+        it('flush writes a key that is still being encrypted', async () => {
+            const saving = settingsStore.setBackgroundRemovalApiKey('carvePhotosApiKey', 'secret');
+            const flushed = settingsStore.flush();
+            finishEncryption('cipher');
+            await saving;
+
+            expect(await flushed).toBe(true);
+            const written = saveSettingsMock.mock.calls.at(-1)?.[0] as AppSettings;
+            expect(written.backgroundRemoval.carvePhotosApiKey).toBe('cipher');
+        });
     });
 
     it('export writes a change still waiting for the autosave', async () => {

@@ -9,7 +9,7 @@
         ToggleOption
     } from '#lib/components/ui/index.js';
     import { locale, t } from '#lib/i18n/index.js';
-    import { settingsStore } from '#lib/stores/settings.svelte.js';
+    import { settingsStore, type ApiKeyField } from '#lib/stores/settings.svelte.js';
     import { modelDownloads } from '#lib/stores/modelDownloads.svelte.js';
     import { open } from '@tauri-apps/plugin-dialog';
     import { onMount, untrack } from 'svelte';
@@ -41,23 +41,20 @@
             name: string;
             descriptionKey: string;
             url: string;
-            stored: () => string | null;
-            store: (plain: string | null) => Promise<void>;
+            key: ApiKeyField;
         }
     > = {
         'remove-bg': {
             name: 'remove.bg',
             descriptionKey: 'settings.bgRemovalRemoveBgApiDesc',
             url: 'https://www.remove.bg/api',
-            stored: () => settingsStore.state.backgroundRemoval.removeBgApiKey,
-            store: (plain) => settingsStore.setBackgroundRemovalRemoveBgApiKey(plain)
+            key: 'removeBgApiKey'
         },
         'carve-photos': {
             name: 'carve.photos',
             descriptionKey: 'settings.bgRemovalCarveApiDesc',
             url: 'https://carve.photos/api',
-            stored: () => settingsStore.state.backgroundRemoval.carvePhotosApiKey,
-            store: (plain) => settingsStore.setBackgroundRemovalCarvePhotosApiKey(plain)
+            key: 'carvePhotosApiKey'
         }
     };
 
@@ -73,7 +70,7 @@
         const draft = drafts[provider].trim();
         if (!draft) return;
         try {
-            await CLOUD_PROVIDERS[provider].store(draft);
+            await settingsStore.setBackgroundRemovalApiKey(CLOUD_PROVIDERS[provider].key, draft);
             drafts[provider] = '';
         } catch (e) {
             // Outside Windows there is no encryption backend, so the key is not saved.
@@ -82,7 +79,7 @@
     }
 
     async function clearKey(provider: CloudProvider) {
-        await CLOUD_PROVIDERS[provider].store(null);
+        await settingsStore.setBackgroundRemovalApiKey(CLOUD_PROVIDERS[provider].key, null);
         drafts[provider] = '';
     }
 
@@ -348,7 +345,7 @@
 {#if cloudProvider}
     {@const provider = cloudProvider}
     {@const cloud = CLOUD_PROVIDERS[provider]}
-    {@const hasKey = !!cloud.stored()}
+    {@const hasKey = !!settingsStore.state.backgroundRemoval[cloud.key]}
     <SettingsSection title={$t('settings.bgRemovalApiKey')} icon="lock">
         <p class="section-desc">{$t(cloud.descriptionKey)}</p>
 
