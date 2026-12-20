@@ -844,9 +844,10 @@ pub async fn remove_background_with(
     .await
     .context("Task failed")??;
     let PixelSource { image, metadata } = source;
-    let (width, height) = image.dimensions();
 
     let result_rgba = provider(image).await?;
+    // A cloud provider may return another size than it was sent.
+    let (width, height) = result_rgba.dimensions();
 
     let output = output
         .zip(revision)

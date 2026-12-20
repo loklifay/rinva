@@ -3472,6 +3472,31 @@ async fn background_removal_writes_the_visible_frame_with_its_profile() {
     assert_eq!(icc.as_deref(), Some(SAMPLE_ICC));
 }
 
+#[tokio::test]
+async fn background_removal_reports_the_size_of_the_provider_result() {
+    use rinva_lib::commands::background::remove_background_with;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    oriented_jpeg(&source);
+    let dest = dir.path().join("photo_nobg.png");
+
+    let result = remove_background_with(
+        source.to_string_lossy().to_string(),
+        Some((
+            dest.to_string_lossy().to_string(),
+            ExistingDestination::Refuse,
+        )),
+        CancelSignal::new(),
+        async |_| Ok(image::RgbaImage::new(10, 20)),
+    )
+    .await
+    .expect("remove background");
+
+    assert_eq!((result.width, result.height), (10, 20));
+    assert_eq!(decoded_facts(&dest).0, (10, 20));
+}
+
 /// A cloud request is paid, and after a "Replace" answer background removal reruns in full.
 #[tokio::test]
 async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provider() {
