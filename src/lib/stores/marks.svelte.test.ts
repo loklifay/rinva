@@ -154,6 +154,28 @@ describe('marksStore', () => {
             expect(marksStore.of('C:\\a\\1.jpg').rating).toBe(0);
         });
 
+        it('reads forgotten marks again, also when a pass is reading them', async () => {
+            const paths = ['C:\\a\\1.jpg', 'C:\\a\\2.jpg'];
+            const read = pending<Marks[]>();
+            vi.mocked(getMarksBatch)
+                .mockReturnValueOnce(read.promise)
+                .mockResolvedValueOnce([{ rating: 5, label: null }]);
+
+            const loading = marksStore.loadDirectory(
+                'C:\\a',
+                paths.map((path) => ({ path }))
+            );
+            marksStore.forget([paths[0]]);
+            read.resolve([
+                { rating: 1, label: null },
+                { rating: 2, label: null }
+            ]);
+            await loading;
+
+            expect(vi.mocked(getMarksBatch).mock.lastCall?.[1]).toEqual([paths[0]]);
+            expect(paths.map((path) => marksStore.of(path).rating)).toEqual([5, 2]);
+        });
+
         it('the previous walk does not read further chunks after a folder change', async () => {
             const paths = Array.from({ length: 201 }, (_, index) => ({
                 path: `C:\\a\\${index}.jpg`

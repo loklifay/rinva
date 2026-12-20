@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
@@ -15,6 +15,7 @@ pub(crate) struct WatcherInner {
     /// Shared with the timer task, which adds directories that become available later.
     _watcher: Arc<Mutex<RecommendedWatcher>>,
     cancel: CancellationToken,
+    emitter: Arc<DebouncedEmitter>,
     /// Set and cleared with the watcher under the slot lock.
     stems: Option<StemRoots>,
 }
@@ -79,6 +80,7 @@ impl WatcherState {
 impl Drop for WatcherInner {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.emitter.stop();
     }
 }
 
@@ -100,15 +102,35 @@ enum Change {
     Touched,
 }
 
-/// Net result for a path over the window: whether it existed before the first event and after
-/// the last.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NetChange {
+    path: PathBuf,
     existed_before: bool,
     exists_now: bool,
+    /// Some event created the path or renamed something to it.
+    appeared: bool,
+    /// Some event is not an echo of an own write, whose content epoch is already new.
+    foreign: bool,
+}
+
+impl NetChange {
+    fn changes_content(&self) -> bool {
+        self.foreign && (self.existed_before || self.exists_now)
+    }
+
+    /// A folder that arrives brings files the watcher does not name. Paths that look like files
+    /// are checked only when they replaced something, as a check costs a file system access.
+    fn may_be_new_branch(&self) -> bool {
+        self.appeared
+            && self.exists_now
+            && (self.existed_before
+                || !crate::utils::is_listable_extension(&crate::utils::ext_of(&self.path)))
+    }
 }
 
 /// Folds events per path. "Removed + created" becomes "modified" (editors that save through a
-/// temporary file and rename). A file created and removed within the window is not reported.
+/// temporary file and rename). A file created and removed within the window is still reported:
+/// a listing running meanwhile may have included it.
 #[derive(Default)]
 struct Coalescer {
     pending: HashMap<PathBuf, NetChange>,
@@ -117,15 +139,20 @@ struct Coalescer {
 }
 
 impl Coalescer {
-    fn record(&mut self, path: PathBuf, change: Change, at: Instant) {
-        let exists_now = change != Change::Disappeared;
-        self.pending
-            .entry(path)
-            .and_modify(|net| net.exists_now = exists_now)
-            .or_insert(NetChange {
+    fn record(&mut self, path: PathBuf, change: Change, foreign: bool, at: Instant) {
+        let net = self
+            .pending
+            .entry(path.clone())
+            .or_insert_with(|| NetChange {
+                path,
                 existed_before: change != Change::Appeared,
-                exists_now,
+                exists_now: true,
+                appeared: false,
+                foreign: false,
             });
+        net.exists_now = change != Change::Disappeared;
+        net.appeared |= change == Change::Appeared;
+        net.foreign |= foreign;
         self.first_at.get_or_insert(at);
         self.last_at = Some(at);
     }
@@ -139,14 +166,10 @@ impl Coalescer {
             || now.saturating_duration_since(first) >= MAX_DELAY
     }
 
-    fn take(&mut self) -> Vec<PathBuf> {
+    fn take(&mut self) -> Vec<NetChange> {
         self.first_at = None;
         self.last_at = None;
-        self.pending
-            .drain()
-            .filter(|(_, net)| net.existed_before || net.exists_now)
-            .map(|(path, _)| path)
-            .collect()
+        self.pending.drain().map(|(_, net)| net).collect()
     }
 }
 
@@ -192,18 +215,30 @@ struct Gallery {
 }
 
 impl Gallery {
-    /// Bumps the content epoch of every file in `roots`. Paths are collected first so the walk does
-    /// not run under the epoch table lock.
     fn mark_changed_in(&self, roots: &[PathBuf]) {
         let depth = if self.recursive { usize::MAX } else { 1 };
-        let files: Vec<PathBuf> = roots
+        let files = roots
             .iter()
             .flat_map(|root| walkdir::WalkDir::new(root).max_depth(depth))
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_file())
-            .map(walkdir::DirEntry::into_path)
-            .collect();
+            .map(walkdir::DirEntry::into_path);
         crate::content_epochs::mark_changed(files);
+    }
+
+    /// A path that came and went within the window concerns the gallery only if a listing or a
+    /// metadata read could have met it.
+    fn may_have_shown(&self, change: &NetChange) -> bool {
+        let extension = crate::utils::ext_of(&change.path);
+        change.existed_before
+            || change.exists_now
+            || self.recursive
+            || extension == "xmp"
+            || crate::utils::is_listable_extension(&extension)
+    }
+
+    fn walk_covers(&self, known: &Path, root: &Path) -> bool {
+        known == root || (self.recursive && crate::utils::is_within(root, known))
     }
 }
 
@@ -307,9 +342,27 @@ impl Unwatched {
     }
 }
 
+type Publish = Box<dyn Fn(&str, &[PathBuf]) + Send + Sync>;
+
+fn publish_to(app: AppHandle) -> Publish {
+    Box::new(move |event, paths| {
+        if let Err(e) = app.emit(event, paths) {
+            tracing::warn!("Failed to emit {event} ({} paths): {e}", paths.len());
+        }
+    })
+}
+
+#[derive(Default)]
+struct LostWalk {
+    queued: Vec<PathBuf>,
+    running: bool,
+}
+
 struct DebouncedEmitter {
-    app: AppHandle,
+    publish: Publish,
     coalescer: Mutex<Coalescer>,
+    lost_walk: Mutex<LostWalk>,
+    stopped: AtomicBool,
     target: Target,
     unwatched: Unwatched,
     /// Generation of the gallery's stem counts ([`StemRoots::generation`]), `0` before install.
@@ -317,14 +370,16 @@ struct DebouncedEmitter {
 }
 
 impl DebouncedEmitter {
-    fn new(app: AppHandle, target: Target) -> Arc<Self> {
+    fn new(publish: Publish, target: Target) -> Arc<Self> {
         let roots = match &target {
             Target::Directory(gallery) => gallery.roots.clone(),
             Target::LinkedFiles(files) => files.directories(),
         };
         Arc::new(Self {
-            app,
+            publish,
             coalescer: Mutex::new(Coalescer::default()),
+            lost_walk: Mutex::default(),
+            stopped: AtomicBool::new(false),
             target,
             unwatched: Unwatched::new(&roots),
             stem_generation: Arc::default(),
@@ -355,60 +410,108 @@ impl DebouncedEmitter {
         }
     }
 
-    /// Rejected paths are dropped before folding so they neither reach the output nor extend the
-    /// quiet window.
-    fn accepts(&self, path: &Path) -> bool {
+    /// `None` for a path to drop before folding, so it neither reaches the output nor extends the
+    /// quiet window. Otherwise whether the change is foreign. May read the file.
+    fn origin(&self, path: &Path) -> Option<bool> {
         match &self.target {
-            Target::Directory(_) => !crate::own_writes::is_own(path),
-            Target::LinkedFiles(files) => files.contains(path),
+            Target::Directory(_) => (!crate::own_writes::is_own(path)).then_some(true),
+            Target::LinkedFiles(files) => files
+                .contains(path)
+                .then(|| !crate::own_writes::is_own(path)),
         }
     }
 
-    fn add(&self, event: Event) {
-        let now = Instant::now();
+    fn add(self: &Arc<Self>, event: Event) {
+        let mut accepted = Vec::new();
+        for (path, change) in changes(event) {
+            if matches!(self.target, Target::Directory(_)) && change != Change::Touched {
+                if crate::xmp::changes_stem_counts(&path)
+                    && let Some(parent) = path.parent()
+                {
+                    crate::xmp::forget_stem_counts(parent);
+                }
+                crate::xmp::forget_stem_counts_from(&path);
+            }
+            if let Some(foreign) = self.origin(&path) {
+                accepted.push((path, change, foreign));
+            }
+        }
+        if accepted.is_empty() {
+            return;
+        }
+
         let overflow = {
+            let now = Instant::now();
             let mut coalescer = self.coalescer.lock();
-            for (path, change) in changes(event) {
-                if matches!(self.target, Target::Directory(_)) && change != Change::Touched {
-                    if crate::xmp::changes_stem_counts(&path)
-                        && let Some(parent) = path.parent()
-                    {
-                        crate::xmp::forget_stem_counts(parent);
-                    }
-                    crate::xmp::forget_stem_counts(&path);
-                }
-                if self.accepts(&path) {
-                    coalescer.record(path, change, now);
-                }
+            for (path, change, foreign) in accepted {
+                coalescer.record(path, change, foreign, now);
             }
             coalescer.pending.len() >= MAX_PENDING_PATHS
         };
-        if overflow {
+        if self.stopped.load(Ordering::SeqCst) {
+            self.mark_pending();
+        } else if overflow {
             self.emit_due();
         }
     }
 
-    fn emit_due(&self) {
-        let paths = {
+    /// The subscription ended. Changes already received still get new content epochs, or the
+    /// thumbnail cache would serve the previous version, but nothing is published.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.mark_pending();
+    }
+
+    fn mark_pending(&self) {
+        let changes = self.coalescer.lock().take();
+        mark_content(&changes);
+    }
+
+    fn emit_due(self: &Arc<Self>) {
+        let changes = {
             let mut coalescer = self.coalescer.lock();
             if !coalescer.is_due(Instant::now()) {
                 return;
             }
             coalescer.take()
         };
-        if paths.is_empty() {
+        // Before the event: the frontend re-requests the thumbnail right away.
+        mark_content(&changes);
+
+        match &self.target {
+            Target::Directory(gallery) => {
+                let (branches, rest): (Vec<_>, Vec<_>) = changes
+                    .into_iter()
+                    .filter(|change| gallery.may_have_shown(change))
+                    .partition(|change| gallery.recursive && change.may_be_new_branch());
+                self.emit_paths(DIRECTORY_EVENT, rest);
+                if !branches.is_empty() {
+                    let emitter = Arc::clone(self);
+                    tauri::async_runtime::spawn_blocking(move || emitter.emit_branches(branches));
+                }
+            }
+            Target::LinkedFiles(_) => self.emit_paths(LINKED_FILES_EVENT, changes),
+        }
+    }
+
+    fn emit_paths(&self, event: &str, changes: Vec<NetChange>) {
+        if changes.is_empty() {
             return;
         }
-
-        let event = match &self.target {
-            Target::Directory(_) => {
-                // Before the event: the frontend re-requests the thumbnail right away.
-                crate::content_epochs::mark_changed(&paths);
-                DIRECTORY_EVENT
-            }
-            Target::LinkedFiles(_) => LINKED_FILES_EVENT,
-        };
+        let paths: Vec<PathBuf> = changes.into_iter().map(|change| change.path).collect();
         self.emit(event, &paths);
+    }
+
+    /// The watcher names a folder that was moved in or replaced, not the files inside it, so all
+    /// of them count as changed.
+    fn emit_branches(self: &Arc<Self>, candidates: Vec<NetChange>) {
+        let (folders, files): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|change| change.path.is_dir());
+        self.emit_paths(DIRECTORY_EVENT, files);
+        if !folders.is_empty() {
+            self.emit_lost_in(folders.into_iter().map(|change| change.path).collect());
+        }
     }
 
     /// Events were lost (`ReadDirectoryChangesW` buffer overflow). Linked layers get all their
@@ -419,19 +522,56 @@ impl DebouncedEmitter {
                 crate::xmp::forget_all_stem_counts();
                 self.emit_lost_in(gallery.roots.clone());
             }
-            Target::LinkedFiles(files) => self.emit(LINKED_FILES_EVENT, &files.paths),
+            Target::LinkedFiles(files) => self.emit_linked(&files.paths),
         }
     }
 
-    /// New content epochs for the files of `roots`, then [`DIRECTORY_LOST_EVENT`] with them.
+    /// Linked files that may have changed unseen.
+    fn emit_linked(&self, paths: &[PathBuf]) {
+        crate::content_epochs::mark_changed(paths);
+        self.emit(LINKED_FILES_EVENT, paths);
+    }
+
+    /// Publishes [`DIRECTORY_LOST_EVENT`] after new content epochs for the files of `roots`. One
+    /// walk runs at a time, and roots lost during it are walked once.
     fn emit_lost_in(self: &Arc<Self>, roots: Vec<PathBuf>) {
+        let Target::Directory(gallery) = &self.target else {
+            return;
+        };
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut walk = self.lost_walk.lock();
+            for root in roots {
+                if !walk
+                    .queued
+                    .iter()
+                    .any(|known| gallery.walk_covers(known, &root))
+                {
+                    walk.queued.push(root);
+                }
+            }
+            if std::mem::replace(&mut walk.running, true) {
+                return;
+            }
+        }
         let emitter = Arc::clone(self);
         tauri::async_runtime::spawn_blocking(move || {
-            if let Target::Directory(gallery) = &emitter.target {
-                gallery.mark_changed_in(&roots);
-                emitter.emit(DIRECTORY_LOST_EVENT, &roots);
+            while let Some(roots) = emitter.next_lost_roots() {
+                if let Target::Directory(gallery) = &emitter.target {
+                    gallery.mark_changed_in(&roots);
+                    emitter.emit(DIRECTORY_LOST_EVENT, &roots);
+                }
             }
         });
+    }
+
+    /// `None` ends the walk, so the next loss starts another.
+    fn next_lost_roots(&self) -> Option<Vec<PathBuf>> {
+        let mut walk = self.lost_walk.lock();
+        walk.running = !walk.queued.is_empty();
+        walk.running.then(|| std::mem::take(&mut walk.queued))
     }
 
     /// Directories watched again. Layers reread linked files, the gallery treats their files as changed.
@@ -444,17 +584,26 @@ impl DebouncedEmitter {
             Target::LinkedFiles(files) => {
                 let paths = files.within(directories);
                 if !paths.is_empty() {
-                    self.emit(LINKED_FILES_EVENT, &paths);
+                    self.emit_linked(&paths);
                 }
             }
         }
     }
 
     fn emit(&self, event: &str, paths: &[PathBuf]) {
-        if let Err(e) = self.app.emit(event, paths) {
-            tracing::warn!("Failed to emit {event} ({} paths): {}", paths.len(), e);
+        if !self.stopped.load(Ordering::SeqCst) {
+            (self.publish)(event, paths);
         }
     }
+}
+
+fn mark_content(changes: &[NetChange]) {
+    crate::content_epochs::mark_changed(
+        changes
+            .iter()
+            .filter(|change| change.changes_content())
+            .map(|change| &change.path),
+    );
 }
 
 /// How often directories that are not watched are tried again: a removable or network drive may
@@ -521,6 +670,7 @@ async fn install_watcher(
         WatcherInner {
             _watcher: watcher,
             cancel,
+            emitter: Arc::clone(&emitter_clone),
             stems: is_gallery.then(|| StemRoots {
                 roots: watched.clone(),
                 recursive: mode == RecursiveMode::Recursive,
@@ -609,7 +759,7 @@ pub async fn start_watching(
     };
     let directories: Vec<PathBuf> = directories.into_iter().map(PathBuf::from).collect();
     let emitter = DebouncedEmitter::new(
-        app,
+        publish_to(app),
         Target::Directory(Gallery {
             roots: directories.clone(),
             recursive,
@@ -649,7 +799,7 @@ pub async fn watch_linked_files(
     }
     let files = LinkedFiles::new(paths.into_iter().map(PathBuf::from).collect());
     let directories = files.directories();
-    let emitter = DebouncedEmitter::new(app, Target::LinkedFiles(files));
+    let emitter = DebouncedEmitter::new(publish_to(app), Target::LinkedFiles(files));
     install_watcher(
         &watcher_state.0,
         emitter,
@@ -676,9 +826,36 @@ mod tests {
     fn feed(coalescer: &mut Coalescer, events: Vec<Event>, at: Instant) {
         for event in events {
             for (path, change) in changes(event) {
-                coalescer.record(path, change, at);
+                coalescer.record(path, change, true, at);
             }
         }
+    }
+
+    fn paths(changes: Vec<NetChange>) -> Vec<PathBuf> {
+        sorted(changes.into_iter().map(|change| change.path).collect())
+    }
+
+    type Published = std::sync::mpsc::Receiver<(String, Vec<PathBuf>)>;
+
+    fn emitter(target: Target) -> (Arc<DebouncedEmitter>, Published) {
+        let (sender, published) = std::sync::mpsc::channel();
+        let publish: Publish = Box::new(move |event, paths| {
+            let _ = sender.send((event.to_string(), paths.to_vec()));
+        });
+        (DebouncedEmitter::new(publish, target), published)
+    }
+
+    /// Flushes without waiting for the quiet window.
+    fn flush(emitter: &Arc<DebouncedEmitter>) {
+        emitter.coalescer.lock().first_at = Instant::now().checked_sub(MAX_DELAY);
+        emitter.emit_due();
+    }
+
+    fn next_event(published: &Published) -> (String, Vec<PathBuf>) {
+        let (event, paths) = published
+            .recv_timeout(Duration::from_secs(10))
+            .expect("nothing was published");
+        (event, sorted(paths))
     }
 
     fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -714,8 +891,161 @@ mod tests {
 
         assert!(!coalescer.is_due(start));
         assert!(coalescer.is_due(start + QUIET));
-        assert_eq!(coalescer.take(), vec![PathBuf::from("C:/p/photo.jpg")]);
+        let kept: Vec<NetChange> = coalescer
+            .take()
+            .into_iter()
+            .filter(NetChange::changes_content)
+            .collect();
+        assert_eq!(paths(kept), vec![PathBuf::from("C:/p/photo.jpg")]);
         assert!(!coalescer.is_due(start + QUIET));
+    }
+
+    #[test]
+    fn a_file_that_came_and_went_is_reported_so_the_gallery_drops_it() {
+        let (emitter, published) = emitter(Target::Directory(Gallery {
+            roots: vec![PathBuf::from("C:/p")],
+            recursive: false,
+        }));
+        for path in ["C:/p/brief.jpg", "C:/p/brief.tmp"] {
+            emitter.add(event(EventKind::Create(CreateKind::Any), &[path]));
+            emitter.add(event(EventKind::Remove(RemoveKind::Any), &[path]));
+        }
+
+        flush(&emitter);
+
+        assert_eq!(
+            next_event(&published),
+            (
+                DIRECTORY_EVENT.to_string(),
+                vec![PathBuf::from("C:/p/brief.jpg")]
+            )
+        );
+    }
+
+    #[test]
+    fn a_replaced_branch_counts_all_its_files_as_changed() {
+        use crate::content_epochs::current;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let branch = dir.path().join("trip");
+        std::fs::create_dir(&branch).expect("create branch");
+        let (inside, beside) = (branch.join("a.png"), dir.path().join("b.png"));
+        std::fs::write(&inside, b"inside").expect("write inside");
+        std::fs::write(&beside, b"beside").expect("write beside");
+        let (emitter, published) = emitter(Target::Directory(Gallery {
+            roots: vec![dir.path().to_path_buf()],
+            recursive: true,
+        }));
+        let (inside_before, beside_before) = (current(&inside), current(&beside));
+
+        let name = branch.to_string_lossy();
+        emitter.add(event(EventKind::Remove(RemoveKind::Any), &[&name]));
+        emitter.add(event(EventKind::Create(CreateKind::Any), &[&name]));
+        flush(&emitter);
+
+        assert_eq!(
+            next_event(&published),
+            (DIRECTORY_LOST_EVENT.to_string(), vec![branch])
+        );
+        assert_ne!(current(&inside), inside_before);
+        assert_eq!(current(&beside), beside_before);
+    }
+
+    #[test]
+    fn a_change_received_before_the_watcher_stops_gives_a_new_content_epoch_unpublished() {
+        use crate::content_epochs::current;
+
+        let state = WatcherState::default();
+        let path = "C:/photos/watcher_stopped.bmp";
+        let modified = || {
+            event(
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                &[path],
+            )
+        };
+        let (emitter, published) = emitter(Target::Directory(Gallery {
+            roots: vec![PathBuf::from("C:/photos")],
+            recursive: false,
+        }));
+        let ticket = state.begin();
+        assert!(state.install(ticket, watcher_of(Arc::clone(&emitter)).0));
+        emitter.add(modified());
+        let before = current(Path::new(path));
+
+        state.stop();
+        let stopped = current(Path::new(path));
+        assert_ne!(stopped, before);
+
+        emitter.add(modified());
+        assert_ne!(
+            current(Path::new(path)),
+            stopped,
+            "an event that arrives late"
+        );
+        assert!(published.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_changed_linked_file_gets_a_new_content_epoch_before_it_is_published() {
+        use crate::content_epochs::current;
+
+        let path = PathBuf::from("C:/art/watcher_linked.tif");
+        let (emitter, published) =
+            emitter(Target::LinkedFiles(LinkedFiles::new(vec![path.clone()])));
+        let before = current(&path);
+
+        emitter.add(event(
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            &[&path.to_string_lossy()],
+        ));
+        flush(&emitter);
+        assert_eq!(next_event(&published).0, LINKED_FILES_EVENT);
+        let changed = current(&path);
+        assert_ne!(changed, before);
+
+        emitter.emit_lost();
+        assert_eq!(next_event(&published).0, LINKED_FILES_EVENT);
+        assert_ne!(current(&path), changed);
+    }
+
+    /// The first walk is held in its publication, so the other losses meet it running.
+    #[test]
+    fn losses_reported_during_a_walk_are_walked_once_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sender, published) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let publish: Publish = Box::new(move |_, paths| {
+            let _ = sender.send(paths.to_vec());
+            let _ = held.lock().recv();
+        });
+        let root = dir.path().to_path_buf();
+        let emitter = DebouncedEmitter::new(
+            publish,
+            Target::Directory(Gallery {
+                roots: vec![root.clone()],
+                recursive: true,
+            }),
+        );
+        let next = || {
+            published
+                .recv_timeout(Duration::from_secs(10))
+                .expect("nothing was published")
+        };
+
+        emitter.emit_lost();
+        assert_eq!(next(), vec![root.clone()]);
+        for _ in 0..10 {
+            emitter.emit_lost();
+        }
+        release.send(()).expect("release the first walk");
+        assert_eq!(next(), vec![root]);
+        release.send(()).expect("release the second walk");
+
+        assert!(
+            published.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the losses were walked more than once"
+        );
     }
 
     #[test]
@@ -731,19 +1061,24 @@ mod tests {
         );
 
         assert_eq!(
-            sorted(coalescer.take()),
+            paths(coalescer.take()),
             vec![PathBuf::from("C:/p/a.jpg"), PathBuf::from("C:/p/b.jpg")]
         );
     }
 
     /// A watcher plus a copy of its token; the token is cancelled when the watcher is dropped.
     fn watcher() -> (WatcherInner, CancellationToken) {
+        watcher_of(emitter(Target::LinkedFiles(LinkedFiles::new(Vec::new()))).0)
+    }
+
+    fn watcher_of(emitter: Arc<DebouncedEmitter>) -> (WatcherInner, CancellationToken) {
         let cancel = CancellationToken::new();
         let inner = WatcherInner {
             _watcher: Arc::new(Mutex::new(
                 notify::recommended_watcher(|_: notify::Result<Event>| {}).expect("create watcher"),
             )),
             cancel: cancel.clone(),
+            emitter,
             stems: None,
         };
         (inner, cancel)

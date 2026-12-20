@@ -84,7 +84,8 @@ fn is_relevant(path: &Path) -> bool {
     is_supported_extension(&ext_of(path))
 }
 
-/// Records that the content of the paths changed, by an own write or a foreign edit.
+/// Records that the content of the paths changed, by an own write or a foreign edit. The iterator
+/// ends before the table is locked, so it may walk a directory.
 pub(crate) fn mark_changed<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) {
     let ids: Vec<u128> = paths
         .into_iter()

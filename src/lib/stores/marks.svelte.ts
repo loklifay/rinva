@@ -265,6 +265,20 @@ function createMarksStore() {
             return this.ensure(path);
         },
 
+        /**
+         * The folder pass reads these marks again. A read in progress does not bring the old ones
+         * back.
+         */
+        forget(paths: Iterable<string>) {
+            editClock += 1;
+            let ratingsChanged = false;
+            for (const path of paths) {
+                editedAt.set(path, editClock);
+                ratingsChanged = drop(path) || ratingsChanged;
+            }
+            if (ratingsChanged) bumpRevision();
+        },
+
         reset() {
             if (requestId !== null) cancelBatch(requestId);
             requestId = null;

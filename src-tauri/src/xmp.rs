@@ -283,6 +283,14 @@ impl WatchedStems {
         // Counts listed while the root was not watched may be stale.
         self.directories.clear();
     }
+
+    fn forget_from(&mut self, path: &Path) {
+        let root = crate::utils::path_compare_key(path);
+        self.directories.retain(|key, _| {
+            !key.strip_prefix(&root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(std::path::MAIN_SEPARATOR))
+        });
+    }
 }
 
 /// Whether `path` appearing or disappearing can change the image counts of its directory. Sidecars
@@ -299,6 +307,12 @@ pub(crate) fn forget_stem_counts(directory: &Path) {
         .lock()
         .directories
         .remove(&crate::utils::path_compare_key(directory));
+}
+
+/// [`forget_stem_counts`] for a path that may be a folder with subfolders: a removed or replaced
+/// folder is reported alone.
+pub(crate) fn forget_stem_counts_from(path: &Path) {
+    WATCHED_STEMS.lock().forget_from(path);
 }
 
 /// Some watcher events were lost, so it is unknown which counts are stale.
@@ -2344,6 +2358,26 @@ mod tests {
 
         stems.set_root_watched(2, &root, true);
         assert!(stems.watches(&nested));
+    }
+
+    #[test]
+    fn a_replaced_folder_forgets_the_stem_counts_of_its_subfolders() {
+        let root = PathBuf::from("C:/photos");
+        let folders = ["trip", "trip/raw", "trip-old"].map(|name| root.join(name));
+        let mut stems = WatchedStems {
+            generation: 1,
+            roots: vec![root],
+            recursive: true,
+            directories: folders
+                .iter()
+                .map(|folder| (crate::utils::path_compare_key(folder), StemCell::default()))
+                .collect(),
+        };
+
+        stems.forget_from(&folders[0]);
+
+        let kept: Vec<&String> = stems.directories.keys().collect();
+        assert_eq!(kept, [&crate::utils::path_compare_key(&folders[2])]);
     }
 
     #[test]

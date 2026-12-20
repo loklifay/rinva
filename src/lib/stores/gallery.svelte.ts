@@ -390,12 +390,12 @@ function dropStalePixels(path: string, change: 'changed' | 'removed') {
 }
 
 /**
- * Marks are reset and re-read by the chunked folder pass; the shown file's marks are
- * re-read at once because the viewer runs no folder pass.
+ * Marks are re-read by the chunked folder pass, those of the shown file at once, because the viewer
+ * runs no folder pass.
  */
-function dropAllMetadata(paths: Iterable<string>) {
+function dropLostMetadata(paths: ReadonlySet<string>) {
     for (const path of paths) captureDatesStore.invalidate(path);
-    marksStore.reset();
+    marksStore.forget(paths);
     const shown = imageStore.requestedPath;
     if (shown) void marksStore.ensure(shown);
 }
@@ -823,7 +823,7 @@ function createGalleryStore() {
         }
         if (lost !== null) {
             for (const path of changed) dropStalePixels(path, 'changed');
-            dropAllMetadata(changed);
+            dropLostMetadata(changed);
         } else {
             for (const path of changed) dropStaleCaches(path, 'changed');
         }
