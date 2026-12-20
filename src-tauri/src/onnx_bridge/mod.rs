@@ -40,17 +40,17 @@ impl FfiSlot {
         timeout: std::time::Duration,
     ) -> CommandResult<Self> {
         loop {
-            if FFI_BUSY
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Ok(Self);
-            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(inference_cancelled());
             }
             if started.elapsed() >= timeout {
                 return Err(inference_timed_out());
+            }
+            if FFI_BUSY
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(Self);
             }
             std::thread::sleep(CANCEL_POLL);
         }
@@ -488,6 +488,24 @@ mod tests {
 
         drop(running);
         assert!(FfiSlot::wait(&idle, std::time::Instant::now(), long).is_ok());
+    }
+
+    #[test]
+    fn a_cancelled_or_expired_job_does_not_take_a_free_slot() {
+        let long = std::time::Duration::from_secs(60);
+        for (cancelled, waited, expected) in [
+            (true, std::time::Duration::ZERO, ErrorCode::Cancelled),
+            (false, long, ErrorCode::ProcessingTimeout),
+        ] {
+            let error = FfiSlot::wait(
+                &AtomicBool::new(cancelled),
+                std::time::Instant::now() - waited,
+                long,
+            )
+            .err()
+            .expect("the job must not start");
+            assert_eq!(error.code(), expected);
+        }
     }
 
     /// Hands a buffer out the way the plugin does.
