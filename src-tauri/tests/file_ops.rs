@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use image::GenericImageView;
+use rinva_lib::commands::background::{HeldCutOut, RemovalRequest, remove_background_with};
 use rinva_lib::commands::cancel::CancelSignal;
 use rinva_lib::commands::file_ops::{
     ConvertOptions, ExistingDestination, ResizeTarget, convert_image_cancellable, save_image_as,
@@ -3436,22 +3437,26 @@ async fn a_jxl_gives_its_exif_density_to_the_result() {
     );
 }
 
+fn removal(source: &Path, destination: &Path, existing: ExistingDestination) -> RemovalRequest {
+    RemovalRequest {
+        id: 1,
+        source: source.to_string_lossy().to_string(),
+        destination: destination.to_string_lossy().to_string(),
+        existing,
+        cancel: CancelSignal::new(),
+    }
+}
+
 #[tokio::test]
 async fn background_removal_writes_the_visible_frame_with_its_profile() {
-    use rinva_lib::commands::background::remove_background_with;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let source = dir.path().join("photo.jpg");
     oriented_jpeg(&source);
     let dest = dir.path().join("photo_nobg.png");
 
     let result = remove_background_with(
-        source.to_string_lossy().to_string(),
-        Some((
-            dest.to_string_lossy().to_string(),
-            ExistingDestination::Refuse,
-        )),
-        CancelSignal::new(),
+        &HeldCutOut::default(),
+        removal(&source, &dest, ExistingDestination::Refuse),
         async |frame| Ok(frame.to_rgba8()),
     )
     .await
@@ -3474,20 +3479,14 @@ async fn background_removal_writes_the_visible_frame_with_its_profile() {
 
 #[tokio::test]
 async fn background_removal_reports_the_size_of_the_provider_result() {
-    use rinva_lib::commands::background::remove_background_with;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let source = dir.path().join("photo.jpg");
     oriented_jpeg(&source);
     let dest = dir.path().join("photo_nobg.png");
 
     let result = remove_background_with(
-        source.to_string_lossy().to_string(),
-        Some((
-            dest.to_string_lossy().to_string(),
-            ExistingDestination::Refuse,
-        )),
-        CancelSignal::new(),
+        &HeldCutOut::default(),
+        removal(&source, &dest, ExistingDestination::Refuse),
         async |_| Ok(image::RgbaImage::new(10, 20)),
     )
     .await
@@ -3497,10 +3496,57 @@ async fn background_removal_reports_the_size_of_the_provider_result() {
     assert_eq!(decoded_facts(&dest).0, (10, 20));
 }
 
-/// A cloud request is paid, and after a "Replace" answer background removal reruns in full.
+/// A cloud request is paid, so the answer to a name conflict must not repeat it.
+#[tokio::test]
+async fn background_removal_asks_the_provider_once_across_a_name_conflict() {
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.png");
+    write_source(&source);
+    let dest = dir.path().join("photo_nobg.png");
+    let free = dir.path().join("photo_nobg (2).png");
+    let requests = std::sync::atomic::AtomicUsize::new(0);
+    let provider = async |frame: image::DynamicImage| {
+        requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::fs::write(&dest, b"another program").expect("take the name");
+        Ok(frame.to_rgba8())
+    };
+    let held = HeldCutOut::default();
+
+    let error = remove_background_with(
+        &held,
+        removal(&source, &dest, ExistingDestination::Refuse),
+        provider,
+    )
+    .await
+    .expect_err("a taken name must be refused");
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    remove_background_with(
+        &held,
+        removal(&source, &free, ExistingDestination::Refuse),
+        provider,
+    )
+    .await
+    .expect("save under a free name");
+
+    assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(free.exists());
+    assert_eq!(std::fs::read(&dest).expect("read dest"), b"another program");
+
+    remove_background_with(
+        &held,
+        removal(&source, &dest, ExistingDestination::Overwrite),
+        provider,
+    )
+    .await
+    .expect("a saved cut-out is not held");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// A cloud request is paid, so a refusal known in advance must come before it.
 #[tokio::test]
 async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provider() {
-    use rinva_lib::commands::background::remove_background_with;
     use rinva_lib::error::ErrorCode;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3512,12 +3558,8 @@ async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provid
     let asked = std::sync::atomic::AtomicBool::new(false);
 
     let error = remove_background_with(
-        source.to_string_lossy().to_string(),
-        Some((
-            dest.to_string_lossy().to_string(),
-            ExistingDestination::Overwrite,
-        )),
-        CancelSignal::new(),
+        &HeldCutOut::default(),
+        removal(&source, &dest, ExistingDestination::Overwrite),
         async |frame| {
             asked.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(frame.to_rgba8())
@@ -3534,7 +3576,6 @@ async fn background_removal_refuses_an_orphaned_sidecar_before_asking_the_provid
 /// The result is one PNG frame, so written over its own APNG source it would drop the others.
 #[tokio::test]
 async fn background_removal_over_its_own_animation_is_refused() {
-    use rinva_lib::commands::background::remove_background_with;
     use rinva_lib::error::ErrorCode;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3553,13 +3594,11 @@ async fn background_removal_over_its_own_animation_is_refused() {
         writer.finish().expect("finish apng");
     }
     let before = std::fs::read(&source).expect("read source");
-    let path = source.to_string_lossy().to_string();
     let asked = std::sync::atomic::AtomicBool::new(false);
 
     let error = remove_background_with(
-        path.clone(),
-        Some((path, ExistingDestination::Overwrite)),
-        CancelSignal::new(),
+        &HeldCutOut::default(),
+        removal(&source, &source, ExistingDestination::Overwrite),
         async |frame| {
             asked.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(frame.to_rgba8())
@@ -3579,27 +3618,19 @@ async fn background_removal_over_its_own_animation_is_refused() {
 /// A provider can deliver its result after the user pressed "Cancel".
 #[tokio::test]
 async fn background_removal_cancelled_during_the_request_writes_nothing() {
-    use rinva_lib::commands::background::remove_background_with;
     use rinva_lib::error::ErrorCode;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let source = dir.path().join("photo.png");
     write_source(&source);
     let dest = dir.path().join("photo_nobg.png");
-    let cancel = CancelSignal::new();
+    let request = removal(&source, &dest, ExistingDestination::Refuse);
+    let cancel = request.cancel.clone();
 
-    let error = remove_background_with(
-        source.to_string_lossy().to_string(),
-        Some((
-            dest.to_string_lossy().to_string(),
-            ExistingDestination::Refuse,
-        )),
-        cancel.clone(),
-        async |frame| {
-            cancel.cancel();
-            Ok(frame.to_rgba8())
-        },
-    )
+    let error = remove_background_with(&HeldCutOut::default(), request, async |frame| {
+        cancel.cancel();
+        Ok(frame.to_rgba8())
+    })
     .await
     .expect_err("a cancelled removal must not be saved");
 

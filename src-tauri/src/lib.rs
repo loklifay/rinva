@@ -193,6 +193,7 @@ pub fn run() {
             is_local_processing_available,
             remove_background,
             preview_remove_background,
+            release_removed_background,
             download_model,
             list_available_models,
             list_downloaded_models,
@@ -261,6 +262,7 @@ pub fn run() {
         .manage(commands::timelapse::TimelapseState::default())
         .manage(commands::designer::MeasureSourceState::default())
         .manage(commands::background::ModelDownloadState::default())
+        .manage(commands::background::HeldCutOut::default())
         .manage(commands::trash_restore::DeletedItemsState::default())
         .manage(commands::watcher::WatcherState::default())
         .manage(commands::watcher::LinkedFilesWatcherState::default())

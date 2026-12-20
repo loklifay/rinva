@@ -1,9 +1,9 @@
-import type { RemoveBackgroundOptions } from '#lib/services/tauri/backgroundService.js';
+import type { CutOutOptions } from '#lib/services/tauri/backgroundService.js';
 import { samePath } from '#lib/paths.js';
 import type { LocalModelType } from '#lib/types/settings.js';
 
 /** Inputs that determine the background-removal result; excludes request id and output path. */
-export type RemovalParams = Omit<RemoveBackgroundOptions, 'requestId' | 'outputPath'>;
+export type RemovalParams = Omit<CutOutOptions, 'requestId'>;
 
 /**
  * A preview can be saved only while the params are unchanged; otherwise "Save as"

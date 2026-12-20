@@ -14,6 +14,7 @@
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import {
         previewRemoveBackground,
+        releaseRemovedBackground,
         removeBackground,
         listDownloadedModels,
         isLocalProcessingAvailable
@@ -283,6 +284,9 @@
         } finally {
             processing = false;
             activeRequestId = null;
+            void releaseRemovedBackground(requestId).catch((e) =>
+                logError('Failed to release the removed background', e)
+            );
         }
     }
 

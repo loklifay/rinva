@@ -720,69 +720,72 @@ impl ProviderChoice {
     }
 }
 
-/// Where a result is written, and the source it was made from.
-struct ResultOutput {
+struct CutOut {
     source: String,
-    path: String,
     source_revision: ContentRevision,
-    existing: ExistingDestination,
+    metadata: CarriedMetadata,
+    png: Vec<u8>,
+    width: u32,
+    height: u32,
 }
 
-/// Encodes the result as PNG with the source's metadata and returns an `asset:` marker. With
-/// `output` the marker names the written file, otherwise a copy in the preview cache.
-async fn publish_result_png(
-    rgba: image::RgbaImage,
-    metadata: CarriedMetadata,
-    output: Option<ResultOutput>,
-    cancel: CancelSignal,
-) -> CommandResult<String> {
-    crate::blocking::spawn(move || -> CommandResult<String> {
-        let mut png_bytes = Vec::new();
-        metadata
-            .encode(
-                &DynamicImage::ImageRgba8(rgba),
-                ImageFormat::Png,
-                &mut png_bytes,
-            )
-            .context("Failed to encode result")?;
+impl CutOut {
+    /// Blocks. Returns an `asset:` marker of the written file.
+    fn write(
+        &self,
+        path: &str,
+        existing: ExistingDestination,
+        cancel: &CancelSignal,
+    ) -> CommandResult<String> {
+        cancel.interrupted()?;
+        let dest = crate::utils::resolve_output_path(path)?;
+        let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
+        self.source_revision.ensure_current(destination.edit())?;
+        crate::commands::file_ops::refuse_frame_loss(&self.source, destination.edit())?;
+        self.metadata.refuse_xmp_loss(destination.edit())?;
+        let stop = crate::commands::cancel::StopToken::new(cancel.token());
+        crate::commands::file_ops::write_image_atomic(destination.edit(), Some(&stop), |writer| {
+            writer
+                .write_all(&self.png)
+                .map_err(|e| CommandError::from(e).context("Failed to save image"))
+        })?;
+        let written = crate::commands::image::asset_marker(Path::new(destination.edit().path()));
+        destination.commit();
+        Ok(written)
+    }
+}
 
-        if let Some(ResultOutput {
-            source,
-            path,
-            source_revision,
-            existing,
-        }) = output
-        {
-            cancel.interrupted()?;
-            let dest = crate::utils::resolve_output_path(&path)?;
-            let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
-            source_revision.ensure_current(destination.edit())?;
-            crate::commands::file_ops::refuse_frame_loss(&source, destination.edit())?;
-            metadata.refuse_xmp_loss(destination.edit())?;
-            let stop = crate::commands::cancel::StopToken::new(cancel.token());
-            crate::commands::file_ops::write_image_atomic(
-                destination.edit(),
-                Some(&stop),
-                |writer| {
-                    writer
-                        .write_all(&png_bytes)
-                        .map_err(|e| CommandError::from(e).context("Failed to save image"))
-                },
-            )?;
-            let written =
-                crate::commands::image::asset_marker(Path::new(destination.edit().path()));
-            destination.commit();
-            return Ok(written);
-        }
+/// The cut-out of a save that met an occupied name. Repeating the save with the same request id
+/// writes it under the answer, without asking the provider again.
+#[derive(Default)]
+pub struct HeldCutOut(parking_lot::Mutex<Option<(u64, std::sync::Arc<CutOut>)>>);
 
-        crate::commands::image::save_bytes_to_cache(
-            &png_bytes,
-            xxhash_rust::xxh3::xxh3_64(&png_bytes),
-            "png",
-        )
-    })
-    .await
-    .context("Task failed")?
+impl HeldCutOut {
+    /// Leaves nothing held, whichever request it belonged to.
+    fn take(&self, request_id: u64) -> Option<std::sync::Arc<CutOut>> {
+        self.0
+            .lock()
+            .take()
+            .filter(|(held, _)| *held == request_id)
+            .map(|(_, cut_out)| cut_out)
+    }
+}
+
+#[tauri::command]
+pub async fn release_removed_background(
+    held: tauri::State<'_, HeldCutOut>,
+    request_id: u64,
+) -> CommandResult<()> {
+    held.take(request_id);
+    Ok(())
+}
+
+fn encode_cut_out(rgba: image::RgbaImage, metadata: &CarriedMetadata) -> CommandResult<Vec<u8>> {
+    let mut png = Vec::new();
+    metadata
+        .encode(&DynamicImage::ImageRgba8(rgba), ImageFormat::Png, &mut png)
+        .context("Failed to encode result")?;
+    Ok(png)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -790,13 +793,14 @@ async fn publish_result_png(
 pub async fn remove_background(
     window: tauri::Window,
     cancel_state: tauri::State<'_, BatchCancelState>,
+    held: tauri::State<'_, HeldCutOut>,
     request_id: u64,
     path: String,
     provider: BackgroundRemovalProvider,
     model_type: Option<LocalModelType>,
     custom_model_path: Option<String>,
     device: Option<InferenceDevice>,
-    output_path: Option<String>,
+    output_path: String,
     existing: Option<ExistingDestination>,
 ) -> CommandResult<ImageData> {
     crate::archive::ensure_ready(&path).await?;
@@ -809,63 +813,103 @@ pub async fn remove_background(
         device,
     };
 
-    let output =
-        output_path.map(|output| (output, existing.unwrap_or(ExistingDestination::Refuse)));
     let signal = cancel.signal();
-    remove_background_with(path, output, signal.clone(), async |img| {
+    let request = RemovalRequest {
+        id: request_id,
+        source: path,
+        destination: output_path,
+        existing: existing.unwrap_or(ExistingDestination::Refuse),
+        cancel: signal.clone(),
+    };
+    remove_background_with(&held, request, async |img| {
         choice.run(img, &window, &signal).await
     })
     .await
 }
 
-/// [`remove_background`] without Tauri, with the provider injected for tests. An unclaimed sidecar
-/// and a frame over its own animation are rejected before the paid request, the write rechecks.
+pub struct RemovalRequest {
+    pub id: u64,
+    pub source: String,
+    pub destination: String,
+    pub existing: ExistingDestination,
+    pub cancel: CancelSignal,
+}
+
+/// [`remove_background`] without Tauri, with the provider injected for tests.
 pub async fn remove_background_with(
-    path: String,
-    output: Option<(String, ExistingDestination)>,
-    cancel: CancelSignal,
+    held: &HeldCutOut,
+    request: RemovalRequest,
     provider: impl AsyncFnOnce(DynamicImage) -> CommandResult<image::RgbaImage>,
 ) -> CommandResult<ImageData> {
-    let writes_result = output.is_some();
-    let early_destination = output.as_ref().map(|(path, _)| path.clone());
-    let source_path = path.clone();
-    let (source, revision) = crate::blocking::spawn(move || {
-        if let Some(destination) = early_destination {
-            let destination = crate::utils::resolve_output_path(&destination)?;
-            crate::commands::file_ops::refuse_unclaimed_sidecar(&destination)?;
-            crate::commands::file_ops::refuse_frame_loss_early(&path, &destination)?;
-        }
-        let revision = writes_result
-            .then(|| ContentRevision::read(&path))
-            .transpose()?;
-        let source = crate::pixel_source::read(&path).context("Failed to open image")?;
-        Ok::<_, CommandError>((source, revision))
-    })
-    .await
-    .context("Task failed")??;
-    let PixelSource { image, metadata } = source;
+    let RemovalRequest {
+        id,
+        source,
+        destination,
+        existing,
+        cancel,
+    } = request;
+    let cut_out = match held.take(id) {
+        Some(cut_out) => cut_out,
+        None => std::sync::Arc::new(cut_out(source, destination.clone(), provider).await?),
+    };
 
-    let result_rgba = provider(image).await?;
-    // A cloud provider may return another size than it was sent.
-    let (width, height) = result_rgba.dimensions();
-
-    let output = output
-        .zip(revision)
-        .map(|((path, existing), source_revision)| ResultOutput {
-            source: source_path,
-            path,
-            source_revision,
-            existing,
-        });
-    let asset_marker = publish_result_png(result_rgba, metadata, output, cancel).await?;
+    let writing = std::sync::Arc::clone(&cut_out);
+    let written = crate::blocking::spawn(move || writing.write(&destination, existing, &cancel))
+        .await
+        .context("Task failed")?;
+    if let Err(error) = &written
+        && matches!(
+            error.code(),
+            ErrorCode::FileExists | ErrorCode::SidecarShared
+        )
+    {
+        *held.0.lock() = Some((id, std::sync::Arc::clone(&cut_out)));
+    }
 
     Ok(ImageData {
-        data: asset_marker,
-        width,
-        height,
+        data: written?,
+        width: cut_out.width,
+        height: cut_out.height,
         format: "png".to_string(),
         vector: false,
     })
+}
+
+/// An unclaimed sidecar and a frame over its own animation are rejected before the paid request,
+/// [`CutOut::write`] rechecks.
+async fn cut_out(
+    source: String,
+    destination: String,
+    provider: impl AsyncFnOnce(DynamicImage) -> CommandResult<image::RgbaImage>,
+) -> CommandResult<CutOut> {
+    let path = source.clone();
+    let (pixels, source_revision) = crate::blocking::spawn(move || {
+        let destination = crate::utils::resolve_output_path(&destination)?;
+        crate::commands::file_ops::refuse_unclaimed_sidecar(&destination)?;
+        crate::commands::file_ops::refuse_frame_loss_early(&path, &destination)?;
+        let revision = ContentRevision::read(&path)?;
+        let pixels = crate::pixel_source::read(&path).context("Failed to open image")?;
+        Ok::<_, CommandError>((pixels, revision))
+    })
+    .await
+    .context("Task failed")??;
+    let PixelSource { image, metadata } = pixels;
+
+    let rgba = provider(image).await?;
+    // A cloud provider may return another size than it was sent.
+    let (width, height) = rgba.dimensions();
+    crate::blocking::spawn(move || {
+        Ok(CutOut {
+            source,
+            source_revision,
+            png: encode_cut_out(rgba, &metadata)?,
+            metadata,
+            width,
+            height,
+        })
+    })
+    .await
+    .context("Task failed")?
 }
 
 /// Default and minimum preview side. The minimum keeps the cut-out boundary still visible.
@@ -922,7 +966,12 @@ pub async fn preview_remove_background(
     let signal = cancel.signal();
     let result_rgba = choice.run(preview_img, &window, &signal).await?;
 
-    publish_result_png(result_rgba, CarriedMetadata::default(), None, signal).await
+    crate::blocking::spawn(move || {
+        let png = encode_cut_out(result_rgba, &CarriedMetadata::default())?;
+        crate::commands::image::save_bytes_to_cache(&png, xxhash_rust::xxh3::xxh3_64(&png), "png")
+    })
+    .await
+    .context("Task failed")?
 }
 
 /// On Windows, JPEG is downscaled by WIC while decoding (side >= `max_size`, then

@@ -28,7 +28,8 @@ pub use action_sets::{load_actions_file, save_actions_file};
 pub use archive::{get_archive_extensions, list_archive_images};
 pub use background::{
     delete_model, download_model, get_models_dir, is_local_processing_available,
-    list_available_models, list_downloaded_models, preview_remove_background, remove_background,
+    list_available_models, list_downloaded_models, preview_remove_background,
+    release_removed_background, remove_background,
 };
 pub use cancel::cancel_batches;
 pub use content_scale::content_aware_scale_layer;

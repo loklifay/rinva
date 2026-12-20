@@ -21,7 +21,7 @@ export interface ModelInfo {
     localPath: string | null;
 }
 
-export interface RemoveBackgroundOptions {
+export interface CutOutOptions {
     /** Id from `nextBatchId()`; the operation is cancelled by it. */
     requestId: number;
     path: string;
@@ -29,12 +29,15 @@ export interface RemoveBackgroundOptions {
     modelType?: LocalModelType;
     customModelPath?: string;
     device?: InferenceDevice;
-    outputPath?: string;
+}
+
+export interface RemoveBackgroundOptions extends CutOutOptions {
+    outputPath: string;
     /** What writing to `outputPath` does with a file already there, `refuse` when omitted. */
     existing?: ExistingDestination;
 }
 
-export interface PreviewRemoveBackgroundOptions extends RemoveBackgroundOptions {
+export interface PreviewRemoveBackgroundOptions extends CutOutOptions {
     maxPreviewSize?: number;
 }
 
@@ -43,6 +46,10 @@ export async function isLocalProcessingAvailable(): Promise<boolean> {
     return await invoke<boolean>('is_local_processing_available');
 }
 
+/**
+ * After a name conflict the backend keeps the result, and a call with the same `requestId` writes
+ * it under another name. {@link releaseRemovedBackground} frees it when no call follows.
+ */
 export async function removeBackground(options: RemoveBackgroundOptions): Promise<ImageData> {
     const result = await invoke<ImageData>('remove_background', {
         requestId: options.requestId,
@@ -55,8 +62,12 @@ export async function removeBackground(options: RemoveBackgroundOptions): Promis
         existing: options.existing
     });
 
-    if (options.outputPath) reportOwnWrites([options.outputPath]);
+    reportOwnWrites([options.outputPath]);
     return withAssetSrc(result);
+}
+
+export async function releaseRemovedBackground(requestId: number): Promise<void> {
+    await invoke('release_removed_background', { requestId });
 }
 
 export async function previewRemoveBackground(

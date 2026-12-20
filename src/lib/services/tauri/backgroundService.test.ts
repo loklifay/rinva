@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { invoke } from '@tauri-apps/api/core';
-import { removeBackground } from './backgroundService';
+import { previewRemoveBackground, removeBackground } from './backgroundService';
 import { onOwnWrites } from '#lib/services/own-writes.js';
 
 const mockedInvoke = vi.mocked(invoke);
@@ -41,8 +41,9 @@ describe('background removal', () => {
         expect(reported).toEqual([['C:/a_nobg.png']]);
     });
 
-    it('reports nothing without a result path', async () => {
-        await removeBackground({ requestId: 1, path: 'C:/a.jpg', provider: 'local' });
+    it('reports nothing for a preview', async () => {
+        mockedInvoke.mockResolvedValue('cache.png');
+        await previewRemoveBackground({ requestId: 1, path: 'C:/a.jpg', provider: 'local' });
 
         expect(reported).toEqual([]);
     });

@@ -225,7 +225,7 @@ async fn a_sidecar_published_while_a_rename_waits_moves_with_the_image() {
 /// save between its read and write, and a write over the changed file must be refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_removal_over_the_original_keeps_a_rotation_saved_meanwhile() {
-    use rinva_lib::commands::background::remove_background_with;
+    use rinva_lib::commands::background::{HeldCutOut, RemovalRequest, remove_background_with};
     use rinva_lib::error::ErrorCode;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -237,9 +237,14 @@ async fn background_removal_over_the_original_keeps_a_rotation_saved_meanwhile()
 
     let overwrite = ExistingDestination::Overwrite;
     let error = remove_background_with(
-        path.clone(),
-        Some((path.clone(), overwrite)),
-        rinva_lib::commands::cancel::CancelSignal::new(),
+        &HeldCutOut::default(),
+        RemovalRequest {
+            id: 1,
+            source: path.clone(),
+            destination: path.clone(),
+            existing: overwrite,
+            cancel: rinva_lib::commands::cancel::CancelSignal::new(),
+        },
         async |frame| {
             save_image_as(
                 path.clone(),
