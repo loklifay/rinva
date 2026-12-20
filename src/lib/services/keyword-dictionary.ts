@@ -28,7 +28,7 @@ export function rankKeywords(dictionary: readonly KeywordUse[], now: number): st
 
 /**
  * Words match case-insensitively and are stored in their latest spelling. On overflow
- * the lowest-ranked older words are evicted, never the ones just saved.
+ * the lowest-ranked older words are evicted first, then the last of the ones just saved.
  */
 export function rememberKeywords(
     dictionary: readonly KeywordUse[],
@@ -36,22 +36,25 @@ export function rememberKeywords(
     now: number
 ): KeywordUse[] {
     const byKey = new Map(dictionary.map((entry) => [entry.word.toLowerCase(), entry]));
-    const fresh = new Set<string>();
-    for (const word of new Set(words.map((item) => item.trim()).filter(Boolean))) {
-        const key = word.toLowerCase();
-        const known = byKey.get(key);
-        byKey.set(key, { word, uses: (known?.uses ?? 0) + 1, lastUsed: now });
-        fresh.add(word);
+    const fresh = new Map(
+        words
+            .map((item) => item.trim())
+            .filter(Boolean)
+            .map((word) => [word.toLowerCase(), word])
+    );
+    for (const [key, word] of fresh) {
+        byKey.set(key, { word, uses: (byKey.get(key)?.uses ?? 0) + 1, lastUsed: now });
     }
 
-    const entries = [...byKey.values()];
-    if (entries.length <= KEYWORD_DICTIONARY_LIMIT) return entries;
-    const older = entries.filter((entry) => !fresh.has(entry.word));
-    const kept = new Set([
-        ...fresh,
-        ...rankKeywords(older, now).slice(0, Math.max(0, KEYWORD_DICTIONARY_LIMIT - fresh.size))
-    ]);
-    return entries.filter((entry) => kept.has(entry.word));
+    if (byKey.size <= KEYWORD_DICTIONARY_LIMIT) return [...byKey.values()];
+    const older = [...byKey].filter(([key]) => !fresh.has(key)).map(([, entry]) => entry);
+    const kept = new Set(
+        [...fresh.keys(), ...rankKeywords(older, now).map((word) => word.toLowerCase())].slice(
+            0,
+            KEYWORD_DICTIONARY_LIMIT
+        )
+    );
+    return [...byKey].filter(([key]) => kept.has(key)).map(([, entry]) => entry);
 }
 
 /** Words starting with the query first, then words containing it, each in `ranked` order. */

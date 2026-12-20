@@ -30,6 +30,21 @@ describe('keyword dictionary', () => {
         expect(dictionary).toEqual([{ word: 'Москва', uses: 4, lastUsed: NOW }]);
     });
 
+    it('spellings of one word in one save count as one use', () => {
+        expect(rememberKeywords([], ['Sea', 'sea'], NOW)).toEqual([
+            { word: 'sea', uses: 1, lastUsed: NOW }
+        ]);
+    });
+
+    it('one save cannot exceed the limit', () => {
+        const words = Array.from({ length: KEYWORD_DICTIONARY_LIMIT + 1 }, (_, i) => `word${i}`);
+
+        const next = rememberKeywords([{ word: 'older', uses: 9, lastUsed: NOW }], words, NOW);
+
+        expect(next.map((entry) => entry.word)).toEqual(words.slice(0, KEYWORD_DICTIONARY_LIMIT));
+        expect(rememberKeywords(next, words, NOW)).toHaveLength(KEYWORD_DICTIONARY_LIMIT);
+    });
+
     it('frequent and recent words come first', () => {
         const ranked = rankKeywords(
             [
