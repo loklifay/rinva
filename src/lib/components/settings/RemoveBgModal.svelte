@@ -325,10 +325,10 @@
                             </div>
                             <span class="polling-text">{pollingAttempt}/{pollingMax}</span>
                         </div>
-                        <Button size="sm" class="cancel-btn" onclick={handleCancel}>
-                            {$t('common.cancel')}
-                        </Button>
                     {/if}
+                    <Button size="sm" class="cancel-btn" onclick={handleCancel}>
+                        {$t('common.cancel')}
+                    </Button>
                 </div>
             {/if}
 
