@@ -47,23 +47,30 @@
         if (open && updateStore.status.kind === 'idle') void updateStore.check();
     });
 
-    /** Set on click, before `installing` turns on. */
-    let attempting = false;
+    /** The attempt started by a click, until it ends or the window closes. */
+    let attempt: symbol | null = null;
+
+    // The window can be closed until `installing` turns on, and that withdraws the click.
+    $effect(() => {
+        void open;
+        return () => (attempt = null);
+    });
 
     async function install() {
-        if (attempting || status.kind !== 'available') return;
-        attempting = true;
+        if (attempt || status.kind !== 'available') return;
+        const current = Symbol('install');
+        attempt = current;
         try {
-            await attemptInstall(status.version);
+            await attemptInstall(status.version, () => attempt === current);
         } finally {
-            attempting = false;
+            if (attempt === current) attempt = null;
         }
     }
 
     /** `version` is the release on screen at the click. */
-    async function attemptInstall(version: string) {
+    async function attemptInstall(version: string, wanted: () => boolean) {
         // On success the installer ends the process without the usual close path.
-        if (!(await prepareAppExit(() => settingsStore.flush()))) return;
+        if (!(await prepareAppExit(() => settingsStore.flush())) || !wanted()) return;
         installError = null;
         installStarted = false;
         downloaded = 0;

@@ -111,6 +111,27 @@ describe('installing an update', () => {
         expect(installUpdate).toHaveBeenCalledWith('2.0.0');
     });
 
+    it('closing the window while the exit is prepared withdraws the installation', async () => {
+        let finishPreparing: (ready: boolean) => void = () => {};
+        prepareAppExit.mockImplementation(
+            () => new Promise<boolean>((resolve) => (finishPreparing = resolve))
+        );
+        listen.mockResolvedValue(() => {});
+        const install = render();
+        const later = [...document.body.querySelectorAll('button')].find(
+            (button) => button.textContent?.trim() === 'update.later'
+        );
+
+        install.click();
+        later?.click();
+        flushSync();
+        finishPreparing(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(listen).not.toHaveBeenCalled();
+        expect(installUpdate).not.toHaveBeenCalled();
+    });
+
     it('a failed attempt removes its progress listeners', async () => {
         prepareAppExit.mockResolvedValue(true);
         const unlisteners: Array<ReturnType<typeof vi.fn>> = [];
