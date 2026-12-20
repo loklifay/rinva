@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import GalleryView from './GalleryView.svelte';
 import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
@@ -291,6 +292,72 @@ describe('opening an archive from the gallery', () => {
 
         expect(openDirectory.mock.calls).toEqual([['C:/photos/vol1.cbz']]);
         expect(onClose).not.toHaveBeenCalled();
+    });
+});
+
+describe('searching in the gallery', () => {
+    let target: HTMLElement;
+    let instance: Record<string, unknown> | undefined;
+    const requests = new SvelteSet<'search'>();
+
+    beforeEach(() => {
+        requests.clear();
+        target = document.createElement('div');
+        document.body.append(target);
+        galleryStore.state.images = PATHS.map(entry);
+        galleryStore.state.currentIndex = 0;
+    });
+
+    afterEach(() => {
+        if (instance) unmount(instance);
+        instance = undefined;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+        galleryCache.clear();
+    });
+
+    function render() {
+        instance = mount(GalleryView, {
+            target,
+            props: {
+                get searchRequested() {
+                    return requests.has('search');
+                },
+                onSearchTaken: () => requests.clear()
+            }
+        });
+        flushSync();
+    }
+
+    function toggle() {
+        requests.add('search');
+        flushSync();
+    }
+
+    const field = () => target.querySelector('input[type="text"], input[type="search"]');
+
+    it('the shortcut opens and closes it, and a new gallery starts without it', () => {
+        render();
+        toggle();
+        expect(field()).not.toBeNull();
+        toggle();
+        expect(field()).toBeNull();
+
+        toggle();
+        if (instance) unmount(instance);
+        render();
+        expect(field()).toBeNull();
+    });
+
+    it('the shortcut inside the field closes it', () => {
+        render();
+        toggle();
+        field()?.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true })
+        );
+        flushSync();
+
+        expect(field()).toBeNull();
     });
 });
 

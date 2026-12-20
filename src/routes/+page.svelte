@@ -90,7 +90,7 @@
     let searchVisible = $state(false);
     let searchQuery = $state('');
     let searchBarRef: ReturnType<typeof SearchBar> | undefined = $state();
-    let gallerySearchTrigger = $state(0);
+    let gallerySearchRequested = $state(false);
     let renameRequest = $state<string | null>(null);
     let customizingToolbar = $state(false);
 
@@ -150,7 +150,7 @@
 
     async function openSearch(): Promise<boolean> {
         if (showGallery) {
-            gallerySearchTrigger++;
+            gallerySearchRequested = true;
             return true;
         }
         searchVisible = !searchVisible;
@@ -966,7 +966,8 @@
                     }}
                     onOpenFolder={handleChangeFolder}
                     onTrashHistory={openTrashHistory}
-                    triggerSearch={gallerySearchTrigger}
+                    searchRequested={gallerySearchRequested}
+                    onSearchTaken={() => (gallerySearchRequested = false)}
                     onBatchConvert={(paths) => {
                         batchSelectedPaths = paths;
                         showLayer('batchConvert');

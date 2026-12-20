@@ -57,7 +57,9 @@
         onOpenSettings?: () => void;
         onOpenFolder?: () => void;
         onTrashHistory?: () => void;
-        triggerSearch?: number;
+        /** One request to open or close the search, taken once through `onSearchTaken`. */
+        searchRequested?: boolean;
+        onSearchTaken?: () => void;
         onBatchConvert?: (paths: string[]) => void;
         onBatchResize?: (paths: string[]) => void;
         onBatchRename?: (paths: string[]) => void;
@@ -71,7 +73,8 @@
         onOpenSettings,
         onOpenFolder,
         onTrashHistory,
-        triggerSearch = 0,
+        searchRequested = false,
+        onSearchTaken,
         onBatchConvert,
         onBatchResize,
         onBatchRename,
@@ -80,17 +83,31 @@
         onBatchPrint
     }: Props = $props();
 
-    let lastTriggerSearch = $state(0);
-    $effect(() => {
-        if (triggerSearch > 0 && triggerSearch !== lastTriggerSearch) {
-            lastTriggerSearch = triggerSearch;
-            searchVisible = true;
-            setTimeout(() => gridRef?.focusSearch(), 0);
-        }
-    });
-
     let searchQuery = $state('');
     let searchVisible = $state(false);
+
+    function closeSearch() {
+        clearSearchDebounce();
+        searchVisible = false;
+        searchQuery = '';
+    }
+
+    function toggleSearch() {
+        if (searchVisible) {
+            closeSearch();
+            return;
+        }
+        searchVisible = true;
+        setTimeout(() => gridRef?.focusSearch(), 0);
+    }
+
+    $effect(() => {
+        if (!searchRequested) return;
+        untrack(() => {
+            onSearchTaken?.();
+            toggleSearch();
+        });
+    });
 
     let gridRef:
         | {
@@ -408,24 +425,16 @@
             return;
         }
 
-        if (e.ctrlKey && e.code === 'KeyF') {
+        // Outside the search field the shortcut arrives as `searchRequested`.
+        if ((e.ctrlKey || e.altKey) && isKeyboardBusy(e) && resolveShortcutAction(e) === 'search') {
             e.preventDefault();
-            if (searchVisible) {
-                clearSearchDebounce();
-                searchVisible = false;
-                searchQuery = '';
-            } else {
-                searchVisible = true;
-                setTimeout(() => gridRef?.focusSearch(), 0);
-            }
+            toggleSearch();
             return;
         }
 
         if (e.key === 'Escape') {
             if (searchVisible) {
-                clearSearchDebounce();
-                searchVisible = false;
-                searchQuery = '';
+                closeSearch();
             } else if (contextMenuStore.state.visible) {
                 contextMenuStore.close();
             } else if (isSelectionMode) {
@@ -454,11 +463,7 @@
     onDelete={(paths) => void deletePaths(paths)}
     onPreviewImage={handlePreviewImage}
     onSearchQueryChange={handleSearchQueryChange}
-    onSearchClose={() => {
-        clearSearchDebounce();
-        searchVisible = false;
-        searchQuery = '';
-    }}
+    onSearchClose={closeSearch}
     {onOpenFolder}
     {onTrashHistory}
 />
