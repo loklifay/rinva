@@ -32,6 +32,12 @@ async function checkQuietly(): Promise<void> {
     });
 }
 
+/** "Check now": opens the window on a new check, not on the result of an earlier one. */
+export function checkForUpdatesNow(): void {
+    void updateStore.check();
+    overlayStore.set('update', true);
+}
+
 export function scheduleStartupUpdateCheck(): () => void {
     let repeat: ReturnType<typeof setInterval> | null = null;
 

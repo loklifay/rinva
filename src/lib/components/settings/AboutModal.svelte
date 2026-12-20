@@ -4,6 +4,7 @@
     import { Button, Icon, Modal } from '#lib/components/ui/index.js';
     import { APP_VERSION, REPOSITORY } from '#lib/version.js';
     import { openUrl } from '#lib/services/tauri/index.js';
+    import { checkForUpdatesNow } from '#lib/services/update-check.js';
     import { overlayStore } from '#lib/stores/overlay.svelte.js';
     import LicensesModal from './LicensesModal.svelte';
 
@@ -27,13 +28,7 @@
                     <p class="about-version">
                         {$t('settings.version', { values: { version: APP_VERSION } })}
                     </p>
-                    <Button
-                        size="sm"
-                        variant="ghost"
-                        onclick={() => {
-                            overlayStore.set('update', true);
-                        }}
-                    >
+                    <Button size="sm" variant="ghost" onclick={checkForUpdatesNow}>
                         <Icon name="download" size={16} />
                         {$t('update.checkNow')}
                     </Button>

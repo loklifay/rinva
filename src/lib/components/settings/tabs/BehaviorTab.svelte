@@ -19,7 +19,7 @@
         type StorageInfo
     } from '#lib/services/tauri/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
-    import { overlayStore } from '#lib/stores/overlay.svelte.js';
+    import { checkForUpdatesNow } from '#lib/services/update-check.js';
     import SettingsSection from '../SettingsSection.svelte';
     import SettingRow from '../SettingRow.svelte';
     import CopyWebpFormats from '../CopyWebpFormats.svelte';
@@ -278,7 +278,7 @@
         label={$t('settings.checkUpdatesNow')}
         description={$t('settings.checkUpdatesNowDesc')}
     >
-        <IconButton title={$t('update.checkNow')} onclick={() => overlayStore.set('update', true)}>
+        <IconButton title={$t('update.checkNow')} onclick={checkForUpdatesNow}>
             <Icon name="refresh" size={18} />
         </IconButton>
     </SettingRow>
