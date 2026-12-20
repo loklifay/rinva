@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { openBootFile, openRequestedFiles } from './open-requests';
+import { linkDesignerDocument, setDesignerActive } from '#lib/stores/designerSession.svelte.js';
+import { overlayStore } from '#lib/stores/overlay.svelte.js';
+import { registerDesignerLeave } from './designer-leave';
+import { openBootFile, openOverDesigner, openRequestedFiles } from './open-requests';
 
 /** Mirrors the store contract: every open supersedes the intents claimed before it. */
 const gallery = vi.hoisted(() => {
@@ -79,5 +82,88 @@ describe('boot file', () => {
             followExplorerSort: true
         });
         expect(gallery.openFile).not.toHaveBeenCalled();
+    });
+});
+
+describe('a request while the designer is open', () => {
+    let answer: (leave: boolean) => void = () => {};
+    const ask = vi.fn(() => new Promise<boolean>((resolve) => (answer = resolve)));
+    const deactivate = vi.fn();
+    let unsaved = true;
+
+    beforeEach(() => {
+        gallery.navigateToFile.mockClear();
+        gallery.openPaths.mockClear();
+        takeOpenFiles.mockReset().mockResolvedValue(null);
+        loadImage.mockReset().mockResolvedValue(undefined);
+        ask.mockClear();
+        deactivate.mockClear();
+        unsaved = true;
+        registerDesignerLeave(ask);
+        linkDesignerDocument({ hasUnsavedChanges: () => unsaved, deactivate });
+        setDesignerActive(true);
+        overlayStore.set('designer', true);
+    });
+
+    it('closes the designer before the file is shown', async () => {
+        takeOpenFiles.mockResolvedValueOnce(['C:\\b.png']);
+
+        const opening = openOverDesigner();
+        await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+        expect(gallery.navigateToFile).not.toHaveBeenCalled();
+        answer(true);
+        await opening;
+
+        expect(deactivate).toHaveBeenCalledTimes(1);
+        expect(overlayStore.isOpen('designer')).toBe(false);
+        expect(gallery.navigateToFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('a clean document closes without a question', async () => {
+        unsaved = false;
+        takeOpenFiles.mockResolvedValueOnce(['C:\\b.png']);
+
+        await openOverDesigner();
+
+        expect(ask).not.toHaveBeenCalled();
+        expect(overlayStore.isOpen('designer')).toBe(false);
+        expect(gallery.navigateToFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('a refusal keeps the document and drops the request', async () => {
+        takeOpenFiles.mockResolvedValueOnce(['C:\\b.png']);
+
+        const opening = openOverDesigner();
+        await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+        answer(false);
+        await opening;
+        await openOverDesigner();
+
+        expect(ask).toHaveBeenCalledTimes(1);
+        expect(deactivate).not.toHaveBeenCalled();
+        expect(overlayStore.isOpen('designer')).toBe(true);
+        expect(gallery.navigateToFile).not.toHaveBeenCalled();
+    });
+
+    it('asks nothing when no file is waiting', async () => {
+        await openOverDesigner();
+
+        expect(ask).not.toHaveBeenCalled();
+    });
+
+    it('the list that completes a selection replaces its first file under the same question', async () => {
+        takeOpenFiles
+            .mockResolvedValueOnce(['C:\\b.png'])
+            .mockResolvedValueOnce(['C:\\b.png', 'C:\\c.png']);
+
+        const opening = openOverDesigner();
+        await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+        await openOverDesigner();
+        answer(true);
+        await opening;
+
+        expect(ask).toHaveBeenCalledTimes(1);
+        expect(gallery.navigateToFile).not.toHaveBeenCalled();
+        expect(gallery.openPaths).toHaveBeenCalledWith(['C:\\b.png', 'C:\\c.png']);
     });
 });

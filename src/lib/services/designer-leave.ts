@@ -1,7 +1,8 @@
 import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
 import { confirm } from '#lib/stores/confirm.svelte.js';
-import { designerSession } from '#lib/stores/designerSession.svelte.js';
+import { designerSession, setDesignerSource } from '#lib/stores/designerSession.svelte.js';
+import { overlayStore } from '#lib/stores/overlay.svelte.js';
 
 /**
  * Asks about unsaved edits before leaving a designer document. The designer answers
@@ -40,4 +41,13 @@ export async function mayLeaveDesignerDocument(): Promise<boolean> {
             tone: 'contrast'
         }))
     );
+}
+
+/** Closes the designer once {@link mayLeaveDesignerDocument} has allowed leaving. */
+export async function closeDesigner(): Promise<void> {
+    if (!overlayStore.isOpen('designer')) return;
+    await designerSession.draftSettled();
+    designerSession.deactivate();
+    overlayStore.set('designer', false);
+    setDesignerSource(null);
 }

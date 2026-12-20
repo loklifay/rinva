@@ -2,7 +2,6 @@
     import { onMount } from 'svelte';
     import { Button } from '#lib/components/ui/index.js';
     import { initI18n } from '#lib/i18n/index.js';
-    import { mayLeaveDesignerDocument } from '#lib/services/designer-leave.js';
     import { createAppClose } from '#lib/services/app-close.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { listen } from '@tauri-apps/api/event';
@@ -18,7 +17,7 @@
         residentTrayActive,
         showMainWindow
     } from '#lib/services/tauri/index.js';
-    import { openBootFile, openRequestedFiles } from '#lib/services/open-requests.js';
+    import { openBootFile, openOverDesigner } from '#lib/services/open-requests.js';
     import { initFocusSource } from '#lib/services/focus-source.js';
     import { onOwnWrites } from '#lib/services/own-writes.js';
     import { createListeners } from '#lib/services/listeners.js';
@@ -134,18 +133,14 @@
 
         const failedToListen = (event: string) => (error: unknown) =>
             logError(`Failed to listen for ${event}`, error);
-        const openFromExplorer = async () => {
-            if (!(await mayLeaveDesignerDocument())) return;
-            if (await openRequestedFiles()) settingsStore.showViewerForOpenedFile();
-        };
 
         // Explorer requests are drained after subscribing; one arriving in between would be lost.
         const setupListeners = async () => {
             await listeners.add(
-                () => listen('open-files', openFromExplorer),
+                () => listen('open-files', openOverDesigner),
                 failedToListen('open-files')
             );
-            void openFromExplorer();
+            void openOverDesigner();
 
             await listeners.add(
                 () =>
