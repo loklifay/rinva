@@ -21,7 +21,7 @@ use tauri::Emitter;
 
 /// The HTTP status goes into the params so the UI can tell a key rejection (401, 403) from a
 /// file size rejection (413) without reading the response body.
-fn api_rejected(provider: &'static str, status: reqwest::StatusCode, body: &str) -> CommandError {
+fn api_rejected(provider: &str, status: reqwest::StatusCode, body: &str) -> CommandError {
     CommandError::new(
         ErrorCode::ApiRejected,
         format!("{provider} API error ({status}): {body}"),
@@ -1035,6 +1035,19 @@ async fn digest_of_partial(path: PathBuf) -> CommandResult<Sha256> {
     .context("Task failed")?
 }
 
+/// Refuses an error reply. Runs before `.part` and its ETag change, so both stay for a retry.
+async fn accept_download(
+    response: reqwest::Response,
+    resuming: bool,
+) -> CommandResult<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() || (resuming && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE) {
+        return Ok(response);
+    }
+    let host = response_host(&response);
+    Err(api_rejected(&host, status, &refusal_text(response).await))
+}
+
 #[tauri::command]
 pub async fn download_model(
     model_id: String,
@@ -1093,7 +1106,10 @@ pub async fn download_model(
     }
 
     let response = signal
-        .unless_cancelled(async { request.send().await.context("Download failed") })
+        .unless_cancelled(async {
+            let response = request.send().await.context("Download failed")?;
+            accept_download(response, downloaded > 0).await
+        })
         .await?;
 
     // A 416 on resume means `.part` is already complete (cancelled after the last chunk).
@@ -1398,10 +1414,10 @@ pub async fn get_models_dir() -> CommandResult<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, MAX_RESULT_BYTES, carve_result_url,
-        downloaded_models_in, get_available_models, get_model_path, model_file_name,
-        models_directory_from, next_poll_delay, preview_size, read_body_limited, refusal_text,
-        resume_total_size, run_local_model_png, space_to_grow,
+        BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, MAX_RESULT_BYTES, accept_download,
+        carve_result_url, downloaded_models_in, get_available_models, get_model_path,
+        model_file_name, models_directory_from, next_poll_delay, preview_size, read_body_limited,
+        refusal_text, resume_total_size, run_local_model_png, space_to_grow,
     };
     use crate::error::ErrorCode;
     use crate::models::settings::{InferenceDevice, LocalModelType};
@@ -1428,6 +1444,35 @@ mod tests {
     async fn refusal_text_keeps_only_the_start_of_a_long_body() {
         let text = refusal_text(reply(vec![b'x'; MAX_REPLY_BYTES * 3])).await;
         assert_eq!(text.len(), MAX_REPLY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn an_error_reply_never_becomes_model_data() {
+        let answer = |status: u16| {
+            let mut answer = tauri::http::Response::new(b"busy".to_vec());
+            *answer.status_mut() = tauri::http::StatusCode::from_u16(status).expect("status");
+            reqwest::Response::from(answer)
+        };
+        for (status, resuming, accepted) in [
+            (200, false, true),
+            (200, true, true),
+            (206, true, true),
+            (416, true, true),
+            (416, false, false),
+            (429, true, false),
+            (503, true, false),
+        ] {
+            let code = accept_download(answer(status), resuming)
+                .await
+                .map(|response| response.status().as_u16())
+                .map_err(|error| error.code());
+            let expected = if accepted {
+                Ok(status)
+            } else {
+                Err(ErrorCode::ApiRejected)
+            };
+            assert_eq!(code, expected, "{status}, resuming: {resuming}");
+        }
     }
 
     /// A provider may return a larger frame than it was sent, up to what the decoder accepts.
