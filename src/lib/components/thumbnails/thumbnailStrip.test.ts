@@ -23,8 +23,14 @@ vi.mock('#lib/i18n/index.js', () => ({
 
 vi.mock('#lib/services/thumbnail-loader.js', async (original) => ({
     ...(await original<typeof import('#lib/services/thumbnail-loader.js')>()),
-    requestThumbnails: () => {}
+    requestThumbnails: (entries: { path: string }[], size: number, ready: ReadyCallback) => {
+        requested.push(...entries.map(({ path }) => path));
+        for (const { path } of entries) ready({ path, size, url: `data:${path}` });
+    }
 }));
+
+type ReadyCallback = (delivery: { path: string; size: number; url: string }) => void;
+const requested = vi.hoisted(() => [] as string[]);
 
 const WIDTH = 880;
 /** Tile side plus the gap. */
@@ -143,6 +149,18 @@ describe('thumbnail strip position', () => {
         flushSync();
 
         expect(strip().scrollLeft).toBe(scrolled);
+    });
+
+    it('only the tile of a file rewritten within the same second asks for a new thumbnail', () => {
+        render();
+        requested.length = 0;
+
+        galleryStore.state.images = images.map((image, index) =>
+            index === 100 ? { ...image } : image
+        );
+        flushSync();
+
+        expect(requested).toEqual([images[100].path]);
     });
 
     it('a step scrolls smoothly', () => {

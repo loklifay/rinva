@@ -43,19 +43,16 @@
     let thumbnail = $state<string | null>(null);
     let loading = $state(true);
     let error = $state(false);
-    let lastLoadedKey = '';
+    /**
+     * What the shown thumbnail was made for. The gallery gives a rewritten file a new entry, even
+     * when its size and whole-second time are the same.
+     */
+    let loaded: { image: ImageEntry; size: number } | null = null;
     /** A delivery after unmount would push the URL reference count below zero. */
     let destroyed = false;
 
-    /** Size and mtime change on overwrite, the path does not; the side re-requests on enlarge. */
-    function thumbKey(entry: ImageEntry): string {
-        return `${entry.path}|${entry.size}|${entry.modified}|${size}`;
-    }
-
     $effect(() => {
-        if (thumbKey(image) !== lastLoadedKey) {
-            loadThumbnail();
-        }
+        if (loaded?.image !== image || loaded.size !== size) loadThumbnail();
     });
 
     function setThumb(url: string) {
@@ -66,8 +63,8 @@
     }
 
     function loadThumbnail() {
-        const requestedPath = image.path;
-        const requestedKey = thumbKey(image);
+        const requested = { image, size };
+        const outdated = () => destroyed || requested.image !== image || requested.size !== size;
 
         loading = thumbnail === null;
         error = false;
@@ -75,7 +72,7 @@
         requestThumbnails(
             [
                 {
-                    path: requestedPath,
+                    path: image.path,
                     fileSize: image.size,
                     modified: image.modified,
                     priority: 0
@@ -83,15 +80,15 @@
             ],
             size,
             (d) => {
-                if (destroyed || thumbKey(image) !== requestedKey) return;
+                if (outdated()) return;
                 setThumb(d.url);
-                lastLoadedKey = requestedKey;
+                loaded = requested;
                 loading = false;
                 error = false;
             },
-            (_path, err) => {
-                if (destroyed || thumbKey(image) !== requestedKey) return;
-                if (err) console.error(`Thumbnail load failed for ${requestedPath}: ${err}`);
+            (path, err) => {
+                if (outdated()) return;
+                if (err) console.error(`Thumbnail load failed for ${path}: ${err}`);
                 error = true;
                 loading = false;
             },
