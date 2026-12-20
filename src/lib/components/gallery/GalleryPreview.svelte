@@ -4,7 +4,12 @@
     import FileDateRow from '#lib/components/sidebar/FileDateRow.svelte';
     import { contextMenuStore, type ContextMenuEntry } from '#lib/stores/contextMenu.svelte.js';
     import { locale, t } from '#lib/i18n/index.js';
-    import { getFileDates, loadImage } from '#lib/services/tauri/index.js';
+    import {
+        destinationRevision,
+        getFileDates,
+        loadImage,
+        type FileRevision
+    } from '#lib/services/tauri/index.js';
     import {
         createFileDates,
         shownDateRows,
@@ -39,8 +44,12 @@
 
     let previewBgSetting = $derived(settingsStore.state.appearance.galleryPreviewBackground);
 
-    /** Discards a late response for a previous file. */
+    /** Discards a late response for a previous file or version. */
     let loadToken = 0;
+
+    let shownPath: string | null = null;
+    /** Version of the file the shown image was read from. The delete removes only this one. */
+    let shownRevision: Promise<FileRevision | null> = Promise.resolve(null);
 
     $effect(() => {
         requestAnimationFrame(() => {
@@ -50,15 +59,30 @@
         loadPreviewData();
     });
 
-    /** The image does not wait for file dates; a date failure leaves empty strings, no toast. */
+    /** An unread version is `null`: the backend then has nothing to compare with. */
+    async function readRevision(path: string): Promise<FileRevision | null> {
+        if (galleryStore.readOnly) return null;
+        return destinationRevision(path).catch(() => null);
+    }
+
+    /**
+     * A date failure leaves empty strings, no toast. A rewritten file keeps its previous image and
+     * version on screen until the new one is read.
+     */
     async function loadPreviewData() {
         const token = ++loadToken;
         const path = image.path;
+        // Read before the image: a file replaced in between is then refused, not deleted.
+        const revision = readRevision(path);
 
-        previewLoading = true;
-        previewImageData = null;
-        fileDates.target(path);
-        fileDates.clear();
+        if (path !== shownPath) {
+            shownPath = path;
+            shownRevision = revision;
+            previewLoading = true;
+            previewImageData = null;
+            fileDates.target(path);
+            fileDates.clear();
+        }
 
         void getFileDates(path)
             .catch(() => null)
@@ -67,14 +91,18 @@
             });
 
         try {
+            await revision;
             const data = await loadImage(path);
             if (token !== loadToken) return;
 
+            shownRevision = revision;
             previewImageData = data.data;
             previewImageWidth = data.width;
             previewImageHeight = data.height;
         } catch (e) {
             if (token !== loadToken) return;
+            shownRevision = revision;
+            previewImageData = null;
             console.error('Failed to load preview:', e);
             toast.error($t('toast.openFailed'));
         } finally {
@@ -105,7 +133,8 @@
     /** Closes only this preview of this file: it may have been closed or moved on meanwhile. */
     async function handleDelete() {
         const path = image.path;
-        if (!(await deleteImageToTrashWithToast(path))) return;
+        const expected = (await shownRevision) ?? undefined;
+        if (!(await deleteImageToTrashWithToast(path, expected))) return;
         onDelete?.(path);
         if (!destroyed && image.path === path) onClose();
     }
@@ -214,10 +243,12 @@
                 </div>
             </div>
 
-            <Button variant="danger" class="preview-delete-btn" onclick={handleDelete}>
-                <Icon name="delete" strokeWidth={1.5} />
-                {$t('contextMenu.delete')}
-            </Button>
+            {#if !galleryStore.readOnly}
+                <Button variant="danger" class="preview-delete-btn" onclick={handleDelete}>
+                    <Icon name="delete" strokeWidth={1.5} />
+                    {$t('contextMenu.delete')}
+                </Button>
+            {/if}
         </div>
     </div>
 </div>

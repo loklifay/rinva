@@ -2,6 +2,7 @@ import { logError } from '#lib/services/diagnostics.js';
 import { untrack } from 'svelte';
 import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
+import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { setFileDates, type FileDates } from '#lib/services/tauri/index.js';
 import { formatDateForInput, formatDateTimeDisplay, formatTimeForInput } from '#lib/utils.js';
@@ -31,9 +32,9 @@ export function createFileDates() {
     let path = $state<string | null>(null);
     let generation = 0;
 
-    /** Shown dates belong to the selected file, so an edit of them cannot land in another one. */
+    /** Dates still shown for another file must not be edited. Cache copies are read-only. */
     function editable(): boolean {
-        return path !== null && datesPath === path;
+        return path !== null && datesPath === path && !galleryStore.readOnly;
     }
 
     function createEditor(kind: FileDateKind) {

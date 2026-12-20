@@ -33,10 +33,18 @@ const datesByPath = new Map<string, FileDates>();
 let dateWrites: { path: string; created: number | null; resolve: () => void }[] = [];
 /** Date reads held by the test; `null` means dates answer immediately. */
 let heldReads: (() => void)[] | null = null;
+/** Image reads held by the test, `null` when images answer immediately. */
+let heldImages: (() => void)[] | null = null;
+/** File versions in the order they are read. */
+let revisions: string[] = [];
 
 vi.mock('#lib/services/tauri/index.js', async (original) => ({
     ...(await original<typeof import('#lib/services/tauri/index.js')>()),
-    loadImage: async () => ({ data: 'data:image/png;base64,', width: 1, height: 1 }),
+    loadImage: async () => {
+        if (heldImages) await new Promise<void>((resolve) => heldImages?.push(resolve));
+        return { data: 'data:image/png;base64,', width: 1, height: 1 };
+    },
+    destinationRevision: async () => revisions.shift() ?? null,
     getFileDates: async (path: string) => {
         if (heldReads) await new Promise<void>((resolve) => heldReads?.push(resolve));
         return datesByPath.get(path) ?? null;
@@ -47,11 +55,13 @@ vi.mock('#lib/services/tauri/index.js', async (original) => ({
 
 /** Deletions held by the test until it resolves them. */
 let deletions: ((deleted: boolean) => void)[] = [];
+let deletedRevisions: (string | undefined)[] = [];
 
 vi.mock('#lib/services/file-actions.js', async (original) => ({
     ...(await original<typeof import('#lib/services/file-actions.js')>()),
-    deleteImageToTrashWithToast: () =>
+    deleteImageToTrashWithToast: (_path: string, expected?: string) =>
         new Promise<boolean>((resolve) => {
+            deletedRevisions.push(expected);
             deletions.push(resolve);
         })
 }));
@@ -219,6 +229,9 @@ describe('deleting from the preview', () => {
         target = document.createElement('div');
         document.body.append(target);
         deletions = [];
+        deletedRevisions = [];
+        revisions = [];
+        heldImages = null;
         onClose.mockClear();
         galleryStore.state.images = [entry('C:/photos/a.jpg'), entry('C:/photos/b.jpg')];
         galleryStore.state.currentIndex = 0;
@@ -244,9 +257,15 @@ describe('deleting from the preview', () => {
         flushSync();
     }
 
-    async function finishDeletion() {
-        deletions.forEach((resolve) => resolve(true));
+    async function settle() {
         await new Promise((resolve) => setTimeout(resolve, 0));
+        flushSync();
+    }
+
+    async function finishDeletion() {
+        await settle();
+        deletions.forEach((resolve) => resolve(true));
+        await settle();
     }
 
     function clickDelete() {
@@ -260,6 +279,40 @@ describe('deleting from the preview', () => {
         await finishDeletion();
 
         expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('deletes only the version whose image is shown', async () => {
+        revisions = ['1', '2'];
+        render();
+        await settle();
+        heldImages = [];
+        galleryStore.state.images = [
+            { ...entry('C:/photos/a.jpg'), size: 2 },
+            entry('C:/photos/b.jpg')
+        ];
+        flushSync();
+        await settle();
+
+        clickDelete();
+        await settle();
+        heldImages.forEach((show) => show());
+        await settle();
+        clickDelete();
+        await settle();
+
+        expect(deletedRevisions).toEqual(['1', '2']);
+    });
+
+    it('a read-only page has no delete button and no date editor', async () => {
+        datesByPath.set('C:/photos/a.jpg', { created: 1, modified: 1 });
+        galleryStore.state.source = 'archive';
+        render();
+        await settle();
+
+        expect(target.querySelector('.preview-delete-btn')).toBeNull();
+        const dates = [...target.querySelectorAll<HTMLButtonElement>('.file-date-row button')];
+        expect(dates.map((button) => button.disabled)).toEqual([true, true]);
+        galleryStore.state.source = 'folder';
     });
 
     it('a deletion that ends after moving to another file leaves its preview open', async () => {

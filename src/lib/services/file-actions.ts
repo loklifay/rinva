@@ -11,7 +11,8 @@ import {
     copyToClipboard,
     cutFilesToClipboard,
     openInExplorer,
-    openWithChooser
+    openWithChooser,
+    type FileRevision
 } from '#lib/services/tauri/index.js';
 
 async function announce(action: () => Promise<void>, successKey: string, failureKey: string) {
@@ -66,11 +67,14 @@ export async function openWithChooserReporting(path: string): Promise<void> {
     }
 }
 
-/** Moves the file to the trash with an undo toast; returns whether the delete succeeded. */
-export async function deleteImageToTrashWithToast(path: string): Promise<boolean> {
+/** Returns whether the delete succeeded. `expected` refuses another version of the file. */
+export async function deleteImageToTrashWithToast(
+    path: string,
+    expected?: FileRevision
+): Promise<boolean> {
     const translate = get(t);
     try {
-        const info = await deleteToTrash(path);
+        const info = await deleteToTrash(path, { expected });
         galleryStore.removeImage(path);
         toast.success(translate('toast.movedToTrash'), {
             action: {

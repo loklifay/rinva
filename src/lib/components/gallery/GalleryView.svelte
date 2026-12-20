@@ -54,7 +54,6 @@
 
     interface Props {
         onClose?: () => void;
-        onImageSelect?: () => void;
         onOpenSettings?: () => void;
         onOpenFolder?: () => void;
         onTrashHistory?: () => void;
@@ -69,7 +68,6 @@
 
     let {
         onClose,
-        onImageSelect,
         onOpenSettings,
         onOpenFolder,
         onTrashHistory,
@@ -152,8 +150,19 @@
     });
     const deleteRun = new BatchRun();
 
-    let previewVisible = $state(false);
-    let previewImage = $state<ImageEntry | null>(null);
+    /** The entry comes from the list, so a file rewritten on disk is shown again. */
+    let previewPath = $state<string | null>(null);
+    let previewImage = $derived(
+        previewPath === null
+            ? null
+            : (galleryStore.state.images.find((image) => image.path === previewPath) ?? null)
+    );
+    let previewVisible = $derived(previewImage !== null);
+
+    // A file that left the list and came back does not reopen its preview.
+    $effect(() => {
+        if (previewPath !== null && previewImage === null) closePreview();
+    });
 
     // The gallery preview lives outside ModalManager, so it registers here.
     $effect(() => {
@@ -354,13 +363,11 @@
     }
 
     function handlePreviewImage(image: ImageEntry) {
-        previewImage = image;
-        previewVisible = true;
+        previewPath = image.path;
     }
 
     function closePreview() {
-        previewVisible = false;
-        previewImage = null;
+        previewPath = null;
         contextMenuStore.close();
     }
 
@@ -443,7 +450,6 @@
     {selectedImages}
     {isSelectionMode}
     {onClose}
-    {onImageSelect}
     onSelectionChange={setSelection}
     onDelete={(paths) => void deletePaths(paths)}
     onPreviewImage={handlePreviewImage}
@@ -500,7 +506,7 @@
     onBatchPrint={() => printPaths(selectedImages)}
 />
 
-{#if previewVisible && previewImage}
+{#if previewImage}
     <GalleryPreview image={previewImage} onClose={closePreview} />
 {/if}
 
