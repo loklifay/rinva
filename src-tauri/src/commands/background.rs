@@ -352,13 +352,6 @@ async fn run_local_model(
     device: InferenceDevice,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> CommandResult<image::RgbaImage> {
-    if !onnx_bridge::is_available() {
-        return Err(CommandError::new(
-            ErrorCode::PluginUnavailable,
-            "Local AI processing is not available. ONNX plugin (rinva_onnx.dll) not found.",
-        ));
-    }
-
     let (input_size, preprocessing) = builtin_model(&model_type)
         .map_or((CUSTOM_MODEL_INPUT_SIZE, Preprocessing::NONE), |model| {
             (model.input_size, model.preprocessing)
@@ -367,6 +360,12 @@ async fn run_local_model(
     let use_gpu = matches!(device, InferenceDevice::Auto | InferenceDevice::Gpu);
 
     crate::blocking::spawn(move || {
+        if !onnx_bridge::is_available() {
+            return Err(CommandError::new(
+                ErrorCode::PluginUnavailable,
+                "Local AI processing is not available. ONNX plugin (rinva_onnx.dll) not found.",
+            ));
+        }
         let model_path = get_model_path(
             &model_type,
             custom_model_path.as_deref(),
@@ -670,9 +669,12 @@ async fn remove_background_carve(
     ))
 }
 
+/// The first check loads the plugin DLL, so it runs on a blocking thread.
 #[tauri::command]
-pub async fn is_local_processing_available() -> bool {
-    onnx_bridge::is_available()
+pub async fn is_local_processing_available() -> CommandResult<bool> {
+    crate::blocking::spawn(onnx_bridge::is_available)
+        .await
+        .context("Task failed")
 }
 
 /// Provider and local model parameters, passed identically for the full result and the preview.
