@@ -97,9 +97,19 @@ fn newer_revision(settings: &AppSettings) -> Option<u32> {
 
 /// Moves fields of old revisions that deserialization would drop, then parses the result.
 pub fn parse_settings(content: &[u8]) -> serde_json::Result<AppSettings> {
-    let mut raw: serde_json::Value = serde_json::from_slice(content)?;
+    settings_from_json(serde_json::from_slice(content)?)
+}
+
+fn settings_from_json(mut raw: serde_json::Value) -> serde_json::Result<AppSettings> {
     split_legacy_background(&mut raw);
     serde_json::from_value(raw)
+}
+
+/// Missing sections read as defaults, so any JSON object would import as a reset without this.
+fn is_whole_profile(raw: &serde_json::Value) -> bool {
+    ["appearance", "behavior"]
+        .iter()
+        .all(|section| raw.get(section).is_some_and(serde_json::Value::is_object))
 }
 
 /// Revision 1 had a single `appearance.transparentBackground` for both window modes.
@@ -255,7 +265,15 @@ pub fn read_imported_settings(source: &Path) -> CommandResult<AppSettings> {
     if read > MAX_SETTINGS_BYTES {
         return Err(settings_too_large(read));
     }
-    let mut settings = parse_settings(&content).context("Failed to parse settings")?;
+    let raw: serde_json::Value =
+        serde_json::from_slice(&content).context("Failed to parse settings")?;
+    if !is_whole_profile(&raw) {
+        return Err(CommandError::new(
+            ErrorCode::Internal,
+            "The file is not a settings profile",
+        ));
+    }
+    let mut settings = settings_from_json(raw).context("Failed to parse settings")?;
     if newer_revision(&settings).is_some() {
         // A cut-down profile saved as the newer one would replace its full copy on the next load.
         settings.version = crate::models::SETTINGS_REVISION.to_string();

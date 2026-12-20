@@ -562,6 +562,7 @@
         "backgroundRemoved": "Фон удалён и сохранён",
         "backgroundRemovalFailed": "Не удалось удалить фон",
         "settingsSaveFailed": "Не удалось сохранить настройки",
+        "settingsImportFailed": "Настройки не импортированы: файл не прочитан или это не профиль Rinva. Текущие настройки сохранены",
         "settingsResetFailed": "Не удалось сбросить настройки",
         "svgThumbnailsEnableFailed": "Не удалось включить миниатюры SVG в Проводнике",
         "svgThumbnailsDisableFailed": "Не удалось выключить миниатюры SVG в Проводнике",

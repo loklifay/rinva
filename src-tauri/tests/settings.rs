@@ -157,6 +157,35 @@ fn profile_of_a_newer_revision_is_copied_before_an_older_build_uses_it() {
     assert_eq!(std::fs::read(&path).expect("read settings"), content);
 }
 
+#[test]
+fn import_refuses_json_that_is_not_a_profile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("import.json");
+
+    for foreign in [
+        r#"{ "photos": [] }"#,
+        "{}",
+        r#"{ "name": "app", "version": "1.0.0" }"#,
+        r#"{ "appearance": [], "behavior": [] }"#,
+        "[]",
+    ] {
+        std::fs::write(&path, foreign).expect("write foreign json");
+        assert!(read_imported_settings(&path).is_err(), "{foreign}");
+    }
+
+    let old = r#"{
+        "version": "0.8.3",
+        "appearance": { "language": "ru" },
+        "behavior": { "loopGallery": false }
+    }"#;
+    std::fs::write(&path, old).expect("write old profile");
+    let imported = read_imported_settings(&path).expect("import an old profile");
+
+    assert_eq!(imported.version, "0.8.3");
+    assert_eq!(imported.appearance.language, "ru");
+    assert!(!imported.behavior.loop_gallery);
+}
+
 #[tokio::test]
 async fn importing_a_newer_profile_keeps_its_earlier_copy_whole() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -562,6 +562,7 @@
         "backgroundRemoved": "Background removed and saved",
         "backgroundRemovalFailed": "Failed to remove background",
         "settingsSaveFailed": "Failed to save settings",
+        "settingsImportFailed": "Settings not imported: the file is not a Rinva profile or could not be read. The current settings are kept",
         "settingsResetFailed": "Failed to reset settings",
         "svgThumbnailsEnableFailed": "Could not turn on SVG thumbnails in Explorer",
         "svgThumbnailsDisableFailed": "Could not turn off SVG thumbnails in Explorer",

@@ -142,7 +142,7 @@
             }
         } catch (e) {
             console.error('Failed to import settings:', e);
-            toast.error($t('toast.settingsSaveFailed'));
+            toast.error($t('toast.settingsImportFailed'));
         }
     }
 
