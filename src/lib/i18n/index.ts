@@ -18,7 +18,7 @@ let registered = false;
 /** Reduces a language code to one that has a dictionary: `ru-RU` becomes `ru`. */
 function normalize(lang: string | null | undefined): string {
     const base = (lang ?? '').split('-')[0].toLowerCase();
-    return base in DICTIONARIES ? base : FALLBACK;
+    return Object.hasOwn(DICTIONARIES, base) ? base : FALLBACK;
 }
 
 /**

@@ -72,6 +72,8 @@ describe('interface language from the setting', () => {
 
     it('a language without a dictionary falls back to English', () => {
         expect(resolveLanguage('de')).toBe('en');
+        expect(resolveLanguage('__proto__')).toBe('en');
+        expect(resolveLanguage('constructor')).toBe('en');
 
         navigatorLanguage = 'ja-JP';
         expect(resolveLanguage('system')).toBe('en');
