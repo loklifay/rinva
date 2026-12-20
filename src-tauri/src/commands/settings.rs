@@ -1,7 +1,7 @@
 use crate::app_dirs;
 use crate::models::AppSettings;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
@@ -150,7 +150,7 @@ pub async fn save_settings(settings: AppSettings) -> CommandResult<()> {
 /// Writes without taking [`SETTINGS_RMW_LOCK`]; the caller already holds it, and the lock is
 /// not reentrant.
 async fn write_settings(settings: AppSettings) -> CommandResult<()> {
-    write_settings_at(get_settings_path()?, settings).await
+    crate::blocking::spawn(move || write_settings_file(&get_settings_path()?, &settings)).await?
 }
 
 pub async fn write_settings_at(
@@ -228,22 +228,34 @@ fn settings_too_large(size: u64) -> CommandError {
 
 #[tauri::command]
 pub async fn import_settings(source_path: String) -> CommandResult<AppSettings> {
-    let content = crate::blocking::spawn(move || -> CommandResult<String> {
-        let source = crate::utils::resolve_output_path(&source_path)?;
-        let size = fs::metadata(&source)
-            .context("Failed to read settings file")?
-            .len();
-        if size > MAX_SETTINGS_BYTES {
-            return Err(settings_too_large(size));
-        }
-        fs::read_to_string(&source).context("Failed to read settings file")
+    let settings = crate::blocking::spawn(move || {
+        read_imported_settings(&crate::utils::resolve_output_path(&source_path)?)
     })
     .await??;
 
-    let settings = parse_settings(content.as_bytes()).context("Failed to parse settings")?;
-
     save_settings(settings.clone()).await?;
     Ok(settings)
+}
+
+/// Reads through one handle, so a file that grows after the size check is still refused.
+pub fn read_imported_settings(source: &Path) -> CommandResult<AppSettings> {
+    let file = fs::File::open(source).context("Failed to read settings file")?;
+    let size = file
+        .metadata()
+        .context("Failed to read settings file")?
+        .len();
+    if size > MAX_SETTINGS_BYTES {
+        return Err(settings_too_large(size));
+    }
+    let mut content = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut content)
+        .context("Failed to read settings file")?;
+    let read = content.len() as u64;
+    if read > MAX_SETTINGS_BYTES {
+        return Err(settings_too_large(read));
+    }
+    parse_settings(&content).context("Failed to parse settings")
 }
 
 #[cfg(test)]
