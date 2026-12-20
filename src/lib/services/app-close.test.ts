@@ -90,6 +90,46 @@ describe('closing the window in resident mode', () => {
     });
 });
 
+describe('an approved exit', () => {
+    it('lets through one close event', async () => {
+        const { window, appClose, event } = closer();
+        await appClose.onCloseRequested(event);
+
+        const approved = { preventDefault: vi.fn() };
+        await appClose.onCloseRequested(approved);
+        expect(approved.preventDefault).not.toHaveBeenCalled();
+        expect(window.close).toHaveBeenCalledTimes(1);
+
+        const later = { preventDefault: vi.fn() };
+        await appClose.onCloseRequested(later);
+        expect(later.preventDefault).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['close', 'quit'] as const)(
+        'that fails to %s asks again about edits made since',
+        async (way) => {
+            const refuse = vi.fn(() => Promise.reject(new Error('ipc')));
+            const { appClose, event } = closer({
+                quit: refuse,
+                window: { hide: vi.fn(), show: vi.fn(async () => {}), close: refuse }
+            });
+            const leaving = way === 'close' ? appClose.onCloseRequested(event) : appClose.onQuit(1);
+            await expect(leaving).rejects.toThrow('ipc');
+
+            designerStore.activate('', 8, 8);
+            designerStore.markUnsaved();
+            const leave = vi.fn(async () => false);
+            unregister = registerDesignerLeave(leave);
+            const next = { preventDefault: vi.fn() };
+            await appClose.onCloseRequested(next);
+
+            expect(next.preventDefault).toHaveBeenCalledTimes(1);
+            expect(leave).toHaveBeenCalledTimes(1);
+            expect(refuse).toHaveBeenCalledTimes(1);
+        }
+    );
+});
+
 describe('quitting from the tray', () => {
     it('the request is acknowledged before the user is asked, and a refusal keeps the app', async () => {
         designerStore.activate('', 8, 8);

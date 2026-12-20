@@ -65,19 +65,32 @@ export async function prepareAppExit(
  * to keep WebView2 warm, but only while its tray icon exists. Hiding asks nothing.
  */
 export function createAppClose(deps: AppCloseDeps) {
+    /** Permits the one close event that follows an approved exit. */
     let confirmed = false;
+
+    const exit = async (leave: () => Promise<void>) => {
+        confirmed = true;
+        try {
+            await leave();
+        } catch (e) {
+            confirmed = false;
+            throw e;
+        }
+    };
 
     return {
         async onCloseRequested(event: { preventDefault(): void }): Promise<void> {
-            if (confirmed) return;
+            if (confirmed) {
+                confirmed = false;
+                return;
+            }
             event.preventDefault();
             if (await deps.residentTrayActive().catch(() => false)) {
                 await deps.window.hide();
                 return;
             }
             if (!(await prepareAppExit(deps.flushSettings))) return;
-            confirmed = true;
-            await deps.window.close();
+            await exit(() => deps.window.close());
         },
 
         /** `request` comes from the tray. Its acknowledgment leaves the decision to the user. */
@@ -90,8 +103,7 @@ export function createAppClose(deps: AppCloseDeps) {
             // In resident mode the window may be hidden, and the question must be visible.
             if (designerSession.hasUnsavedChanges) await deps.window.show();
             if (!(await prepareAppExit(deps.flushSettings, () => deps.window.show()))) return;
-            confirmed = true;
-            await deps.quit();
+            await exit(() => deps.quit());
         }
     };
 }
