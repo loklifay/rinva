@@ -9,17 +9,15 @@ const USAGE = 'Usage: sync-version.js [--today | --version YYYY.M.D] [--commit]'
 
 function parseVersionArg() {
     const eq = args.find((a) => a.startsWith('--version='));
-    if (eq) return eq.slice('--version='.length);
     const idx = args.indexOf('--version');
-    if (idx !== -1) {
-        const value = args[idx + 1];
-        if (!value || value.startsWith('--')) {
-            console.error(USAGE);
-            process.exit(1);
-        }
-        return value;
+    if (eq === undefined && idx === -1) return null;
+
+    const value = eq === undefined ? args[idx + 1] : eq.slice('--version='.length);
+    if (!value || value.startsWith('--')) {
+        console.error(USAGE);
+        process.exit(1);
     }
-    return null;
+    return value;
 }
 
 function today() {
