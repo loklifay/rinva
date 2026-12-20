@@ -219,6 +219,7 @@ fn remove_background_with(
         let png = encode_png(&image)?;
         let result = call_plugin(
             cancel,
+            FFI_TIMEOUT,
             move |stop_flag| {
                 let params = InferenceParams {
                     image_ptr: png.as_ptr(),
@@ -251,6 +252,7 @@ fn remove_background_with(
     let pixels = Arc::clone(&image);
     let result = call_plugin(
         cancel,
+        FFI_TIMEOUT,
         move |stop_flag| {
             let params = PixelParams {
                 pixels_ptr: pixels.as_ptr(),
@@ -289,22 +291,23 @@ fn encode_png(image: &RgbaImage) -> CommandResult<Vec<u8>> {
 /// that arrives after the caller gave up goes to `release`.
 fn call_plugin<R: Send + 'static>(
     cancel: &AtomicBool,
+    timeout: std::time::Duration,
     call: impl FnOnce(*const u32) -> R + Send + 'static,
     release: impl FnOnce(R) + Send + 'static,
 ) -> CommandResult<R> {
     let started = std::time::Instant::now();
-    let slot = FfiSlot::wait(cancel, started, FFI_TIMEOUT)?;
+    let slot = FfiSlot::wait(cancel, started, timeout)?;
 
     // The plugin reads the flag from its watchdog thread throughout inference.
     let stop_flag = Arc::new(AtomicU32::new(0));
     let plugin_flag = Arc::clone(&stop_flag);
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    // Without a buffer a result is either taken or handed back, so none is dropped with `rx`.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {
         let _slot = slot;
         let result = call(plugin_flag.as_ptr());
         if let Err(std::sync::mpsc::SendError(result)) = tx.send(result) {
-            // The receiver timed out; the plugin's memory must still be freed.
             release(result);
         }
     });
@@ -322,11 +325,10 @@ fn call_plugin<R: Send + 'static>(
                 if cancel.load(Ordering::Relaxed) {
                     stop_flag.store(1, Ordering::Relaxed);
                 }
-                if started.elapsed() >= FFI_TIMEOUT {
+                if started.elapsed() >= timeout {
                     // A native call cannot be interrupted: the thread and `FFI_BUSY` stay taken.
                     tracing::error!(
-                        "ONNX inference timed out after {:?}; FFI worker/slot stay busy until the native call returns",
-                        FFI_TIMEOUT
+                        "ONNX inference timed out after {timeout:?}; FFI worker/slot stay busy until the native call returns"
                     );
                     return Err(inference_timed_out());
                 }
@@ -506,6 +508,41 @@ mod tests {
             .expect("the job must not start");
             assert_eq!(error.code(), expected);
         }
+    }
+
+    /// The call ends at the moment the caller gives up, so either side may win.
+    #[test]
+    fn a_result_at_the_timeout_is_either_returned_or_released() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Another test may hold the slot past the timeout, then the plugin is not called.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut returned = 0;
+        for round in 0..20 {
+            let (called, freed) = (Arc::clone(&calls), Arc::clone(&released));
+            let result = call_plugin(
+                &AtomicBool::new(false),
+                CANCEL_POLL,
+                move |_| {
+                    called.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(CANCEL_POLL + std::time::Duration::from_micros(round));
+                },
+                move |()| {
+                    freed.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            returned += usize::from(result.is_ok());
+            // The slot is free only after the worker has finished with its result.
+            let idle = AtomicBool::new(false);
+            let long = std::time::Duration::from_secs(60);
+            drop(FfiSlot::wait(&idle, std::time::Instant::now(), long).expect("free slot"));
+            assert_eq!(
+                returned + released.load(Ordering::Relaxed),
+                calls.load(Ordering::Relaxed)
+            );
+        }
+        assert!(calls.load(Ordering::Relaxed) > 0);
     }
 
     /// Hands a buffer out the way the plugin does.
