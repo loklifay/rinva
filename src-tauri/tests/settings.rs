@@ -1,6 +1,8 @@
 //! Parsing of `settings.json` as the application sees it.
 
-use rinva_lib::commands::settings::{load_settings_at, parse_settings, write_settings_at};
+use rinva_lib::commands::settings::{
+    load_settings_at, parse_settings, read_imported_settings, write_settings_at,
+};
 use rinva_lib::models::{AppSettings, LocalModelType, SortBy, Theme};
 
 /// An unknown enum value arrives when the app is rolled back a version; without
@@ -153,6 +155,30 @@ fn profile_of_a_newer_revision_is_copied_before_an_older_build_uses_it() {
         content
     );
     assert_eq!(std::fs::read(&path).expect("read settings"), content);
+}
+
+#[tokio::test]
+async fn importing_a_newer_profile_keeps_its_earlier_copy_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    let content = br#"{
+        "version": "99",
+        "appearance": { "language": "ru" },
+        "behavior": {},
+        "futureSection": { "enabled": true }
+    }"#;
+    std::fs::write(&path, content).expect("write settings");
+    load_settings_at(&path);
+    let backup = path.with_extension("json.r99.bak");
+
+    let imported = read_imported_settings(&backup).expect("import the copy");
+    write_settings_at(path.clone(), imported)
+        .await
+        .expect("writing settings");
+    let reloaded = load_settings_at(&path);
+
+    assert_eq!(reloaded.appearance.language, "ru");
+    assert_eq!(std::fs::read(&backup).expect("read copy"), content);
 }
 
 #[cfg(windows)]

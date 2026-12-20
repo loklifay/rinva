@@ -255,7 +255,12 @@ pub fn read_imported_settings(source: &Path) -> CommandResult<AppSettings> {
     if read > MAX_SETTINGS_BYTES {
         return Err(settings_too_large(read));
     }
-    parse_settings(&content).context("Failed to parse settings")
+    let mut settings = parse_settings(&content).context("Failed to parse settings")?;
+    if newer_revision(&settings).is_some() {
+        // A cut-down profile saved as the newer one would replace its full copy on the next load.
+        settings.version = crate::models::SETTINGS_REVISION.to_string();
+    }
+    Ok(settings)
 }
 
 #[cfg(test)]
