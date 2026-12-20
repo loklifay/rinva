@@ -2,7 +2,7 @@ use crate::app_dirs;
 use crate::models::AppSettings;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 
@@ -31,28 +31,58 @@ pub fn load_settings_at(path: &std::path::Path) -> AppSettings {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppSettings::default(),
         Err(e) => {
             tracing::error!("Failed to read settings, using defaults: {}", e);
+            UNREAD_PROFILES.lock().insert(path.to_path_buf());
             return AppSettings::default();
         }
     };
 
-    match parse_settings(&content) {
-        Ok(settings) => {
-            if let Some(revision) = newer_revision(&settings) {
-                // This build drops the fields it does not know on its first save.
-                preserve_copy(
-                    &path.with_extension(format!("json.r{revision}.bak")),
-                    &content,
-                );
-            }
-            settings
-        }
-        Err(e) => {
-            tracing::error!("Settings file is corrupt, using defaults: {}", e);
-            // The next save overwrites the only copy of the corrupt file.
-            preserve_copy(&path.with_extension("json.bak"), &content);
-            AppSettings::default()
-        }
+    let parsed = parse_settings(&content);
+    if let Some(backup) = backup_path(path, &parsed)
+        && let Err(e) = preserve_copy(&backup, &content)
+    {
+        tracing::error!("Failed to preserve settings at {}: {}", backup.display(), e);
     }
+    parsed.unwrap_or_else(|e| {
+        tracing::error!("Settings file is corrupt, using defaults: {}", e);
+        AppSettings::default()
+    })
+}
+
+/// Profiles replaced by defaults in this session because the file could not be read.
+static UNREAD_PROFILES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Where the bytes of a profile go if this build cannot write all of it back: a corrupt one or
+/// one of a newer build.
+fn backup_path(path: &Path, parsed: &serde_json::Result<AppSettings>) -> Option<PathBuf> {
+    match parsed {
+        Ok(settings) => newer_revision(settings)
+            .map(|revision| path.with_extension(format!("json.r{revision}.bak"))),
+        Err(_) => Some(corrupt_backup_path(path)),
+    }
+}
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+/// Copies a profile whose settings this session does not hold. An error means it must not be
+/// replaced.
+fn preserve_before_replacing(path: &Path) -> CommandResult<()> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(CommandError::from(e).context("Failed to read the current settings")),
+    };
+    let unread = UNREAD_PROFILES.lock().contains(path);
+    let backup = backup_path(path, &parse_settings(&content))
+        .or_else(|| unread.then(|| corrupt_backup_path(path)));
+    if let Some(backup) = backup {
+        preserve_copy(&backup, &content)?;
+    }
+    UNREAD_PROFILES.lock().remove(path);
+    Ok(())
 }
 
 /// The revision of a profile written by a newer build. Versions that are not a number predate
@@ -89,8 +119,11 @@ fn split_legacy_background(raw: &mut serde_json::Value) {
 }
 
 /// Copies the bytes that were read, not the file on disk, so the copy matches what was parsed.
-fn preserve_copy(backup: &std::path::Path, content: &[u8]) {
-    let written = crate::atomic_write::write_file_atomic(
+fn preserve_copy(backup: &Path, content: &[u8]) -> CommandResult<()> {
+    if fs::read(backup).is_ok_and(|existing| existing == content) {
+        return Ok(());
+    }
+    crate::atomic_write::write_file_atomic(
         backup,
         crate::atomic_write::Durability::Synced,
         |writer| {
@@ -98,10 +131,7 @@ fn preserve_copy(backup: &std::path::Path, content: &[u8]) {
                 .write_all(content)
                 .map_err(|e| CommandError::from(e).context("Failed to write settings backup"))
         },
-    );
-    if let Err(e) = written {
-        tracing::error!("Failed to preserve settings at {}: {}", backup.display(), e);
-    }
+    )
 }
 
 #[tauri::command]
@@ -132,6 +162,7 @@ pub async fn write_settings_at(
 
 fn write_settings_file(path: &std::path::Path, settings: &AppSettings) -> CommandResult<()> {
     let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
+    preserve_before_replacing(path)?;
     write_settings_content(path, &content)
 }
 

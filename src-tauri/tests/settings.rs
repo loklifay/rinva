@@ -155,6 +155,61 @@ fn profile_of_a_newer_revision_is_copied_before_an_older_build_uses_it() {
     assert_eq!(std::fs::read(&path).expect("read settings"), content);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn profile_locked_at_startup_is_copied_before_the_defaults_replace_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    let content = br#"{ "version": "3", "appearance": { "language": "de" } }"#;
+    std::fs::write(&path, content).expect("write settings");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("lock settings");
+
+    let loaded = load_settings_at(&path);
+    assert_eq!(
+        loaded.appearance.language,
+        AppSettings::default().appearance.language
+    );
+    write_settings_at(path.clone(), loaded.clone())
+        .await
+        .expect_err("a file that cannot be read must not be replaced");
+
+    drop(lock);
+    write_settings_at(path.clone(), loaded)
+        .await
+        .expect("writing settings");
+    assert_eq!(
+        std::fs::read(path.with_extension("json.bak")).expect("read backup"),
+        content
+    );
+}
+
+#[tokio::test]
+async fn profile_that_cannot_be_copied_is_not_replaced() {
+    for (content, backup) in [
+        (&b"{ this is not json"[..], "json.bak"),
+        (&br#"{ "version": "99" }"#[..], "json.r99.bak"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, content).expect("write settings");
+        // A directory takes the name of the copy.
+        std::fs::create_dir(path.with_extension(backup)).expect("occupy the backup name");
+
+        let loaded = load_settings_at(&path);
+        write_settings_at(path.clone(), loaded)
+            .await
+            .expect_err("the only copy of the profile must not be replaced");
+
+        assert_eq!(std::fs::read(&path).expect("read settings"), content);
+    }
+}
+
 #[test]
 fn profile_of_the_current_revision_is_not_copied() {
     let dir = tempfile::tempdir().expect("tempdir");
