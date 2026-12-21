@@ -282,30 +282,42 @@ pub async fn set_wallpaper(
 
     let undo = Arc::clone(&state.0);
     crate::blocking::spawn(move || {
-        let copies = copies_dir()?;
-        let source = prepare_source(&path, &copies)?;
-        let mut undo = undo.lock();
-        let previous = with_com(|| -> CommandResult<PreviousWallpaper> {
-            let previous = imp::snapshot()?;
-            if let Err(error) = imp::apply(&source, fit) {
-                if imp::restore(&previous).is_err() {
-                    *undo = Some(previous);
+        install_with(&undo, &path, &copies_dir()?, |source, undo| {
+            with_com(|| {
+                let previous = imp::snapshot()?;
+                if let Err(error) = imp::apply(source, fit) {
+                    if imp::restore(&previous).is_err() {
+                        *undo = Some(previous);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-            Ok(previous)
-        })?;
-        let mut keep: Vec<&Path> = previous
-            .monitors
-            .iter()
-            .map(|monitor| Path::new(monitor.path.as_str()))
-            .collect();
-        keep.push(&source);
-        remove_stale_copies(&copies, &keep);
-        *undo = Some(previous);
-        Ok(())
+                Ok(previous)
+            })
+        })
     })
     .await?
+}
+
+/// `apply` sets the prepared picture and returns the replaced wallpaper. The lock covers the
+/// preparation, or cleanup could delete a copy that another install has not set yet.
+fn install_with(
+    undo: &Mutex<Option<PreviousWallpaper>>,
+    path: &str,
+    copies: &Path,
+    apply: impl FnOnce(&Path, &mut Option<PreviousWallpaper>) -> CommandResult<PreviousWallpaper>,
+) -> CommandResult<()> {
+    let mut undo = undo.lock();
+    let source = prepare_source(path, copies)?;
+    let previous = apply(&source, &mut undo)?;
+    let mut keep: Vec<&Path> = previous
+        .monitors
+        .iter()
+        .map(|monitor| Path::new(monitor.path.as_str()))
+        .collect();
+    keep.push(&source);
+    remove_stale_copies(copies, &keep);
+    *undo = Some(previous);
+    Ok(())
 }
 
 #[tauri::command]
@@ -386,6 +398,49 @@ mod tests {
         );
 
         assert_eq!(stale, vec![old]);
+    }
+
+    #[test]
+    fn concurrent_installs_keep_the_copies_in_use() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copies = dir.path().join("wallpaper");
+        std::fs::create_dir(&copies).expect("create copies dir");
+        let picture = dir.path().join("picture.tif");
+        image::RgbImage::new(8, 8)
+            .save(&picture)
+            .expect("write picture");
+        let picture = picture.to_string_lossy();
+        let undo = Mutex::new(None);
+        let desktop = Mutex::new(String::new());
+        let start = std::sync::Barrier::new(8);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    install_with(&undo, &picture, &copies, |source, _| {
+                        assert!(source.is_file(), "the prepared copy must still be there");
+                        let path =
+                            std::mem::replace(&mut *desktop.lock(), source.display().to_string());
+                        Ok(PreviousWallpaper {
+                            monitors: vec![MonitorWallpaper {
+                                monitor: "monitor".into(),
+                                path,
+                            }],
+                            position: 0,
+                        })
+                    })
+                    .expect("install");
+                });
+            }
+        });
+
+        assert!(Path::new(desktop.lock().as_str()).is_file());
+        restore_with(&undo, |previous| {
+            assert!(Path::new(&previous.monitors[0].path).is_file());
+            Ok(())
+        })
+        .expect("restore");
     }
 
     #[test]
