@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { parseShortcut, matchShortcut, matchesShortcut, formatShortcut } from './keymap';
+import {
+    parseShortcut,
+    matchShortcut,
+    matchesShortcut,
+    formatShortcut,
+    sameShortcut
+} from './keymap';
 
 describe('parseShortcut', () => {
     it('parses a single key', () => {
@@ -117,6 +123,18 @@ describe('matchesShortcut', () => {
 
     it('an empty combination matches nothing', () => {
         expect(matchesShortcut(makeKeyEvent('KeyC'), '')).toBe(false);
+    });
+});
+
+describe('sameShortcut', () => {
+    it('ignores the order of modifiers and the spelling of the key', () => {
+        expect(sameShortcut('Ctrl+Shift+Alt+E', 'Ctrl+Alt+Shift+E')).toBe(true);
+        expect(sameShortcut('Ctrl+BracketRight', 'Ctrl+]')).toBe(true);
+    });
+
+    it('tells different modifiers apart and matches no empty binding', () => {
+        expect(sameShortcut('Ctrl+Shift+E', 'Ctrl+E')).toBe(false);
+        expect(sameShortcut('', '')).toBe(false);
     });
 });
 

@@ -96,12 +96,27 @@ export function matchesShortcut(event: KeyboardEvent, shortcut: string): boolean
     const combo = parseShortcut(shortcut);
     if (!combo) return false;
 
+    return sameCombo(combo, {
+        code: event.code,
+        ctrl: event.ctrlKey,
+        shift: event.shiftKey,
+        alt: event.altKey
+    });
+}
+
+function sameCombo(left: KeyCombo, right: KeyCombo): boolean {
     return (
-        event.code === combo.code &&
-        !!event.ctrlKey === !!combo.ctrl &&
-        !!event.shiftKey === !!combo.shift &&
-        !!event.altKey === !!combo.alt
+        left.code === right.code &&
+        !!left.ctrl === !!right.ctrl &&
+        !!left.shift === !!right.shift &&
+        !!left.alt === !!right.alt
     );
+}
+
+/** Whether two spellings, for example with modifiers in another order, name the same keys. */
+export function sameShortcut(left: string, right: string): boolean {
+    const [first, second] = [parseShortcut(left), parseShortcut(right)];
+    return first !== null && second !== null && sameCombo(first, second);
 }
 
 export function matchShortcut<Action extends string>(

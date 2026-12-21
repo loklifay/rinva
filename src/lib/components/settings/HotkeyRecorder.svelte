@@ -4,7 +4,7 @@
     import { toast } from '#lib/stores/toast.svelte.js';
     import type { ShortcutSettings, DesignerShortcutSettings } from '#lib/types/index.js';
     import { designerActionsShareKey } from '#lib/services/keyboard/groups.js';
-    import { formatShortcut, shortcutParts } from '#lib/services/keyboard/index.js';
+    import { formatShortcut, sameShortcut, shortcutParts } from '#lib/services/keyboard/index.js';
 
     export type HotkeySection = 'app' | 'designer';
 
@@ -47,7 +47,7 @@
     /** Conflicts are searched within one section only; modes never overlap. */
     function findConflict(combo: string): string | null {
         for (const [other, value] of Object.entries(bindings)) {
-            if (other === action || !value || value !== combo) continue;
+            if (other === action || !sameShortcut(value, combo)) continue;
             if (
                 section === 'designer' &&
                 designerActionsShareKey(
