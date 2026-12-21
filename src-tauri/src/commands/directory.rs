@@ -378,27 +378,24 @@ fn image_entry(
     }
 }
 
-/// Blocking: `exists()` on a slow UNC path takes up to hundreds of milliseconds.
+/// Blocks on one metadata request: on a slow UNC path each takes up to hundreds of milliseconds.
 fn ensure_directory(directory: &str) -> CommandResult<()> {
-    let path = Path::new(directory);
-
-    if !path.exists() {
-        return Err(CommandError::new(
-            ErrorCode::FileNotFound,
-            format!("Directory does not exist: {directory}"),
-        )
-        .with("path", directory));
-    }
-
-    if !path.is_dir() {
-        return Err(CommandError::new(
+    let (code, detail) = match std::fs::metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => (
             ErrorCode::NotADirectory,
             format!("Path is not a directory: {directory}"),
-        )
-        .with("path", directory));
-    }
-
-    Ok(())
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+            ErrorCode::FileAccessDenied,
+            format!("No access to the directory {directory}: {e}"),
+        ),
+        Err(e) => (
+            ErrorCode::FileNotFound,
+            format!("Directory is not available: {directory}: {e}"),
+        ),
+    };
+    Err(CommandError::new(code, detail).with("path", directory))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,6 +452,7 @@ fn walk_listing(
     depth: ListingDepth,
     sink: &mut impl ListingSink,
 ) -> CommandResult<()> {
+    ensure_listing_wanted(sink.stop())?;
     ensure_directory(directory)?;
 
     let mut folders = std::collections::VecDeque::from([directory.to_owned()]);
@@ -870,9 +868,9 @@ pub async fn check_directory_accessible(directory: String, timeout_ms: u64) -> C
     let result = timeout(
         Duration::from_millis(timeout_ms.clamp(1, MAX_ACCESS_CHECK_MS)),
         crate::blocking::spawn(move || {
-            let is_archive = crate::archive::is_archive_path(&path);
-            let path = Path::new(&path);
-            path.exists() && (path.is_dir() || (is_archive && path.is_file()))
+            std::fs::metadata(&path).is_ok_and(|metadata| {
+                metadata.is_dir() || (metadata.is_file() && crate::archive::is_archive_path(&path))
+            })
         }),
     )
     .await;
@@ -1314,6 +1312,28 @@ mod tests {
             sink.names.len(),
             1,
             "an image after the cancellation was read"
+        );
+    }
+
+    #[test]
+    fn a_listing_cancelled_in_advance_does_not_look_at_the_folder() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing = dir.path().join("no-such-folder");
+        let mut sink = CancellingSink {
+            stop: CancelSignal::new(),
+            names: Vec::new(),
+        };
+        sink.stop.cancel();
+
+        let result = walk_listing(
+            missing.to_str().expect("dir to str"),
+            ListingDepth::Folder,
+            &mut sink,
+        );
+
+        assert_eq!(
+            result.map_err(|e| e.code()).err(),
+            Some(ErrorCode::Cancelled)
         );
     }
 
