@@ -46,6 +46,12 @@ export function fittedSize(
     return { width: iw * scale, height: ih * scale };
 }
 
+/** Zoom at which a frame shown `fitted` at zoom 1 is at actual size, 1 while sizes are unknown. */
+export function actualSizeZoom(image: Size, fitted: Size, pixel: number = actualPixel()): number {
+    if (image.width <= 0 || fitted.width <= 0) return 1;
+    return (image.width * pixel) / fitted.width;
+}
+
 /**
  * Screen points per frame pixel above which smoothing is disabled, since at that magnification
  * the pixels themselves are being inspected.

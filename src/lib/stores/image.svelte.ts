@@ -14,7 +14,7 @@ import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
 import { createContentRevisions } from '#lib/services/content-revisions.js';
 import { settingsStore } from './settings.svelte';
 import { errorText, isCancelled } from '#lib/errors.js';
-import { fittedSize, type Size } from '#lib/components/viewer/fit.js';
+import { actualSizeZoom, fittedSize, type Size } from '#lib/components/viewer/fit.js';
 import { viewAfterNavigation } from '#lib/components/viewer/navigationView.js';
 import { folderOf, samePath } from '#lib/paths.js';
 import { ownWritesApplied } from '#lib/services/own-writes.js';
@@ -776,6 +776,15 @@ function createImageStore() {
 
         zoomOut() {
             this.setZoom(state.zoom / 1.2);
+        },
+
+        zoomToActualSize() {
+            this.setZoom(
+                actualSizeZoom(
+                    { width: state.width, height: state.height },
+                    { width: viewport.displayedWidth, height: viewport.displayedHeight }
+                )
+            );
         },
 
         resetZoom() {

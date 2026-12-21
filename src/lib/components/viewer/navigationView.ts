@@ -1,6 +1,5 @@
 import type { ZoomOnNavigate } from '#lib/types/index.js';
-import { actualZoom } from '../gallery/duplicatesViewer';
-import type { Size } from './fit';
+import { actualSizeZoom, type Size } from './fit';
 
 /** Viewer zoom and pan; pan is in screen points, as in `imageStore`. */
 export interface ScreenView {
@@ -24,7 +23,7 @@ export function viewAfterNavigation(
         case 'fit':
             return FITTED;
         case 'actual':
-            return { zoom: actualZoom(next.image, next.displayed), panX: 0, panY: 0 };
+            return { zoom: actualSizeZoom(next.image, next.displayed), panX: 0, panY: 0 };
         case 'keep': {
             const { view, displayed } = previous;
             if (displayed.width <= 0 || displayed.height <= 0) return FITTED;

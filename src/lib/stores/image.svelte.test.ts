@@ -11,7 +11,8 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     loadImagesBatch: mockLoadImagesBatch,
     transformImage: mockTransformImage,
     loadImageFrame: mockLoadImageFrame,
-    cancelBatches: mockCancelBatches
+    cancelBatches: mockCancelBatches,
+    setInterfaceZoom: vi.fn().mockResolvedValue(undefined)
 }));
 
 /** A backend reply the test resolves manually, so another call can overtake it. */
@@ -255,6 +256,26 @@ describe('imageStore', () => {
                 expect(imageStore.state.zoom).toBe(3);
                 expect(imageStore.state.panX).toBe(0);
             });
+
+            it.each([1, 1.5])(
+                'at interface zoom %s the command and the "actual size" policy agree',
+                async (interfaceScale) => {
+                    const { uiScale } = await import('./uiScale.svelte');
+                    await uiScale.apply(interfaceScale);
+                    mockSettings.behavior.zoomOnNavigate = 'actual';
+                    await openZoomed('C:\\a\\1.png', 1600);
+                    mockLoadImage.mockResolvedValueOnce({ data: '2', width: 2400, height: 1200 });
+
+                    await imageStore.load('C:\\a\\2.png');
+                    const byPolicy = imageStore.state.zoom;
+                    imageStore.setZoom(1);
+                    imageStore.zoomToActualSize();
+
+                    // 2400 image pixels fitted into 800 points of the window.
+                    expect(byPolicy).toBeCloseTo(3 / interfaceScale, 10);
+                    expect(imageStore.state.zoom).toBe(byPolicy);
+                }
+            );
 
             it('opening another folder fits the frame under any policy', async () => {
                 mockSettings.behavior.zoomOnNavigate = 'keep';

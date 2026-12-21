@@ -304,7 +304,7 @@
         zoomIn: () => imageStore.zoomIn(),
         zoomOut: () => imageStore.zoomOut(),
         zoomReset: () => imageStore.resetZoom(),
-        zoomActual: () => imageStore.setZoom(1),
+        zoomActual: () => imageStore.zoomToActualSize(),
         fitMode: cycleFitMode,
         rotateRight: () => imageStore.rotate(90),
         rotateLeft: () => imageStore.rotate(-90),
