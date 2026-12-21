@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { PrintPreviewPage } from '#lib/services/tauri/fileService.js';
+import { overlayLayer } from '#lib/stores/overlay.svelte.js';
 import PrintDialog from './PrintDialog.svelte';
 
 vi.hoisted(() => {
@@ -38,8 +39,10 @@ const mockPreview = vi.fn(
 const thumbnails: { path: string; resolve: (result: { data: string }) => void }[] = [];
 const mockPrint = vi.fn();
 
+const mockPrinters = vi.fn();
+
 vi.mock('#lib/services/tauri/index.js', () => ({
-    getPrinters: () => Promise.resolve([{ name: 'Office', isDefault: true, isOnline: true }]),
+    getPrinters: () => mockPrinters(),
     previewPrintPage: (...args: unknown[]) => mockPreview(...args),
     generateThumbnail: (path: string) =>
         new Promise((resolve) => thumbnails.push({ path, resolve })),
@@ -67,6 +70,9 @@ describe('print preview', () => {
         thumbnails.length = 0;
         mockPreview.mockClear();
         mockDiscard.mockClear();
+        mockPrint.mockReset();
+        mockPrinters.mockReset();
+        mockPrinters.mockResolvedValue([{ name: 'Office', isDefault: true, isOnline: true }]);
         target = document.createElement('div');
         document.body.append(target);
     });
@@ -207,5 +213,45 @@ describe('print preview', () => {
         await vi.waitFor(() => expect(mockToast.warning).toHaveBeenCalledTimes(1));
         expect(mockToast.warning).toHaveBeenCalledWith('print.paperSubstituted');
         expect(mockToast.success).not.toHaveBeenCalled();
+    });
+
+    it('a reopened dialog prints only to a printer from its own list', async () => {
+        const replies: ((printers: unknown[]) => void)[] = [];
+        mockPrinters.mockImplementation(() => new Promise((resolve) => replies.push(resolve)));
+        const layer = overlayLayer('print');
+        const setOpen = (value: boolean) => {
+            layer.open = value;
+            flushSync();
+        };
+        const props = {
+            items: ITEMS,
+            get open() {
+                return layer.open;
+            },
+            set open(value: boolean) {
+                layer.open = value;
+            }
+        };
+        instance = mount(PrintDialog, { target, props });
+        setOpen(true);
+        setOpen(false);
+        setOpen(true);
+        expect(replies).toHaveLength(2);
+
+        replies[1]([{ name: 'New', isDefault: true, isOnline: true }]);
+        await vi.waitFor(() => expect(button('print.printButton').disabled).toBe(false));
+        replies[0]([{ name: 'Old', isDefault: true, isOnline: true }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        flushSync();
+        mockPrint.mockResolvedValueOnce(null);
+        button('print.printButton').click();
+
+        await vi.waitFor(() => expect(mockPrint).toHaveBeenCalledTimes(1));
+        expect(mockPrint.mock.calls[0][1]).toMatchObject({ printerName: 'New' });
+        await vi.waitFor(() => expect(layer.open).toBe(false));
+
+        setOpen(true);
+        expect(button('print.printButton').disabled).toBe(true);
     });
 });

@@ -159,17 +159,24 @@
         }
     });
 
+    /** Only the reply for the latest opening counts. */
+    let printersRequest = 0;
+
     async function loadPrinters() {
+        const request = ++printersRequest;
         loadingPrinters = true;
+        printers = [];
+        selectedPrinter = '';
         try {
-            printers = await getPrinters();
-            const def = printers.find((p) => p.isDefault);
-            if (def) selectedPrinter = def.name;
-            else if (printers.length > 0) selectedPrinter = printers[0].name;
+            const found = await getPrinters();
+            if (request !== printersRequest) return;
+            printers = found;
+            selectedPrinter = (found.find((p) => p.isDefault) ?? found[0])?.name ?? '';
         } catch (e) {
+            if (request !== printersRequest) return;
             toast.error(`${$t('print.error')}: ${errorText(e)}`);
         } finally {
-            loadingPrinters = false;
+            if (request === printersRequest) loadingPrinters = false;
         }
     }
 
