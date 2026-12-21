@@ -572,8 +572,17 @@ export interface AppSettings {
     toolbar: ToolbarSettings;
 }
 
-/** Section that can be reset on its own. `version` is excluded: resetting it reruns migration. */
-export type SettingsSection = Exclude<keyof AppSettings, 'version'>;
+/** Sections made of named fields. The rest are lists and single values. */
+type FieldSection = {
+    [Section in keyof AppSettings]: AppSettings[Section] extends string | readonly unknown[]
+        ? never
+        : Section;
+}[keyof AppSettings];
+
+/** Fields of several sections, for example those one settings tab edits. */
+export type SettingsFields = {
+    readonly [Section in FieldSection]?: readonly (keyof AppSettings[Section])[];
+};
 
 const shown = (...ids: string[]): ToolbarItemConfig[] => ids.map((id) => ({ id, visible: true }));
 

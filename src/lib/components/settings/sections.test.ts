@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { SETTINGS_SECTIONS, SETTINGS_TABS, type SettingsTab } from './sections';
+import { SETTINGS_SECTIONS, SETTINGS_TABS, TAB_FIELDS, type SettingsTab } from './sections';
 
 const TAB_FILES: Record<SettingsTab, string> = {
     appearance: 'AppearanceTab.svelte',
@@ -58,5 +58,45 @@ describe('settings group index', () => {
             });
         });
         expect(missing).toEqual([]);
+    });
+});
+
+describe('fields a tab resets', () => {
+    const SECTIONS = ['appearance', 'window', 'behavior', 'gallery', 'backgroundRemoval'] as const;
+
+    function resetBy(tab: SettingsTab): string[] {
+        return Object.entries(TAB_FIELDS[tab]).flatMap(([section, fields]) =>
+            fields.map((field) => `${section}.${field}`)
+        );
+    }
+
+    it('belong to one tab each', () => {
+        const all = SETTINGS_TABS.flatMap(resetBy);
+
+        expect(all.filter((field, index) => all.indexOf(field) !== index)).toEqual([]);
+    });
+
+    it('include every setting the tab markup reads', () => {
+        for (const tab of SETTINGS_TABS) {
+            const source = readFileSync(
+                resolve(process.cwd(), 'src/lib/components/settings/tabs', TAB_FILES[tab]),
+                'utf-8'
+            );
+            const sections = `(${SECTIONS.join('|')}|designer|magnifier|colorPicker|miniMap)`;
+            const stored = new RegExp(`settingsStore\\.state\\.${sections}\\.(\\w+)`, 'g');
+            const local = /\bdesigner\.(\w+)/g;
+            const read = [
+                ...[...source.matchAll(stored)].map(([, section, field]) => `${section}.${field}`),
+                ...(tab === 'designer'
+                    ? [...source.matchAll(local)].map(([, field]) => `designer.${field}`)
+                    : [])
+            ];
+            const reset = resetBy(tab);
+
+            expect({ tab, missing: read.filter((field) => !reset.includes(field)) }).toEqual({
+                tab,
+                missing: []
+            });
+        }
     });
 });

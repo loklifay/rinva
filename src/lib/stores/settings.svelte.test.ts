@@ -182,23 +182,27 @@ describe('settingsStore', () => {
         expect(settingsStore.state.slideshow.interval).toBe(3000);
     });
 
-    it('resetting a section leaves the others alone', () => {
-        settingsStore.setSlideshowInterval(3000);
+    it('resetting fields leaves the others of the section alone', () => {
+        const { swatches } = settingsStore.state.designer;
         settingsStore.setGalleryScale(150);
+        settingsStore.setGalleryBorderWidth(5);
+        settingsStore.setDesignerPanelOpacity(40);
+        settingsStore.updateDesigner({ swatches: [...swatches, '#123456'] });
 
-        settingsStore.resetSections(['slideshow']);
+        settingsStore.resetFields({ gallery: ['borderWidth'], designer: ['panelOpacity'] });
 
-        expect(settingsStore.state.slideshow.interval).toBe(5000);
+        expect(settingsStore.state.gallery.borderWidth).not.toBe(5);
         expect(settingsStore.state.gallery.scale).toBe(150);
+        expect(settingsStore.state.designer.panelOpacity).not.toBe(40);
+        expect(settingsStore.state.designer.swatches).toContain('#123456');
     });
 
-    it('resetting a section takes the value from the defaults, not from a neighboring call', () => {
-        settingsStore.setSlideshowInterval(3000);
-        settingsStore.resetSections(['slideshow']);
-        settingsStore.setSlideshowInterval(7000);
-        settingsStore.resetSections(['slideshow']);
+    it('resetting a field takes the value from the defaults, not from a neighboring call', () => {
+        settingsStore.resetFields({ designer: ['canvasBackground'] });
+        settingsStore.state.designer.canvasBackground.checkerboardSize = 99;
+        settingsStore.resetFields({ designer: ['canvasBackground'] });
 
-        expect(settingsStore.state.slideshow.interval).toBe(5000);
+        expect(settingsStore.state.designer.canvasBackground.checkerboardSize).not.toBe(99);
     });
 
     describe('interface language', () => {
@@ -229,7 +233,7 @@ describe('settingsStore', () => {
         it('resetting the "Appearance" tab also restores the language', async () => {
             settingsStore.state.appearance.language = 'en';
 
-            settingsStore.resetSections(['appearance']);
+            settingsStore.resetFields({ appearance: ['language'] });
             await vi.runAllTimersAsync();
 
             expect(languageCalls).toEqual(['locale:system', 'tray:false']);
@@ -572,7 +576,7 @@ describe('deferred settings saving', () => {
 
             settingsStore.setSorting('size', 'desc', 'size', 'asc');
             await settingsStore.importFrom('D:/backup.json');
-            settingsStore.resetSections(['behavior']);
+            settingsStore.resetFields({ behavior: ['groupBy'] });
 
             expect(groupings).toEqual(['type', 'none']);
         });

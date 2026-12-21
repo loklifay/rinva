@@ -5,6 +5,7 @@
     import {
         SETTINGS_SECTIONS,
         SETTINGS_TABS,
+        TAB_FIELDS,
         type SettingsSection as SearchSection,
         type SettingsTab
     } from './sections';
@@ -12,7 +13,7 @@
     import { APP_VERSION } from '#lib/version.js';
     import type { IconName } from '#lib/icons.js';
     import type { RevealOrigin } from '#lib/services/themeReveal.js';
-    import type { SettingsSection, Theme } from '#lib/types/index.js';
+    import type { Theme } from '#lib/types/index.js';
     import {
         AppearanceTab,
         BehaviorTab,
@@ -199,18 +200,6 @@
         if (confirmed) settingsStore.reset();
     }
 
-    /** `AppSettings` sections each tab edits; they do not always match the tab. */
-    const TAB_SECTIONS: Record<SettingsTab, readonly SettingsSection[]> = {
-        appearance: ['appearance'],
-        behavior: ['window', 'behavior', 'trash', 'duplicates', 'convert'],
-        display: ['gallery', 'miniMap', 'slideshow'],
-        toolbar: ['toolbar'],
-        tools: ['magnifier', 'colorPicker', 'crop'],
-        bgRemoval: ['backgroundRemoval'],
-        designer: ['designer'],
-        hotkeys: ['shortcuts']
-    };
-
     async function handleResetTab() {
         const confirmed = await confirm({
             title: $t('dialogs.resetSectionTitle'),
@@ -220,7 +209,7 @@
             confirmLabel: $t('dialogs.confirmReset'),
             icon: 'reset'
         });
-        if (confirmed) settingsStore.resetSections(TAB_SECTIONS[activeTab]);
+        if (confirmed) settingsStore.resetFields(TAB_FIELDS[activeTab]);
     }
 
     let searching = $derived(searchQuery.trim() !== '');

@@ -34,7 +34,7 @@ import type {
     ToolbarSettings,
     ToolbarItemConfig,
     ToolbarZone,
-    SettingsSection
+    SettingsFields
 } from '#lib/types/index.js';
 import { defaultSettings, SETTINGS_REVISION } from '#lib/types/index.js';
 import {
@@ -517,19 +517,25 @@ function createSettingsStore() {
             }
         },
 
-        /** Recent folders and the chosen mode are state, not settings, and are not reset. */
-        resetSections(sections: readonly SettingsSection[]) {
-            for (const section of sections) {
-                Object.assign(state, {
-                    [section]: structuredClone(defaultSettings[section])
-                });
+        resetFields(fields: SettingsFields) {
+            for (const section of Object.keys(fields) as (keyof SettingsFields)[]) {
+                const defaults: Record<string, unknown> = {
+                    ...structuredClone(defaultSettings[section])
+                };
+                Object.assign(
+                    state[section],
+                    Object.fromEntries(
+                        (fields[section] ?? []).map((name) => [name, defaults[name]])
+                    )
+                );
             }
-            if (sections.includes('appearance')) {
+            if (fields.appearance) {
                 applyTheme(state.appearance.theme);
                 syncAppIcon(state.appearance.appIcon);
-                void applyLanguage();
             }
-            if (sections.includes('window')) {
+            if (fields.appearance?.includes('language')) void applyLanguage();
+            if (fields.backgroundRemoval) forgetPendingApiKeys();
+            if (fields.window) {
                 syncResidentMode(state.window.residentMode);
                 syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
             }
