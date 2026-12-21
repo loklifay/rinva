@@ -58,7 +58,10 @@ function createDuplicatesStore() {
     let progressUnlisten: UnlistenFn | null = null;
     let scanToken = 0;
     let scanRequestId: number | null = null;
-    /** Set by a stop pressed before the backend registered the scan, which would ignore it. */
+    /**
+     * The backend misses a stop pressed before it registered the scan or after it finished, with
+     * the reply still on its way.
+     */
     let scanCancelled = false;
 
     function setGroups(next: DuplicateGroup[]) {
@@ -145,11 +148,11 @@ function createDuplicatesStore() {
         },
 
         /**
-         * `false` when the scan was cancelled (an empty list then does not mean "no
-         * duplicates"). A scan whose token changed is aborted and its reply is dropped.
+         * `null` when the scan was cancelled (an empty list then does not mean "no
+         * duplicates"). The reply of a stopped scan or of one whose token changed is dropped.
          */
-        async scan(request: ScanRequest): Promise<boolean> {
-            if (scanning) return false;
+        async scan(request: ScanRequest): Promise<{ unreadFolders: number } | null> {
+            if (scanning) return null;
             const token = ++scanToken;
             scanning = true;
             progress = null;
@@ -160,28 +163,27 @@ function createDuplicatesStore() {
             scanRequestId = requestId;
             scanCancelled = false;
 
-            let completed = false;
             // Subscribing inside the try keeps a subscription failure from leaving `scanning` set.
             try {
                 progressUnlisten = await listen<ScanProgress>(DUPLICATE_PROGRESS_EVENT, (event) => {
                     if (token === scanToken) progress = event.payload;
                 });
-                if (scanCancelled || token !== scanToken) return false;
+                if (scanCancelled || token !== scanToken) return null;
 
-                const result = await scanDuplicates(requestId, request);
-                if (token !== scanToken) return false;
+                const { groups: found, unreadFolders } = await scanDuplicates(requestId, request);
+                if (scanCancelled || token !== scanToken) return null;
 
-                setGroups(result);
-                completed = true;
+                setGroups(found);
+                return { unreadFolders };
             } catch (e) {
                 if (!isCancelled(e)) throw e;
+                return null;
             } finally {
                 scanning = false;
                 scanRequestId = null;
                 progressUnlisten?.();
                 progressUnlisten = null;
             }
-            return completed;
         },
 
         /** A cancelled scan yields no groups; a partial hash set would present pairs as unique files. */

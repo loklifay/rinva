@@ -61,6 +61,7 @@
             duplicatesStore.cancelScan();
             resetPreviewQueue();
             duplicatesStore.clear();
+            scanCompleted = false;
             optionsVisible = false;
             confirmOpen = false;
             closeViewer();
@@ -162,16 +163,20 @@
 
         scanCompleted = false;
         try {
-            const completed = await duplicatesStore.scan({
+            const scan = await duplicatesStore.scan({
                 directory,
                 includeSubfolders: duplicateSettings.includeSubfolders,
                 hashMethod: duplicateSettings.hashMethod,
                 similarityThreshold: duplicateSettings.similarityThreshold,
                 minFileSize: duplicateSettings.minFileSize
             });
-            if (completed) {
-                scanCompleted = true;
-                resetPreviewQueue();
+            if (!scan) return;
+            scanCompleted = true;
+            resetPreviewQueue();
+            if (scan.unreadFolders > 0) {
+                toast.warning(
+                    $t('duplicates.unreadFolders', { values: { count: scan.unreadFolders } })
+                );
             }
         } catch (e) {
             console.error('Duplicate scan failed:', e);
@@ -218,14 +223,16 @@
             requestedPreviews.add(path);
             previewQueue.push(path);
         }
-        pumpPreviews(duplicatesStore.scanToken);
+        pumpPreviews();
     }
 
-    function pumpPreviews(token: number) {
+    /** A worker of an older scan leaves the queue alone, so its slot is offered again. */
+    function pumpPreviews() {
         while (previewWorkers < PREVIEW_CONCURRENCY && previewQueue.length > 0) {
             previewWorkers += 1;
-            void previewWorker(token).finally(() => {
+            void previewWorker(duplicatesStore.scanToken).finally(() => {
                 previewWorkers -= 1;
+                pumpPreviews();
             });
         }
     }

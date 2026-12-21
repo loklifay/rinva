@@ -157,6 +157,13 @@ pub struct DuplicateGroup {
     pub similarity: u32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScan {
+    pub groups: Vec<DuplicateGroup>,
+    pub unread_folders: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanProgress {
@@ -266,14 +273,20 @@ pub async fn scan_duplicates(
     cancel: tauri::State<'_, BatchCancelState>,
     request_id: u64,
     request: ScanRequest,
-) -> CommandResult<Vec<DuplicateGroup>> {
+) -> CommandResult<DuplicateScan> {
     let guard = cancel.begin(request_id);
     let token = guard.token();
 
-    crate::blocking::spawn(move || scan_duplicates_sync(&app, &token, &request))
-        .await
-        .context("Task failed")?
+    crate::blocking::spawn(move || {
+        let report = |phase: &str, current, total| emit_progress(&app, phase, current, total);
+        scan_duplicates_sync(&report, &token, &request)
+    })
+    .await
+    .context("Task failed")?
 }
+
+/// Receives the phase, the units done and their total.
+type Progress<'a> = &'a (dyn Fn(&str, u32, u32) + Sync);
 
 fn cancelled() -> CommandError {
     CommandError::new(ErrorCode::Cancelled, "Duplicate scan cancelled")
@@ -297,18 +310,15 @@ fn emit_progress(app: &tauri::AppHandle, phase: &str, current: u32, total: u32) 
 }
 
 fn scan_duplicates_sync(
-    app: &tauri::AppHandle,
-    token: &Arc<AtomicBool>,
+    report: Progress<'_>,
+    token: &AtomicBool,
     request: &ScanRequest,
-) -> CommandResult<Vec<DuplicateGroup>> {
-    emit_progress(app, "scanning", 0, 0);
+) -> CommandResult<DuplicateScan> {
+    report("scanning", 0, 0);
 
-    let files = collect_image_files(request, token)?;
+    let (files, unread_folders) = collect_image_files(request, token)?;
     if is_cancelled(token) {
         return Err(cancelled());
-    }
-    if files.is_empty() {
-        return Ok(Vec::new());
     }
 
     let pool = DUPLICATE_THREAD_POOL.as_ref().map_err(|e| e.clone())?;
@@ -317,8 +327,11 @@ fn scan_duplicates_sync(
     let mut grouped: HashSet<usize> = HashSet::new();
 
     if request.use_exact() {
-        let exact = exact_groups(app, pool, token, &files)?;
+        let exact = exact_groups(report, pool, token, &files)?;
         for indices in exact {
+            if is_cancelled(token) {
+                return Err(cancelled());
+            }
             grouped.extend(indices.iter().copied());
             push_group(&mut groups, &files, &indices, MatchKind::Exact, 100);
         }
@@ -326,12 +339,12 @@ fn scan_duplicates_sync(
 
     if request.use_perceptual() {
         let pending: Vec<usize> = (0..files.len()).filter(|i| !grouped.contains(i)).collect();
-        let hashed = perceptual_hashes(app, pool, token, &files, &pending)?;
+        let hashed = perceptual_hashes(report, pool, token, &files, &pending)?;
         if is_cancelled(token) {
             return Err(cancelled());
         }
         similar_groups(
-            app,
+            report,
             token,
             &files,
             &hashed,
@@ -340,22 +353,41 @@ fn scan_duplicates_sync(
         )?;
     }
 
-    emit_progress(app, "done", groups.len() as u32, groups.len() as u32);
+    if is_cancelled(token) {
+        return Err(cancelled());
+    }
+    report("done", groups.len() as u32, groups.len() as u32);
 
-    Ok(groups)
+    Ok(DuplicateScan {
+        groups,
+        unread_folders,
+    })
 }
 
-fn collect_image_files(request: &ScanRequest, token: &AtomicBool) -> CommandResult<Vec<FileEntry>> {
+/// Also returns the number of unreadable subfolders. An unreadable root is an error.
+fn collect_image_files(
+    request: &ScanRequest,
+    token: &AtomicBool,
+) -> CommandResult<(Vec<FileEntry>, u32)> {
     let mut files = Vec::new();
+    let mut unread_folders = 0;
 
     if request.include_subfolders {
-        for entry in walkdir::WalkDir::new(&request.directory)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in walkdir::WalkDir::new(&request.directory) {
             if is_cancelled(token) {
                 return Err(cancelled());
             }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.depth() == 0 => {
+                    return Err(std::io::Error::from(error)).context("Failed to read directory");
+                }
+                Err(error) => {
+                    tracing::warn!("Duplicate scan skipped a folder: {error}");
+                    unread_folders += 1;
+                    continue;
+                }
+            };
             if entry.file_type().is_file()
                 && let Some(file) = check_image_file(entry.path(), request.min_file_size)
             {
@@ -365,7 +397,8 @@ fn collect_image_files(request: &ScanRequest, token: &AtomicBool) -> CommandResu
     } else {
         let entries = std::fs::read_dir(&request.directory).context("Failed to read directory")?;
 
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries {
+            let entry = entry.context("Failed to read directory")?;
             if is_cancelled(token) {
                 return Err(cancelled());
             }
@@ -384,7 +417,7 @@ fn collect_image_files(request: &ScanRequest, token: &AtomicBool) -> CommandResu
     // Enumeration order is unspecified, but group representatives and membership depend on it.
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    Ok(files)
+    Ok((files, unread_folders))
 }
 
 fn check_image_file(path: &Path, min_file_size: u64) -> Option<FileEntry> {
@@ -427,7 +460,7 @@ fn same_size_candidates(files: &[FileEntry]) -> Vec<usize> {
 /// Runs `hash` over `indices` on `pool`; its first argument is a reusable buffer. `None` marks a
 /// failed file and is logged unless the scan was cancelled.
 fn hashing_stage<T: Send>(
-    app: &tauri::AppHandle,
+    report: Progress<'_>,
     pool: &rayon::ThreadPool,
     token: &AtomicBool,
     files: &[FileEntry],
@@ -436,7 +469,7 @@ fn hashing_stage<T: Send>(
     hash: impl Fn(&mut Vec<u8>, &FileEntry) -> Option<T> + Sync,
 ) -> Vec<(usize, T)> {
     let total = indices.len() as u32;
-    emit_progress(app, "hashing", 0, total);
+    report("hashing", 0, total);
 
     let processed = AtomicU32::new(0);
     let failed = AtomicU32::new(0);
@@ -449,7 +482,7 @@ fn hashing_stage<T: Send>(
                 }
                 let done = processed.fetch_add(1, Ordering::Relaxed);
                 if done.is_multiple_of(PROGRESS_STRIDE) {
-                    emit_progress(app, "hashing", done, total);
+                    report("hashing", done, total);
                 }
                 let file = &files[index];
                 match hash(scratch, file) {
@@ -474,14 +507,14 @@ fn hashing_stage<T: Send>(
 }
 
 fn exact_groups(
-    app: &tauri::AppHandle,
+    report: Progress<'_>,
     pool: &rayon::ThreadPool,
     token: &AtomicBool,
     files: &[FileEntry],
 ) -> CommandResult<Vec<Vec<usize>>> {
     let candidates = same_size_candidates(files);
     let hashes = hashing_stage(
-        app,
+        report,
         pool,
         token,
         files,
@@ -543,14 +576,14 @@ fn hash_file_streaming(entry: &FileEntry, buffer: &mut [u8], token: &AtomicBool)
 const HASH_READ_BLOCK: usize = 256 * 1024;
 
 fn perceptual_hashes(
-    app: &tauri::AppHandle,
+    report: Progress<'_>,
     pool: &rayon::ThreadPool,
     token: &AtomicBool,
     files: &[FileEntry],
     pending: &[usize],
 ) -> CommandResult<Vec<HashedImage>> {
     let mut hashed: Vec<HashedImage> =
-        hashing_stage(app, pool, token, files, pending, "image", |_, file| {
+        hashing_stage(report, pool, token, files, pending, "image", |_, file| {
             remembered_perceptual_hash(file, token)
         })
         .into_iter()
@@ -754,7 +787,7 @@ fn aspect_compatible(a: (u32, u32), b: (u32, u32)) -> bool {
 }
 
 fn similar_groups(
-    app: &tauri::AppHandle,
+    report: Progress<'_>,
     token: &AtomicBool,
     files: &[FileEntry],
     hashed: &[HashedImage],
@@ -762,7 +795,7 @@ fn similar_groups(
     groups: &mut Vec<DuplicateGroup>,
 ) -> CommandResult<()> {
     let total = hashed.len() as u32;
-    emit_progress(app, "comparing", 0, total);
+    report("comparing", 0, total);
 
     let Some(hash_bits) = hashed.first().map(|image| (image.hash.len() * 8) as u32) else {
         return Ok(());
@@ -786,7 +819,7 @@ fn similar_groups(
             return Err(cancelled());
         }
         if slot.is_multiple_of(PROGRESS_STRIDE as usize) {
-            emit_progress(app, "comparing", slot as u32, total);
+            report("comparing", slot as u32, total);
         }
         if taken.contains(&slot) {
             continue;
@@ -814,12 +847,12 @@ fn similar_groups(
     }
 
     let to_verify = candidates.len() as u32;
-    emit_progress(app, "verifying", 0, to_verify);
+    report("verifying", 0, to_verify);
     for (checked, (_, members)) in candidates.into_iter().enumerate() {
         if is_cancelled(token) {
             return Err(cancelled());
         }
-        emit_progress(app, "verifying", checked as u32, to_verify);
+        report("verifying", checked as u32, to_verify);
 
         // `find_within` distances are to the representative; members may be further apart.
         let worst = worst_distance(
@@ -1602,6 +1635,67 @@ mod tests {
             hash_file_streaming(&scanned(&path), &mut vec![0u8; HASH_READ_BLOCK], &cancelled),
             None
         );
+    }
+
+    fn request(directory: &Path, include_subfolders: bool) -> ScanRequest {
+        ScanRequest {
+            directory: directory.to_string_lossy().into_owned(),
+            include_subfolders,
+            hash_method: DuplicateHashMethod::Both,
+            similarity_threshold: 90,
+            min_file_size: 0,
+        }
+    }
+
+    #[test]
+    fn a_scan_of_a_missing_folder_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        let running = AtomicBool::new(false);
+
+        for include_subfolders in [false, true] {
+            let request = request(&missing, include_subfolders);
+            let result = scan_duplicates_sync(&|_, _, _| {}, &running, &request);
+
+            assert_eq!(
+                result.err().map(|error| error.code()),
+                Some(ErrorCode::FileNotFound),
+                "subfolders {include_subfolders}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_stopped_in_any_phase_gives_no_result() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["exact.png", "exact copy.png"] {
+            write_pattern(&dir.path().join(name), 64, 48, 0.0);
+        }
+        for name in ["pixels.png", "pixels.bmp"] {
+            write_pattern(&dir.path().join(name), 64, 48, 2.5);
+        }
+        let request = request(dir.path(), true);
+
+        for stop_at in ["scanning", "hashing", "comparing", "verifying"] {
+            let token = AtomicBool::new(false);
+            let report = |phase: &str, _, _| {
+                if phase == stop_at {
+                    token.store(true, Ordering::Relaxed);
+                }
+            };
+            let result = scan_duplicates_sync(&report, &token, &request);
+
+            assert_eq!(
+                result.err().map(|error| error.code()),
+                Some(ErrorCode::Cancelled),
+                "stopped at {stop_at}"
+            );
+        }
+
+        let scan = scan_duplicates_sync(&|_, _, _| {}, &AtomicBool::new(false), &request)
+            .expect("complete scan");
+        let kinds: Vec<&str> = scan.groups.iter().map(|g| g.match_type.as_str()).collect();
+        assert_eq!(kinds, ["exact", "pixels"]);
     }
 
     #[test]

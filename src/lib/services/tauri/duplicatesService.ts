@@ -29,6 +29,11 @@ export interface DuplicateGroup {
     similarity: number;
 }
 
+export interface DuplicateScan {
+    groups: DuplicateGroup[];
+    unreadFolders: number;
+}
+
 export type ScanPhase = 'scanning' | 'hashing' | 'comparing' | 'verifying' | 'done';
 
 export interface ScanProgress {
@@ -51,8 +56,8 @@ export const DUPLICATE_PROGRESS_EVENT = 'duplicate-progress';
 export async function scanDuplicates(
     requestId: number,
     request: ScanRequest
-): Promise<DuplicateGroup[]> {
-    return await invoke<DuplicateGroup[]>('scan_duplicates', { requestId, request });
+): Promise<DuplicateScan> {
+    return await invoke<DuplicateScan>('scan_duplicates', { requestId, request });
 }
 
 export interface DeleteDuplicatesOutcome {

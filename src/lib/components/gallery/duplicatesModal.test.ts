@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import DuplicatesModal from './DuplicatesModal.svelte';
 import { duplicatesStore } from '#lib/stores/duplicates.svelte.js';
+import { overlayLayer } from '#lib/stores/overlay.svelte.js';
 
 // jsdom lacks matchMedia (queried by `svelte/motion` on load), IntersectionObserver and
 // ResizeObserver. Intersection observers are kept so a test can move tiles into view.
@@ -76,12 +77,14 @@ const deleteDuplicates = vi.fn();
 /** Revisions the backend no longer finds on disk. */
 const changedSinceScan = new Set<string>();
 const previewRequests: string[] = [];
+/** Set by a test that answers thumbnail requests itself. */
+let heldPreviews: (() => void)[] | null = null;
 vi.mock('@tauri-apps/api/core', () => ({
     convertFileSrc: (path: string) => path,
     invoke: (command: string, args: Record<string, unknown>) => {
         if (command === 'scan_duplicates') {
             return new Promise((resolve) => {
-                releaseScan = (groups = []) => resolve(groups);
+                releaseScan = (groups = []) => resolve({ groups, unreadFolders: 0 });
             });
         }
         if (command === 'delete_duplicates') {
@@ -100,6 +103,10 @@ vi.mock('@tauri-apps/api/core', () => ({
         }
         if (command === 'generate_thumbnail') {
             previewRequests.push(args.path as string);
+            if (heldPreviews) {
+                const held = heldPreviews;
+                return new Promise((_, reject) => held.push(() => reject(new Error('held'))));
+            }
             return Promise.reject(new Error('thumbnails are not needed in these tests'));
         }
         return Promise.resolve([]);
@@ -144,6 +151,7 @@ describe('duplicate search window', () => {
         deleteDuplicates.mockClear();
         changedSinceScan.clear();
         previewRequests.length = 0;
+        heldPreviews = null;
         intersectionObservers.length = 0;
         releaseScan = null;
         subscription = null;
@@ -364,17 +372,88 @@ describe('duplicate search window', () => {
         expect(revoke).toHaveBeenCalledWith('blob:b');
     });
 
+    function approach(...names: string[]) {
+        for (const tile of document.querySelectorAll('.tile')) {
+            if (!names.includes(tile.querySelector('.tile-name')?.textContent ?? '')) continue;
+            for (const observer of intersectionObservers) {
+                observer.callback([{ target: tile, isIntersecting: true }], observer);
+            }
+        }
+    }
+
     it('requests previews only for the tiles that approach the viewport', async () => {
         await scanWithResults();
-        const tile = Array.from(document.querySelectorAll('.tile')).find(
-            (candidate) => candidate.querySelector('.tile-name')?.textContent === 'd.png'
-        );
 
-        for (const observer of intersectionObservers) {
-            observer.callback([{ target: tile, isIntersecting: true }], observer);
-        }
+        approach('d.png');
 
         await vi.waitFor(() => expect(previewRequests).toEqual(['C:/photos/d.png']));
+    });
+
+    it('previews of a new scan load once the requests of the previous one end', async () => {
+        const held: (() => void)[] = [];
+        heldPreviews = held;
+        await scanWithResults();
+        approach('a.jpg', 'b.jpg', 'c.png', 'd.png');
+        await vi.waitFor(() => expect(held).toHaveLength(4));
+
+        releaseScan = null;
+        startScan();
+        await vi.waitFor(() => expect(releaseScan).not.toBeNull());
+        releaseScan?.(structuredClone(GROUPS));
+        await vi.waitFor(() => expect(duplicatesStore.groups).toHaveLength(2));
+        flushSync();
+        approach('e.png');
+        expect(previewRequests).toHaveLength(4);
+
+        held[0]();
+
+        await vi.waitFor(() => expect(previewRequests.at(-1)).toBe('C:/photos/e.png'));
+    });
+
+    it('a stop pressed while the answer is on its way drops the answer', async () => {
+        render();
+        startScan();
+        await vi.waitFor(() => expect(releaseScan).not.toBeNull());
+
+        button('duplicates.stop').click();
+        releaseScan?.(structuredClone(GROUPS));
+
+        await vi.waitFor(() => expect(duplicatesStore.scanning).toBe(false));
+        expect(duplicatesStore.groups).toHaveLength(0);
+    });
+
+    it('a reopened window does not show the outcome of the previous search', async () => {
+        const layer = overlayLayer('duplicates');
+        layer.open = true;
+        instance = mount(DuplicatesModal, {
+            target: document.body,
+            props: {
+                get open() {
+                    return layer.open;
+                },
+                set open(value: boolean) {
+                    layer.open = value;
+                }
+            }
+        });
+        flushSync();
+        startScan();
+        await vi.waitFor(() => expect(releaseScan).not.toBeNull());
+        releaseScan?.([]);
+        await vi.waitFor(() => {
+            flushSync();
+            expect(document.querySelector('.empty-title')?.textContent).toBe(
+                'duplicates.noResults'
+            );
+        });
+
+        closeButton().click();
+        flushSync();
+        layer.open = true;
+        flushSync();
+
+        expect(document.querySelector('.empty-title')?.textContent).toBe('duplicates.idleTitle');
+        layer.open = false;
     });
 
     it('revokes the oldest previews over the budget and spares the ones still shown', async () => {

@@ -1032,6 +1032,7 @@
         "scanning": "Scanning…",
         "stop": "Stop",
         "scanFailed": "Duplicate scan failed",
+        "unreadFolders": "{count, plural, one {# subfolder} other {# subfolders}} could not be read, so duplicates there were not searched for",
         "noFolder": "No folder open",
         "options": "Options",
         "method": "Comparison",
