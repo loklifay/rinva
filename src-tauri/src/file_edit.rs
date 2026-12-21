@@ -411,7 +411,7 @@ impl ContentRevision {
 
 /// File version handed to a later step (undo, deleting a scanned duplicate), opaque over IPC.
 /// The file index tells a replacement apart, length and write time an edit in place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct FileRevision {
     volume: u64,

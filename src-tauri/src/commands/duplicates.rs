@@ -229,6 +229,30 @@ struct FileEntry {
     revision: FileRevision,
 }
 
+impl FileEntry {
+    fn is_scanned_version(&self, file: &std::fs::File) -> bool {
+        FileRevision::of_file(file).is_ok_and(|current| current == self.revision)
+    }
+
+    fn is_unchanged(&self) -> bool {
+        FileRevision::open(Path::new(&self.path)).is_ok_and(|file| self.is_scanned_version(&file))
+    }
+
+    /// The scanned version, held so that on Windows no process can replace or edit it meanwhile.
+    /// `None` when it has changed or is open for writing elsewhere.
+    fn hold(&self) -> Option<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            const FILE_SHARE_READ: u32 = 1;
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+        }
+        let file = options.open(&self.path).ok()?;
+        self.is_scanned_version(&file).then_some(file)
+    }
+}
+
 struct HashedImage {
     index: usize,
     hash: Vec<u8>,
@@ -409,7 +433,7 @@ fn hashing_stage<T: Send>(
     files: &[FileEntry],
     indices: &[usize],
     kind: &str,
-    hash: impl Fn(&mut Vec<u8>, &str) -> Option<T> + Sync,
+    hash: impl Fn(&mut Vec<u8>, &FileEntry) -> Option<T> + Sync,
 ) -> Vec<(usize, T)> {
     let total = indices.len() as u32;
     emit_progress(app, "hashing", 0, total);
@@ -427,13 +451,13 @@ fn hashing_stage<T: Send>(
                 if done.is_multiple_of(PROGRESS_STRIDE) {
                     emit_progress(app, "hashing", done, total);
                 }
-                let path = &files[index].path;
-                match hash(scratch, path) {
+                let file = &files[index];
+                match hash(scratch, file) {
                     Some(value) => Some((index, value)),
                     None if is_cancelled(token) => None,
                     None => {
                         failed.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("Failed to hash {kind}: {path}");
+                        tracing::warn!("Failed to hash {kind}: {}", file.path);
                         None
                     }
                 }
@@ -463,9 +487,9 @@ fn exact_groups(
         files,
         &candidates,
         "file",
-        |buffer, path| {
+        |buffer, file| {
             buffer.resize(HASH_READ_BLOCK, 0);
-            hash_file_streaming(path, buffer, token)
+            hash_file_streaming(file, buffer, token)
         },
     );
 
@@ -494,11 +518,15 @@ fn exact_groups(
     Ok(groups)
 }
 
-/// 128-bit, because exact duplicates are deleted without further checks.
-fn hash_file_streaming(path: &str, buffer: &mut [u8], token: &AtomicBool) -> Option<u128> {
+/// 128-bit, because exact duplicates are deleted without further checks. `None` also for a file
+/// that is not the scanned version: the revision is read from the hashed handle itself.
+fn hash_file_streaming(entry: &FileEntry, buffer: &mut [u8], token: &AtomicBool) -> Option<u128> {
     use std::io::Read;
 
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = std::fs::File::open(&entry.path).ok()?;
+    if !entry.is_scanned_version(&file) {
+        return None;
+    }
     let mut hasher = Xxh3::new();
     loop {
         if is_cancelled(token) {
@@ -506,7 +534,7 @@ fn hash_file_streaming(path: &str, buffer: &mut [u8], token: &AtomicBool) -> Opt
         }
         let read = file.read(buffer).ok()?;
         if read == 0 {
-            return Some(hasher.digest128());
+            return entry.is_scanned_version(&file).then(|| hasher.digest128());
         }
         hasher.update(&buffer[..read]);
     }
@@ -522,8 +550,8 @@ fn perceptual_hashes(
     pending: &[usize],
 ) -> CommandResult<Vec<HashedImage>> {
     let mut hashed: Vec<HashedImage> =
-        hashing_stage(app, pool, token, files, pending, "image", |_, path| {
-            remembered_perceptual_hash(path, token)
+        hashing_stage(app, pool, token, files, pending, "image", |_, file| {
+            remembered_perceptual_hash(file, token)
         })
         .into_iter()
         .map(
@@ -566,25 +594,22 @@ struct PerceptualHash {
     height: u32,
 }
 
-/// Length, full-precision mtime and content epoch. The epoch catches same-size or time-preserving
-/// edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileVersion {
-    length: u64,
-    modified_nanos: u128,
+/// The epoch catches edits in place that keep size and time. The name selects the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct HashedVersion {
+    path_id: u128,
+    revision: FileRevision,
     epoch: u64,
 }
 
-impl FileVersion {
-    /// `None` means the version cannot be read, so a remembered hash cannot be trusted.
-    fn of(path: &str) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        let modified = crate::utils::since_unix_epoch(metadata.modified())?;
-        Some(Self {
-            length: metadata.len(),
-            modified_nanos: modified.as_nanos(),
-            epoch: crate::content_epochs::current(Path::new(path)),
-        })
+impl HashedVersion {
+    fn of(file: &FileEntry) -> Self {
+        let path = Path::new(&file.path);
+        Self {
+            path_id: crate::content_epochs::id_of(path),
+            revision: file.revision,
+            epoch: crate::content_epochs::current(path),
+        }
     }
 }
 
@@ -592,47 +617,44 @@ impl FileVersion {
 /// the cache within tens of megabytes while holding even the largest folders.
 const REMEMBERED_HASHES: usize = 100_000;
 
-/// Session cache of perceptual hashes by path and file version.
+/// Session cache of perceptual hashes. Entries of replaced versions stay until it overflows.
 #[derive(Default)]
 struct RememberedHashes {
-    entries: HashMap<u128, (FileVersion, PerceptualHash)>,
+    entries: HashMap<HashedVersion, PerceptualHash>,
 }
 
 static REMEMBERED: LazyLock<parking_lot::Mutex<RememberedHashes>> =
     LazyLock::new(parking_lot::Mutex::default);
 
 impl RememberedHashes {
-    fn get(&self, id: u128, version: FileVersion) -> Option<PerceptualHash> {
-        self.entries
-            .get(&id)
-            .filter(|(remembered, _)| *remembered == version)
-            .map(|(_, hash)| hash.clone())
+    fn get(&self, version: &HashedVersion) -> Option<PerceptualHash> {
+        self.entries.get(version).cloned()
     }
 
     /// Overflow clears the whole cache: the next search recomputes everything once, which costs
     /// less than tracking recency per entry.
-    fn insert(&mut self, id: u128, version: FileVersion, hash: PerceptualHash) {
-        if self.entries.len() >= REMEMBERED_HASHES && !self.entries.contains_key(&id) {
+    fn insert(&mut self, version: HashedVersion, hash: PerceptualHash) {
+        if self.entries.len() >= REMEMBERED_HASHES && !self.entries.contains_key(&version) {
             self.entries.clear();
         }
-        self.entries.insert(id, (version, hash));
+        self.entries.insert(version, hash);
     }
 }
 
-/// [`perceptual_hash`] through [`RememberedHashes`]. The version is read before hashing, so a
-/// file changed mid-computation is rehashed next time.
-fn remembered_perceptual_hash(path: &str, token: &AtomicBool) -> Option<PerceptualHash> {
-    let id = crate::content_epochs::id_of(Path::new(path));
-    let version = FileVersion::of(path);
-    if let Some(version) = version
-        && let Some(hash) = REMEMBERED.lock().get(id, version)
-    {
+/// `None` also for a file that is not the scanned version before or after hashing.
+fn remembered_perceptual_hash(file: &FileEntry, token: &AtomicBool) -> Option<PerceptualHash> {
+    if !file.is_unchanged() {
+        return None;
+    }
+    let version = HashedVersion::of(file);
+    if let Some(hash) = REMEMBERED.lock().get(&version) {
         return Some(hash);
     }
-    let hash = perceptual_hash(path, token)?;
-    if let Some(version) = version {
-        REMEMBERED.lock().insert(id, version, hash.clone());
+    let hash = perceptual_hash(&file.path, token)?;
+    if !file.is_unchanged() {
+        return None;
     }
+    REMEMBERED.lock().insert(version, hash.clone());
     Some(hash)
 }
 
@@ -706,13 +728,13 @@ fn max_distance(hash_bits: u32, similarity_threshold: u32) -> u32 {
     (u64::from(hash_bits) * u64::from(inverted) / 100) as u32
 }
 
-/// Similarity in percent from the measured distance.
+/// Rounded down, so it reaches a threshold exactly when the distance is within [`max_distance`].
 fn similarity_percent(hash_bits: u32, distance: u32) -> u32 {
     if hash_bits == 0 {
         return 0;
     }
-    let ratio = u64::from(distance.min(hash_bits)) * 100 / u64::from(hash_bits);
-    100 - ratio as u32
+    let difference = (u64::from(distance.min(hash_bits)) * 100).div_ceil(u64::from(hash_bits));
+    100 - difference as u32
 }
 
 /// Whether frame aspect ratios are compatible. A zero dimension means the size could not be
@@ -817,8 +839,8 @@ fn similar_groups(
                 == (hashed[members[0].0].width, hashed[members[0].0].height)
         });
 
-        let paths: Vec<&str> = indices.iter().map(|&i| files[i].path.as_str()).collect();
-        let kind = if worst == 0 && same_size && identical_pixels(&paths, token)? {
+        let copies: Vec<&FileEntry> = indices.iter().map(|&index| &files[index]).collect();
+        let kind = if worst == 0 && same_size && identical_pixels(&copies, token)? {
             MatchKind::Pixels
         } else {
             MatchKind::Similar
@@ -847,17 +869,13 @@ fn similar_groups(
 
 /// Compares dimensions, pixel format and decoded bytes. [`HASH_MEMORY`] is acquired for two
 /// frames at once: separate acquisitions can deadlock on an exhausted budget.
-fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
-    if !paths.iter().all(|path| decode_covers_whole_file(path)) {
-        return Ok(false);
-    }
-
-    let pair = paths
+fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<bool> {
+    let pair = files
         .first()
-        .map_or(1, |path| {
+        .map_or(1, |file| {
             crate::commands::image::frame_footprint_mib(
-                path,
-                crate::frame_geometry::read_source_dimensions(path),
+                &file.path,
+                crate::frame_geometry::read_source_dimensions(&file.path),
             )
             .saturating_mul(2)
         })
@@ -865,13 +883,22 @@ fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
     let _memory = crate::commands::image::acquire_memory_blocking(&HASH_MEMORY, pair)?;
 
     let mut reference: Option<((u32, u32, image::ColorType), Vec<u8>)> = None;
-    for path in paths {
+    for file in files {
         if is_cancelled(token) {
             return Err(cancelled());
         }
-        let Ok(image) = crate::commands::image::decode_oriented(path) else {
+        let Some(held) = file.hold() else {
             return Ok(false);
         };
+        if !decode_covers_whole_file(&file.path) {
+            return Ok(false);
+        }
+        let Ok(image) = crate::commands::image::decode_oriented(&file.path) else {
+            return Ok(false);
+        };
+        if !file.is_scanned_version(&held) {
+            return Ok(false);
+        }
         let shape = (image.width(), image.height(), image.color());
         match &reference {
             None => reference = Some((shape, image.into_bytes())),
@@ -1356,10 +1383,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remembered.png");
         write_pattern(&path, 300, 200, 0.0);
-        let file = path.to_str().unwrap();
+        let file = scanned(&path);
         let token = AtomicBool::new(false);
 
-        let first = remembered_perceptual_hash(file, &token).expect("first scan");
+        let first = remembered_perceptual_hash(&file, &token).expect("first scan");
         let before = std::fs::metadata(&path).unwrap();
         std::fs::write(&path, vec![0u8; usize::try_from(before.len()).unwrap()]).unwrap();
         std::fs::File::options()
@@ -1368,9 +1395,86 @@ mod tests {
             .and_then(|garbled| garbled.set_modified(before.modified().unwrap()))
             .unwrap();
 
-        assert_eq!(remembered_perceptual_hash(file, &token), Some(first));
+        assert_eq!(remembered_perceptual_hash(&file, &token), Some(first));
         crate::content_epochs::mark_changed([&path]);
-        assert_eq!(remembered_perceptual_hash(file, &token), None);
+        assert_eq!(remembered_perceptual_hash(&file, &token), None);
+    }
+
+    fn replace_keeping_time(path: &Path, content: &[u8]) {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        let staged = path.with_extension("staged");
+        std::fs::write(&staged, content).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .and_then(|file| file.set_modified(modified))
+            .unwrap();
+        std::fs::rename(&staged, path).unwrap();
+    }
+
+    #[test]
+    fn a_file_replaced_with_the_same_size_and_time_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.bmp");
+        let other = dir.path().join("other.bmp");
+        write_pattern(&path, 64, 48, 0.0);
+        write_pattern(&other, 64, 48, 2.5);
+        let token = AtomicBool::new(false);
+        let before = scanned(&path);
+        let first = remembered_perceptual_hash(&before, &token).expect("first scan");
+
+        replace_keeping_time(&path, &std::fs::read(&other).unwrap());
+
+        assert_eq!(remembered_perceptual_hash(&before, &token), None);
+        let second = remembered_perceptual_hash(&scanned(&path), &token).expect("second scan");
+        assert_ne!(second, first);
+    }
+
+    #[test]
+    fn a_file_replaced_since_the_scan_joins_no_exact_or_pixel_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.bmp");
+        let copy = dir.path().join("copy.bmp");
+        write_pattern(&original, 64, 48, 0.0);
+        write_pattern(&copy, 64, 48, 2.5);
+        let (first, second) = (scanned(&original), scanned(&copy));
+        let token = AtomicBool::new(false);
+        let mut buffer = vec![0u8; HASH_READ_BLOCK];
+
+        replace_keeping_time(&copy, &std::fs::read(&original).unwrap());
+
+        assert!(hash_file_streaming(&first, &mut buffer, &token).is_some());
+        assert_eq!(hash_file_streaming(&second, &mut buffer, &token), None);
+        assert!(!identical_pixels(&[&first, &second], &token).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_cannot_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.bmp");
+        let other = dir.path().join("other.bmp");
+        write_pattern(&path, 8, 8, 0.0);
+        write_pattern(&other, 8, 8, 2.5);
+
+        let held = scanned(&path).hold().expect("hold");
+
+        assert!(std::fs::rename(&other, &path).is_err());
+        assert!(image::open(&path).is_ok(), "reading must stay possible");
+        drop(held);
+        std::fs::rename(&other, &path).expect("replace after the hold");
+    }
+
+    fn scanned(path: &Path) -> FileEntry {
+        check_image_file(path, 0).expect("scanned file")
+    }
+
+    fn pixels_match(first: &Path, second: &Path) -> bool {
+        identical_pixels(
+            &[&scanned(first), &scanned(second)],
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1382,13 +1486,7 @@ mod tests {
         source.save(&png).unwrap();
         source.save(&bmp).unwrap();
 
-        assert!(
-            identical_pixels(
-                &[png.to_str().unwrap(), bmp.to_str().unwrap()],
-                &AtomicBool::new(false)
-            )
-            .unwrap()
-        );
+        assert!(pixels_match(&png, &bmp));
     }
 
     #[test]
@@ -1399,13 +1497,7 @@ mod tests {
         write_pattern(&first, 64, 48, 0.0);
         write_pattern(&second, 64, 48, 2.5);
 
-        assert!(
-            !identical_pixels(
-                &[first.to_str().unwrap(), second.to_str().unwrap()],
-                &AtomicBool::new(false)
-            )
-            .unwrap()
-        );
+        assert!(!pixels_match(&first, &second));
     }
 
     #[test]
@@ -1424,11 +1516,7 @@ mod tests {
             }
 
             assert!(
-                !identical_pixels(
-                    &[first.to_str().unwrap(), second.to_str().unwrap()],
-                    &AtomicBool::new(false)
-                )
-                .unwrap(),
+                !pixels_match(&first, &second),
                 "two animations named .{ext}"
             );
         }
@@ -1442,13 +1530,7 @@ mod tests {
         DynamicImage::new_luma16(8, 8).save(&opaque).unwrap();
         DynamicImage::new_luma_a8(8, 8).save(&transparent).unwrap();
 
-        assert!(
-            !identical_pixels(
-                &[opaque.to_str().unwrap(), transparent.to_str().unwrap()],
-                &AtomicBool::new(false)
-            )
-            .unwrap()
-        );
+        assert!(!pixels_match(&opaque, &transparent));
     }
 
     /// A TIFF directory with one JPEG preview, followed by `sensor` bytes nothing refers to.
@@ -1482,32 +1564,27 @@ mod tests {
         write_raw(&first, 1200, 800, &[1; 64]);
         write_raw(&second, 1200, 800, &[2; 64]);
 
-        assert!(
-            !identical_pixels(
-                &[first.to_str().unwrap(), second.to_str().unwrap()],
-                &AtomicBool::new(false)
-            )
-            .unwrap()
-        );
+        assert!(!pixels_match(&first, &second));
     }
 
     #[test]
     fn streaming_hash_matches_one_shot() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("blob.bin");
+        let path = dir.path().join("blob.bmp");
         // Larger than the read buffer so the hash is assembled from several chunks.
         let bytes: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
 
+        let file = scanned(&path);
         let mut buffer = vec![0u8; HASH_READ_BLOCK];
         let running = AtomicBool::new(false);
         assert_eq!(
-            hash_file_streaming(path.to_str().unwrap(), &mut buffer, &running),
+            hash_file_streaming(&file, &mut buffer, &running),
             Some(xxhash_rust::xxh3::xxh3_128(&bytes))
         );
         // The buffer passes to the next file still holding the previous file's bytes.
         assert_eq!(
-            hash_file_streaming(path.to_str().unwrap(), &mut buffer, &running),
+            hash_file_streaming(&file, &mut buffer, &running),
             Some(xxhash_rust::xxh3::xxh3_128(&bytes))
         );
     }
@@ -1515,16 +1592,12 @@ mod tests {
     #[test]
     fn a_cancelled_scan_stops_hashing_between_blocks() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("blob.bin");
+        let path = dir.path().join("blob.bmp");
         std::fs::write(&path, vec![7u8; HASH_READ_BLOCK * 3]).unwrap();
         let cancelled = AtomicBool::new(true);
 
         assert_eq!(
-            hash_file_streaming(
-                path.to_str().unwrap(),
-                &mut vec![0u8; HASH_READ_BLOCK],
-                &cancelled
-            ),
+            hash_file_streaming(&scanned(&path), &mut vec![0u8; HASH_READ_BLOCK], &cancelled),
             None
         );
     }
@@ -1554,9 +1627,24 @@ mod tests {
     #[test]
     fn similarity_reports_measured_distance() {
         assert_eq!(similarity_percent(256, 0), 100);
-        assert_eq!(similarity_percent(256, 26), 90);
+        assert_eq!(similarity_percent(256, 1), 99);
+        assert_eq!(similarity_percent(256, 25), 90);
+        assert_eq!(similarity_percent(256, 26), 89);
         assert_eq!(similarity_percent(256, 256), 0);
         assert_eq!(similarity_percent(0, 5), 0);
+    }
+
+    #[test]
+    fn shown_similarity_agrees_with_the_threshold() {
+        for distance in 0..=256 {
+            for threshold in 0..=100 {
+                assert_eq!(
+                    similarity_percent(256, distance) >= threshold,
+                    distance <= max_distance(256, threshold),
+                    "distance {distance}, threshold {threshold}%"
+                );
+            }
+        }
     }
 
     #[test]
