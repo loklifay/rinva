@@ -1,16 +1,20 @@
-const FOCUSABLE =
-    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]';
 
-/** Elements Tab can reach in `scope`: those under an `inert` or `hidden` ancestor are skipped. */
 export function tabbableIn(scope: HTMLElement): HTMLElement[] {
     return Array.from(scope.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-        (element) => !element.closest('[inert], [hidden]')
+        (element) =>
+            element.tabIndex >= 0 &&
+            !element.matches(':disabled') &&
+            !element.closest('[inert], [hidden]') &&
+            // jsdom has no layout and no `checkVisibility`.
+            element.checkVisibility?.({ visibilityProperty: true }) !== false
     );
 }
 
 /**
  * Keeps Tab inside `scope`, wrapping from the last element to the first and Shift+Tab the other
- * way. With nothing focusable, focus stays on `fallback`.
+ * way. From `scope` itself or from outside, focus enters at the matching end. With nothing
+ * focusable, focus stays on `fallback`.
  */
 export function trapTab(event: KeyboardEvent, scope: HTMLElement, fallback: HTMLElement): void {
     if (event.key !== 'Tab') return;
@@ -24,11 +28,13 @@ export function trapTab(event: KeyboardEvent, scope: HTMLElement, fallback: HTML
 
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    const onEdge = active === scope || !scope.contains(active);
 
-    if (event.shiftKey && document.activeElement === first) {
+    if (event.shiftKey && (onEdge || active === first)) {
         event.preventDefault();
         last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && (onEdge || active === last)) {
         event.preventDefault();
         first.focus();
     }

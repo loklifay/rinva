@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onDestroy, onMount, untrack } from 'svelte';
     import { Button, Icon, IconButton } from '#lib/components/ui/index.js';
+    import { trapTab } from '#lib/components/ui/focusTrap.js';
     import { locale, t } from '#lib/i18n/index.js';
     import { loadImage } from '#lib/services/tauri/index.js';
     import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
@@ -317,25 +318,6 @@
         view = zoomAt(view, target, stagePoint(e), fitted, stageSize);
     }
 
-    const FOCUSABLE =
-        'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-    function trapFocus(e: KeyboardEvent) {
-        if (!rootRef) return;
-        const focusable = Array.from(rootRef.querySelectorAll<HTMLElement>(FOCUSABLE));
-        if (focusable.length === 0) return;
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-        const inside = rootRef.contains(document.activeElement);
-        if (e.shiftKey && (!inside || document.activeElement === first)) {
-            e.preventDefault();
-            last.focus();
-        } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
-            e.preventDefault();
-            first.focus();
-        }
-    }
-
     function digitOf(code: string): number | null {
         const match = /^(?:Digit|Numpad)(\d)$/.exec(code);
         return match ? Number(match[1]) : null;
@@ -343,7 +325,7 @@
 
     function handleKeydown(e: KeyboardEvent) {
         if (e.key === 'Tab') {
-            trapFocus(e);
+            if (rootRef) trapTab(e, rootRef, rootRef);
             return;
         }
         if (e.ctrlKey || e.altKey || e.metaKey || !group) return;

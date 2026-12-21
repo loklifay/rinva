@@ -65,6 +65,35 @@ describe('focus trap', () => {
         expect(document.activeElement).toBe(first);
     });
 
+    it('Tab from the root enters at the first element and Shift+Tab at the last', () => {
+        const first = button();
+        button();
+        const last = button();
+
+        scope.focus();
+        expect(tab().defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(first);
+
+        scope.focus();
+        expect(tab(true).defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(last);
+    });
+
+    it('wraps past elements Tab cannot reach', () => {
+        const first = button();
+        const last = button();
+        button().tabIndex = -1;
+        button().disabled = true;
+        const hidden = button();
+        hidden.checkVisibility = () => false;
+
+        first.focus();
+        expect(tab(true).defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(last);
+        expect(tab().defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(first);
+    });
+
     it('without elements focus stays on the fallback', () => {
         expect(tab().defaultPrevented).toBe(true);
         expect(document.activeElement).toBe(scope);
