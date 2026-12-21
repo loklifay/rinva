@@ -51,6 +51,7 @@ const DOM_TESTS = [
     'src/lib/components/viewer/compareView.test.ts',
     'src/lib/components/viewer/cropToolbar.test.ts',
     'src/lib/components/viewer/magnifier.test.ts',
+    'src/lib/components/viewer/modalManager.svelte.test.ts',
     'src/lib/components/viewer/printDialog.test.ts',
     'src/lib/services/focus-source.test.ts',
     'src/lib/services/keyboard/shortcuts.test.ts',

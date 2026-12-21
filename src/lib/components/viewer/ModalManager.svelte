@@ -1,6 +1,7 @@
 <script lang="ts">
-    import { onMount, type Component } from 'svelte';
+    import { onMount, untrack, type Component } from 'svelte';
     import { t } from '#lib/i18n/index.js';
+    import type { PrintItem } from '#lib/services/tauri/index.js';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { imageStore } from '#lib/stores/image.svelte.js';
     import { overlayLayer } from '#lib/stores/overlay.svelte.js';
@@ -18,22 +19,39 @@
 
     let { batchSelectedPaths, printPaths, onCloseDesigner }: Props = $props();
 
-    const printItems = $derived.by(() => {
-        if (printPaths.length > 0) return printPaths.map((path) => ({ path }));
+    interface PrintJob {
+        items: PrintItem[];
+        previewData: string | null;
+        width: number;
+        height: number;
+    }
+
+    function currentPrintJob(): PrintJob | null {
+        if (printPaths.length > 0) {
+            const items = printPaths.map((path) => ({ path }));
+            return { items, previewData: null, width: 0, height: 0 };
+        }
         const current = galleryStore.currentImage;
-        if (!current) return [];
+        if (!current) return null;
         const view = imageStore.state;
-        return [
-            {
-                path: current.path,
-                rotation: view.rotation,
-                flipHorizontal: view.flipHorizontal,
-                flipVertical: view.flipVertical,
-                invert: view.inverted,
-                frame: view.frameIndex
-            }
-        ];
-    });
+        if (!imageStore.shows(current.path)) {
+            return { items: [{ path: current.path }], previewData: null, width: 0, height: 0 };
+        }
+        const item = {
+            path: current.path,
+            rotation: view.rotation,
+            flipHorizontal: view.flipHorizontal,
+            flipVertical: view.flipVertical,
+            invert: view.inverted,
+            frame: view.frameIndex
+        };
+        return {
+            items: [item],
+            previewData: view.data,
+            width: view.width,
+            height: view.height
+        };
+    }
 
     const batchConvert = overlayLayer('batchConvert');
     const batchResize = overlayLayer('batchResize');
@@ -45,6 +63,16 @@
     const compare = overlayLayer('compare');
     const slideshow_ = overlayLayer('slideshow');
     const designer = overlayLayer('designer');
+
+    /**
+     * Kept until the next opening: the open image can be replaced under the dialog when its file
+     * disappears.
+     */
+    let printJob = $state.raw<PrintJob | null>(null);
+    const printOpen = $derived(print.open);
+    $effect.pre(() => {
+        if (printOpen) printJob = untrack(currentPrintJob);
+    });
 
     type PlainWindow = Component<{ open?: boolean }, Record<string, never>, 'open'>;
 
@@ -183,14 +211,14 @@
     />
 {/if}
 
-{#if printDialog.component && printItems.length > 0}
+{#if printDialog.component && printJob}
     {@const PrintDialog = printDialog.component}
     <PrintDialog
         bind:open={print.open}
-        items={printItems}
-        previewData={printPaths.length > 0 ? null : imageStore.state.data}
-        imageWidth={imageStore.state.width}
-        imageHeight={imageStore.state.height}
+        items={printJob.items}
+        previewData={printJob.previewData}
+        imageWidth={printJob.width}
+        imageHeight={printJob.height}
     />
 {/if}
 
