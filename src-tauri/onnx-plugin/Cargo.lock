@@ -504,6 +504,7 @@ dependencies = [
  "image",
  "ndarray",
  "ort",
+ "windows-sys",
 ]
 
 [[package]]

@@ -107,14 +107,65 @@ fn create_onnx_session(model_path: &Path, use_directml: bool) -> Result<Session,
         .map_err(|e| format!("Failed to load model: {}", e))
 }
 
+/// The change time moves even when a replacement keeps the length and the write time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    length: u64,
+    modified: SystemTime,
+    changed: i64,
+}
+
+impl FileVersion {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            length: metadata.len(),
+            modified: metadata.modified()?,
+            changed: change_time(&file)?,
+        })
+    }
+}
+
+/// NTFS change time, zero where the file system has none.
+#[cfg(windows)]
+fn change_time(file: &std::fs::File) -> std::io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open for the whole call, and `info` is a writable `FILE_BASIC_INFO`,
+    // the structure `FileBasicInfo` asks for, passed with its own size.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.ChangeTime)
+}
+
+#[cfg(not(windows))]
+fn change_time(_file: &std::fs::File) -> std::io::Result<i64> {
+    Ok(0)
+}
+
 struct CachedSession {
     path: PathBuf,
     use_directml: bool,
-    mtime: SystemTime,
+    /// Read before the model, so a file replaced during the load is loaded again.
+    version: FileVersion,
     session: Session,
 }
 
-/// Last session keyed by (path, provider, mtime); creating one optimizes the graph for seconds.
+/// Last session keyed by (path, provider, version). Creating one optimizes the graph for seconds.
 /// The host serializes calls, so the mutex is uncontended.
 static SESSION_CACHE: Mutex<Option<CachedSession>> = Mutex::new(None);
 
@@ -123,14 +174,13 @@ fn with_session<R>(
     use_directml: bool,
     f: impl FnOnce(&mut Session) -> Result<R, String>,
 ) -> Result<R, String> {
-    let mtime = std::fs::metadata(model_path)
-        .and_then(|m| m.modified())
-        .map_err(|e| format!("Failed to stat model: {}", e))?;
+    let version =
+        FileVersion::of(model_path).map_err(|e| format!("Failed to stat model: {}", e))?;
 
     let mut guard = SESSION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let reuse = matches!(
         &*guard,
-        Some(c) if c.path == model_path && c.use_directml == use_directml && c.mtime == mtime
+        Some(c) if c.path == model_path && c.use_directml == use_directml && c.version == version
     );
     if !reuse {
         // Drop the old session first to free DirectML device memory.
@@ -139,7 +189,7 @@ fn with_session<R>(
         *guard = Some(CachedSession {
             path: model_path.to_path_buf(),
             use_directml,
-            mtime,
+            version,
             session,
         });
     }
@@ -809,6 +859,33 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_a_model_replaced_with_its_time_kept_is_another_version() {
+        let path = std::env::temp_dir().join(format!("rinva-model-{}.onnx", std::process::id()));
+        std::fs::write(&path, b"first model").expect("write model");
+        let version = FileVersion::of(&path).expect("version");
+        assert_eq!(std::fs::read(&path).expect("read model").len(), 11);
+        let reread = FileVersion::of(&path).expect("version");
+
+        std::fs::write(&path, b"other model").expect("replace model");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(version.modified))
+            .expect("restore the write time");
+        let replaced = FileVersion::of(&path);
+        std::fs::remove_file(&path).expect("remove model");
+
+        assert_eq!(reread, version, "reading keeps the session cached");
+        let replaced = replaced.expect("version");
+        assert_eq!(
+            (replaced.length, replaced.modified),
+            (version.length, version.modified)
+        );
+        assert_ne!(replaced, version);
     }
 
     /// Rows are original alpha 0/128/255, columns are mask 0/0.5/1.

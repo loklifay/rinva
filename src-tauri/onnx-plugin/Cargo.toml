@@ -18,6 +18,9 @@ ndarray = "0.17"
 # The plugin exchanges PNG only; other codecs would add size.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [profile.release]
 opt-level = 3
 lto = true
