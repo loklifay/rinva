@@ -1395,11 +1395,7 @@ pub struct PreviewCaption {
 
 /// Size of the frame [`decode_for_print`] decodes, read without decoding it.
 fn item_dimensions(item: &PrintItem) -> Option<(u32, u32)> {
-    let (width, height) = if item.frame == 0 {
-        crate::frame_geometry::read_source_dimensions(&item.path)?
-    } else {
-        crate::frames::frame_dimensions(&item.path, item.frame)?
-    };
+    let (width, height) = crate::commands::image::decoded_dimensions(&item.path, item.frame)?;
     if item.rotation.rem_euclid(180) == 90 {
         Some((height, width))
     } else {
