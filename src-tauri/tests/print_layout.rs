@@ -180,10 +180,12 @@ fn actual_size_in_a_grid_falls_back_to_fit() {
 
 #[test]
 fn copies_repeat_each_photo_and_fill_pages_in_order() {
-    assert_eq!(page_slots(2, 2, 4), vec![vec![0, 0, 1, 1]]);
-    assert_eq!(page_slots(3, 1, 2), vec![vec![0, 1], vec![2]]);
-    assert_eq!(page_slots(1, 3, 1), vec![vec![0], vec![0], vec![0]]);
-    assert!(page_slots(0, 1, 4).is_empty());
+    let pages = |items, copies, per_page| page_slots(items, copies, per_page).collect::<Vec<_>>();
+
+    assert_eq!(pages(2, 2, 4), vec![vec![0, 0, 1, 1]]);
+    assert_eq!(pages(3, 1, 2), vec![vec![0, 1], vec![2]]);
+    assert_eq!(pages(1, 3, 1), vec![vec![0], vec![0], vec![0]]);
+    assert!(pages(0, 1, 4).is_empty());
 }
 
 #[test]

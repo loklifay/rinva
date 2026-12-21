@@ -1352,10 +1352,9 @@ pub fn resample_size(layout: &SheetLayout) -> (u32, u32) {
 
 /// Image indices per sheet: each image repeats `copies` times in a row and sheets fill in
 /// order, so two copies on a 2×2 grid share a sheet.
-pub fn page_slots(items: usize, copies: u32, per_page: usize) -> Vec<Vec<usize>> {
+pub fn page_slots(items: usize, copies: u32, per_page: usize) -> impl Iterator<Item = Vec<usize>> {
     (0..page_count(items, copies, per_page))
-        .map(|page| page_slots_at(items, copies, per_page, page))
-        .collect()
+        .map(move |page| page_slots_at(items, copies, per_page, page))
 }
 
 pub fn page_count(items: usize, copies: u32, per_page: usize) -> usize {
