@@ -17,6 +17,8 @@ export interface DuplicateImage {
     rank: number;
     /** The version the scan compared. Deletion refuses a file replaced or edited since. */
     revision: FileRevision;
+    /** Versions of the sidecars, which deletion takes along and checks the same way. */
+    sidecars: { fullName: FileRevision | null; baseName: FileRevision | null };
 }
 
 /** `pixels` means the decoded rasters are identical, so the copy is safe to delete unreviewed. */
@@ -63,14 +65,21 @@ export async function scanDuplicates(
 export interface DeleteDuplicatesOutcome {
     /** Copies that could not be deleted; empty when all were deleted. */
     failed: string[];
-    /** Copies replaced or edited since the scan, left in place. */
+    /** Copies to delete or to keep that changed or disappeared since the scan. */
     outdated: string[];
+    /** Copies left in place because no up-to-date copy of their group would remain. */
+    withheld: string[];
     /** Sidecars of deleted copies that were left in place. */
     sidecarFailures: FileFailure[];
 }
 
-export async function deleteDuplicates(
-    copies: Pick<DuplicateImage, 'path' | 'revision'>[]
-): Promise<DeleteDuplicatesOutcome> {
-    return await invoke<DeleteDuplicatesOutcome>('delete_duplicates', { copies });
+export type DuplicateCopy = Pick<DuplicateImage, 'path' | 'revision' | 'sidecars'>;
+
+export interface GroupDeletion {
+    keep: DuplicateCopy[];
+    delete: DuplicateCopy[];
+}
+
+export async function deleteDuplicates(groups: GroupDeletion[]): Promise<DeleteDuplicatesOutcome> {
+    return await invoke<DeleteDuplicatesOutcome>('delete_duplicates', { groups });
 }

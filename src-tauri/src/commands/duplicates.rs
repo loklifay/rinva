@@ -6,8 +6,9 @@
 //! 4. Full decode of zero-distance candidates, separating one raster from two photos.
 
 use crate::commands::cancel::BatchCancelState;
+use crate::commands::file_ops::with_sidecar_names;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::FileRevision;
+use crate::file_edit::{FileEditSet, FileRevision, OwnEdits, same_file};
 use crate::models::settings::DuplicateHashMethod;
 use crate::utils::{ext_of, is_raw_format, is_supported_extension};
 use image::DynamicImage;
@@ -144,6 +145,33 @@ pub struct DuplicateImage {
     pub rank: u32,
     /// The version the scan compared, taken before reading. Deletion refuses any other.
     pub revision: FileRevision,
+    /// Deletion takes the sidecars along and refuses other versions of them too.
+    pub sidecars: SidecarRevisions,
+}
+
+/// Files under both sidecar names of an image, `None` where there is none. A `<stem>.xmp` shared
+/// with other images is included: it becomes the image's own once they are gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarRevisions {
+    pub full_name: Option<FileRevision>,
+    pub base_name: Option<FileRevision>,
+}
+
+impl SidecarRevisions {
+    fn of(image: &str) -> CommandResult<Self> {
+        let revision = |sidecar: &Path| {
+            if sidecar.is_dir() {
+                return Ok(None);
+            }
+            FileRevision::of_existing(sidecar)
+        };
+        Ok(Self {
+            full_name: revision(&crate::xmp::sidecar_path(image))?,
+            base_name: crate::xmp::base_sidecar_path(image)
+                .map_or(Ok(None), |sidecar| revision(&sidecar))?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -989,6 +1017,8 @@ fn push_group_with_dimensions(
                 is_best: false,
                 rank: 0,
                 revision: files[index].revision,
+                // Unreadable sidecars count as absent, so deletion refuses the copy.
+                sidecars: SidecarRevisions::of(&files[index].path).unwrap_or_default(),
             }
         })
         .collect();
@@ -1158,47 +1188,108 @@ pub struct DeleteDuplicatesOutcome {
     /// Copies that could not be deleted, for example files locked by another process; the window
     /// keeps them in the list.
     pub failed: Vec<String>,
-    /// Copies replaced or edited since the scan, left in place: the scan result no longer holds
-    /// for them.
+    /// Copies to delete or to keep that changed or disappeared since the scan.
     pub outdated: Vec<String>,
+    /// Copies left in place because no up-to-date copy of their group would remain.
+    pub withheld: Vec<String>,
     /// Sidecars of deleted copies that stayed in place.
     pub sidecar_failures: Vec<crate::commands::batch::FileFailure>,
 }
 
-/// A copy chosen for deletion and the version the scan saw ([`DuplicateImage::revision`]).
 #[derive(Debug, Clone, Deserialize)]
 pub struct DuplicateCopy {
     pub path: String,
     pub revision: FileRevision,
+    pub sidecars: SidecarRevisions,
 }
 
-/// Moves the selected copies to the trash and returns the paths that could not be deleted, plus
-/// the sidecars that did not follow the deleted copies.
+impl DuplicateCopy {
+    fn is_unchanged(&self) -> bool {
+        self.revision
+            .ensure_current(Path::new(&self.path), OwnEdits::Refuse)
+            .is_ok()
+    }
+
+    /// Refuses when the copy or its sidecars changed since the scan. The caller holds their edits.
+    fn trash(
+        &self,
+        delete: impl Fn(&Path) -> Result<(), trash::Error>,
+    ) -> CommandResult<Vec<crate::commands::batch::FileFailure>> {
+        if SidecarRevisions::of(&self.path)? != self.sidecars {
+            return Err(CommandError::new(
+                ErrorCode::FileOutdated,
+                format!("The sidecars of {} changed", self.path),
+            ));
+        }
+        crate::commands::trash_restore::trash_held_image(&self.path, &self.revision, delete)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupDeletion {
+    pub keep: Vec<DuplicateCopy>,
+    pub delete: Vec<DuplicateCopy>,
+}
+
+impl GroupDeletion {
+    /// The kept copies are checked before each deletion, so the last copy of a group stays.
+    fn run(
+        &self,
+        delete: impl Fn(&Path) -> Result<(), trash::Error>,
+        outcome: &mut DeleteDuplicatesOutcome,
+    ) {
+        let copies = self.keep.iter().chain(&self.delete);
+        let _edits = FileEditSet::begin(
+            copies.flat_map(|copy| with_sidecar_names(Path::new(&copy.path)).collect::<Vec<_>>()),
+        );
+
+        for (index, copy) in self.delete.iter().enumerate() {
+            let stale: Vec<String> = self
+                .keep
+                .iter()
+                .filter(|kept| !kept.is_unchanged())
+                .map(|kept| kept.path.clone())
+                .collect();
+            let is_kept = self
+                .keep
+                .iter()
+                .any(|kept| same_file(Path::new(&kept.path), Path::new(&copy.path)));
+            if self.keep.is_empty() || !stale.is_empty() || is_kept {
+                tracing::warn!("Not deleting {}: no copy is sure to remain", copy.path);
+                outcome.outdated.extend(stale);
+                outcome
+                    .withheld
+                    .extend(self.delete[index..].iter().map(|left| left.path.clone()));
+                return;
+            }
+            match copy.trash(&delete) {
+                Ok(sidecar_failures) => outcome.sidecar_failures.extend(sidecar_failures),
+                Err(e) if e.code() == ErrorCode::FileOutdated => {
+                    tracing::warn!("Not deleting {}: it changed after the scan", copy.path);
+                    outcome.outdated.push(copy.path.clone());
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to delete {}: {}", copy.path, e);
+                    outcome.failed.push(copy.path.clone());
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn delete_duplicates(
-    copies: Vec<DuplicateCopy>,
+    groups: Vec<GroupDeletion>,
 ) -> CommandResult<DeleteDuplicatesOutcome> {
-    for copy in &copies {
+    for copy in groups.iter().flat_map(|group| &group.delete) {
         crate::read_only::deny_write(&copy.path)?;
     }
 
     crate::blocking::spawn(move || {
         let mut outcome = DeleteDuplicatesOutcome::default();
-
-        for DuplicateCopy { path, revision } in copies {
-            match crate::commands::trash_restore::trash_image(&path, Some(&revision)) {
-                Ok(sidecar_failures) => outcome.sidecar_failures.extend(sidecar_failures),
-                Err(e) if e.code() == ErrorCode::FileOutdated => {
-                    tracing::warn!("Not deleting {path}: it changed after the scan");
-                    outcome.outdated.push(path);
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to delete {}: {}", path, e);
-                    outcome.failed.push(path);
-                }
-            }
+        for group in groups {
+            group.run(|target| trash::delete(target), &mut outcome);
         }
-
         outcome
     })
     .await
@@ -1698,6 +1789,119 @@ mod tests {
         assert_eq!(kinds, ["exact", "pixels"]);
     }
 
+    fn copy_of(path: &Path) -> DuplicateCopy {
+        let path = path.to_string_lossy().into_owned();
+        DuplicateCopy {
+            revision: FileRevision::of(Path::new(&path)).expect("revision"),
+            sidecars: SidecarRevisions::of(&path).expect("sidecar revisions"),
+            path,
+        }
+    }
+
+    fn remove(target: &Path) -> Result<(), trash::Error> {
+        std::fs::remove_file(target).map_err(|error| trash::Error::Unknown {
+            description: error.to_string(),
+        })
+    }
+
+    fn file_names(paths: &[String]) -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|path| Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_last_copy_stays_when_the_kept_one_changed_since_the_scan() {
+        for replaced in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [kept, first, second] =
+                ["kept.bmp", "first.bmp", "second.bmp"].map(|name| dir.path().join(name));
+            for path in [&kept, &first, &second] {
+                write_pattern(path, 8, 8, 0.0);
+            }
+            let deletion = GroupDeletion {
+                keep: vec![copy_of(&kept)],
+                delete: vec![copy_of(&first), copy_of(&second)],
+            };
+            let mut outcome = DeleteDuplicatesOutcome::default();
+
+            deletion.run(
+                |target| {
+                    if replaced {
+                        let content = std::fs::read(&kept).unwrap();
+                        replace_keeping_time(&kept, &content);
+                    } else {
+                        std::fs::remove_file(&kept).unwrap();
+                    }
+                    remove(target)
+                },
+                &mut outcome,
+            );
+
+            assert!(!first.exists());
+            assert!(second.exists(), "replaced: {replaced}");
+            assert_eq!(file_names(&outcome.outdated), ["kept.bmp"]);
+            assert_eq!(file_names(&outcome.withheld), ["second.bmp"]);
+        }
+    }
+
+    #[test]
+    fn a_group_without_a_kept_copy_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("only.bmp");
+        write_pattern(&path, 8, 8, 0.0);
+
+        for keep in [vec![], vec![copy_of(&path)]] {
+            let mut outcome = DeleteDuplicatesOutcome::default();
+            let delete = vec![copy_of(&path)];
+            GroupDeletion { keep, delete }.run(remove, &mut outcome);
+
+            assert!(path.exists());
+            assert_eq!(file_names(&outcome.withheld), ["only.bmp"]);
+        }
+    }
+
+    #[test]
+    fn a_copy_whose_sidecar_changed_since_the_scan_stays() {
+        type Edit = fn(&Path);
+        let appear: Edit = |dir| std::fs::write(dir.join("scan.xmp"), b"new marks").unwrap();
+        let change: Edit = |dir| std::fs::write(dir.join("scan.bmp.xmp"), b"other marks").unwrap();
+        let vanish: Edit = |dir| std::fs::remove_file(dir.join("scan.bmp.xmp")).unwrap();
+
+        for (name, edit) in [
+            ("appeared", Some(appear)),
+            ("changed", Some(change)),
+            ("vanished", Some(vanish)),
+            ("untouched", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let kept = dir.path().join("kept.bmp");
+            let scan = dir.path().join("scan.bmp");
+            write_pattern(&kept, 8, 8, 0.0);
+            write_pattern(&scan, 8, 8, 0.0);
+            let sidecar = dir.path().join("scan.bmp.xmp");
+            std::fs::write(&sidecar, b"marks").unwrap();
+            let deletion = GroupDeletion {
+                keep: vec![copy_of(&kept)],
+                delete: vec![copy_of(&scan)],
+            };
+            if let Some(edit) = edit {
+                edit(dir.path());
+            }
+            let mut outcome = DeleteDuplicatesOutcome::default();
+
+            deletion.run(remove, &mut outcome);
+
+            assert_eq!(scan.exists(), edit.is_some(), "sidecar {name}");
+            assert_eq!(outcome.outdated.is_empty(), edit.is_none(), "{name}");
+            if edit.is_none() {
+                assert!(!sidecar.exists(), "the sidecar follows its image");
+            }
+        }
+    }
+
     #[test]
     fn threshold_is_clamped_to_the_interface_range() {
         assert_eq!(effective_threshold(90), 90);
@@ -1835,6 +2039,7 @@ mod tests {
             is_best: false,
             rank: 0,
             revision: any_revision(),
+            sidecars: SidecarRevisions::default(),
         }
     }
 

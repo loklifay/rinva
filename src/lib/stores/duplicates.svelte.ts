@@ -8,6 +8,7 @@ import {
     DUPLICATE_PROGRESS_EVENT,
     deleteDuplicates,
     scanDuplicates,
+    type DuplicateCopy,
     type DuplicateGroup,
     type DuplicateImage,
     type DuplicateMatchType,
@@ -29,6 +30,18 @@ export type SelectionRule = 'allButBest' | 'keepNewest' | 'keepOldest' | 'byFold
 
 export function isGroupWiped(group: DuplicateGroup, selected: ReadonlySet<string>): boolean {
     return group.images.every((img) => selected.has(img.path));
+}
+
+interface DeletionCounts {
+    deleted: number;
+    failed: number;
+    outdated: number;
+    /** Left because a copy to keep had changed. */
+    withheld: number;
+}
+
+function copyOf({ path, revision, sidecars }: DuplicateImage): DuplicateCopy {
+    return { path, revision, sidecars };
 }
 
 /** After a partial deletion the best copy is the survivor the backend ranked highest. */
@@ -142,11 +155,6 @@ function createDuplicatesStore() {
             );
         },
 
-        /** Groups that would have no copy left after the deletion. */
-        get wipedGroupCount(): number {
-            return groups.filter((group) => isGroupWiped(group, selectedForDeletion)).length;
-        },
-
         /**
          * `null` when the scan was cancelled (an empty list then does not mean "no
          * duplicates"). The reply of a stopped scan or of one whose token changed is dropped.
@@ -250,22 +258,33 @@ function createDuplicatesStore() {
             return selectedForDeletion.has(path);
         },
 
+        /** Unmarks the best copy of every group marked whole and returns the number of groups. */
+        spareWipedGroups(): number {
+            const wiped = groups.filter((group) => isGroupWiped(group, selectedForDeletion));
+            for (const { images } of wiped) {
+                selectedForDeletion.delete((images.find((img) => img.isBest) ?? images[0]).path);
+            }
+            return wiped.length;
+        },
+
         /**
-         * Deleted files leave the view and a locked file stays listed. A file replaced or edited
-         * since the scan is left on disk but leaves the view too: its match no longer holds.
+         * Deleted files leave the view, a locked or withheld file stays listed. A file replaced or
+         * edited since the scan leaves the view too, kept or not: its match no longer holds.
          */
-        async deleteSelected(): Promise<{ deleted: number; failed: number; outdated: number }> {
-            const copies = groups
-                .flatMap((group) => group.images)
-                .filter((img) => selectedForDeletion.has(img.path))
-                .map(({ path, revision }) => ({ path, revision }));
-            const outcome = await deleteDuplicates(copies);
+        async deleteSelected(): Promise<DeletionCounts> {
+            const deletions = groups
+                .map(({ images }) => ({
+                    keep: images.filter((img) => !selectedForDeletion.has(img.path)).map(copyOf),
+                    delete: images.filter((img) => selectedForDeletion.has(img.path)).map(copyOf)
+                }))
+                .filter((deletion) => deletion.delete.length > 0);
+            const outcome = await deleteDuplicates(deletions);
             warnSidecarFailures('notTrashed', outcome.sidecarFailures);
-            const failed = new Set(outcome.failed);
+            const chosen = deletions.flatMap((deletion) => deletion.delete.map(({ path }) => path));
             const outdated = new Set(outcome.outdated);
-            const removed = new Set(
-                copies.map(({ path }) => path).filter((path) => !failed.has(path))
-            );
+            const left = new Set([...outcome.failed, ...outcome.withheld, ...outdated]);
+            const deleted = chosen.filter((path) => !left.has(path));
+            const removed = new Set([...deleted, ...outdated]);
 
             setGroups(
                 groups
@@ -280,9 +299,10 @@ function createDuplicatesStore() {
 
             clearSelection();
             return {
-                deleted: removed.size - outdated.size,
-                failed: failed.size,
-                outdated: outdated.size
+                deleted: deleted.length,
+                failed: outcome.failed.length,
+                outdated: chosen.filter((path) => outdated.has(path)).length,
+                withheld: outcome.withheld.length
             };
         },
 

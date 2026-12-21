@@ -5,7 +5,8 @@
 use rinva_lib::app_dirs::StorageInfo;
 use rinva_lib::commands::batch::{BatchEditOutcome, FileFailure};
 use rinva_lib::commands::duplicates::{
-    DeleteDuplicatesOutcome, DuplicateGroup, DuplicateImage, ScanProgress, ScanRequest,
+    DeleteDuplicatesOutcome, DuplicateGroup, DuplicateImage, DuplicateScan, ScanProgress,
+    ScanRequest, SidecarRevisions,
 };
 use rinva_lib::commands::file_ops::{
     ConvertSource, Converted, Copied, FileDates, FramePreview, Moved, Renamed,
@@ -64,9 +65,22 @@ fn dto_shapes_snapshot() {
             is_best: true,
             rank: 0,
             revision: FileRevision::try_from("1.2.3.4".to_string()).expect("revision"),
+            sidecars: SidecarRevisions {
+                full_name: Some(
+                    FileRevision::try_from("1.5.6.7".to_string()).expect("full-name revision"),
+                ),
+                base_name: Some(
+                    FileRevision::try_from("1.8.9.a".to_string()).expect("base-name revision"),
+                ),
+            },
         }],
         match_type: "exact".into(),
         similarity: 100,
+    };
+
+    let duplicate_scan = DuplicateScan {
+        groups: vec![duplicate_group],
+        unread_folders: 2,
     };
 
     let scan_request = ScanRequest {
@@ -168,6 +182,7 @@ fn dto_shapes_snapshot() {
     let delete_duplicates_outcome = DeleteDuplicatesOutcome {
         failed: vec!["C:\\photos\\b.jpg".into()],
         outdated: vec!["C:\\photos\\c.jpg".into()],
+        withheld: vec!["C:\\photos\\d.jpg".into()],
         sidecar_failures: vec![file_failure.clone()],
     };
 
@@ -201,7 +216,7 @@ fn dto_shapes_snapshot() {
             "ImageEntry": image_entry,
             "ImageData": image_data,
             "DeletedImageInfo": deleted,
-            "DuplicateGroup": duplicate_group,
+            "DuplicateScan": duplicate_scan,
             "ScanRequest": scan_request,
             "ScanProgress": scan_progress,
             "FileDates": file_dates,

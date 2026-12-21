@@ -80,7 +80,7 @@ struct TrashedSidecars {
     finished_at: u64,
 }
 
-/// With `expected`, another version of the file is refused, as in [`trash_image`], but one made
+/// With `expected`, another version of the file is refused, as in [`trash_held_image`], but one made
 /// from it by this app's own edits is accepted: undoing a copy still trashes a copy rated since.
 #[tauri::command]
 pub async fn delete_with_restore_info(
@@ -149,14 +149,14 @@ pub struct TrashOutcome {
     pub sidecar_failures: Vec<FileFailure>,
 }
 
-/// Returns the sidecars left in place ([`trash_companion`]). Runs under the file edit queue so
-/// an earlier edit cannot publish the file back. With `expected`, other versions are refused.
-pub(crate) fn trash_image(
+/// Trashes exactly the `expected` version for a caller that already holds the edits of the image
+/// and its sidecars. Returns the sidecars left in place ([`trash_companion`]).
+pub(crate) fn trash_held_image(
     path: &str,
-    expected: Option<&FileRevision>,
+    expected: &FileRevision,
+    delete: impl Fn(&Path) -> Result<(), trash::Error>,
 ) -> CommandResult<Vec<FileFailure>> {
-    let expected = expected.map(|revision| (revision, OwnEdits::Refuse));
-    Ok(trash_image_with(path, expected, |target| trash::delete(target))?.failures)
+    Ok(trash_held(path, Some((expected, OwnEdits::Refuse)), delete)?.failures)
 }
 
 struct Trashed {
@@ -167,15 +167,24 @@ struct Trashed {
     failures: Vec<FileFailure>,
 }
 
-/// [`trash_image`] with an injectable delete. Sidecars are collected before the image goes, as
-/// `<stem>.xmp` is its own only while no other image has that stem, and trashed after it, as
-/// [`companions_of`] expects. Refuses a folder, which the shell would take with its contents.
+/// [`trash_held`] under the file edit queue, so an earlier edit cannot publish the file back.
 fn trash_image_with(
     path: &str,
     expected: Option<(&FileRevision, OwnEdits)>,
     delete: impl Fn(&Path) -> Result<(), trash::Error>,
 ) -> CommandResult<Trashed> {
     let _edit = crate::file_edit::FileEdit::begin(path);
+    trash_held(path, expected, delete)
+}
+
+/// Sidecars are collected before the image goes, as `<stem>.xmp` is its own only while no other
+/// image has that stem, and trashed after it, as [`companions_of`] expects. Refuses a folder, which
+/// the shell would take with its contents.
+fn trash_held(
+    path: &str,
+    expected: Option<(&FileRevision, OwnEdits)>,
+    delete: impl Fn(&Path) -> Result<(), trash::Error>,
+) -> CommandResult<Trashed> {
     let image = Path::new(path);
     if image.is_dir() {
         return Err(CommandError::new(
@@ -802,7 +811,7 @@ mod tests {
             .trim_start_matches(r"\\?\")
             .to_string();
         let started_at = unix_now();
-        trash_image(&plain, None).expect("trash");
+        trash_image_with(&plain, None, |target| trash::delete(target)).expect("trash");
         let own = deletion(&plain, started_at, unix_now());
 
         let seconds = i64::try_from(own.started_at).expect("start")

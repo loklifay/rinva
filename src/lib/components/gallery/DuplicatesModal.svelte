@@ -309,9 +309,13 @@
     let confirmPreview = $derived(duplicatesStore.selectedImages.slice(0, CONFIRM_PREVIEW_LIMIT));
     let confirmOverflow = $derived(duplicatesStore.selectedCount - confirmPreview.length);
 
+    /** Groups marked whole whose best copy was unmarked when the confirmation opened. */
+    let sparedGroups = $state(0);
+
     /** The confirmation strip may show copies never scrolled to. */
     function handleDelete() {
         if (duplicatesStore.selectedCount === 0 || deleting) return;
+        sparedGroups = duplicatesStore.spareWipedGroups();
         confirmOpen = true;
         requestPreviews(confirmPreview.map((img) => img.path));
     }
@@ -319,7 +323,7 @@
     async function deleteSelected() {
         deleting = true;
         try {
-            const { deleted, failed, outdated } = await duplicatesStore.deleteSelected();
+            const { deleted, failed, outdated, withheld } = await duplicatesStore.deleteSelected();
             if (failed > 0) {
                 toast.warning($t('duplicates.deletedPartial', { values: { deleted, failed } }));
             } else if (deleted > 0) {
@@ -327,6 +331,9 @@
             }
             if (outdated > 0) {
                 toast.warning($t('duplicates.outdated', { values: { count: outdated } }));
+            }
+            if (withheld > 0) {
+                toast.warning($t('duplicates.withheld', { values: { count: withheld } }));
             }
             try {
                 await galleryStore.syncDirectory();
@@ -796,14 +803,10 @@
             <span class="confirm-more">+{confirmOverflow}</span>
         {/if}
     </div>
-    {#if duplicatesStore.wipedGroupCount > 0}
+    {#if sparedGroups > 0}
         <p class="confirm-warning" role="alert">
             <Icon name="alert" size={16} />
-            <span>
-                {$t('duplicates.wipedWarning', {
-                    values: { count: duplicatesStore.wipedGroupCount }
-                })}
-            </span>
+            <span>{$t('duplicates.sparedBest', { values: { count: sparedGroups } })}</span>
         </p>
     {/if}
 </ConfirmDialog>

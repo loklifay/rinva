@@ -1088,7 +1088,8 @@
         "deletedPartial": "Deleted {deleted, plural, one {# file} other {# files}}; {failed, plural, one {# file} other {# files}} could not be deleted and {failed, plural, one {remains} other {remain}}",
         "outdated": "{count, plural, one {# file was} other {# files were}} replaced or edited after the search and left on disk. Search again to check {count, plural, one {it} other {them}}",
         "deleting": "Deleting…",
-        "wipedWarning": "Every copy is selected in {count, plural, one {# group} other {# groups}} — nothing of {count, plural, one {that picture} other {those pictures}} will remain.",
+        "withheld": "{count, plural, one {# copy was} other {# copies were}} left on disk: the copy meant to stay has changed or disappeared. Search again",
+        "sparedBest": "Every copy was selected in {count, plural, one {# group} other {# groups}}. The best {count, plural, one {one was} other {ones were}} deselected so that no picture is lost.",
         "viewer": {
             "back": "Back to duplicates (Esc)",
             "title": "Duplicate viewer",

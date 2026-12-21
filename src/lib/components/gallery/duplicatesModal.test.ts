@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import type { GroupDeletion } from '#lib/services/tauri/duplicatesService.js';
 import DuplicatesModal from './DuplicatesModal.svelte';
 import { duplicatesStore } from '#lib/stores/duplicates.svelte.js';
 import { overlayLayer } from '#lib/stores/overlay.svelte.js';
@@ -88,13 +89,18 @@ vi.mock('@tauri-apps/api/core', () => ({
             });
         }
         if (command === 'delete_duplicates') {
-            const copies = args.copies as { path: string; revision: string }[];
-            deleteDuplicates(copies.map(({ path }) => path));
+            const groups = args.groups as GroupDeletion[];
+            deleteDuplicates(groups.flatMap((group) => group.delete.map(({ path }) => path)));
+            const changed = (copies: GroupDeletion['keep']) =>
+                copies.filter(({ revision }) => changedSinceScan.has(revision));
+            const stale = groups.filter((group) => changed(group.keep).length > 0);
+            const outdated = groups.flatMap((group) =>
+                changed(stale.includes(group) ? group.keep : group.delete)
+            );
             return Promise.resolve({
                 failed: [],
-                outdated: copies
-                    .filter(({ revision }) => changedSinceScan.has(revision))
-                    .map(({ path }) => path),
+                outdated: outdated.map(({ path }) => path),
+                withheld: stale.flatMap((group) => group.delete.map(({ path }) => path)),
                 sidecarFailures: []
             });
         }
@@ -123,7 +129,8 @@ function image(name: string, rank: number) {
         height: 300,
         isBest: rank === 0,
         rank,
-        revision: `rev:C:/photos/${name}`
+        revision: `rev:C:/photos/${name}`,
+        sidecars: { fullName: null, baseName: null }
     };
 }
 
@@ -190,6 +197,7 @@ describe('duplicate search window', () => {
     }
 
     function startScan() {
+        releaseScan = null;
         button('duplicates.scan').click();
         flushSync();
     }
@@ -338,10 +346,25 @@ describe('duplicate search window', () => {
         const outcome = await duplicatesStore.deleteSelected();
 
         expect(deleteDuplicates.mock.calls[0][0]).toEqual(['C:/photos/b.jpg', 'C:/photos/d.png']);
-        expect(outcome).toEqual({ deleted: 1, failed: 0, outdated: 1 });
+        expect(outcome).toEqual({ deleted: 1, failed: 0, outdated: 1, withheld: 0 });
         expect(duplicatesStore.groups.flatMap((g) => g.images.map((img) => img.name))).toEqual([
             'c.png',
             'e.png'
+        ]);
+    });
+
+    it('a copy to keep that changed since the scan leaves the results and nothing is deleted', async () => {
+        await scanWithResults();
+        changedSinceScan.add('rev:C:/photos/c.png');
+        duplicatesStore.toggleSelection('C:/photos/d.png');
+
+        const outcome = await duplicatesStore.deleteSelected();
+
+        expect(outcome).toEqual({ deleted: 0, failed: 0, outdated: 0, withheld: 1 });
+        const similar = duplicatesStore.groups.find((group) => group.id === 2);
+        expect(similar?.images.map((img) => [img.name, img.isBest])).toEqual([
+            ['d.png', true],
+            ['e.png', false]
         ]);
     });
 
@@ -396,7 +419,6 @@ describe('duplicate search window', () => {
         approach('a.jpg', 'b.jpg', 'c.png', 'd.png');
         await vi.waitFor(() => expect(held).toHaveLength(4));
 
-        releaseScan = null;
         startScan();
         await vi.waitFor(() => expect(releaseScan).not.toBeNull());
         releaseScan?.(structuredClone(GROUPS));
@@ -494,7 +516,7 @@ describe('duplicate search window', () => {
     });
 
     /// "Select all duplicates" spares the best copy, but tile clicks can mark a whole group.
-    it('warns when all copies of a group are marked', async () => {
+    it('keeps the best copy of a group marked whole and says so', async () => {
         await scanWithResults();
         duplicatesStore.selectAllNonBest();
         flushSync();
@@ -510,8 +532,10 @@ describe('duplicate search window', () => {
         flushSync();
 
         expect(confirmDialog().querySelector('.confirm-warning')?.textContent).toContain(
-            'duplicates.wipedWarning'
+            'duplicates.sparedBest'
         );
+        expect(duplicatesStore.isSelected('C:/photos/a.jpg')).toBe(false);
+        expect(duplicatesStore.selectedCount).toBe(3);
     });
 
     /// All copies share one folder.
@@ -528,7 +552,6 @@ describe('duplicate search window', () => {
         flushSync();
 
         expect(duplicatesStore.selectedCount).toBe(3);
-        expect(duplicatesStore.wipedGroupCount).toBe(0);
         expect(duplicatesStore.isSelected('C:/photos/a.jpg')).toBe(false);
         expect(duplicatesStore.isSelected('C:/photos/c.png')).toBe(false);
     });

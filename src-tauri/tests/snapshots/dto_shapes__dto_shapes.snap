@@ -1,6 +1,6 @@
 ---
 source: tests/dto_shapes.rs
-expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateGroup\": duplicate_group, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ConvertSource\": convert_source, \"Converted\": converted,\n    \"FramePreview\": frame_preview, \"ImageMetadata\": image_metadata,\n    \"MetadataPatch\": metadata_patch, \"FileFailure\": file_failure,\n    \"BatchEditOutcome\": batch_edit_outcome, \"TrashOutcome\": trash_outcome,\n    \"Restored\": restored, \"Renamed\": renamed, \"Moved\": moved, \"Copied\":\n    copied, \"DeleteDuplicatesOutcome\": delete_duplicates_outcome,\n    \"DateChangeSet\": date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info, \"PaperSize\": paper_size,\n})"
+expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data, \"DeletedImageInfo\":\n    deleted, \"DuplicateScan\": duplicate_scan, \"ScanRequest\": scan_request,\n    \"ScanProgress\": scan_progress, \"FileDates\": file_dates, \"FrameInfo\":\n    frame_info, \"ConvertSource\": convert_source, \"Converted\": converted,\n    \"FramePreview\": frame_preview, \"ImageMetadata\": image_metadata,\n    \"MetadataPatch\": metadata_patch, \"FileFailure\": file_failure,\n    \"BatchEditOutcome\": batch_edit_outcome, \"TrashOutcome\": trash_outcome,\n    \"Restored\": restored, \"Renamed\": renamed, \"Moved\": moved, \"Copied\":\n    copied, \"DeleteDuplicatesOutcome\": delete_duplicates_outcome,\n    \"DateChangeSet\": date_changes[0], \"DateChangeShift\": date_changes[1],\n    \"DateChangeFromModified\": date_changes[2], \"DatePreview\": date_preview,\n    \"StorageInfo\": storage_info, \"PaperSize\": paper_size,\n})"
 ---
 {
   "BatchEditOutcome": {
@@ -66,6 +66,9 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
         },
         "path": "C:\\photos\\a.jpg"
       }
+    ],
+    "withheld": [
+      "C:\\photos\\d.jpg"
     ]
   },
   "DeletedImageInfo": {
@@ -77,23 +80,32 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "startedAt": 4,
     "thumbnail": "blob:thumb"
   },
-  "DuplicateGroup": {
-    "id": 7,
-    "images": [
+  "DuplicateScan": {
+    "groups": [
       {
-        "height": 10,
-        "isBest": true,
-        "modified": 17,
-        "name": "a.jpg",
-        "path": "C:\\photos\\a.jpg",
-        "rank": 0,
-        "revision": "1.2.3.4",
-        "size": 8,
-        "width": 9
+        "id": 7,
+        "images": [
+          {
+            "height": 10,
+            "isBest": true,
+            "modified": 17,
+            "name": "a.jpg",
+            "path": "C:\\photos\\a.jpg",
+            "rank": 0,
+            "revision": "1.2.3.4",
+            "sidecars": {
+              "baseName": "1.8.9.a",
+              "fullName": "1.5.6.7"
+            },
+            "size": 8,
+            "width": 9
+          }
+        ],
+        "matchType": "exact",
+        "similarity": 100
       }
     ],
-    "matchType": "exact",
-    "similarity": 100
+    "unreadFolders": 2
   },
   "FileDates": {
     "created": 14,

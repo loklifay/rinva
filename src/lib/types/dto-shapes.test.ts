@@ -21,7 +21,7 @@ import type { Copied, Moved, Renamed } from '#lib/services/tauri/fileService.js'
 import type { DeletedImageInfo, Restored, TrashOutcome } from '#lib/services/tauri/trashService.js';
 import type {
     DeleteDuplicatesOutcome,
-    DuplicateGroup,
+    DuplicateScan,
     ScanProgress,
     ScanRequest
 } from '#lib/services/tauri/duplicatesService.js';
@@ -95,24 +95,30 @@ const samples: Record<string, unknown> = {
         revision: ''
     } satisfies DeletedImageInfo,
 
-    DuplicateGroup: {
-        id: 0,
-        images: [
+    DuplicateScan: {
+        groups: [
             {
-                path: '',
-                name: '',
-                size: 0,
-                modified: 0,
-                width: 0,
-                height: 0,
-                isBest: false,
-                rank: 0,
-                revision: ''
+                id: 0,
+                images: [
+                    {
+                        path: '',
+                        name: '',
+                        size: 0,
+                        modified: 0,
+                        width: 0,
+                        height: 0,
+                        isBest: false,
+                        rank: 0,
+                        revision: '',
+                        sidecars: { fullName: '', baseName: '' }
+                    }
+                ],
+                matchType: 'exact',
+                similarity: 0
             }
         ],
-        matchType: 'exact',
-        similarity: 0
-    } satisfies DuplicateGroup,
+        unreadFolders: 0
+    } satisfies DuplicateScan,
 
     ScanRequest: {
         directory: '',
@@ -232,6 +238,7 @@ const samples: Record<string, unknown> = {
     DeleteDuplicatesOutcome: {
         failed: [''],
         outdated: [''],
+        withheld: [''],
         sidecarFailures: [{ path: '', error: { code: '', params: { name: '' }, detail: '' } }]
     } satisfies DeleteDuplicatesOutcome,
 
