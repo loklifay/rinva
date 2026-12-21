@@ -400,8 +400,17 @@ fn print_job_document_has_one_page_per_sheet() {
 
 #[test]
 fn exif_date_is_shown_without_seconds() {
-    assert_eq!(format_exif_date("2024:05:17 14:03:22"), "2024-05-17 14:03");
-    assert_eq!(format_exif_date("yesterday"), "yesterday");
+    assert_eq!(
+        format_exif_date("2024:05:17 14:03:22").as_deref(),
+        Some("2024-05-17 14:03")
+    );
+}
+
+#[test]
+fn a_damaged_exif_date_gives_no_caption() {
+    for raw in ["yesterday", "0000:00:00 00:00:00", "2024:05:17 14:0é:22"] {
+        assert_eq!(format_exif_date(raw), None, "{raw}");
+    }
 }
 
 #[test]

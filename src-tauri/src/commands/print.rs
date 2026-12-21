@@ -321,32 +321,23 @@ pub fn caption_text(path: &str, kind: CaptionKind) -> Option<String> {
         CaptionKind::FileName => std::path::Path::new(path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned()),
-        CaptionKind::DateTaken => crate::commands::exif::read_sync(path)
-            .and_then(|exif| exif.date_taken)
-            .map(|date| format_exif_date(&date)),
+        CaptionKind::DateTaken => crate::commands::exif::read_date_taken_text(path)
+            .and_then(|date| format_exif_date(&date)),
     }
 }
 
-/// `2024:05:17 14:03:22` → `2024-05-17 14:03`, independent of the UI language.
-/// A malformed string is returned as is.
-pub fn format_exif_date(raw: &str) -> String {
-    let raw = raw.trim();
-    let bytes = raw.as_bytes();
-    let well_formed = bytes.len() >= 16
-        && bytes[4] == b':'
-        && bytes[7] == b':'
-        && bytes[10] == b' '
-        && bytes[13] == b':';
-    if !well_formed {
-        return raw.to_string();
-    }
-    format!(
-        "{}-{}-{} {}",
-        &raw[0..4],
-        &raw[5..7],
-        &raw[8..10],
-        &raw[11..16]
-    )
+/// `2024:05:17 14:03:22` → `2024-05-17 14:03`, independent of the UI language. `None` for a
+/// string that is not a date.
+pub fn format_exif_date(raw: &str) -> Option<String> {
+    let taken = crate::date_taken::parse_exif(raw)?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        taken.year(),
+        u8::from(taken.month()),
+        taken.day(),
+        taken.hour(),
+        taken.minute()
+    ))
 }
 
 #[cfg(target_os = "windows")]
