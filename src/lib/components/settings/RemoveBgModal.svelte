@@ -16,7 +16,7 @@
         previewRemoveBackground,
         releaseRemovedBackground,
         removeBackground,
-        listDownloadedModels,
+        readModelsFolder,
         isLocalProcessingAvailable,
         type CutOutPreview
     } from '#lib/services/tauri/backgroundService.js';
@@ -202,7 +202,7 @@
 
     async function loadDownloadedModels() {
         try {
-            downloadedModels = await listDownloadedModels();
+            downloadedModels = (await readModelsFolder()).downloaded;
         } catch (e) {
             console.error('Failed to load downloaded models:', e);
             toast.warning($t('toast.modelListFailed'));

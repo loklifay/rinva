@@ -1,8 +1,14 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { listen } from '@tauri-apps/api/event';
-import { downloadModel, listAvailableModels } from '#lib/services/tauri/backgroundService.js';
+import { open } from '@tauri-apps/plugin-dialog';
+import {
+    deleteModel,
+    downloadModel,
+    readModelsFolder
+} from '#lib/services/tauri/backgroundService.js';
 import { cancelBatch } from '#lib/services/batch-cancel.js';
+import { settingsStore } from '#lib/stores/settings.svelte.js';
 import BackgroundRemovalTab from './tabs/BackgroundRemovalTab.svelte';
 
 // Before imports: `svelte/motion` queries matchMedia on load and jsdom lacks it.
@@ -33,7 +39,11 @@ vi.mock('#lib/stores/settings.svelte.js', async () => {
     return {
         settingsStore: {
             state: structuredClone(defaultSettings),
-            addBackgroundRemovalDownloadedModel: vi.fn()
+            addBackgroundRemovalDownloadedModel: vi.fn(),
+            removeBackgroundRemovalDownloadedModel: vi.fn(),
+            updateBackgroundRemoval: vi.fn(),
+            flush: vi.fn().mockResolvedValue(true),
+            onReplaced: () => () => {}
         }
     };
 });
@@ -42,20 +52,26 @@ vi.mock('#lib/stores/toast.svelte.js', () => ({
     toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() }
 }));
 
+const { modelsFolder } = vi.hoisted(() => ({
+    modelsFolder: (directory: string, downloaded: boolean) => ({
+        directory,
+        catalog: [
+            {
+                id: 'u2net',
+                name: 'U2Net',
+                sizeBytes: 1,
+                downloadUrl: '',
+                description: '',
+                downloaded,
+                localPath: downloaded ? `${directory}\\u2net.onnx` : null
+            }
+        ],
+        downloaded: []
+    })
+}));
+
 vi.mock('#lib/services/tauri/backgroundService.js', () => ({
-    listAvailableModels: vi.fn().mockResolvedValue([
-        {
-            id: 'u2net',
-            name: 'U2Net',
-            sizeBytes: 1,
-            downloadUrl: '',
-            description: '',
-            downloaded: false,
-            localPath: null
-        }
-    ]),
-    listDownloadedModels: vi.fn().mockResolvedValue([]),
-    getModelsDir: vi.fn().mockResolvedValue('C:\\models'),
+    readModelsFolder: vi.fn().mockResolvedValue(modelsFolder('C:\\models', false)),
     isLocalProcessingAvailable: vi.fn().mockResolvedValue(true),
     downloadModel: vi.fn(),
     deleteModel: vi.fn()
@@ -124,11 +140,46 @@ describe('background removal tab', () => {
         bar.parentElement!.querySelector('button')!.click();
         expect(cancelBatch).toHaveBeenCalledWith(7);
 
-        const loads = vi.mocked(listAvailableModels).mock.calls.length;
+        const loads = vi.mocked(readModelsFolder).mock.calls.length;
         finish('C:\\models\\u2net.onnx');
         await vi.waitFor(() => {
             expect(target.querySelector('[role="progressbar"]')).toBeNull();
-            expect(listAvailableModels).toHaveBeenCalledTimes(loads + 1);
+            expect(readModelsFolder).toHaveBeenCalledTimes(loads + 1);
         });
+    });
+
+    it('a folder that was not saved leaves the list and the choice on the previous one', async () => {
+        vi.mocked(readModelsFolder).mockResolvedValue(modelsFolder('C:\\old', true));
+        vi.mocked(open).mockResolvedValue('D:\\new');
+        let finishSaving!: (saved: boolean) => void;
+        vi.mocked(settingsStore.flush).mockReturnValueOnce(
+            new Promise((resolve) => (finishSaving = resolve))
+        );
+        const target = mountTab();
+        const button = (title: string) =>
+            target.querySelector<HTMLButtonElement>(`button[title="${title}"]`);
+        await vi.waitFor(() =>
+            expect(button('settings.bgRemovalDeleteModel')?.disabled).toBe(false)
+        );
+
+        button('settings.bgRemovalChangeDir')!.click();
+        await vi.waitFor(() =>
+            expect(button('settings.bgRemovalDeleteModel')?.disabled).toBe(true)
+        );
+        expect(settingsStore.updateBackgroundRemoval).toHaveBeenLastCalledWith({
+            modelsDirectory: 'D:\\new'
+        });
+        button('settings.bgRemovalDeleteModel')!.click();
+        finishSaving(false);
+        await vi.waitFor(() =>
+            expect(button('settings.bgRemovalDeleteModel')?.disabled).toBe(false)
+        );
+
+        expect(deleteModel).not.toHaveBeenCalled();
+        expect(settingsStore.updateBackgroundRemoval).toHaveBeenLastCalledWith({
+            modelsDirectory: null
+        });
+        expect(target.textContent).toContain('C:\\old');
+        expect(target.textContent).not.toContain('D:\\new');
     });
 });

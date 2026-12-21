@@ -21,6 +21,14 @@ export interface ModelInfo {
     localPath: string | null;
 }
 
+export interface ModelsFolder {
+    directory: string;
+    /** Models offered for download, with the ones already in the folder marked. */
+    catalog: ModelInfo[];
+    /** Catalog models in the folder, then its other `.onnx` files. */
+    downloaded: ModelInfo[];
+}
+
 export interface CutOutOptions {
     /** Id from `nextBatchId()`; the operation is cancelled by it. */
     requestId: number;
@@ -98,19 +106,11 @@ export async function downloadModel(requestId: number, modelId: string): Promise
     return await invoke<string>('download_model', { requestId, modelId });
 }
 
-export async function listAvailableModels(): Promise<ModelInfo[]> {
-    return await invoke<ModelInfo[]>('list_available_models');
-}
-
-/** Lists the models folder from the saved settings. Flush the settings after changing it. */
-export async function listDownloadedModels(): Promise<ModelInfo[]> {
-    return await invoke<ModelInfo[]>('list_downloaded_models');
+/** Reads the folder named by the saved settings. Flush the settings after changing it. */
+export async function readModelsFolder(): Promise<ModelsFolder> {
+    return await invoke<ModelsFolder>('read_models_folder');
 }
 
 export async function deleteModel(modelPath: string): Promise<void> {
     return await invoke('delete_model', { modelPath });
-}
-
-export async function getModelsDir(): Promise<string> {
-    return await invoke<string>('get_models_dir');
 }

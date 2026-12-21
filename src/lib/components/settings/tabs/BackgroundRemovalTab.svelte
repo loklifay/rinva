@@ -14,12 +14,11 @@
     import { open } from '@tauri-apps/plugin-dialog';
     import { onMount, untrack } from 'svelte';
     import {
-        listAvailableModels,
-        listDownloadedModels,
         deleteModel,
-        getModelsDir,
         isLocalProcessingAvailable,
-        type ModelInfo
+        readModelsFolder,
+        type ModelInfo,
+        type ModelsFolder
     } from '#lib/services/tauri/backgroundService.js';
     import { formatFileSize } from '#lib/utils.js';
     import type { BackgroundRemovalProvider } from '#lib/types/index.js';
@@ -83,11 +82,10 @@
         drafts[provider] = '';
     }
 
-    let availableModels = $state<ModelInfo[]>([]);
-    let downloadedModels = $state<ModelInfo[]>([]);
+    let folder = $state.raw<ModelsFolder | null>(null);
     let modelOptions = $derived(
         localModelOptions(
-            downloadedModels,
+            folder?.downloaded ?? [],
             settingsStore.state.backgroundRemoval.customModelPath,
             $t('settings.bgRemovalCustomModel')
         )
@@ -98,7 +96,6 @@
             customModelPath: settingsStore.state.backgroundRemoval.customModelPath
         })
     );
-    let modelsDir = $state<string>('');
     let loading = $state(false);
     let error = $state<string | null>(null);
     let localProcessingAvailable = $state<boolean | null>(null);
@@ -117,24 +114,39 @@
         untrack(() => void loadModels());
     });
 
+    // An import or a reset can name another folder.
+    $effect(() => settingsStore.onReplaced(() => void saveAndLoadModels()));
+
+    let latestLoad = 0;
+
     async function loadModels() {
+        const load = ++latestLoad;
         loading = true;
         error = null;
         try {
-            [availableModels, downloadedModels, modelsDir] = await Promise.all([
-                listAvailableModels(),
-                listDownloadedModels(),
-                getModelsDir()
-            ]);
+            const read = await readModelsFolder();
+            if (load === latestLoad) folder = read;
         } catch (e) {
+            if (load !== latestLoad) return;
+            folder = null;
             error = errorText(e);
         } finally {
-            loading = false;
+            if (load === latestLoad) loading = false;
         }
     }
 
+    /** The backend reads the folder from the saved settings. `false` means they were not saved. */
+    async function saveAndLoadModels(): Promise<boolean> {
+        // Stops deleting by the old list and drops a load that is still reading it.
+        latestLoad += 1;
+        loading = true;
+        const saved = await settingsStore.flush();
+        await loadModels();
+        return saved;
+    }
+
     async function handleDeleteModel(model: ModelInfo) {
-        if (!model.localPath) return;
+        if (loading || !model.localPath) return;
 
         error = null;
         try {
@@ -167,10 +179,12 @@
         });
 
         if (selected) {
+            const { modelsDirectory } = settingsStore.state.backgroundRemoval;
             settingsStore.updateBackgroundRemoval({ modelsDirectory: selected as string });
-            // The backend reads the folder from the saved settings.
-            await settingsStore.flush();
-            await loadModels();
+            // The backend still works in the saved folder, so the choice returns to it.
+            if (!(await saveAndLoadModels())) {
+                settingsStore.updateBackgroundRemoval({ modelsDirectory });
+            }
         }
     }
 </script>
@@ -275,7 +289,7 @@
         {/if}
 
         <div class="models-list">
-            {#each availableModels as model (model.id)}
+            {#each folder?.catalog ?? [] as model (model.id)}
                 <div class="model-item" class:downloaded={model.downloaded}>
                     <div class="model-info">
                         <span class="model-name">{model.name}</span>
@@ -306,6 +320,7 @@
                                 size={28}
                                 danger
                                 onclick={() => handleDeleteModel(model)}
+                                disabled={loading}
                                 title={$t('settings.bgRemovalDeleteModel')}
                             >
                                 <Icon name="delete" size={16} />
@@ -330,7 +345,9 @@
 
         <SettingRow
             label={$t('settings.bgRemovalModelsDir')}
-            description={settingsStore.state.backgroundRemoval.modelsDirectory || modelsDir}
+            description={folder?.directory ??
+                settingsStore.state.backgroundRemoval.modelsDirectory ??
+                ''}
         >
             <IconButton
                 title={$t('settings.bgRemovalChangeDir')}

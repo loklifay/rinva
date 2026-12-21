@@ -72,9 +72,11 @@ vi.mock('#lib/services/file-transfer.svelte.js', () => ({
 }));
 
 vi.mock('#lib/services/tauri/backgroundService.js', () => ({
-    listDownloadedModels: vi
-        .fn()
-        .mockResolvedValue([{ id: 'u2net', name: 'U2Net', localPath: 'C:/models/u2net.onnx' }]),
+    readModelsFolder: vi.fn().mockResolvedValue({
+        directory: 'C:/models',
+        catalog: [],
+        downloaded: [{ id: 'u2net', name: 'U2Net', localPath: 'C:/models/u2net.onnx' }]
+    }),
     isLocalProcessingAvailable: vi.fn().mockResolvedValue(true),
     previewRemoveBackground: vi.fn(),
     removeBackground: vi.fn(),

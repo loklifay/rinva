@@ -539,8 +539,9 @@ function createSettingsStore() {
                 syncResidentMode(state.window.residentMode);
                 syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
             }
-            notifyReplaced();
+            // Counted as an edit first, so a listener can flush it.
             debouncedSave();
+            notifyReplaced();
         },
 
         async reset() {

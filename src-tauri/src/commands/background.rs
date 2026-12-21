@@ -1367,18 +1367,28 @@ pub async fn download_model(
     Ok(dest_path.to_string_lossy().to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsFolder {
+    pub directory: String,
+    pub catalog: Vec<ModelInfo>,
+    pub downloaded: Vec<ModelInfo>,
+}
+
 #[tauri::command]
-pub async fn list_available_models() -> CommandResult<Vec<ModelInfo>> {
-    crate::blocking::spawn(list_available_models_sync)
+pub async fn read_models_folder() -> CommandResult<ModelsFolder> {
+    crate::blocking::spawn(|| models_folder_in(&models_directory()?))
         .await
         .context("Task failed")?
 }
 
-fn list_available_models_sync() -> CommandResult<Vec<ModelInfo>> {
-    match models_directory() {
-        Ok(models_dir) => Ok(catalog_models_in(&models_dir)),
-        Err(_) => Ok(get_available_models()),
-    }
+fn models_folder_in(models_dir: &Path) -> CommandResult<ModelsFolder> {
+    let catalog = catalog_models_in(models_dir);
+    Ok(ModelsFolder {
+        directory: models_dir.to_string_lossy().to_string(),
+        downloaded: downloaded_models_in(&catalog, models_dir)?,
+        catalog,
+    })
 }
 
 fn catalog_models_in(models_dir: &Path) -> Vec<ModelInfo> {
@@ -1393,18 +1403,14 @@ fn catalog_models_in(models_dir: &Path) -> Vec<ModelInfo> {
     models
 }
 
-#[tauri::command]
-pub async fn list_downloaded_models() -> CommandResult<Vec<ModelInfo>> {
-    crate::blocking::spawn(|| downloaded_models_in(&models_directory()?))
-        .await
-        .context("Task failed")?
-}
-
-/// Downloaded catalog models, then other `.onnx` files of the folder. Those have no
+/// Downloaded `catalog` models, then other `.onnx` files of the folder. Those have no
 /// [`LocalModelType`]: their `id` is the file stem and they run as a custom model by `local_path`.
-fn downloaded_models_in(models_dir: &Path) -> CommandResult<Vec<ModelInfo>> {
-    let mut models = catalog_models_in(models_dir);
-    models.retain(|model| model.downloaded);
+fn downloaded_models_in(catalog: &[ModelInfo], models_dir: &Path) -> CommandResult<Vec<ModelInfo>> {
+    let mut models: Vec<ModelInfo> = catalog
+        .iter()
+        .filter(|model| model.downloaded)
+        .cloned()
+        .collect();
 
     let entries = match std::fs::read_dir(models_dir) {
         Ok(entries) => entries,
@@ -1487,19 +1493,12 @@ fn delete_model_sync(model_path: &str) -> CommandResult<()> {
     std::fs::remove_file(path).context("Failed to delete model")
 }
 
-#[tauri::command]
-pub async fn get_models_dir() -> CommandResult<String> {
-    ensure_models_directory()
-        .await
-        .map(|p| p.to_string_lossy().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, MAX_RESULT_BYTES, accept_download,
-        carve_result_url, downloaded_models_in, get_available_models, get_model_path,
-        model_file_name, models_directory_from, next_poll_delay, preview_size, read_body_limited,
+        carve_result_url, get_available_models, get_model_path, model_file_name,
+        models_directory_from, models_folder_in, next_poll_delay, preview_size, read_body_limited,
         refusal_text, resume_total_size, run_local_model_png, space_to_grow,
     };
     use crate::error::ErrorCode;
@@ -1664,7 +1663,9 @@ mod tests {
             std::fs::write(dir.path().join(name), b"model").expect("write file");
         }
 
-        let models = downloaded_models_in(dir.path()).expect("list models");
+        let models = models_folder_in(dir.path())
+            .expect("list models")
+            .downloaded;
 
         let listed: Vec<(&str, Option<&str>)> = models
             .iter()
