@@ -442,24 +442,13 @@
         }
     }
 
-    /**
-     * Zoom anchored at the cursor, so the point under it stays put.
-     * pan' = cursor − (cursor − pan)·(z'/z), coordinates relative to the center of the
-     * container (transform: translate(pan) scale(zoom), origin at the center).
-     */
     function zoomAtPoint(clientX: number, clientY: number, targetZoom: number) {
-        const oldZoom = imageStore.state.zoom;
-        imageStore.setZoom(targetZoom);
-        const newZoom = imageStore.state.zoom;
-        if (newZoom === oldZoom || !containerRef) return;
-
+        if (!containerRef) return;
         const rect = containerRef.getBoundingClientRect();
-        const cursorX = clientX - (rect.left + rect.width / 2);
-        const cursorY = clientY - (rect.top + rect.height / 2);
-        const scale = newZoom / oldZoom;
-        imageStore.setPan(
-            cursorX - (cursorX - imageStore.state.panX) * scale,
-            cursorY - (cursorY - imageStore.state.panY) * scale
+        imageStore.zoomAround(
+            targetZoom,
+            clientX - (rect.left + rect.width / 2),
+            clientY - (rect.top + rect.height / 2)
         );
     }
 

@@ -757,6 +757,19 @@ function createImageStore() {
             clampPan();
         },
 
+        /**
+         * The frame point under (`x`, `y`) stays in place. The coordinates are relative to the
+         * window center, the origin of `translate(pan) scale(zoom)`.
+         */
+        zoomAround(zoom: number, x: number, y: number) {
+            const next = clampZoom(zoom);
+            const scale = next / state.zoom;
+            state.panX = x - (x - state.panX) * scale;
+            state.panY = y - (y - state.panY) * scale;
+            state.zoom = next;
+            clampPan();
+        },
+
         zoomIn() {
             this.setZoom(state.zoom * 1.2);
         },

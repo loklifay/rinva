@@ -573,6 +573,42 @@ describe('imageStore', () => {
         });
     });
 
+    describe('zoom around a point', () => {
+        /** Frame coordinate under the cursor, in points of the fitted frame. */
+        function under(cursor: number): number {
+            return (cursor - imageStore.state.panX) / imageStore.state.zoom;
+        }
+
+        beforeEach(() => {
+            imageStore.setViewport({
+                containerWidth: 1000,
+                containerHeight: 800,
+                displayedWidth: 500,
+                displayedHeight: 400
+            });
+            imageStore.setZoom(2);
+        });
+
+        it('zooming out at the pan limit keeps the point under the cursor', () => {
+            imageStore.setPan(10_000, 0);
+            expect(imageStore.state.panX).toBe(936);
+            const before = under(400);
+
+            imageStore.zoomAround(1.9, 400, 0);
+
+            expect(under(400)).toBeCloseTo(before, 5);
+            expect(imageStore.state.panX).toBeCloseTo(909.2, 5);
+        });
+
+        it('the pan stays within the limit of the new zoom', () => {
+            imageStore.setPan(10_000, 0);
+
+            imageStore.zoomAround(1, 936, 0);
+
+            expect(imageStore.state.panX).toBe(686);
+        });
+    });
+
     describe('fitMode', () => {
         it('setFitMode resets zoom and pan', () => {
             imageStore.state.zoom = 2.5;
