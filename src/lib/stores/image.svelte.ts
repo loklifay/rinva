@@ -369,10 +369,14 @@ function createImageStore() {
         state.panY = clampAxis(state.panY, limit.y);
     }
 
-    function clampZoom(zoom: number): number {
+    /** A vector has no pixels to run out of, so it zooms further than the setting allows. */
+    function maxZoom(): number {
         const userMax = settingsStore.state.appearance.maxZoomPercent / 100;
-        const maxZoom = state.vector ? Math.max(userMax, 64) : userMax;
-        return Math.max(0.1, Math.min(maxZoom, zoom));
+        return state.vector ? Math.max(userMax, 64) : userMax;
+    }
+
+    function clampZoom(zoom: number): number {
+        return Math.max(0.1, Math.min(maxZoom(), zoom));
     }
 
     /**
@@ -750,6 +754,10 @@ function createImageStore() {
             if (preloadPaths.length > 0) {
                 preloadBatch(preloadPaths);
             }
+        },
+
+        get maxZoom(): number {
+            return maxZoom();
         },
 
         setZoom(zoom: number) {

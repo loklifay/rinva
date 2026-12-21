@@ -100,10 +100,13 @@
 
     let editingZoom = $state(false);
     let zoomDraft = $state('');
+    /** The value the field opened with. */
+    let zoomShown = '';
     let zoomInputEl = $state<HTMLInputElement | null>(null);
 
     function beginZoomEdit() {
-        zoomDraft = String(Math.round(imageStore.state.zoom * 100));
+        zoomShown = String(Math.round(imageStore.state.zoom * 100));
+        zoomDraft = zoomShown;
         editingZoom = true;
     }
 
@@ -117,10 +120,10 @@
     function commitZoom() {
         if (!editingZoom) return;
         editingZoom = false;
+        // The field shows a rounded percent, so an untouched one must not be written back.
+        if (zoomDraft === zoomShown) return;
         const pct = parseFloat(zoomDraft.replace(',', '.').replace('%', '').trim());
-        if (!Number.isFinite(pct)) return;
-        const max = settingsStore.state.appearance.maxZoomPercent;
-        imageStore.setZoom(Math.min(max, Math.max(10, pct)) / 100);
+        if (Number.isFinite(pct)) imageStore.setZoom(pct / 100);
     }
 
     function handleZoomKey(e: KeyboardEvent) {
@@ -399,7 +402,7 @@
                             type="range"
                             class="zoom-slider"
                             min="10"
-                            max={settingsStore.state.appearance.maxZoomPercent}
+                            max={Math.round(imageStore.maxZoom * 100)}
                             value={Math.round(imageStore.state.zoom * 100)}
                             disabled={!entry.enabled}
                             aria-label={tooltip('zoomSlider')}
