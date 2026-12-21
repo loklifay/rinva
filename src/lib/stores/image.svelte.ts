@@ -448,6 +448,7 @@ function createImageStore() {
 
             if (!isCurrent(path, load, token)) return;
 
+            state.error = null;
             state.still = true;
             state.data = result.data;
             state.width = result.width;
@@ -497,6 +498,7 @@ function createImageStore() {
             if (viewTransformKey() !== transform) return await showTarget();
 
             targetToken = null;
+            state.error = null;
             originalData = transformed ? null : result.data;
             originalStill = still;
             originalWidth = result.width;
@@ -867,6 +869,7 @@ function createImageStore() {
             transformToken++;
             cancelViewRequest();
             target = { ...target, still: originalStill };
+            state.error = null;
             state.still = originalStill;
             state.data = originalData;
             state.width = originalWidth;

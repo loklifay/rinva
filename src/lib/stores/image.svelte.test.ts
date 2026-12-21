@@ -628,6 +628,21 @@ describe('imageStore', () => {
             expect(imageStore.state.inverted).toBe(true);
         });
 
+        it('a transform that succeeds after a failed one shows the frame again', async () => {
+            mockTransformImage.mockRejectedValueOnce(new Error('decode failed'));
+            await imageStore.rotate(90);
+            expect(imageStore.state.error).not.toBeNull();
+
+            mockTransformImage.mockResolvedValueOnce({ data: 'rotated', width: 800, height: 600 });
+            await imageStore.rotate(90);
+            expect(imageStore.state.error).toBeNull();
+
+            mockTransformImage.mockRejectedValueOnce(new Error('decode failed'));
+            await imageStore.rotate(90);
+            await imageStore.resetTransforms();
+            expect(imageStore.state.error).toBeNull();
+        });
+
         it('resetTransforms restores original data and dimensions', async () => {
             mockTransformImage.mockResolvedValue({ data: 'transformed', width: 600, height: 800 });
             await imageStore.rotate(90);
@@ -820,6 +835,7 @@ describe('imageStore', () => {
                 expect(mockLoadImageFrame).toHaveBeenCalledTimes(2);
                 expect(imageStore.state.colorManaged).toBe(false);
                 expect(imageStore.state.data).toBe('unmanaged');
+                expect(imageStore.state.error).toBeNull();
             });
 
             it('a rotation during a transition applies to the new page', async () => {
