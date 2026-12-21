@@ -577,7 +577,7 @@ fn perceptual_hashes(
 
 /// The dimensions come from the header and honor EXIF orientation, like the hash.
 fn perceptual_hash(path: &str, token: &AtomicBool) -> Option<PerceptualHash> {
-    let dimensions = crate::frame_geometry::read_source_dimensions(path);
+    let dimensions = crate::commands::image::decoded_dimensions(path, 0);
     let (hash, decoded) = hash_source(path, dimensions, token)?;
     let (width, height) = dimensions.unwrap_or(decoded);
     Some(PerceptualHash {
@@ -704,8 +704,8 @@ fn hash_source(
         }
     }
 
-    let permits =
-        crate::commands::image::frame_footprint_mib(path, dimensions).min(HASH_MEMORY_BUDGET_MIB);
+    let permits = crate::commands::thumbnail::full_decode_footprint_mib(path, dimensions)
+        .min(HASH_MEMORY_BUDGET_MIB);
     let _memory = crate::commands::image::acquire_memory_blocking(&HASH_MEMORY, permits).ok()?;
     if is_cancelled(token) {
         return None;
@@ -870,15 +870,23 @@ fn similar_groups(
 /// Compares dimensions, pixel format and decoded bytes. [`HASH_MEMORY`] is acquired for two
 /// frames at once: separate acquisitions can deadlock on an exhausted budget.
 fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<bool> {
-    let pair = files
+    // A RAW is decoded from its embedded preview, so differing sensor data would go unseen.
+    if files.iter().any(|file| is_raw_format(&ext_of(&file.path))) {
+        return Ok(false);
+    }
+    let dimensions = files
         .first()
-        .map_or(1, |file| {
-            crate::commands::image::frame_footprint_mib(
-                &file.path,
-                crate::frame_geometry::read_source_dimensions(&file.path),
-            )
-            .saturating_mul(2)
-        })
+        .and_then(|file| crate::commands::image::decoded_dimensions(&file.path, 0));
+    let costliest_decode = files
+        .iter()
+        .map(|file| crate::commands::thumbnail::full_decode_footprint_mib(&file.path, dimensions))
+        .max()
+        .unwrap_or(1);
+    let reference_frame = files.first().map_or(0, |file| {
+        crate::commands::image::frame_footprint_mib(&file.path, dimensions)
+    });
+    let pair = costliest_decode
+        .saturating_add(reference_frame)
         .min(HASH_MEMORY_BUDGET_MIB);
     let _memory = crate::commands::image::acquire_memory_blocking(&HASH_MEMORY, pair)?;
 
@@ -890,7 +898,8 @@ fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<b
         let Some(held) = file.hold() else {
             return Ok(false);
         };
-        if !decode_covers_whole_file(&file.path) {
+        // Only the first frame or page is decoded, so the others could differ unseen.
+        if !crate::frames::frame_info(&file.path).is_ok_and(|info| info.frame_count == 1) {
             return Ok(false);
         }
         let Ok(image) = crate::commands::image::decode_oriented(&file.path) else {
@@ -912,13 +921,6 @@ fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<b
     Ok(reference.is_some())
 }
 
-/// Whether the decoded frame is all the image data of the file. Later frames and pages could
-/// differ unseen, and a RAW shows its embedded preview while the sensor data differs.
-fn decode_covers_whole_file(path: &str) -> bool {
-    !is_raw_format(&ext_of(path))
-        && crate::frames::frame_info(path).is_ok_and(|info| info.frame_count == 1)
-}
-
 fn push_group(
     groups: &mut Vec<DuplicateGroup>,
     files: &[FileEntry],
@@ -928,7 +930,7 @@ fn push_group(
 ) {
     let shared = indices
         .first()
-        .and_then(|&index| crate::frame_geometry::read_source_dimensions(&files[index].path));
+        .and_then(|&index| crate::commands::image::decoded_dimensions(&files[index].path, 0));
     push_group_with_dimensions(groups, files, indices, kind, similarity, |_| shared);
 }
 

@@ -1660,7 +1660,7 @@ fn prefetch_step(path: &str) -> PrefetchStep {
 
 /// Dimensions of `frame` as the viewer decodes it. A RAW may be developed from the sensor, while
 /// the gallery layout ([`crate::frame_geometry::read_source_dimensions`]) follows its preview.
-fn decoded_dimensions(path: &str, frame: u32) -> Option<(u32, u32)> {
+pub(crate) fn decoded_dimensions(path: &str, frame: u32) -> Option<(u32, u32)> {
     if frame > 0 {
         crate::frames::frame_dimensions(path, frame)
     } else if is_raw_format(&ext_of(path)) {

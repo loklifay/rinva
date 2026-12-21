@@ -2,7 +2,7 @@ use crate::commands::image::BACKGROUND_DECODE_SLOTS;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::frame_geometry::{SourceHeader, read_source_dimensions, swaps_axes};
 use crate::key_turns::{Holder, KeyTurns, Ticket};
-use crate::utils::{ext_of, is_raw_format, raw_developed_image, raw_embedded_image};
+use crate::utils::{container_ext, ext_of, is_raw_format, raw_developed_image, raw_embedded_image};
 use fast_image_resize as fir;
 use image::DynamicImage;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -1323,7 +1323,37 @@ pub(crate) fn wic_whole_frame_footprint_mib(path: &str, ext: &str) -> Option<u32
     })
 }
 
-/// Peak memory of a full thumbnail decode, in quarters of an RGBA8 frame. Decoder overheads are
+/// Peak MiB of decoding `path` as the viewer shows it, a frame of `dimensions`.
+pub(crate) fn full_decode_footprint_mib(path: &str, dimensions: Option<(u32, u32)>) -> u32 {
+    let ext = container_ext(path);
+    let header = if is_raw_format(&ext) {
+        let preview = raw_header(path);
+        // A preview of another size is not the shown frame: the sensor is developed.
+        let color_type = preview
+            .color_type
+            .filter(|_| preview.dimensions == dimensions);
+        SourceHeader {
+            color_type,
+            ..preview
+        }
+    } else {
+        SourceHeader::read(path, &ext)
+    };
+    decode_footprint_mib(path, &ext, &header, dimensions)
+}
+
+fn decode_footprint_mib(
+    path: &str,
+    ext: &str,
+    header: &SourceHeader,
+    dimensions: Option<(u32, u32)>,
+) -> u32 {
+    crate::commands::image::frame_footprint_mib(path, dimensions)
+        .saturating_mul(full_decode_quarters(ext, header))
+        .div_ceil(4)
+}
+
+/// Peak memory of a full decode, in quarters of an RGBA8 frame. Decoder overheads are
 /// allocation peaks from `probe_thumbnail_decode_peak`, minus ~15 MiB of COM and WIC.
 fn full_decode_quarters(ext: &str, header: &SourceHeader) -> u32 {
     // 225 MiB for a 32 MiB RGBA8 frame.
@@ -1368,10 +1398,7 @@ impl FullDecode {
         let dimensions = header.dimensions;
         #[cfg(windows)]
         let dimensions = dimensions.or_else(|| crate::windows_wic::frame_dimensions(path).ok());
-        let frame = crate::commands::image::frame_footprint_mib(path, dimensions);
-        let footprint_mib = frame
-            .saturating_mul(full_decode_quarters(&ext, header))
-            .div_ceil(4);
+        let footprint_mib = decode_footprint_mib(path, &ext, header, dimensions);
         #[cfg(windows)]
         let wic_first = wic_decodes_first(path, &ext, header);
         #[cfg(not(windows))]
@@ -3181,6 +3208,17 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&preview);
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn the_footprint_of_a_raw_follows_the_frame_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.nef");
+        write_raw(&path, 1, 1600, 1200);
+        let path = path.to_string_lossy();
+
+        assert_eq!(full_decode_footprint_mib(&path, Some((1600, 1200))), 6);
+        assert_eq!(full_decode_footprint_mib(&path, Some((6000, 4000))), 184);
     }
 
     #[test]
