@@ -989,6 +989,17 @@ mod win {
             }
         }
 
+        /// Manual check of the GDI bindings, prints nothing.
+        #[test]
+        #[ignore = "needs an installed printer"]
+        fn the_default_printer_reports_its_resolution() {
+            let printer = get_default_printer_name().expect("default printer");
+
+            let dpi = printer_dpi(&printer, "portrait", (210.0, 297.0)).expect("resolution");
+
+            assert!(dpi.x >= 72.0 && dpi.y >= 72.0, "{printer}: {dpi:?}");
+        }
+
         #[test]
         fn landscape_sheet_asks_for_the_same_paper() {
             assert_eq!(
