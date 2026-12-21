@@ -54,8 +54,9 @@ pub fn save_at(png: &[u8], root: &Path) -> CommandResult<ImageEntry> {
     let name = format!("{:016x}.png", xxhash_rust::xxh3::xxh3_64(png));
     let destination = root.join(&name);
 
-    let same_bytes_on_disk =
-        std::fs::metadata(&destination).is_ok_and(|metadata| metadata.len() == png.len() as u64);
+    let same_bytes_on_disk = std::fs::metadata(&destination)
+        .is_ok_and(|metadata| metadata.len() == png.len() as u64)
+        && std::fs::read(&destination).is_ok_and(|saved| saved == png);
     if same_bytes_on_disk {
         // Cleanup keeps the newest snapshots; the opened one must be among them.
         std::fs::set_times(
@@ -112,9 +113,24 @@ fn prune(root: &Path, current: &Path) {
     }
 }
 
-/// Returns the clipboard image as PNG, trying `PNG` (lossless alpha) before the bitmap formats.
+/// Closes the clipboard before converting, as no other program can use it while it is open.
 #[cfg(windows)]
 pub fn read_png() -> CommandResult<Vec<u8>> {
+    match copy_image()? {
+        CopiedImage::Png(png) => Ok(png),
+        CopiedImage::Bitmap(bmp) => bitmap_to_png(&bmp),
+    }
+}
+
+#[cfg(windows)]
+enum CopiedImage {
+    Png(Vec<u8>),
+    Bitmap(Vec<u8>),
+}
+
+/// Tries `PNG` (lossless alpha) before the bitmap formats.
+#[cfg(windows)]
+fn copy_image() -> CommandResult<CopiedImage> {
     use clipboard_win::{Clipboard, Getter, formats, raw};
 
     let _clip = Clipboard::new_attempts(10).context("Failed to open clipboard")?;
@@ -125,7 +141,7 @@ pub fn read_png() -> CommandResult<Vec<u8>> {
         let mut bytes = Vec::new();
         raw::get_vec(png_format.get(), &mut bytes).context("Failed to read PNG from clipboard")?;
         if !bytes.is_empty() {
-            return Ok(bytes);
+            return Ok(CopiedImage::Png(bytes));
         }
     }
 
@@ -133,9 +149,13 @@ pub fn read_png() -> CommandResult<Vec<u8>> {
     formats::Bitmap
         .read_clipboard(&mut bmp)
         .map_err(|_| CommandError::new(ErrorCode::ClipboardEmpty, "No image in the clipboard"))?;
+    Ok(CopiedImage::Bitmap(bmp))
+}
 
-    // The DIB header comes from another process, so decode under the shared limits.
-    let img = crate::utils::decode_bytes(&bmp)
+/// The DIB header comes from another process, so it is decoded under the shared limits.
+#[cfg(windows)]
+fn bitmap_to_png(bmp: &[u8]) -> CommandResult<Vec<u8>> {
+    let img = crate::utils::decode_bytes(bmp)
         .map_err(|e| CommandError::from(e).context("Failed to decode clipboard bitmap"))?;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)

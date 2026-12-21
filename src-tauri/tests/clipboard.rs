@@ -54,6 +54,23 @@ fn pasting_the_same_image_again_reuses_the_snapshot() {
 }
 
 #[test]
+fn a_snapshot_overwritten_with_other_bytes_of_the_same_length_is_written_again() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let bytes = png([10, 20, 30, 255]);
+    let first = rinva_lib::clipboard::save_at(&bytes, root.path()).expect("first paste");
+    let mut foreign = bytes.clone();
+    if let Some(last) = foreign.last_mut() {
+        *last ^= 1;
+    }
+    std::fs::write(&first.path, foreign).expect("overwrite snapshot");
+
+    let second = rinva_lib::clipboard::save_at(&bytes, root.path()).expect("second paste");
+
+    assert_eq!(first.path, second.path);
+    assert_eq!(std::fs::read(&second.path).expect("read snapshot"), bytes);
+}
+
+#[test]
 fn old_snapshots_are_swept_and_the_latest_one_stays() {
     let root = tempfile::tempdir().expect("tempdir");
 
