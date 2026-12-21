@@ -437,8 +437,8 @@ export interface PrintSettings extends PrintLayout {
 }
 
 /**
- * Settings that determine the sheet layout. The preview receives only these, so changing
- * the printer or grayscale does not recompute it.
+ * The preview receives only these and the printer resolution, so changing grayscale does not
+ * recompute it.
  */
 export interface PrintLayout {
     copies: number;
@@ -493,6 +493,27 @@ export async function getPrinters(): Promise<PrinterInfo[]> {
     return await invoke<PrinterInfo[]>('get_printers');
 }
 
+/** Dots per inch along each axis. */
+export interface PrinterDpi {
+    x: number;
+    y: number;
+}
+
+/** Resolution the printer uses for the sheet, which sets the "actual size" of an image. */
+export async function getPrinterDpi(
+    printerName: string,
+    orientation: string,
+    paperWidth: number,
+    paperHeight: number
+): Promise<PrinterDpi> {
+    return await invoke<PrinterDpi>('get_printer_dpi', {
+        printerName,
+        orientation,
+        paperWidth,
+        paperHeight
+    });
+}
+
 export interface PaperSize {
     widthMm: number;
     heightMm: number;
@@ -525,21 +546,23 @@ export interface PrintPreviewPage {
 
 /**
  * Sheet number `page` as printing would lay it out, using the same Rust layout code.
- * Only the images of this sheet are read.
+ * Only the images of this sheet are read. `dpi` is `null` when the printer has not told it.
  */
 export async function previewPrintPage(
     items: PrintItem[],
     layout: PrintLayout,
     paperWidth: number,
     paperHeight: number,
-    page: number
+    page: number,
+    dpi: PrinterDpi | null
 ): Promise<PrintPreviewPage> {
     return await invoke<PrintPreviewPage>('preview_print_page', {
         items,
         layout,
         paperWidth,
         paperHeight,
-        page
+        page,
+        dpi
     });
 }
 

@@ -3,8 +3,8 @@
 
 use super::pdf::PdfDocument;
 use super::{
-    CAPTION_FONT_MM, CellPreparer, PageMetrics, PrintBitmap, PrintItem, PrintSettings, Rect,
-    SheetLayout, caption_rect, page_grid, page_slots,
+    CAPTION_FONT_MM, CellPreparer, Density, PageMetrics, PrintBitmap, PrintItem, PrintSettings,
+    Rect, SheetLayout, caption_rect, device_rect, page_grid, page_slots,
 };
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use resvg::tiny_skia;
@@ -37,7 +37,7 @@ pub fn render_sheets(
     let grid = page_grid(page, &settings.layout)?;
     let caption_px = (CAPTION_FONT_MM / 25.4 * SHEET_DPI) as f32;
 
-    let mut cells = CellPreparer::new(items, settings, &grid);
+    let mut cells = CellPreparer::new(items, settings, &grid, Density::of_device(page));
     for slots in page_slots(items.len(), settings.layout.copies(), grid.cells.len()) {
         let mut sheet = tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
             CommandError::new(ErrorCode::PrintFailed, "Failed to allocate the sheet")
@@ -105,13 +105,14 @@ fn draw_bitmap(
     let source = tiny_skia::IntSize::from_wh(bitmap.width, bitmap.height)
         .and_then(|size| tiny_skia::Pixmap::from_vec(rgba, size))
         .ok_or_else(|| CommandError::new(ErrorCode::PrintFailed, "Invalid print bitmap"))?;
+    let dest = device_rect(layout);
     let transform = tiny_skia::Transform::from_row(
-        (layout.dest_w / f64::from(bitmap.width)) as f32,
+        dest.width as f32 / bitmap.width as f32,
         0.0,
         0.0,
-        (layout.dest_h / f64::from(bitmap.height)) as f32,
-        layout.dest_x as f32,
-        layout.dest_y as f32,
+        dest.height as f32 / bitmap.height as f32,
+        dest.x as f32,
+        dest.y as f32,
     );
     sheet.draw_pixmap(
         0,

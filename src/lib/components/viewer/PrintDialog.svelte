@@ -8,6 +8,7 @@
     import { toast } from '#lib/stores/toast.svelte.js';
     import {
         generateThumbnail,
+        getPrinterDpi,
         getPrinters,
         previewPrintPage,
         printImages
@@ -15,6 +16,7 @@
     import type {
         PaperSize,
         PrintCaption,
+        PrinterDpi,
         PrinterInfo,
         PrintItem,
         PrintLayout,
@@ -210,11 +212,31 @@
             : { width: size.w, height: size.h };
     });
 
+    /** Last resolution a printer answered with, `null` before the first answer. */
+    let printerDpi = $state.raw<PrinterDpi | null>(null);
+    let dpiRequest = 0;
+
+    /** Only these modes size the image by printer dots, and a remote printer answers slowly. */
+    const sizedByDots = $derived(effectiveScale === 'actual' || effectiveScale === 'custom');
+
+    $effect(() => {
+        if (!open || !sizedByDots || !selectedPrinter) return;
+        const request = ++dpiRequest;
+        getPrinterDpi(selectedPrinter, orientation, paper.width, paper.height).then(
+            (dpi) => {
+                if (request !== dpiRequest) return;
+                if (dpi.x !== printerDpi?.x || dpi.y !== printerDpi.y) printerDpi = dpi;
+            },
+            (e: unknown) => console.error('Printer resolution is unknown:', e)
+        );
+    });
+
     interface PreviewRequest {
         items: PrintItem[];
         layout: PrintLayout;
         paper: { width: number; height: number };
         page: number;
+        dpi: PrinterDpi | null;
     }
 
     /**
@@ -232,7 +254,8 @@
             left.items === right.items &&
             left.layout === right.layout &&
             left.paper === right.paper &&
-            left.page === right.page
+            left.page === right.page &&
+            left.dpi === right.dpi
         );
     }
 
@@ -254,7 +277,8 @@
                     request.layout,
                     request.paper.width,
                     request.paper.height,
-                    request.page
+                    request.page,
+                    request.dpi
                 );
                 if (queuedPreview || destroyed) continue;
                 latestPreview = { ...request, page: result.page };
@@ -275,7 +299,8 @@
     /** The Rust side computes the layout with the same code as printing. */
     $effect(() => {
         if (!open) return;
-        requestPreview({ items, layout, paper, page: pageIndex });
+        const dpi = sizedByDots ? printerDpi : null;
+        requestPreview({ items, layout, paper, page: pageIndex, dpi });
     });
 
     /**

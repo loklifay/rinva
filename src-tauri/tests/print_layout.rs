@@ -4,11 +4,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rinva_lib::commands::print::{
-    CaptionKind, PageMetrics, PrintItem, PrintLayout, PrintMargins, PrintSettings, Rect, SHEET_DPI,
+    CaptionKind, Density, DeviceRect, PageMetrics, Placement, PreviewPage, PrintItem, PrintLayout,
+    PrintMargins, PrintSettings, PrinterDpi, Rect, SHEET_DPI, SHEET_PRINTER, device_rect,
     format_exif_date, page_grid, page_slots, place_in_cell, prepare_bitmap, preview_page,
     render_sheets, resample_size, sheets_pdf,
 };
-use rinva_lib::error::ErrorCode;
+use rinva_lib::error::{CommandResult, ErrorCode};
 use std::path::Path;
 
 /// A4 at 300 dpi, 210 × 297 mm.
@@ -38,6 +39,25 @@ fn settings(rows: u32, columns: u32, orientation: &str) -> PrintLayout {
         auto_rotate: false,
         caption: CaptionKind::None,
     }
+}
+
+/// [`place_in_cell`] on a device with the density of [`A4`].
+fn place(
+    cell: Rect,
+    dimensions: (u32, u32),
+    settings: &PrintLayout,
+    single: bool,
+) -> CommandResult<Placement> {
+    place_in_cell(cell, dimensions, settings, single, Density::of_device(A4))
+}
+
+fn preview(
+    items: &[PrintItem],
+    layout: &PrintLayout,
+    paper: (f64, f64),
+    page: usize,
+) -> CommandResult<PreviewPage> {
+    preview_page(items, layout, paper.0, paper.1, page, SHEET_PRINTER)
 }
 
 fn job(layout: PrintLayout) -> PrintSettings {
@@ -135,7 +155,7 @@ fn auto_rotate_turns_a_landscape_photo_in_a_portrait_cell() {
         height: 1500.0,
     };
 
-    let placement = place_in_cell(cell, (3000, 2000), &rotating, true).expect("placement");
+    let placement = place(cell, (3000, 2000), &rotating, true).expect("placement");
 
     assert!(placement.rotated);
     assert!(close(placement.layout.dest_w, 1000.0));
@@ -152,7 +172,7 @@ fn without_auto_rotate_the_photo_keeps_its_orientation() {
     };
 
     let placement =
-        place_in_cell(cell, (3000, 2000), &settings(1, 1, "portrait"), true).expect("placement");
+        place(cell, (3000, 2000), &settings(1, 1, "portrait"), true).expect("placement");
 
     assert!(!placement.rotated);
     assert!(close(placement.layout.dest_w, 1000.0));
@@ -171,7 +191,7 @@ fn actual_size_in_a_grid_falls_back_to_fit() {
         height: 500.0,
     };
 
-    let placement = place_in_cell(cell, (4000, 2000), &actual, false).expect("placement");
+    let placement = place(cell, (4000, 2000), &actual, false).expect("placement");
 
     assert!(close(placement.layout.dest_w, 500.0));
     assert!(close(placement.layout.dest_x, 100.0));
@@ -198,8 +218,8 @@ fn raster_is_resampled_to_the_smaller_of_source_and_printer() {
     };
     let fit = settings(1, 1, "portrait");
 
-    let large = place_in_cell(cell, (6000, 4000), &fit, true).expect("large");
-    let small = place_in_cell(cell, (300, 200), &fit, true).expect("small");
+    let large = place(cell, (6000, 4000), &fit, true).expect("large");
+    let small = place(cell, (300, 200), &fit, true).expect("small");
 
     assert_eq!(resample_size(&large.layout), (600, 400));
     assert_eq!(resample_size(&small.layout), (300, 200));
@@ -218,8 +238,7 @@ fn prepared_bitmap_has_the_resampled_size_and_no_transparency() {
         400,
         image::Rgba([0, 0, 255, 0]),
     ));
-    let placement =
-        place_in_cell(cell, (600, 400), &settings(1, 1, "portrait"), true).expect("placement");
+    let placement = place(cell, (600, 400), &settings(1, 1, "portrait"), true).expect("placement");
 
     let bitmap = prepare_bitmap(image, &placement, false).expect("bitmap");
 
@@ -244,8 +263,7 @@ fn grayscale_keeps_transparent_pixels_white() {
             image::Rgba([0, 0, 0, 255])
         }
     }));
-    let placement =
-        place_in_cell(cell, (600, 400), &settings(1, 1, "portrait"), true).expect("placement");
+    let placement = place(cell, (600, 400), &settings(1, 1, "portrait"), true).expect("placement");
 
     let bitmap = prepare_bitmap(image, &placement, true).expect("bitmap");
 
@@ -300,14 +318,8 @@ fn sheet_places_photos_in_their_cells_with_captions() {
             .expect("pixel inside the sheet");
         [color.red(), color.green(), color.blue()]
     };
-    let preview = preview_page(
-        &print_items(&[&wide, &wide]),
-        &captioned.layout,
-        100.0,
-        150.0,
-        0,
-    )
-    .expect("preview");
+    let preview =
+        preview(&print_items(&[&wide, &wide]), &captioned.layout, paper, 0).expect("preview");
     let to_px = |mm: f64| mm / 25.4 * SHEET_DPI;
     for cell in &preview.cells {
         let center = pixel(
@@ -354,7 +366,7 @@ fn sheet_prints_the_requested_frame() {
     let mut items = print_items(&[&animation]);
     items[0].frame = 1;
     let layout = settings(1, 1, "portrait");
-    let preview = preview_page(&items, &layout, 100.0, 150.0, 0).expect("preview");
+    let preview = preview(&items, &layout, (100.0, 150.0), 0).expect("preview");
     let cell = preview.cells.first().expect("cell");
 
     let mut sheets = Vec::new();
@@ -437,12 +449,13 @@ fn preview_lays_out_selection_with_captions() {
     captioned.caption = CaptionKind::FileName;
     captioned.auto_rotate = true;
 
-    let page_count = preview_page(&items, &captioned, 200.0, 300.0, 0)
+    let paper = (200.0, 300.0);
+    let page_count = preview(&items, &captioned, paper, 0)
         .expect("preview")
         .page_count;
     let pages: Vec<_> = (0..page_count)
         .map(|page| {
-            preview_page(&items, &captioned, 200.0, 300.0, page)
+            preview(&items, &captioned, paper, page)
                 .expect("preview")
                 .cells
         })
@@ -493,7 +506,86 @@ fn preview_page_past_the_end_shows_the_last_sheet() {
     copied.copies = 3;
 
     let page =
-        preview_page(&print_items(&[&first, &second]), &copied, 200.0, 300.0, 9).expect("preview");
+        preview(&print_items(&[&first, &second]), &copied, (200.0, 300.0), 9).expect("preview");
 
     insta::assert_json_snapshot!(page);
+}
+
+/// The preview is in millimeters and GDI in dots of the printer, 10×15 cm paper here.
+#[test]
+fn preview_and_device_place_a_scaled_photo_alike() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("photo.png");
+    write_image(&photo, 600, 300);
+    let items = print_items(&[&photo]);
+    let paper = (100.0, 150.0);
+
+    for (dpi_x, dpi_y) in [(300.0, 300.0), (600.0, 600.0), (600.0, 300.0)] {
+        for percent in [50.0, 100.0] {
+            let mut scaled = settings(1, 1, "portrait");
+            scaled.scale_mode = "custom".to_string();
+            scaled.custom_scale = percent;
+            let device = PageMetrics {
+                width_px: paper.0 / 25.4 * dpi_x,
+                height_px: paper.1 / 25.4 * dpi_y,
+                dpi_x,
+                dpi_y,
+            };
+            let grid = page_grid(device, &scaled).expect("grid");
+            let printed = place_in_cell(
+                grid.cells[0],
+                (600, 300),
+                &scaled,
+                true,
+                Density::of_device(device),
+            )
+            .expect("placement")
+            .layout;
+            let dpi = PrinterDpi { x: dpi_x, y: dpi_y };
+            let shown = preview_page(&items, &scaled, paper.0, paper.1, 0, dpi).expect("preview");
+            let shown = shown.cells[0].image;
+
+            for (millimeters, dots, dpi) in [
+                (shown.x, printed.dest_x, dpi_x),
+                (shown.y, printed.dest_y, dpi_y),
+                (shown.width, printed.dest_w, dpi_x),
+                (shown.height, printed.dest_h, dpi_y),
+            ] {
+                assert!(
+                    close(millimeters / 25.4 * dpi, dots),
+                    "{percent}% at {dpi_x}×{dpi_y} dpi: {millimeters} mm against {dots} dots"
+                );
+            }
+            assert!(
+                close(shown.width, shown.height * 2.0),
+                "proportions on paper: {shown:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_strip_thinner_than_a_dot_is_still_printed() {
+    let mut custom = settings(1, 1, "portrait");
+    custom.scale_mode = "custom".to_string();
+    custom.custom_scale = 10.0;
+    for layout in [
+        settings(1, 1, "portrait"),
+        settings(2, 2, "portrait"),
+        custom,
+    ] {
+        let grid = page_grid(A4, &layout).expect("grid");
+        let single = grid.cells.len() == 1;
+        for dimensions in [(16_384, 1), (1, 16_384)] {
+            let placed = place(grid.cells[0], dimensions, &layout, single)
+                .expect("placement")
+                .layout;
+            let DeviceRect { width, height, .. } = device_rect(&placed);
+
+            assert_eq!(width.min(height), 1, "{dimensions:?}");
+            assert!(width.max(height) > 1000, "{dimensions:?}");
+            let (raster_width, raster_height) = resample_size(&placed);
+            assert!(raster_width <= width as u32 && raster_height <= height as u32);
+        }
+    }
 }

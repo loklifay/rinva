@@ -224,6 +224,7 @@ pub fn run() {
             save_designer_library,
             load_designer_library,
             get_printers,
+            get_printer_dpi,
             print_images,
             preview_print_page,
             encrypt_secret,

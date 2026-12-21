@@ -61,7 +61,7 @@ pub use image::{
 };
 pub use marks::{get_marks, get_marks_batch, set_mark};
 pub use metadata::{get_metadata, get_metadata_batch, set_metadata, update_metadata};
-pub use print::{get_printers, preview_print_page, print_images};
+pub use print::{get_printer_dpi, get_printers, preview_print_page, print_images};
 pub use project::{
     load_designer_library, load_designer_project, physical_memory_bytes, save_designer_library,
     save_designer_project,

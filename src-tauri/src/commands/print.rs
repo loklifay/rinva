@@ -166,6 +166,7 @@ fn prepare_item(
     frame: Rect,
     settings: &PrintSettings,
     single: bool,
+    density: Density,
 ) -> CommandResult<PreparedItem> {
     use image::GenericImageView;
 
@@ -173,7 +174,7 @@ fn prepare_item(
     let _page = crate::archive::hold_blocking(&item.path)?;
     let image = decode_for_print(item)?;
     let dimensions = image.dimensions();
-    let placement = place_in_cell(frame, dimensions, &settings.layout, single)?;
+    let placement = place_in_cell(frame, dimensions, &settings.layout, single, density)?;
     Ok(PreparedItem {
         index,
         dimensions,
@@ -188,15 +189,22 @@ struct CellPreparer<'a> {
     items: &'a [PrintItem],
     settings: &'a PrintSettings,
     single: bool,
+    density: Density,
     prepared: Option<PreparedItem>,
 }
 
 impl<'a> CellPreparer<'a> {
-    fn new(items: &'a [PrintItem], settings: &'a PrintSettings, grid: &PageGrid) -> Self {
+    fn new(
+        items: &'a [PrintItem],
+        settings: &'a PrintSettings,
+        grid: &PageGrid,
+        density: Density,
+    ) -> Self {
         Self {
             items,
             settings,
             single: grid.cells.len() == 1,
+            density,
             prepared: None,
         }
     }
@@ -221,13 +229,20 @@ impl<'a> CellPreparer<'a> {
                 frame,
                 self.settings,
                 self.single,
+                self.density,
             )?);
         }
         let Some(ready) = self.prepared.as_ref() else {
             return Ok(None);
         };
-        let layout =
-            place_in_cell(frame, ready.dimensions, &self.settings.layout, self.single)?.layout;
+        let layout = place_in_cell(
+            frame,
+            ready.dimensions,
+            &self.settings.layout,
+            self.single,
+            self.density,
+        )?
+        .layout;
         Ok(Some((ready, layout)))
     }
 }
@@ -346,8 +361,8 @@ mod win {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateDCW, CreateFontW,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
-        DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL,
+        CreateICW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+        DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL,
         GetDeviceCaps, HDC, HGDIOBJ, HORZRES, LOGPIXELSX, LOGPIXELSY, OUT_DEFAULT_PRECIS,
         PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, PROOF_QUALITY, SRCCOPY,
         SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT, VERTRES,
@@ -720,7 +735,7 @@ mod win {
 
     /// The preview's grid, with margins measured from the paper edge, moved into GDI
     /// coordinates. A margin narrower than the printer's unprintable edge grows to it.
-    fn device_grid(sheet: DeviceSheet, layout: &PrintLayout) -> CommandResult<PageGrid> {
+    fn device_grid(sheet: DeviceSheet, layout: &PrintLayout) -> CommandResult<(PageGrid, Density)> {
         let mm_x = |px: f64| px.max(0.0) / sheet.dpi_x * 25.4;
         let mm_y = |px: f64| px.max(0.0) / sheet.dpi_y * 25.4;
         let right = sheet.paper_width - sheet.offset_x - sheet.printable_width;
@@ -746,7 +761,69 @@ mod win {
             cell.x -= sheet.offset_x;
             cell.y -= sheet.offset_y;
         }
-        Ok(grid)
+        Ok((grid, Density::of_device(paper)))
+    }
+
+    enum ContextKind {
+        Printing,
+        /// Answers `GetDeviceCaps` only.
+        Information,
+    }
+
+    fn printer_context(
+        kind: ContextKind,
+        printer_name: &str,
+        orientation: &str,
+        paper_mm: (f64, f64),
+    ) -> CommandResult<HdcGuard> {
+        let winspool = to_wide("WINSPOOL");
+        let printer = to_wide(printer_name);
+        let devmode = devmode_for_sheet(printer_name, orientation, paper_mm);
+        let driver = PCWSTR(winspool.as_ptr());
+        let device = PCWSTR(printer.as_ptr());
+        let settings = devmode.as_ref().map(|buffer| buffer.as_ptr());
+
+        // SAFETY: `winspool` and `printer` are NUL-terminated, `devmode` is the aligned buffer
+        // from [`devmode_for_sheet`], and all three outlive the call, which keeps no pointer.
+        let dc = unsafe {
+            match kind {
+                ContextKind::Printing => CreateDCW(driver, device, PCWSTR::null(), settings),
+                ContextKind::Information => CreateICW(driver, device, PCWSTR::null(), settings),
+            }
+        };
+        if dc.is_invalid() {
+            return Err(CommandError::new(
+                ErrorCode::PrintFailed,
+                format!("No device context for printer '{printer_name}'"),
+            ));
+        }
+        Ok(HdcGuard(dc))
+    }
+
+    pub fn printer_dpi(
+        printer_name: &str,
+        orientation: &str,
+        paper_mm: (f64, f64),
+    ) -> CommandResult<PrinterDpi> {
+        let context = printer_context(
+            ContextKind::Information,
+            printer_name,
+            orientation,
+            paper_mm,
+        )?;
+        // SAFETY: the context is live while `context` is.
+        let dots = |index| unsafe { f64::from(GetDeviceCaps(Some(context.0), index)) };
+        let dpi = PrinterDpi {
+            x: dots(LOGPIXELSX),
+            y: dots(LOGPIXELSY),
+        };
+        if dpi.x <= 0.0 || dpi.y <= 0.0 {
+            return Err(CommandError::new(
+                ErrorCode::PrintFailed,
+                format!("Printer '{printer_name}' reports no resolution"),
+            ));
+        }
+        Ok(dpi)
     }
 
     /// `paper_mm` is in the printed orientation, as for the preview.
@@ -755,34 +832,15 @@ mod win {
         settings: &PrintSettings,
         paper_mm: (f64, f64),
     ) -> CommandResult<Option<PaperSize>> {
-        let winspool = to_wide("WINSPOOL");
-        let printer = to_wide(&settings.printer_name);
-        let devmode = devmode_for_sheet(
+        let context = printer_context(
+            ContextKind::Printing,
             &settings.printer_name,
             &settings.layout.orientation,
             paper_mm,
-        );
+        )?;
+        let dc = context.0;
 
-        // SAFETY: `winspool` and `printer` are NUL-terminated and outlive the function; `devmode`
-        // is the aligned buffer from [`devmode_for_sheet`] and is alive throughout.
-        // `HdcGuard` releases the device context on every exit path.
-        let dc = unsafe {
-            CreateDCW(
-                PCWSTR(winspool.as_ptr()),
-                PCWSTR(printer.as_ptr()),
-                PCWSTR::null(),
-                devmode.as_ref().map(|b| b.as_ptr()),
-            )
-        };
-        if dc.is_invalid() {
-            return Err(CommandError::new(
-                ErrorCode::PrintFailed,
-                format!("CreateDCW failed for printer '{}'", settings.printer_name),
-            ));
-        }
-        let _dc_guard = HdcGuard(dc);
-
-        // SAFETY: the device context was just created and is live.
+        // SAFETY: the context is live while `context` is.
         let (sheet, reports_paper) = unsafe {
             let caps = |index| f64::from(GetDeviceCaps(Some(dc), index));
             let (printable_width, printable_height) = (caps(HORZRES), caps(VERTRES));
@@ -811,7 +869,7 @@ mod win {
                 substituted_paper(paper_mm, printed)
             })
             .flatten();
-        let grid = device_grid(sheet, &settings.layout)?;
+        let (grid, density) = device_grid(sheet, &settings.layout)?;
         let pages = page_slots(items.len(), settings.layout.copies(), grid.cells.len());
         let caption_font = (CAPTION_FONT_MM / 25.4 * sheet.dpi_y).round() as i32;
 
@@ -831,7 +889,7 @@ mod win {
             ));
         }
 
-        let mut cells = CellPreparer::new(items, settings, &grid);
+        let mut cells = CellPreparer::new(items, settings, &grid, density);
         for slots in pages {
             // SAFETY: the document is started on a live context.
             if unsafe { StartPage(dc) } <= 0 {
@@ -847,6 +905,7 @@ mod win {
                     continue;
                 };
                 let bitmap = &ready.bitmap;
+                let dest = device_rect(&layout);
 
                 // A negative `biHeight` declares a top-down DIB, matching the buffer.
                 let bmi = BITMAPINFO {
@@ -871,10 +930,10 @@ mod win {
                 let result = unsafe {
                     StretchDIBits(
                         dc,
-                        layout.dest_x as i32,
-                        layout.dest_y as i32,
-                        layout.dest_w as i32,
-                        layout.dest_h as i32,
+                        dest.x,
+                        dest.y,
+                        dest.width,
+                        dest.height,
                         0,
                         0,
                         bitmap.width as i32,
@@ -991,7 +1050,7 @@ mod win {
         fn margins_are_measured_from_the_paper_edge() {
             let margin = 10.0 / 25.4 * 300.0;
 
-            let grid = device_grid(SHEET, &single_cell(10.0)).expect("grid");
+            let (grid, _) = device_grid(SHEET, &single_cell(10.0)).expect("grid");
 
             let cell = grid.cells[0];
             assert!(close(cell.x, margin - 50.0), "{cell:?}");
@@ -1002,7 +1061,7 @@ mod win {
 
         #[test]
         fn margins_narrower_than_the_unprintable_edge_grow_to_it() {
-            let grid = device_grid(SHEET, &single_cell(0.0)).expect("grid");
+            let (grid, _) = device_grid(SHEET, &single_cell(0.0)).expect("grid");
 
             let cell = grid.cells[0];
             assert!(close(cell.x, 0.0), "{cell:?}");
@@ -1110,6 +1169,28 @@ pub async fn get_printers() -> CommandResult<Vec<PrinterInfo>> {
     .await?
 }
 
+/// Resolution the printer uses for the sheet, which sets "actual size" in the preview.
+#[tauri::command]
+pub async fn get_printer_dpi(
+    printer_name: String,
+    orientation: String,
+    paper_width: f64,
+    paper_height: f64,
+) -> CommandResult<PrinterDpi> {
+    crate::blocking::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            win::printer_dpi(&printer_name, &orientation, (paper_width, paper_height))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (printer_name, orientation, paper_width, paper_height);
+            Ok(SHEET_PRINTER)
+        }
+    })
+    .await?
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaperSize {
@@ -1142,6 +1223,78 @@ pub struct PageMetrics {
     pub height_px: f64,
     pub dpi_x: f64,
     pub dpi_y: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PrinterDpi {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Resolution of the sheets rendered for `lp`.
+pub const SHEET_PRINTER: PrinterDpi = PrinterDpi {
+    x: SHEET_DPI,
+    y: SHEET_DPI,
+};
+
+impl PrinterDpi {
+    /// Image pixels per inch at "actual size": one printer dot each, the larger dot on a printer
+    /// with unequal axes, so that no pixel is lost.
+    fn actual_size(self) -> f64 {
+        self.x.min(self.y)
+    }
+}
+
+/// Layout units per inch along each axis, and image pixels per inch at "actual size".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Density {
+    pub x: f64,
+    pub y: f64,
+    pub actual_size: f64,
+}
+
+impl Density {
+    /// Layout units are the dots of the device itself.
+    pub fn of_device(page: PageMetrics) -> Self {
+        let dpi = PrinterDpi {
+            x: page.dpi_x,
+            y: page.dpi_y,
+        };
+        Self {
+            x: dpi.x,
+            y: dpi.y,
+            actual_size: dpi.actual_size(),
+        }
+    }
+
+    /// Layout units are millimeters of a sheet meant for a printer of `dpi`.
+    pub fn of_millimeters(dpi: PrinterDpi) -> Self {
+        Self {
+            x: 25.4,
+            y: 25.4,
+            actual_size: dpi.actual_size(),
+        }
+    }
+
+    /// Vertical layout units per horizontal one. One for a device that reports no density.
+    fn vertical_per_horizontal(self) -> f64 {
+        let ratio = self.y / self.x;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            1.0
+        }
+    }
+
+    /// Horizontal layout units per image pixel at "actual size".
+    fn actual_scale(self) -> f64 {
+        let scale = self.x / self.actual_size;
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -1178,6 +1331,26 @@ pub struct Placement {
 pub struct PageGrid {
     pub cells: Vec<Rect>,
     pub caption_height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// [`SheetLayout`] destination rounded for a device. A strip thinner than a dot keeps one dot,
+/// since a zero side prints nothing. The size is not below [`resample_size`].
+pub fn device_rect(layout: &SheetLayout) -> DeviceRect {
+    let side = |length: f64| (length.round() as i32).max(1);
+    DeviceRect {
+        x: layout.dest_x.round() as i32,
+        y: layout.dest_y.round() as i32,
+        width: side(layout.dest_w),
+        height: side(layout.dest_h),
+    }
 }
 
 /// Splits the sheet into cells. The dialog preview uses the same layout, so it matches the
@@ -1236,13 +1409,15 @@ pub fn page_grid(page: PageMetrics, settings: &PrintLayout) -> CommandResult<Pag
     })
 }
 
-/// "Actual size" and "custom scale" apply only to a single-cell sheet; in a grid, as for an
-/// unknown mode, the image fits. Auto-rotation applies only to "fit" and "fill".
+/// "Actual size" and "custom scale" apply only to a single-cell sheet, auto-rotation only to "fit"
+/// and "fill". In a grid or an unknown mode the image fits. Proportions are kept on paper, not in
+/// device pixels.
 pub fn place_in_cell(
     frame: Rect,
     (image_width, image_height): (u32, u32),
     settings: &PrintLayout,
     single: bool,
+    density: Density,
 ) -> CommandResult<Placement> {
     if image_width == 0 || image_height == 0 {
         return Err(CommandError::new(
@@ -1256,20 +1431,23 @@ pub fn place_in_cell(
         "actual" | "custom" if single => settings.scale_mode.as_str(),
         _ => "fit",
     };
+    let vertical = density.vertical_per_horizontal();
+    let frame_width = frame.width * vertical;
     let rotated = settings.auto_rotate
         && matches!(mode, "fit" | "fill")
         && image_width != image_height
-        && frame.width != frame.height
-        && (image_width > image_height) != (frame.width > frame.height);
+        && frame_width != frame.height
+        && (image_width > image_height) != (frame_width > frame.height);
     let (img_w, img_h) = if rotated {
         (f64::from(image_height), f64::from(image_width))
     } else {
         (f64::from(image_width), f64::from(image_height))
     };
+    let scaled = |scale: f64| (img_w * scale, img_h * vertical * scale);
 
-    let (src_x, src_y, src_w, src_h, dest_w, dest_h) = match mode {
+    let (src_x, src_y, src_w, src_h, (dest_w, dest_h)) = match mode {
         "fill" => {
-            let target_aspect = frame.width / frame.height;
+            let target_aspect = frame_width / frame.height;
             let img_aspect = img_w / img_h;
             let (sx, sy, sw, sh) = if img_aspect > target_aspect {
                 let new_w = img_h * target_aspect;
@@ -1278,16 +1456,16 @@ pub fn place_in_cell(
                 let new_h = img_w / target_aspect;
                 (0.0, (img_h - new_h) / 2.0, img_w, new_h)
             };
-            (sx, sy, sw, sh, frame.width, frame.height)
+            (sx, sy, sw, sh, (frame.width, frame.height))
         }
-        "actual" => (0.0, 0.0, img_w, img_h, img_w, img_h),
+        "actual" => (0.0, 0.0, img_w, img_h, scaled(density.actual_scale())),
         "custom" => {
-            let s = settings.custom_scale_factor();
-            (0.0, 0.0, img_w, img_h, img_w * s, img_h * s)
+            let scale = density.actual_scale() * settings.custom_scale_factor();
+            (0.0, 0.0, img_w, img_h, scaled(scale))
         }
         _ => {
-            let scale = (frame.width / img_w).min(frame.height / img_h);
-            (0.0, 0.0, img_w, img_h, img_w * scale, img_h * scale)
+            let scale = (frame.width / img_w).min(frame.height / (img_h * vertical));
+            (0.0, 0.0, img_w, img_h, scaled(scale))
         }
     };
 
@@ -1327,7 +1505,8 @@ pub(crate) fn sheet_layout(
         .first()
         .copied()
         .ok_or_else(|| CommandError::new(ErrorCode::MarginsTooLarge, "Page has no cells"))?;
-    Ok(place_in_cell(frame, dimensions, settings, grid.cells.len() == 1)?.layout)
+    let density = Density::of_device(page);
+    Ok(place_in_cell(frame, dimensions, settings, grid.cells.len() == 1, density)?.layout)
 }
 
 /// Caption band right under the image, as wide as the cell.
@@ -1461,7 +1640,13 @@ impl PreviewPlan {
     }
 
     /// An unreadable image leaves its cell empty; the print reports the failure.
-    fn lay_out(self, items: &[PrintItem], layout: &PrintLayout) -> CommandResult<PreviewPage> {
+    fn lay_out(
+        self,
+        items: &[PrintItem],
+        layout: &PrintLayout,
+        dpi: PrinterDpi,
+    ) -> CommandResult<PreviewPage> {
+        let density = Density::of_millimeters(dpi);
         let single = self.grid.cells.len() == 1;
         let first = self.first_item();
         let facts: Vec<_> = self
@@ -1480,7 +1665,7 @@ impl PreviewPlan {
             else {
                 continue;
             };
-            let placement = place_in_cell(frame, *size, layout, single)?;
+            let placement = place_in_cell(frame, *size, layout, single, density)?;
             let placed = placement.layout;
             cells.push(PreviewCell {
                 item: index,
@@ -1506,19 +1691,21 @@ impl PreviewPlan {
     }
 }
 
-/// Preview of sheet `page` with the print's [`page_grid`] and [`place_in_cell`]; sizes and
-/// captions are read only for this sheet's images.
+/// Follows the print's [`page_grid`] and [`place_in_cell`]. Sizes and captions are read only for
+/// the images of sheet `page`. `dpi` is that of the printer.
 pub fn preview_page(
     items: &[PrintItem],
     layout: &PrintLayout,
     paper_width_mm: f64,
     paper_height_mm: f64,
     page: usize,
+    dpi: PrinterDpi,
 ) -> CommandResult<PreviewPage> {
     PreviewPlan::new(items.len(), layout, paper_width_mm, paper_height_mm, page)?
-        .lay_out(items, layout)
+        .lay_out(items, layout, dpi)
 }
 
+/// Without `dpi`, "actual size" is shown for a [`SHEET_PRINTER`].
 #[tauri::command]
 pub async fn preview_print_page(
     items: Vec<PrintItem>,
@@ -1526,12 +1713,14 @@ pub async fn preview_print_page(
     paper_width: f64,
     paper_height: f64,
     page: usize,
+    dpi: Option<PrinterDpi>,
 ) -> CommandResult<PreviewPage> {
     let plan = PreviewPlan::new(items.len(), &layout, paper_width, paper_height, page)?;
     for item in plan.items(&items) {
         crate::archive::ensure_ready(&item.path).await?;
     }
-    crate::blocking::spawn(move || plan.lay_out(&items, &layout)).await?
+    let dpi = dpi.unwrap_or(SHEET_PRINTER);
+    crate::blocking::spawn(move || plan.lay_out(&items, &layout, dpi)).await?
 }
 
 /// GDI lays out the sheet the driver confirms, `lp` gets pre-rendered sheets ([`sheets_pdf`]).
@@ -1789,6 +1978,34 @@ mod layout_tests {
 
         assert!(close(layout.dest_x, margin));
         assert!(close(layout.dest_y, margin));
+    }
+
+    /// 600×300 dpi: a cell of 2×2 inches has twice as many dots across.
+    #[test]
+    fn unequal_axes_keep_the_proportions_on_paper() {
+        let page = PageMetrics {
+            width_px: 1200.0,
+            height_px: 600.0,
+            dpi_x: 600.0,
+            dpi_y: 300.0,
+        };
+        let layout = |dimensions, mode| {
+            let mut settings = settings(mode, 0.0, true);
+            settings.auto_rotate = true;
+            sheet_layout(page, dimensions, &settings).expect("layout")
+        };
+
+        let square = layout((500, 500), "fit");
+        assert!(close(square.dest_w, 1200.0) && close(square.dest_h, 600.0));
+
+        let filled = layout((500, 500), "fill");
+        assert!(close(filled.src_w, 500.0) && close(filled.src_h, 500.0));
+
+        let wide = layout((400, 200), "fit");
+        assert!(close(wide.dest_w, 1200.0) && close(wide.dest_h, 300.0));
+
+        let actual = layout((300, 300), "actual");
+        assert!(close(actual.dest_w, 600.0) && close(actual.dest_h, 300.0));
     }
 
     /// Dot-matrix and roll printers can have different density per axis.

@@ -41,8 +41,11 @@ const mockPrint = vi.fn();
 
 const mockPrinters = vi.fn();
 
+const mockDpi = vi.fn((..._args: unknown[]) => Promise.resolve({ x: 600, y: 600 }));
+
 vi.mock('#lib/services/tauri/index.js', () => ({
     getPrinters: () => mockPrinters(),
+    getPrinterDpi: (...args: unknown[]) => mockDpi(...args),
     previewPrintPage: (...args: unknown[]) => mockPreview(...args),
     generateThumbnail: (path: string) =>
         new Promise((resolve) => thumbnails.push({ path, resolve })),
@@ -213,6 +216,28 @@ describe('print preview', () => {
         await vi.waitFor(() => expect(mockToast.warning).toHaveBeenCalledTimes(1));
         expect(mockToast.warning).toHaveBeenCalledWith('print.paperSubstituted');
         expect(mockToast.success).not.toHaveBeenCalled();
+    });
+
+    it('actual size is previewed at the resolution of the printer', async () => {
+        Element.prototype.scrollIntoView = vi.fn();
+        await open();
+        await answer(0, 0, 3);
+        await vi.waitFor(() => expect(button('print.printButton').disabled).toBe(false));
+        expect(mockDpi).not.toHaveBeenCalled();
+
+        const scale = document.querySelector<HTMLElement>('[aria-label="print.scale"]');
+        scale?.click();
+        flushSync();
+        Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+            .find((option) => option.textContent?.trim() === 'print.actual')
+            ?.click();
+        flushSync();
+        await vi.waitFor(() => expect(mockPreview).toHaveBeenCalledTimes(2));
+        await answer(1, 0, 3);
+
+        await vi.waitFor(() => expect(mockPreview).toHaveBeenCalledTimes(3));
+        expect(mockDpi).toHaveBeenCalledWith('Office', 'portrait', 210, 297);
+        expect(mockPreview.mock.calls[2][5]).toEqual({ x: 600, y: 600 });
     });
 
     it('a reopened dialog prints only to a printer from its own list', async () => {
