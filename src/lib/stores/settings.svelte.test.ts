@@ -206,7 +206,11 @@ describe('settingsStore', () => {
         // which jsdom lacks.
         beforeEach(() => {
             languageCalls.length = 0;
-            vi.stubGlobal('matchMedia', () => ({ matches: false }));
+            vi.stubGlobal('matchMedia', () => ({
+                matches: false,
+                addEventListener: () => {},
+                removeEventListener: () => {}
+            }));
         });
 
         afterEach(() => {
@@ -244,6 +248,30 @@ describe('settingsStore', () => {
             expect(languageCalls).toEqual(['locale:ru', 'tray:false']);
             expect(setSvgExplorerThumbnailsMock).toHaveBeenCalledWith(true);
         });
+    });
+
+    it('the interface follows the system theme only while the setting is "system"', () => {
+        const system = Object.assign(new EventTarget(), { matches: false });
+        vi.stubGlobal('matchMedia', () => system);
+        const shown = () => document.documentElement.getAttribute('data-theme');
+        const switchSystem = (dark: boolean) => {
+            system.matches = dark;
+            system.dispatchEvent(new Event('change'));
+        };
+
+        settingsStore.setTheme('system');
+        switchSystem(true);
+        expect(shown()).toBe('dark');
+
+        settingsStore.setTheme('light');
+        switchSystem(false);
+        switchSystem(true);
+        expect(shown()).toBe('light');
+
+        settingsStore.setTheme('system');
+        switchSystem(false);
+        expect(shown()).toBe('light');
+        vi.unstubAllGlobals();
     });
 
     it('setGalleryScale clamps values', () => {
@@ -506,7 +534,11 @@ describe('deferred settings saving', () => {
 
     describe('import', () => {
         beforeEach(() => {
-            vi.stubGlobal('matchMedia', () => ({ matches: false }));
+            vi.stubGlobal('matchMedia', () => ({
+                matches: false,
+                addEventListener: () => {},
+                removeEventListener: () => {}
+            }));
             saveSettingsMock.mockClear();
             importSettingsMock.mockClear();
         });
