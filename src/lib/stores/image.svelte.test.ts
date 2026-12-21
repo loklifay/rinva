@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockLoadImage = vi.fn();
 const mockLoadImagesBatch = vi.fn();
@@ -355,9 +355,93 @@ describe('imageStore', () => {
                 expect(imageStore.shows('C:\\photos\\a.png')).toBe(false);
                 expect(imageStore.shows('C:\\photos\\b.png')).toBe(false);
             });
+
+            it('a frame being reread does not belong to the changed file yet', async () => {
+                const reread = deferred<ReturnType<typeof frame>>();
+                mockLoadImage.mockReturnValueOnce(reread.promise);
+
+                imageStore.contentChanged('C:\\photos\\a.png');
+                expect(imageStore.shows('C:\\photos\\a.png')).toBe(false);
+
+                reread.resolve(frame('asset:a'));
+                await vi.waitFor(() => expect(imageStore.shows('C:\\photos\\a.png')).toBe(true));
+                expect(imageStore.state.rotation).toBe(0);
+            });
+        });
+
+        describe('writing the shown view into its file', () => {
+            const path = 'C:\\photos\\a.png';
+            let stop: () => void;
+
+            beforeEach(async () => {
+                mockLoadImage.mockResolvedValue(frame('asset:a'));
+                await imageStore.load(path);
+                mockLoadImage.mockClear();
+                stop = () => {};
+            });
+
+            afterEach(() => stop());
+
+            it('the view cannot be applied again until the written file is reread', async () => {
+                const write = deferred<string>();
+                const reread = deferred<ReturnType<typeof frame>>();
+                mockLoadImage.mockReturnValueOnce(reread.promise);
+
+                const writing = imageStore.writeFrom(path, () => write.promise);
+                expect(imageStore.shows(path)).toBe(false);
+                write.resolve(path);
+                await writing;
+                expect(imageStore.shows(path)).toBe(false);
+
+                reread.resolve(frame('asset:a'));
+                await vi.waitFor(() => expect(imageStore.shows(path)).toBe(true));
+            });
+
+            it('a reread the gallery already requested is not repeated', async () => {
+                const { onOwnWrites, reportOwnWrites } =
+                    await import('#lib/services/own-writes.js');
+                stop = onOwnWrites(async (paths) => {
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+                    for (const written of paths) imageStore.contentChanged(written);
+                });
+
+                await imageStore.writeFrom(path, async () => {
+                    reportOwnWrites([path]);
+                    return path;
+                });
+
+                expect(mockLoadImage).toHaveBeenCalledTimes(1);
+            });
+
+            it('a failed write and a copy leave the shown frame to its file', async () => {
+                await expect(
+                    imageStore.writeFrom(path, () => Promise.reject(new Error('disk full')))
+                ).rejects.toThrow('disk full');
+                expect(imageStore.shows(path)).toBe(true);
+
+                await imageStore.writeFrom(path, async () => 'C:\\photos\\a_crop.png');
+                expect(imageStore.shows(path)).toBe(true);
+                expect(mockLoadImage).not.toHaveBeenCalled();
+            });
         });
 
         describe('a frame the WebView cannot decode', () => {
+            it('a late failure does not cancel the load of the next file', async () => {
+                mockLoadImage.mockResolvedValueOnce(frame('asset:a'));
+                await imageStore.load('C:\\photos\\a.png');
+                const next = deferred<ReturnType<typeof frame>>();
+                mockLoadImage.mockReturnValueOnce(next.promise);
+
+                const loading = imageStore.load('C:\\photos\\b.png');
+                imageStore.setDecodeError('asset:a', 'decode failed');
+                next.resolve(frame('asset:b'));
+                await loading;
+
+                expect(mockLoadImage).toHaveBeenCalledTimes(2);
+                expect(imageStore.state.data).toBe('asset:b');
+                expect(imageStore.state.error).toBeNull();
+            });
+
             it('a missing or damaged cached frame is rebuilt once', async () => {
                 mockLoadImage
                     .mockResolvedValueOnce(frame('rendered-1'))

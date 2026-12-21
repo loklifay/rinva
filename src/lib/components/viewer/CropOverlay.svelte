@@ -27,6 +27,8 @@
     interface Props {
         geometry: ViewportGeometry;
         active?: boolean;
+        /** The file the frame belongs to, `null` while it is being replaced, which blocks apply. */
+        source: string | null;
         /**
          * Displayed frame once loaded; `null` while loading, when the grid keeps its previous
          * color.
@@ -47,6 +49,7 @@
     let {
         geometry,
         active = false,
+        source,
         frame = null,
         straightenAngle = $bindable(0),
         onApply,
@@ -490,6 +493,7 @@
 
     /** Without a box, a straightened frame is saved whole as the entire inscribed rectangle. */
     function handleApply() {
+        if (!canApply) return;
         if (hasSelection) {
             const [x, width] = pixelBox(selectionX, selectionWidth, imageWidth);
             const [y, height] = pixelBox(selectionY, selectionHeight, imageHeight);
@@ -563,6 +567,22 @@
         };
     }
 
+    /** The frame the box is measured in. A box from another one is dropped with its gesture. */
+    let measuredFrame = '';
+
+    $effect(() => {
+        if (source === null) return;
+        const current = `${source}|${imageWidth}x${imageHeight}`;
+        if (current === measuredFrame) return;
+        measuredFrame = current;
+        isDragging = false;
+        isResizing = false;
+        resizeHandle = null;
+        line = null;
+        endGesture();
+        resetSelection();
+    });
+
     $effect(() => {
         if (!active) {
             resetSelection();
@@ -573,7 +593,7 @@
     });
 
     let hasSelection = $derived(selectionWidth > 5 && selectionHeight > 5);
-    let canApply = $derived(hasSelection || straightenAngle !== 0);
+    let canApply = $derived(source !== null && (hasSelection || straightenAngle !== 0));
     let screenBounds = $derived(
         getScreenBounds(selectionX, selectionY, selectionWidth, selectionHeight)
     );

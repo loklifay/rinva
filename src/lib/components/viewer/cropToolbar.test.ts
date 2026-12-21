@@ -39,7 +39,7 @@ vi.mock('#lib/i18n/index.js', () => ({
     }
 }));
 
-import CropOverlay from './CropOverlay.svelte';
+import Fixture from './cropOverlay.fixture.svelte';
 
 describe('crop toolbar', () => {
     let target: HTMLElement;
@@ -57,25 +57,28 @@ describe('crop toolbar', () => {
     });
 
     function render(onApply?: (...box: number[]) => void, zoom = 1) {
-        instance = mount(CropOverlay, {
-            target,
-            props: {
-                onApply,
-                geometry: {
-                    imageWidth: 400,
-                    imageHeight: 300,
-                    containerWidth: 800,
-                    containerHeight: 600,
-                    containerLeft: 0,
-                    containerTop: 0,
-                    fitMode: 'contain',
-                    zoom,
-                    panX: 0,
-                    panY: 0
-                },
-                active: true
+        instance = mount(Fixture, { target, props: { onApply, zoom } });
+        flushSync();
+    }
+
+    function show(source: string | null, width?: number, height?: number) {
+        (
+            instance as unknown as {
+                show(source: string | null, width?: number, height?: number): void;
             }
-        });
+        ).show(source, width, height);
+        flushSync();
+    }
+
+    function selectWhole() {
+        (target.querySelector('button[aria-label="crop.selectWhole"]') as HTMLElement).click();
+        flushSync();
+    }
+
+    function press(key: string, modifiers: KeyboardEventInit = {}) {
+        target
+            .querySelector('.crop-overlay')
+            ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...modifiers }));
         flushSync();
     }
 
@@ -188,6 +191,48 @@ describe('crop toolbar', () => {
         expect(document.activeElement).toBe(area);
         expect(event.defaultPrevented).toBe(true);
         expect(onApply).toHaveBeenCalledWith(0, 0, 399, 300, 0);
+    });
+
+    it('a box from the previous frame is not applied while the next file loads', () => {
+        const onApply = vi.fn();
+        render(onApply);
+        selectWhole();
+
+        show(null);
+        press('Enter');
+
+        expect(
+            target.querySelector<HTMLButtonElement>('button[aria-label="crop.apply"]')?.disabled
+        ).toBe(true);
+        expect(onApply).not.toHaveBeenCalled();
+    });
+
+    it('the box belongs to one frame and is dropped with it', () => {
+        const onApply = vi.fn();
+        render(onApply);
+
+        for (const [source, width, height] of [
+            ['C:/photos/b.jpg', 400, 300],
+            ['C:/photos/b.jpg', 300, 400]
+        ] as const) {
+            selectWhole();
+            show(null);
+            show(source, width, height);
+            expect(target.querySelector('.selection-box')).toBeNull();
+        }
+        press('Enter');
+
+        expect(onApply).not.toHaveBeenCalled();
+    });
+
+    it('a refused write keeps the box', () => {
+        render();
+        selectWhole();
+
+        show(null);
+        show('C:/photos/a.jpg');
+
+        expect(target.querySelector('.selection-box')).not.toBeNull();
     });
 
     it('Home returns the toolbar to its default position', () => {

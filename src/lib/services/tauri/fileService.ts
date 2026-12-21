@@ -364,6 +364,38 @@ export async function resizeImage(
     reportOwnWrites([destPath]);
 }
 
+export interface CropRegion {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    /** Degrees clockwise the frame is straightened by before the crop. */
+    straightenAngle: number;
+}
+
+/** Returns the written path. Without `destPath` it is a free sibling name. */
+export async function cropImage(
+    path: string,
+    region: CropRegion,
+    shown: ShownFrame,
+    destPath: string | null
+): Promise<string> {
+    const { straightenAngle, ...box } = region;
+    const saved = await invoke<string>('crop_image', {
+        path,
+        ...box,
+        rotation: shown.rotation ?? 0,
+        flipHorizontal: shown.flipHorizontal ?? false,
+        flipVertical: shown.flipVertical ?? false,
+        invert: shown.invert ?? false,
+        destPath,
+        frame: shown.frame ?? 0,
+        straighten: straightenAngle === 0 ? null : straightenAngle
+    });
+    reportOwnWrites([saved]);
+    return saved;
+}
+
 export async function openInExplorer(path: string): Promise<void> {
     return await invoke('open_in_explorer', { path });
 }

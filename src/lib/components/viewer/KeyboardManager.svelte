@@ -102,6 +102,7 @@
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
         const path = currentImage.path;
+        if (imageStore.isBeingWritten(path)) return;
         const view = viewOf(path);
 
         if (view.rotation === 0 && !view.flipHorizontal && !view.flipVertical && !view.inverted) {
@@ -110,18 +111,19 @@
         }
 
         try {
-            await saveImageAs(
-                path,
-                path,
-                'overwrite',
-                view.rotation,
-                view.flipHorizontal,
-                view.flipVertical,
-                view.inverted,
-                view.frameIndex
-            );
-            // Rereads the file only while it is still shown: the WebView keeps a cached version.
-            imageStore.contentChanged(path);
+            await imageStore.writeFrom(path, async () => {
+                await saveImageAs(
+                    path,
+                    path,
+                    'overwrite',
+                    view.rotation,
+                    view.flipHorizontal,
+                    view.flipVertical,
+                    view.inverted,
+                    view.frameIndex
+                );
+                return path;
+            });
             toast.success($t('toast.imageSaved'));
         } catch (e) {
             toast.error(`${$t('toast.saveFailed')}: ${errorText(e)}`);
@@ -143,10 +145,8 @@
 
             if (destination) {
                 onFileOperationProgress(true);
-                const saved = await writeResolvingConflict(
-                    source,
-                    destination,
-                    (target, existing) =>
+                const saved = await imageStore.writeFrom(source, () =>
+                    writeResolvingConflict(source, destination, (target, existing) =>
                         saveImageAs(
                             source,
                             target,
@@ -157,6 +157,7 @@
                             view.inverted,
                             view.frameIndex
                         )
+                    )
                 );
                 if (saved) toast.success($t('toast.imageSaved'));
             }

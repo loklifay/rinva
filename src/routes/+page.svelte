@@ -25,6 +25,7 @@
     import { errorText } from '#lib/errors.js';
     import { copyPathWithToast } from '#lib/services/file-actions.js';
     import {
+        cropImage,
         setWindowSeeThrough,
         setWindowFullscreen,
         toggleWindowMaximize,
@@ -616,38 +617,27 @@
         straightenAngle: number
     ) {
         const currentImage = galleryStore.currentImage;
-        if (!currentImage) return;
+        if (!currentImage || !imageStore.shows(currentImage.path)) return;
+        const path = currentImage.path;
         const { rotation, flipHorizontal, flipVertical, inverted, frameIndex } = imageStore.state;
         busy = { label: $t('toast.cropping') };
         try {
-            const path = currentImage.path;
-            // Crop has no undo; without destPath the backend writes a sibling copy.
+            // Crop has no undo. Without a destination the backend writes a sibling copy.
             const destPath = settingsStore.state.crop?.overwriteOriginal ? path : null;
-            const { invoke } = await import('@tauri-apps/api/core');
-            const savedPath = await invoke<string>('crop_image', {
-                path,
-                x,
-                y,
-                width,
-                height,
-                rotation,
-                flipHorizontal,
-                flipVertical,
-                invert: inverted,
-                destPath,
-                frame: frameIndex,
-                straighten: straightenAngle === 0 ? null : straightenAngle
-            });
-
-            imageStore.invalidateCache(savedPath);
-            await galleryStore.syncDirectory([savedPath]);
+            const savedPath = await imageStore.writeFrom(path, () =>
+                cropImage(
+                    path,
+                    { x, y, width, height, straightenAngle },
+                    { rotation, flipHorizontal, flipVertical, invert: inverted, frame: frameIndex },
+                    destPath
+                )
+            );
             cropActive = false;
 
             if (savedPath === path) {
-                // Rereads the file only while it is still shown.
-                imageStore.contentChanged(path);
                 toast.success($t('toast.imageCropped'));
             } else {
+                imageStore.invalidateCache(savedPath);
                 // The copy may be missing while the directory syncs; stay on the original.
                 const index = galleryStore.state.images.findIndex((img) => img.path === savedPath);
                 const savedName = index >= 0 ? galleryStore.state.images[index].name : savedPath;

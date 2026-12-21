@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { logError } from '#lib/services/diagnostics.js';
 import type { FitMode, ImageData, ImageEntry } from '#lib/types/index.js';
 import {
@@ -15,7 +16,8 @@ import { settingsStore } from './settings.svelte';
 import { errorText, isCancelled } from '#lib/errors.js';
 import { fittedSize, type Size } from '#lib/components/viewer/fit.js';
 import { viewAfterNavigation } from '#lib/components/viewer/navigationView.js';
-import { folderOf } from '#lib/paths.js';
+import { folderOf, samePath } from '#lib/paths.js';
+import { ownWritesApplied } from '#lib/services/own-writes.js';
 
 // Nothing reads the cache reactively.
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -315,6 +317,19 @@ function createImageStore() {
     /** `transformToken` of the frame request for `target` until its reply arrives. */
     let targetToken: number | null = null;
 
+    /**
+     * The file whose current contents are on screen. `null` from the start of any load, a reread
+     * included, until its frame is published.
+     */
+    let shownFile = $state<string | null>(null);
+
+    /** Files being written over with their shown view. */
+    const beingWritten = new SvelteSet<string>();
+
+    /** Written files whose reread nobody has requested yet. */
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const rereadDue = new Set<string>();
+
     /** Window and frame size at zoom 1, measured by the component; the store needs them for the pan limit. */
     let viewport = {
         containerWidth: 0,
@@ -541,8 +556,37 @@ function createImageStore() {
          * The shown file is reread at once; the page effect reloads the frame only when the path changes.
          */
         contentChanged(path: string) {
+            rereadDue.delete(path);
             this.invalidateCache(path);
             if (path === requestedPath) void this.load(path, { force: true });
+        },
+
+        /**
+         * Runs a write built from the shown view of `path`. Until the overwritten file is reread,
+         * `path` is not {@link shows}, so the same view cannot be applied twice.
+         */
+        async writeFrom<T extends string | null>(
+            path: string,
+            write: () => Promise<T>
+        ): Promise<T> {
+            beingWritten.add(path);
+            try {
+                const written = await write();
+                if (written !== null && samePath(written, path)) {
+                    this.invalidateCache(path);
+                    rereadDue.add(path);
+                }
+                // The gallery usually requests the reread while it applies the report.
+                await ownWritesApplied();
+                if (rereadDue.has(path)) this.contentChanged(path);
+                return written;
+            } finally {
+                beingWritten.delete(path);
+            }
+        },
+
+        isBeingWritten(path: string): boolean {
+            return beingWritten.has(path);
         },
 
         /**
@@ -550,7 +594,8 @@ function createImageStore() {
          * the render cache is rebuilt once before the failure is shown.
          */
         setDecodeError(src: string | null, message: string) {
-            if (!src || src !== state.data) return;
+            // A late failure of a frame that is being replaced must not cancel its successor.
+            if (!src || src !== state.data || shownFile === null) return;
             const path = state.path;
             if (path && path !== rebuiltPath && imageCache.get(path)?.data === src) {
                 rebuiltPath = path;
@@ -566,9 +611,12 @@ function createImageStore() {
             return requestedPath;
         },
 
-        /** The frame of `path` is on screen and no other file is loading, so the view state is its own. */
+        /**
+         * Whether the view state and pixels belong to `path` as it is on disk. Every action that
+         * pairs them with the selected file checks this.
+         */
         shows(path: string): boolean {
-            return state.data !== null && state.path === path && requestedPath === path;
+            return shownFile === path && !beingWritten.has(path);
         },
 
         /** Re-requesting the shown file resets nothing; after a failure it retries. */
@@ -583,6 +631,7 @@ function createImageStore() {
 
             if (path !== requestedPath) rebuiltPath = null;
             requestedPath = path;
+            shownFile = null;
             state.loading = true;
             state.error = null;
 
@@ -613,6 +662,7 @@ function createImageStore() {
                     displayed: { width: viewport.displayedWidth, height: viewport.displayedHeight }
                 };
 
+                shownFile = path;
                 state.path = path;
                 state.data = result.data;
                 state.width = result.width;
@@ -830,6 +880,7 @@ function createImageStore() {
             follow(null);
             if (preloadRequestId !== null) cancelBatch(preloadRequestId);
             requestedPath = null;
+            shownFile = null;
             state.path = null;
             state.data = null;
             state.width = 0;

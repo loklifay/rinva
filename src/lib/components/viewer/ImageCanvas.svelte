@@ -126,6 +126,12 @@
         snappedZoom = 1;
     });
 
+    /** Apply writes the selected file, so the frame on screen must be its own. */
+    let cropSource = $derived.by(() => {
+        const path = galleryStore.currentImage?.path;
+        return path !== undefined && imageStore.shows(path) ? path : null;
+    });
+
     let straightenAngle = $state(0);
 
     $effect(() => {
@@ -591,6 +597,7 @@
     <CropOverlay
         geometry={viewport}
         active={externalCropActive}
+        source={cropSource}
         frame={loadedFrame}
         bind:straightenAngle
         onApply={onCropApply}
