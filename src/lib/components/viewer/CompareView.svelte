@@ -16,6 +16,8 @@
     import { isPixelated } from './fit';
     import { observeSize } from '#lib/services/observe-size.js';
     import { fileNameOf } from '#lib/paths.js';
+    import { toast } from '#lib/stores/toast.svelte.js';
+    import { errorText } from '#lib/errors.js';
 
     interface Props {
         leftImagePath: string;
@@ -68,8 +70,10 @@
             if (token !== selectToken) return;
             added = [...added, { path, src: result.data }];
             pickerOpen = false;
-        } catch {
-            if (token === selectToken) pickerOpen = false;
+        } catch (e) {
+            if (token === selectToken) {
+                toast.error(`${$t('toast.fileLoadFailed')}: ${errorText(e)}`);
+            }
         }
     }
 
@@ -157,7 +161,9 @@
     }
 
     let candidates = $derived(
-        galleryStore.state.images.filter((img) => !panes.some((pane) => pane.path === img.path))
+        galleryStore.state.images.filter(
+            (img) => !img.isArchive && !panes.some((pane) => pane.path === img.path)
+        )
     );
 
     /** The picker is not virtualized: a button per folder file slows opening. */

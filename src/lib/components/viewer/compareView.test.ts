@@ -37,23 +37,26 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 vi.mock('#lib/services/tauri/imageService.js', () => ({
-    loadImage: async (path: string) => ({
-        data: `asset:${path}`,
-        width: 10,
-        height: 10,
-        format: 'png',
-        vector: false
-    })
+    loadImage: async (path: string) => {
+        if (path === 'C:/photos/g.jpg') throw new Error('unreadable');
+        return { data: `asset:${path}`, width: 10, height: 10, format: 'png', vector: false };
+    }
 }));
+
+const toastError = vi.hoisted(() => vi.fn());
+vi.mock('#lib/stores/toast.svelte.js', () => ({ toast: { error: toastError } }));
 
 // The list is inside the factory because `vi.mock` is hoisted above module declarations.
 vi.mock('#lib/stores/gallery.svelte.js', () => ({
     galleryStore: {
         state: {
-            images: ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((letter) => ({
-                path: `C:/photos/${letter}.jpg`,
-                name: `${letter}.jpg`
-            }))
+            images: ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg', 'f.jpg', 'g.jpg', 'h.cbz'].map(
+                (name) => ({
+                    path: `C:/photos/${name}`,
+                    name,
+                    isArchive: name.endsWith('.cbz')
+                })
+            )
         }
     }
 }));
@@ -123,6 +126,23 @@ describe('image comparison', () => {
 
         expect(target.querySelector('.picker.inline')).not.toBeNull();
         expect(pickerButtons().map((button) => button.textContent?.trim())).not.toContain('a.jpg');
+    });
+
+    it('an archive is not offered, since it has no frame of its own', () => {
+        render();
+
+        expect(pickerButtons().map((button) => button.textContent?.trim())).not.toContain('h.cbz');
+    });
+
+    it('a frame that fails to load is reported and the picker stays open', async () => {
+        render();
+        await add('b.jpg');
+
+        await add('g.jpg');
+
+        expect(toastError).toHaveBeenCalledTimes(1);
+        expect(target.querySelector('.picker-sheet')).not.toBeNull();
+        expect(panes()).toHaveLength(2);
     });
 
     it('an added frame produces a grid of two panes', async () => {
