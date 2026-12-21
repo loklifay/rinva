@@ -98,6 +98,11 @@
         return { rotation, flipHorizontal, flipVertical, inverted, frameIndex };
     }
 
+    function currentIsShown(): boolean {
+        const currentImage = galleryStore.currentImage;
+        return currentImage !== null && imageStore.shows(currentImage.path);
+    }
+
     async function handleSave() {
         const currentImage = galleryStore.currentImage;
         if (!currentImage) return;
@@ -249,9 +254,7 @@
     /** Same rule as [`handleDelete`]. */
     function handlePrint() {
         if (settingsStore.state.viewMode === 'gallery') return;
-        const currentImage = galleryStore.currentImage;
-        if (!currentImage || !imageStore.shows(currentImage.path)) return;
-        onShowPrintDialog(true);
+        if (currentIsShown()) onShowPrintDialog(true);
     }
 
     async function handleOpenWith() {
@@ -349,9 +352,7 @@
         designer: () => onOpenDesigner(),
         print: handlePrint,
         compare: () => {
-            if (galleryStore.currentImage && imageStore.state.data) {
-                onShowCompare(true);
-            }
+            if (currentIsShown()) onShowCompare(true);
         },
         slideshow: () => {
             if (galleryStore.state.images.length > 0) {
@@ -359,9 +360,7 @@
             }
         },
         removeBackground: () => {
-            if (galleryStore.currentImage && imageStore.state.data) {
-                onRemoveBackground();
-            }
+            if (currentIsShown()) onRemoveBackground();
         }
     };
 

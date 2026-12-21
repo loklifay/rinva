@@ -48,7 +48,10 @@ vi.mock('#lib/stores/toast.svelte.js', () => ({
 }));
 
 vi.mock('#lib/stores/image.svelte.js', () => ({
-    imageStore: { state: { data: 'photo.jpg', path: 'C:/photo.jpg', format: 'jpeg' } }
+    imageStore: {
+        state: { data: 'photo.jpg', path: 'C:/photo.jpg', format: 'jpeg' },
+        shows: (path: string) => path === 'C:/photo.jpg'
+    }
 }));
 
 vi.mock('#lib/stores/gallery.svelte.js', () => ({

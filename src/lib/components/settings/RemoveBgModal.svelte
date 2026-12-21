@@ -97,11 +97,17 @@
         { value: 'cpu' as const, label: $t('settings.bgRemovalDeviceCpu') }
     ]);
 
-    let currentParams = $derived.by((): RemovalParams | null => {
+    /** `null` while the frame on screen is another file's. */
+    let shown = $derived.by(() => {
         const path = galleryStore.currentImage?.path;
-        if (!path) return null;
+        const { data } = imageStore.state;
+        return path && data && imageStore.shows(path) ? { path, data } : null;
+    });
+
+    let currentParams = $derived.by((): RemovalParams | null => {
+        if (!shown) return null;
         return {
-            path,
+            path: shown.path,
             provider,
             modelType: provider === 'local' ? localModel.localModel : undefined,
             customModelPath:
@@ -118,9 +124,8 @@
             : null
     );
 
-    let originalData = $derived(imageStore.state.data);
-    let hasImage = $derived(!!imageStore.state.path);
-    let displayData = $derived(showProcessed && previewData ? previewData : originalData);
+    let hasImage = $derived(shown !== null);
+    let displayData = $derived(showProcessed && previewData ? previewData : shown?.data);
 
     let canProcess = $derived(() => {
         if (!hasImage) return false;

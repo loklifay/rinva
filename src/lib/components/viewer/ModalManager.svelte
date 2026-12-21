@@ -152,6 +152,34 @@
         for (const [layer, modal] of lazyLayers) ensureOpen(layer, modal);
     });
 
+    /**
+     * Taken once at opening, so the pane keeps its file when the gallery selects another one, as
+     * after an external deletion.
+     */
+    let comparedFrame = $state.raw<{ path: string; data: string } | null>(null);
+
+    // Derived, so that another layer opening above does not take the frame again.
+    const comparing = $derived(compare.open);
+
+    $effect(() => {
+        const open = comparing;
+        untrack(() => {
+            const path = galleryStore.currentImage?.path;
+            const { data } = imageStore.state;
+            comparedFrame = open && path && data && imageStore.shows(path) ? { path, data } : null;
+            if (open && !comparedFrame) compare.open = false;
+        });
+    });
+
+    /** With its last file gone, a layer has no window but would keep muting the viewer hotkeys. */
+    $effect(() => {
+        if (galleryStore.state.loading) return;
+        if (galleryStore.state.images.length === 0) slideshow_.open = false;
+        if (galleryStore.currentImage) return;
+        compare.open = false;
+        if (printPaths.length === 0) print.open = false;
+    });
+
     onMount(() => {
         const timeout = setTimeout(() => {
             const idle =
@@ -222,11 +250,11 @@
     />
 {/if}
 
-{#if compare.open && compareView.component && galleryStore.currentImage && imageStore.state.data}
+{#if compare.open && compareView.component && comparedFrame}
     {@const CompareView = compareView.component}
     <CompareView
-        leftImagePath={galleryStore.currentImage.path}
-        leftImageData={imageStore.state.data}
+        leftImagePath={comparedFrame.path}
+        leftImageData={comparedFrame.data}
         onClose={() => {
             compare.open = false;
         }}
