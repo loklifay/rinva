@@ -1392,26 +1392,38 @@ fn cf_hdrop<P: AsRef<std::ffi::OsStr>>(paths: &[P]) -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "windows")]
+fn ensure_fits_clipboard(width: u32, height: u32) -> CommandResult<()> {
+    if width.max(height) <= MAX_CLIPBOARD_DIMENSION {
+        return Ok(());
+    }
+    Err(crate::utils::image_too_large(
+        width,
+        height,
+        format!("Image {width}x{height} exceeds the clipboard limit of {MAX_CLIPBOARD_DIMENSION}"),
+    ))
+}
+
+/// Refuses by the header when it tells the size.
+#[cfg(target_os = "windows")]
+fn decode_for_clipboard(path: &str) -> CommandResult<DynamicImage> {
+    if let Some((width, height)) = crate::commands::image::decoded_dimensions(path, 0) {
+        ensure_fits_clipboard(width, height)?;
+    }
+    let image = crate::commands::image::decode_oriented(path)?;
+    ensure_fits_clipboard(image.width(), image.height())?;
+    Ok(image)
+}
+
 /// Puts the raster on the clipboard in three representations at once and, for a known file, a
-/// reference to it. Returns the clipboard sequence number of the written contents.
+/// reference to it. Returns the clipboard sequence number. The caller has checked the size with
+/// [`ensure_fits_clipboard`].
 #[cfg(target_os = "windows")]
 fn write_image_to_clipboard(
     rgba: &image::RgbaImage,
     file: Option<&str>,
 ) -> CommandResult<Option<u32>> {
     use clipboard_win::{Clipboard, formats, raw};
-
-    if rgba.width() > MAX_CLIPBOARD_DIMENSION || rgba.height() > MAX_CLIPBOARD_DIMENSION {
-        return Err(crate::utils::image_too_large(
-            rgba.width(),
-            rgba.height(),
-            format!(
-                "Image {}x{} exceeds the clipboard limit of {MAX_CLIPBOARD_DIMENSION}",
-                rgba.width(),
-                rgba.height()
-            ),
-        ));
-    }
 
     let mut png = Vec::new();
     image::ImageEncoder::write_image(
@@ -1453,7 +1465,7 @@ pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
     crate::archive::ensure_ready(&path).await?;
 
     crate::blocking::spawn(move || -> CommandResult<()> {
-        let img = crate::commands::image::decode_oriented(&path)?;
+        let img = decode_for_clipboard(&path)?;
         let file = resolve_clipboard_path(path, Some(&img))?;
         write_image_to_clipboard(&img.into_rgba8(), Some(&file)).map(drop)
     })
@@ -1472,6 +1484,7 @@ pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandR
 
     crate::blocking::spawn(move || -> CommandResult<Option<u32>> {
         let img = crate::utils::decode_bytes(&png).context("Failed to decode clipboard image")?;
+        ensure_fits_clipboard(img.width(), img.height())?;
         write_image_to_clipboard(&img.into_rgba8(), None)
     })
     .await?
@@ -2817,6 +2830,37 @@ mod tests {
             path, expected,
             "paths are separated by a zero and the list ends with two zeros"
         );
+    }
+
+    /// Pixel data is cut off, so a refusal for the size shows that nothing was decoded.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_image_too_large_for_the_clipboard_is_refused_by_its_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("strip.png");
+        let decode_truncated = |width| {
+            image::RgbaImage::new(width, 64).save(&path).expect("save");
+            let bytes = std::fs::read(&path).expect("read");
+            std::fs::write(&path, &bytes[..64]).expect("truncate");
+            decode_for_clipboard(&path.to_string_lossy())
+                .expect_err("truncated file")
+                .code()
+        };
+
+        assert_eq!(
+            decode_truncated(MAX_CLIPBOARD_DIMENSION + 1),
+            ErrorCode::ImageTooLarge
+        );
+        assert_ne!(
+            decode_truncated(MAX_CLIPBOARD_DIMENSION),
+            ErrorCode::ImageTooLarge
+        );
+
+        image::RgbaImage::new(MAX_CLIPBOARD_DIMENSION, 1)
+            .save(&path)
+            .expect("save");
+        let fits = decode_for_clipboard(&path.to_string_lossy()).expect("largest image");
+        assert_eq!(fits.width(), MAX_CLIPBOARD_DIMENSION);
     }
 
     #[cfg(target_os = "windows")]
