@@ -280,15 +280,6 @@ impl CancelFlag {
     }
 }
 
-/// Raises the flag on drop, so the watchdog stops however `work` exits, a panic included.
-struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
-
-impl Drop for StopOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// Runs `work` while a watchdog calls `terminate` once the host cancels. Without a host flag no
 /// watchdog starts.
 fn run_watched<T>(
@@ -299,19 +290,22 @@ fn run_watched<T>(
     if cancel_flag.0.is_null() {
         return work();
     }
-    let finished = std::sync::atomic::AtomicBool::new(false);
+    let terminate = &terminate;
+    // Nothing is sent: dropping the sender wakes the watchdog however `work` exits.
+    let (running, stopped) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-                if cancel_flag.requested() {
-                    terminate();
+        scope.spawn(move || {
+            while !cancel_flag.requested() {
+                if stopped.recv_timeout(CANCEL_POLL)
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
                     return;
                 }
-                std::thread::sleep(CANCEL_POLL);
             }
+            terminate();
         });
         // `thread::scope` joins the watchdog before it lets a panic of `work` continue.
-        let _stop = StopOnDrop(&finished);
+        let _running = running;
         work()
     })
 }
@@ -785,6 +779,19 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the call must return after a panic in inference");
         assert!(panicked);
+    }
+
+    #[test]
+    fn test_finished_work_does_not_wait_for_the_watchdog() {
+        let host_flag = std::sync::atomic::AtomicU32::new(0);
+        let started = std::time::Instant::now();
+
+        for _ in 0..20 {
+            run_watched(CancelFlag(host_flag.as_ptr()), || {}, || {});
+        }
+
+        let elapsed = started.elapsed();
+        assert!(elapsed < CANCEL_POLL * 10, "20 calls took {elapsed:?}");
     }
 
     #[test]
