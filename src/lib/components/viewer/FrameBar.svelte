@@ -4,9 +4,10 @@
     import { Icon, IconButton } from '#lib/components/ui/index.js';
 
     let frameCount = $derived(imageStore.state.frameCount);
-    let frameIndex = $derived(imageStore.state.frameIndex);
+    /** Buttons follow the requested frame, so a step can be taken back before its reply. */
+    let frameIndex = $derived(imageStore.requestedFrame.frameIndex);
     let animated = $derived(imageStore.state.frameKind === 'animation');
-    let playing = $derived(animated && !imageStore.state.still);
+    let playing = $derived(animated && !imageStore.requestedFrame.still);
 
     let label = $derived(
         imageStore.state.frameKind === 'pages' ? $t('frames.pages') : $t('frames.frames')
@@ -34,7 +35,7 @@
         </IconButton>
 
         <span class="frame-counter" aria-live="polite">
-            {label}: {frameIndex + 1} / {frameCount}
+            {label}: {imageStore.state.frameIndex + 1} / {frameCount}
         </span>
 
         <IconButton

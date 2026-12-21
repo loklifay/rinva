@@ -313,7 +313,7 @@ function createImageStore() {
      * The frame and profile requested last. `state` changes only with the pixels, while two
      * key presses before a reply must request different pages.
      */
-    let target = { frameIndex: 0, colorManaged: true, still: false };
+    let target = $state.raw({ frameIndex: 0, colorManaged: true, still: false });
     /** `transformToken` of the frame request for `target` until its reply arrives. */
     let targetToken: number | null = null;
 
@@ -887,6 +887,11 @@ function createImageStore() {
 
             target = { ...target, colorManaged: value };
             await showTarget();
+        },
+
+        /** The frame requested last, which the next step counts from. `state` has the shown one. */
+        get requestedFrame(): { readonly frameIndex: number; readonly still: boolean } {
+            return target;
         },
 
         nextFrame() {
