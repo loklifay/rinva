@@ -970,6 +970,35 @@ describe('imageStore', () => {
                 expect(imageStore.state.data).toBe('rotated frame 2');
             });
 
+            it.each([
+                ['a rotation back', () => imageStore.rotate(90), () => imageStore.rotate(-90)],
+                ['a second flip', () => imageStore.flipH(), () => imageStore.flipH()]
+            ])('%s resumes the playing file', async (_name, apply, undo) => {
+                mockTransformImage.mockResolvedValue(frame('transformed frame 1'));
+                await apply();
+
+                await undo();
+
+                expect(mockTransformImage).toHaveBeenCalledTimes(1);
+                expect(imageStore.state.still).toBe(false);
+                expect(imageStore.state.data).toBe('asset:clip.gif');
+            });
+
+            it('a rotation back keeps a frame the user stopped on', async () => {
+                mockLoadImageFrame.mockResolvedValueOnce(frame('frame 2'));
+                await imageStore.nextFrame();
+                mockTransformImage.mockResolvedValue(frame('rotated frame 2'));
+
+                await imageStore.rotate(90);
+                await imageStore.rotate(-90);
+                expect(imageStore.state.still).toBe(true);
+                expect(imageStore.state.data).toBe('frame 2');
+
+                mockLoadImageFrame.mockResolvedValueOnce(frame('asset:clip.gif'));
+                await imageStore.play();
+                expect(imageStore.state.still).toBe(false);
+            });
+
             it('resetting the rotation resumes the playing file', async () => {
                 mockTransformImage.mockResolvedValue(frame('rotated frame 1'));
                 await imageStore.rotate(90);

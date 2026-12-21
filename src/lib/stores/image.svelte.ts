@@ -522,9 +522,24 @@ function createImageStore() {
         }
     }
 
-    /** An in-flight frame request applies the transforms itself. */
-    function retransform(): Promise<void> {
-        return targetPending() ? Promise.resolve() : applyTransform();
+    /**
+     * An in-flight frame request applies the transforms itself. Transforms that cancel out bring
+     * back the untransformed frame, which may be an animation the WebView plays.
+     */
+    async function retransform(): Promise<void> {
+        if (targetPending()) return;
+        if (hasViewTransform()) return applyTransform();
+        // A frame that arrived transformed is requested again without the transforms.
+        if (originalData === null) return showTarget();
+        // Invalidates a rotation whose reply is still in flight.
+        transformToken++;
+        cancelViewRequest();
+        target = { ...target, still: originalStill };
+        state.error = null;
+        state.still = originalStill;
+        state.data = originalData;
+        state.width = originalWidth;
+        state.height = originalHeight;
     }
 
     /** Queried after display so the first frame is not delayed by the browse strip. */
@@ -852,10 +867,6 @@ function createImageStore() {
             return this.setFrame(target.frameIndex - 1);
         },
 
-        /**
-         * While a frame request is in flight, reset only clears transforms. The frame arrives on
-         * its own. A frame that arrived transformed is requested again without them.
-         */
         async resetTransforms() {
             if (!state.path) return;
 
@@ -863,17 +874,7 @@ function createImageStore() {
             state.flipHorizontal = false;
             state.flipVertical = false;
             state.inverted = false;
-            if (targetPending()) return;
-            if (originalData === null) return showTarget();
-            // Invalidates a rotation whose reply is still in flight.
-            transformToken++;
-            cancelViewRequest();
-            target = { ...target, still: originalStill };
-            state.error = null;
-            state.still = originalStill;
-            state.data = originalData;
-            state.width = originalWidth;
-            state.height = originalHeight;
+            await retransform();
         },
 
         clear() {
