@@ -9,7 +9,7 @@ use crate::commands::cancel::BatchCancelState;
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
 use crate::file_edit::FileRevision;
 use crate::models::settings::DuplicateHashMethod;
-use crate::utils::{ext_of, is_supported_extension};
+use crate::utils::{ext_of, is_raw_format, is_supported_extension};
 use image::DynamicImage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -848,11 +848,7 @@ fn similar_groups(
 /// Compares dimensions, pixel format and decoded bytes. [`HASH_MEMORY`] is acquired for two
 /// frames at once: separate acquisitions can deadlock on an exhausted budget.
 fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
-    // Only the first frame or page is decoded, so the others could differ unseen.
-    if !paths
-        .iter()
-        .all(|path| crate::frames::frame_info(path).is_ok_and(|info| info.frame_count == 1))
-    {
+    if !paths.iter().all(|path| decode_covers_whole_file(path)) {
         return Ok(false);
     }
 
@@ -868,7 +864,7 @@ fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
         .min(HASH_MEMORY_BUDGET_MIB);
     let _memory = crate::commands::image::acquire_memory_blocking(&HASH_MEMORY, pair)?;
 
-    let mut reference: Option<(u32, u32, u8, Vec<u8>)> = None;
+    let mut reference: Option<((u32, u32, image::ColorType), Vec<u8>)> = None;
     for path in paths {
         if is_cancelled(token) {
             return Err(cancelled());
@@ -876,23 +872,24 @@ fn identical_pixels(paths: &[&str], token: &AtomicBool) -> CommandResult<bool> {
         let Ok(image) = crate::commands::image::decode_oriented(path) else {
             return Ok(false);
         };
-        let shape = (
-            image.width(),
-            image.height(),
-            image.color().bytes_per_pixel(),
-        );
+        let shape = (image.width(), image.height(), image.color());
         match &reference {
-            None => reference = Some((shape.0, shape.1, shape.2, image.into_bytes())),
-            Some((width, height, bytes_per_pixel, bytes)) => {
-                if (*width, *height, *bytes_per_pixel) != shape
-                    || bytes.as_slice() != image.as_bytes()
-                {
+            None => reference = Some((shape, image.into_bytes())),
+            Some((reference_shape, bytes)) => {
+                if *reference_shape != shape || bytes.as_slice() != image.as_bytes() {
                     return Ok(false);
                 }
             }
         }
     }
     Ok(reference.is_some())
+}
+
+/// Whether the decoded frame is all the image data of the file. Later frames and pages could
+/// differ unseen, and a RAW shows its embedded preview while the sensor data differs.
+fn decode_covers_whole_file(path: &str) -> bool {
+    !is_raw_format(&ext_of(path))
+        && crate::frames::frame_info(path).is_ok_and(|info| info.frame_count == 1)
 }
 
 fn push_group(
@@ -1413,17 +1410,77 @@ mod tests {
 
     #[test]
     fn identical_pixels_rejects_animations_that_differ_after_the_first_frame() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.gif");
-        let second = dir.path().join("second.gif");
-        for (path, later) in [(&first, [0u8, 255, 0, 255]), (&second, [0, 0, 255, 255])] {
-            let frames = [[255u8, 0, 0, 255], later].map(|color| {
-                image::Frame::new(image::RgbaImage::from_pixel(8, 8, image::Rgba(color)))
-            });
-            image::codecs::gif::GifEncoder::new(std::fs::File::create(path).unwrap())
-                .encode_frames(frames)
-                .unwrap();
+        for ext in ["gif", "bmp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join(format!("first.{ext}"));
+            let second = dir.path().join(format!("second.{ext}"));
+            for (path, later) in [(&first, [0u8, 255, 0, 255]), (&second, [0, 0, 255, 255])] {
+                let frames = [[255u8, 0, 0, 255], later].map(|color| {
+                    image::Frame::new(image::RgbaImage::from_pixel(8, 8, image::Rgba(color)))
+                });
+                image::codecs::gif::GifEncoder::new(std::fs::File::create(path).unwrap())
+                    .encode_frames(frames)
+                    .unwrap();
+            }
+
+            assert!(
+                !identical_pixels(
+                    &[first.to_str().unwrap(), second.to_str().unwrap()],
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+                "two animations named .{ext}"
+            );
         }
+    }
+
+    #[test]
+    fn identical_pixels_rejects_equal_bytes_of_different_color_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let opaque = dir.path().join("opaque.png");
+        let transparent = dir.path().join("transparent.png");
+        DynamicImage::new_luma16(8, 8).save(&opaque).unwrap();
+        DynamicImage::new_luma_a8(8, 8).save(&transparent).unwrap();
+
+        assert!(
+            !identical_pixels(
+                &[opaque.to_str().unwrap(), transparent.to_str().unwrap()],
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+        );
+    }
+
+    /// A TIFF directory with one JPEG preview, followed by `sensor` bytes nothing refers to.
+    fn write_raw(path: &Path, width: u32, height: u32, sensor: &[u8]) {
+        let mut preview = Vec::new();
+        pattern_image(width, height, 0.0)
+            .write_to(
+                &mut std::io::Cursor::new(&mut preview),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let mut bytes = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        let offset = 8 + 2 + 2 * 12 + 4;
+        for (tag, value) in [(0x0201u16, offset), (0x0202, preview.len() as u32)] {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&4u16.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&preview);
+        bytes.extend_from_slice(sensor);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn identical_pixels_rejects_raw_files_sharing_a_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.dng");
+        let second = dir.path().join("second.dng");
+        write_raw(&first, 1200, 800, &[1; 64]);
+        write_raw(&second, 1200, 800, &[2; 64]);
 
         assert!(
             !identical_pixels(
