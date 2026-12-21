@@ -1,6 +1,6 @@
 //! Optional DLL that runs ONNX Runtime inference for background removal.
 
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::{ImageBuffer, ImageFormat, Rgba, RgbaImage};
 use ndarray::{Array4, Axis};
 use ort::{
     environment::Environment,
@@ -8,8 +8,10 @@ use ort::{
     session::{RunOptions, Session, builder::GraphOptimizationLevel},
     value::Value,
 };
+use std::borrow::Cow;
 use std::ffi::CStr;
 use std::io::Cursor;
+use std::ops::Deref;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -196,19 +198,21 @@ fn with_session<R>(
     f(&mut guard.as_mut().expect("session cached above").session)
 }
 
-fn preprocess_image(
-    img: &DynamicImage,
+type Frame<'a> = ImageBuffer<Rgba<u8>, Cow<'a, [u8]>>;
+
+fn preprocess_image<Pixels: Deref<Target = [u8]>>(
+    img: &ImageBuffer<Rgba<u8>, Pixels>,
     target_size: u32,
     preprocessing: &Preprocessing,
 ) -> Array4<f32> {
-    let resized = img.resize_exact(
+    let resized = image::imageops::resize(
+        img,
         target_size,
         target_size,
         image::imageops::FilterType::Lanczos3,
     );
 
-    let rgb = resized.to_rgb8();
-    let (width, height) = rgb.dimensions();
+    let (width, height) = resized.dimensions();
     let (w, h) = (width as usize, height as usize);
     let [mean_r, mean_g, mean_b] = preprocessing.mean;
     let [std_r, std_g, std_b] = preprocessing.std;
@@ -220,7 +224,7 @@ fn preprocess_image(
             .expect("freshly created array is contiguous");
         let (rp, rest) = data.split_at_mut(h * w);
         let (gp, bp) = rest.split_at_mut(h * w);
-        for (i, px) in rgb.as_raw().as_chunks::<3>().0.iter().enumerate() {
+        for (i, px) in resized.as_raw().as_chunks::<4>().0.iter().enumerate() {
             rp[i] = (px[0] as f32 / 255.0 - mean_r) / std_r;
             gp[i] = (px[1] as f32 / 255.0 - mean_g) / std_g;
             bp[i] = (px[2] as f32 / 255.0 - mean_b) / std_b;
@@ -276,9 +280,8 @@ fn normalize_mask(mask: &mut Array4<f32>, output: u32) {
 
 /// Multiplies the original alpha by the mask, so already transparent pixels stay transparent.
 /// Mask values are clamped to 0..1.
-fn apply_mask(original: &DynamicImage, mask: &Array4<f32>) -> RgbaImage {
-    let (orig_w, orig_h) = original.dimensions();
-    let mut rgba = original.to_rgba8();
+fn apply_mask(mut rgba: RgbaImage, mask: &Array4<f32>) -> RgbaImage {
+    let (orig_w, orig_h) = rgba.dimensions();
 
     let mask_h = mask.shape()[2];
     let mask_w = mask.shape()[3];
@@ -432,16 +435,17 @@ fn remove_background_internal(
 ) -> Result<Vec<u8>, String> {
     validate_preprocessing(preprocessing)?;
     let img = image::load_from_memory_with_format(image_data, ImageFormat::Png)
-        .map_err(|e| format!("Failed to decode image: {}", e))?;
+        .map_err(|e| format!("Failed to decode image: {}", e))?
+        .into_rgba8();
 
     let input = preprocess_image(&img, input_size, preprocessing);
     let mut mask = infer(model_path, use_directml, cancel_flag, input)?;
     normalize_mask(&mut mask, preprocessing.output);
 
-    let result = apply_mask(&img, &mask);
+    let result = apply_mask(img, &mask);
 
     let mut output_buffer = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(result)
+    result
         .write_to(&mut output_buffer, ImageFormat::Png)
         .map_err(|e| format!("Failed to encode result: {}", e))?;
 
@@ -451,14 +455,13 @@ fn remove_background_internal(
 /// Largest frame side accepted from the host, the host's own decoding limit.
 const MAX_FRAME_SIDE: u32 = 16384;
 
-/// Copies `height` rows of `width` RGBA pixels from a buffer whose rows start `stride` bytes
-/// apart. The last row may end without padding.
+/// Rows start `stride` bytes apart, and the last one may end without padding.
 fn frame_from_rows(
     pixels: &[u8],
     width: u32,
     height: u32,
     stride: usize,
-) -> Result<RgbaImage, String> {
+) -> Result<Frame<'_>, String> {
     if width == 0 || height == 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
         return Err(format!("Invalid frame size: {width}x{height}"));
     }
@@ -472,11 +475,17 @@ fn frame_from_rows(
             pixels.len()
         ));
     }
-    let mut packed = Vec::with_capacity(row_len * height as usize);
-    for row in pixels.chunks(stride).take(height as usize) {
-        packed.extend_from_slice(&row[..row_len]);
-    }
-    RgbaImage::from_raw(width, height, packed).ok_or_else(|| "Pixel buffer mismatch".to_string())
+    let packed_len = row_len * height as usize;
+    let packed = if stride == row_len {
+        Cow::Borrowed(&pixels[..packed_len])
+    } else {
+        let mut packed = Vec::with_capacity(packed_len);
+        for row in pixels.chunks(stride).take(height as usize) {
+            packed.extend_from_slice(&row[..row_len]);
+        }
+        Cow::Owned(packed)
+    };
+    Frame::from_raw(width, height, packed).ok_or_else(|| "Pixel buffer mismatch".to_string())
 }
 
 /// A 0..1 mask plane as bytes, in the network's resolution.
@@ -488,7 +497,7 @@ struct ByteMask {
 
 /// Prepares the frame, runs `infer` and turns the first output plane into a byte mask.
 fn compute_mask(
-    frame: &DynamicImage,
+    frame: &Frame<'_>,
     input_size: u32,
     preprocessing: &Preprocessing,
     infer: impl FnOnce(Array4<f32>) -> Result<Array4<f32>, String>,
@@ -580,19 +589,14 @@ pub unsafe extern "C" fn onnx_compute_mask(
 
         let mask =
             frame_from_rows(pixels, params.width, params.height, params.stride).and_then(|frame| {
-                compute_mask(
-                    &DynamicImage::ImageRgba8(frame),
-                    params.input_size,
-                    preprocessing,
-                    |input| {
-                        infer(
-                            model_path,
-                            params.use_directml,
-                            CancelFlag(cancel_flag),
-                            input,
-                        )
-                    },
-                )
+                compute_mask(&frame, params.input_size, preprocessing, |input| {
+                    infer(
+                        model_path,
+                        params.use_directml,
+                        CancelFlag(cancel_flag),
+                        input,
+                    )
+                })
             });
         match mask {
             Ok(mask) => create_mask_result(mask),
@@ -897,7 +901,7 @@ mod tests {
         let mask =
             Array4::from_shape_vec((1, 1, 3, 3), [0.0, 0.5, 1.0].repeat(3)).expect("mask shape");
 
-        let result = apply_mask(&DynamicImage::ImageRgba8(original), &mask);
+        let result = apply_mask(original, &mask);
 
         let pixels: Vec<[u8; 4]> = result.pixels().map(|pixel| pixel.0).collect();
         assert_eq!(
@@ -918,8 +922,7 @@ mod tests {
 
     #[test]
     fn test_preprocessing_normalizes_each_channel() {
-        let pixel =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 51])));
+        let pixel = RgbaImage::from_pixel(1, 1, Rgba([255, 0, 51, 255]));
         let preprocessing = Preprocessing {
             mean: [0.5, 0.0, 0.2],
             std: [0.5, 1.0, 0.1],
@@ -998,7 +1001,7 @@ mod tests {
         let original = RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 128]));
         let mask = Array4::from_shape_vec((1, 1, 1, 2), vec![-0.5, 1.5]).expect("mask shape");
 
-        let result = apply_mask(&DynamicImage::ImageRgba8(original), &mask);
+        let result = apply_mask(original, &mask);
 
         let alphas: Vec<u8> = result.pixels().map(|pixel| pixel.0[3]).collect();
         assert_eq!(alphas, vec![0, 128]);
@@ -1020,6 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn test_dense_rows_are_borrowed_and_prepared_like_padded_ones() {
+        let (width, height) = (37usize, 23usize);
+        let dense: Vec<u8> = (0..width * height * 4)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        let padded: Vec<u8> = dense
+            .chunks(width * 4)
+            .flat_map(|row| row.iter().copied().chain([7; 12]))
+            .collect();
+
+        let borrowed = frame_from_rows(&dense, 37, 23, width * 4).expect("dense frame");
+        let copied = frame_from_rows(&padded, 37, 23, width * 4 + 12).expect("padded frame");
+
+        assert_eq!(borrowed.as_ptr(), dense.as_ptr());
+        assert_eq!(
+            preprocess_image(&borrowed, 16, &Preprocessing::NONE),
+            preprocess_image(&copied, 16, &Preprocessing::NONE)
+        );
+    }
+
+    #[test]
     fn test_short_or_narrow_pixel_buffer_is_refused() {
         assert!(frame_from_rows(&[0; 15], 2, 2, 8).is_err());
         assert!(frame_from_rows(&[0; 16], 2, 2, 4).is_err());
@@ -1028,7 +1052,8 @@ mod tests {
 
     #[test]
     fn test_mask_comes_in_network_resolution_as_bytes() {
-        let frame = DynamicImage::ImageRgba8(RgbaImage::from_pixel(7, 5, image::Rgba([0; 4])));
+        let pixels = [0; 7 * 5 * 4];
+        let frame = frame_from_rows(&pixels, 7, 5, 7 * 4).expect("frame");
         let preprocessing = Preprocessing {
             output: OUTPUT_MIN_MAX,
             ..Preprocessing::NONE
