@@ -299,11 +299,18 @@ write_metadata
 )
 -> Result<(), std::io::Error>
 {
+    // The length field of a segment has 16 bits and counts itself as well
+    let encoded = metadata.encode()?;
+    if 2 + EXIF_HEADER.len() + encoded.len() > u16::MAX as usize
+    {
+        return io_error!(InvalidData, "The EXIF data does not fit into a JPG segment!");
+    }
+
     // Remove old metadata
     clear_metadata(file_buffer)?;
 
     // Encode the data specifically for JPG
-    let mut encoded_metadata = encode_metadata_jpg(&metadata.encode()?);
+    let mut encoded_metadata = encode_metadata_jpg(&encoded);
 
     // Insert the metadata right after the signature
     crate::util::insert_multiple_at(file_buffer, 2, &mut encoded_metadata);
@@ -334,9 +341,10 @@ file_write_metadata
     // specific encoding, so we pass only the generally encoded metadata here
     write_metadata(&mut file_buffer, metadata)?;
 
-    // Seek back to start & write the file
+    // Seek back to start & write the file, which may have become shorter
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&file_buffer)?;
+    file.set_len(file_buffer.len() as u64)?;
 
     return Ok(());
 }

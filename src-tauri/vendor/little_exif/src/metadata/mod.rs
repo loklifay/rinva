@@ -25,7 +25,9 @@ pub struct
 Metadata
 {
     endian:                 Endian,
-    image_file_directories: Vec<ImageFileDirectory>
+    image_file_directories: Vec<ImageFileDirectory>,
+    /// An already encoded block that `encode` returns instead of the IFDs
+    pub(crate) encoded:     Option<Vec<u8>>
 }
 
 impl
@@ -47,7 +49,18 @@ Metadata
     ()
     -> Metadata
     {
-        Metadata { endian: Endian::Little, image_file_directories: Vec::new() }
+        Metadata { endian: Endian::Little, image_file_directories: Vec::new(), encoded: None }
+    }
+
+    /// Metadata that is written as `block`, byte for byte.
+    pub(crate) fn
+    from_encoded
+    (
+        block: Vec<u8>
+    )
+    -> Metadata
+    {
+        Metadata { encoded: Some(block), ..Self::new() }
     }
 
     /// Creates an IFD in this struct if it does not exist yet.
@@ -91,7 +104,7 @@ Metadata
             let     decoding_result   = Self::decode(&mut pre_decode_cursor);
             if let Ok((endian, image_file_directories)) = decoding_result
             {
-                let mut data = Metadata { endian, image_file_directories };
+                let mut data = Metadata { endian, image_file_directories, encoded: None };
                 data.sort_data();
                 return Ok(data);
             }
@@ -125,6 +138,11 @@ Metadata
     )
     -> Result<Vec<u8>, std::io::Error>
     {
+        if let Some(block) = &self.encoded
+        {
+            return Ok(block.clone());
+        }
+
         // Prepare offset information
         let mut ifds_with_offset_info_only: Vec<ImageFileDirectory> = Vec::new();
 

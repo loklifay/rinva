@@ -294,7 +294,7 @@ HeifContainer
 
         // Append the encoded metadata to the old/newly created TIFF header and
         // compute the delta in length
-        if !metadata.get_ifds().is_empty()
+        if metadata.encoded.is_some() || !metadata.get_ifds().is_empty()
         {
             new_exif_buffer.append(&mut metadata.encode()?);
         }

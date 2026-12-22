@@ -13,6 +13,7 @@
 //! JXL, HEIF and AVIF give their metadata through [`crate::bmff_metadata`].
 
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::exif_block::ExifBlock;
 use crate::file_edit::FileEdit;
 use crate::resolution::Resolution;
 use crate::utils::{
@@ -221,10 +222,7 @@ fn carried_by(path: &str, decoder: &mut dyn ImageDecoder) -> (Orientation, Carri
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         });
     let xmp = crate::metadata::with_iim_captions(path, xmp);
-    let from_exif = || {
-        exif.clone()
-            .and_then(|mut chunk| ExifBlock::new(&mut chunk)?.resolution())
-    };
+    let from_exif = || ExifBlock::parse(exif.clone()?).ok()?.resolution();
     // A container's own field first: EXIF beside it is often a camera's untouched 72 dpi.
     let resolution = match container_ext(path).as_str() {
         "tif" | "tiff" => Resolution::of_first_tiff_page(path),
@@ -287,13 +285,10 @@ fn carried_foreign(
 ) -> CarriedMetadata {
     let crate::bmff_metadata::Embedded { exif, xmp } = embedded;
     // EXIF fields follow the stored axes, which its orientation tag turns.
-    let resolution = exif.clone().and_then(|mut chunk| {
+    let resolution = exif.clone().and_then(|chunk| {
         let turn = Orientation::from_exif_chunk(&chunk).unwrap_or(Orientation::NoTransforms);
-        Some(
-            ExifBlock::new(&mut chunk)?
-                .resolution()?
-                .turned(turn.into()),
-        )
+        let resolution = ExifBlock::parse(chunk).ok()?.resolution()?;
+        Some(resolution.turned(turn.into()))
     });
     CarriedMetadata {
         icc,
@@ -351,40 +346,24 @@ impl From<crate::frame_rewrite::PageMetadata> for CarriedMetadata {
 
 fn upright_exif(mut chunk: Vec<u8>) -> Vec<u8> {
     let _ = Orientation::remove_from_exif_chunk(&mut chunk);
-    if let Some(length) = ExifBlock::new(&mut chunk).and_then(|mut block| block.drop_thumbnail()) {
-        chunk.truncate(length);
+    match ExifBlock::parse(chunk) {
+        Ok(mut block) => {
+            let _ = block.drop_thumbnail();
+            block.into_bytes()
+        }
+        Err(chunk) => chunk,
     }
-    chunk
 }
 
-/// The EXIF block `chunk` (empty for none) rebuilt by `little_exif` with the density fields
-/// [`ExifBlock`] cannot add. `None` if the block does not parse.
-fn with_resolution_fields(chunk: &[u8], resolution: Resolution) -> Option<Vec<u8>> {
-    use little_exif::exif_tag::ExifTag;
-    use little_exif::filetype::FileExtension;
-    use little_exif::metadata::Metadata;
-    use little_exif::rational::uR64;
-
-    let mut metadata = if chunk.is_empty() {
-        Metadata::new()
-    } else {
-        Metadata::new_from_vec(&chunk.to_vec(), FileExtension::TIFF).ok()?
-    };
-    let fraction = |(nominator, denominator): (u32, u32)| {
-        vec![uR64 {
-            nominator,
-            denominator,
-        }]
-    };
-    metadata.set_tag(ExifTag::XResolution(fraction(resolution.x())));
-    metadata.set_tag(ExifTag::YResolution(fraction(resolution.y())));
-    metadata.set_tag(ExifTag::ResolutionUnit(vec![resolution.unit()]));
-    metadata.encode().ok()
+fn with_resolution(mut block: ExifBlock, resolution: Resolution) -> Option<Vec<u8>> {
+    block.set_resolution(resolution).ok()?;
+    Some(block.into_bytes())
 }
 
-fn exif_without_gps(mut chunk: Vec<u8>) -> Option<Vec<u8>> {
-    ExifBlock::new(&mut chunk)?.drop_gps()?;
-    Some(chunk)
+fn exif_without_gps(chunk: Vec<u8>) -> Option<Vec<u8>> {
+    let mut block = ExifBlock::parse(chunk).ok()?;
+    block.drop_gps()?;
+    Some(block.into_bytes())
 }
 
 pub(crate) fn upright_xmp(packet: String, orientation: Orientation) -> String {
@@ -486,19 +465,14 @@ impl CarriedMetadata {
     /// The EXIF block with the pixel dimensions of a `width`×`height` frame and the carried
     /// resolution.
     pub(crate) fn exif_for(&self, width: u32, height: u32) -> Option<Vec<u8>> {
-        let mut exif = self.exif.clone()?;
-        let mut lacks_resolution = false;
-        if let Some(mut block) = ExifBlock::new(&mut exif) {
-            let _ = block.set_pixel_dimensions(width, height);
-            if let Some(resolution) = self.resolution {
-                let _ = block.set_resolution(resolution);
-                lacks_resolution = block.resolution() != Some(resolution);
-            }
-        }
-        if lacks_resolution && let Some(resolution) = self.resolution {
-            return Some(with_resolution_fields(&exif, resolution).unwrap_or(exif));
-        }
-        Some(exif)
+        let mut block = match ExifBlock::parse(self.exif.clone()?) {
+            Ok(block) => block,
+            Err(chunk) => return Some(chunk),
+        };
+        let _ = block.set_pixel_dimensions(width, height);
+        self.resolution
+            .and_then(|resolution| with_resolution(block.clone(), resolution))
+            .or_else(|| Some(block.into_bytes()))
     }
 
     /// Header of an APNG with `width`×`height` frames that carries this metadata.
@@ -553,7 +527,7 @@ impl CarriedMetadata {
         }
         let exif = self.exif_for(width, height).or_else(|| {
             self.resolution
-                .and_then(|resolution| with_resolution_fields(&[], resolution))
+                .and_then(|resolution| with_resolution(ExifBlock::empty(), resolution))
         });
         if let Some(exif) = exif {
             webp = webpx::embed_exif(&webp, &exif).context(failed)?;
@@ -730,453 +704,17 @@ impl MetadataEncoder {
     }
 }
 
-/// Raw EXIF block, a TIFF header and its directories as the decoder returns it. Values are edited
-/// in place and the block is never rebuilt, so all offsets stay valid.
-struct ExifBlock<'a> {
-    data: &'a mut [u8],
-    little_endian: bool,
-}
-
-const TAG_EXIF_IFD: u16 = 0x8769;
-const TAG_GPS_IFD: u16 = 0x8825;
-const TAG_PIXEL_X_DIMENSION: u16 = 0xA002;
-const TAG_PIXEL_Y_DIMENSION: u16 = 0xA003;
-const TAG_STRIP_OFFSETS: u16 = 0x0111;
-const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
-const TAG_JPEG_INTERCHANGE_FORMAT: u16 = 0x0201;
-const TAG_JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 0x0202;
-const TAG_X_RESOLUTION: u16 = 0x011A;
-const TAG_Y_RESOLUTION: u16 = 0x011B;
-const TAG_RESOLUTION_UNIT: u16 = 0x0128;
-const TIFF_HEADER_SIZE: usize = 8;
-const TYPE_SHORT: u16 = 3;
-const TYPE_LONG: u16 = 4;
-const TYPE_RATIONAL: u16 = 5;
-const ENTRY_SIZE: usize = 12;
-
-impl<'a> ExifBlock<'a> {
-    fn new(data: &'a mut [u8]) -> Option<Self> {
-        let little_endian = match data.get(..4)? {
-            [0x49, 0x49, 42, 0] => true,
-            [0x4D, 0x4D, 0, 42] => false,
-            _ => return None,
-        };
-        Some(Self {
-            data,
-            little_endian,
-        })
-    }
-
-    fn u16_at(&self, at: usize) -> Option<u16> {
-        let &[a, b] = self.data.get(at..at.checked_add(2)?)? else {
-            return None;
-        };
-        Some(if self.little_endian {
-            u16::from_le_bytes([a, b])
-        } else {
-            u16::from_be_bytes([a, b])
-        })
-    }
-
-    fn u32_at(&self, at: usize) -> Option<u32> {
-        let &[a, b, c, d] = self.data.get(at..at.checked_add(4)?)? else {
-            return None;
-        };
-        Some(if self.little_endian {
-            u32::from_le_bytes([a, b, c, d])
-        } else {
-            u32::from_be_bytes([a, b, c, d])
-        })
-    }
-
-    fn put(&mut self, at: usize, bytes: &[u8]) -> Option<()> {
-        self.data
-            .get_mut(at..at.checked_add(bytes.len())?)?
-            .copy_from_slice(bytes);
-        Some(())
-    }
-
-    fn put_u16(&mut self, at: usize, value: u16) -> Option<()> {
-        let bytes = if self.little_endian {
-            value.to_le_bytes()
-        } else {
-            value.to_be_bytes()
-        };
-        self.put(at, &bytes)
-    }
-
-    fn put_u32(&mut self, at: usize, value: u32) -> Option<()> {
-        let bytes = if self.little_endian {
-            value.to_le_bytes()
-        } else {
-            value.to_be_bytes()
-        };
-        self.put(at, &bytes)
-    }
-
-    fn first_ifd(&self) -> Option<usize> {
-        usize::try_from(self.u32_at(4)?).ok()
-    }
-
-    /// Offset of the `tag` entry in the directory at offset `ifd`.
-    fn entry(&self, ifd: usize, tag: u16) -> Option<usize> {
-        let count = usize::from(self.u16_at(ifd)?);
-        self.entries(ifd, tag, count).next()
-    }
-
-    fn entries(&self, ifd: usize, tag: u16, count: usize) -> impl Iterator<Item = usize> + '_ {
-        (0..count)
-            .map(move |index| ifd + 2 + index * ENTRY_SIZE)
-            .filter(move |&entry| self.u16_at(entry) == Some(tag))
-    }
-
-    /// Unlinks the thumbnail directory and zeroes it and the thumbnail bytes. Returns the length
-    /// the block can be cut to when the thumbnail was at the very end.
-    fn drop_thumbnail(&mut self) -> Option<usize> {
-        let ifd = self.first_ifd()?;
-        let count = usize::from(self.u16_at(ifd)?);
-        let link = ifd.checked_add(2 + count * ENTRY_SIZE)?;
-        let thumbnail = usize::try_from(self.u32_at(link)?).ok()?;
-        self.put_u32(link, 0)?;
-        if thumbnail == 0 {
-            return Some(self.data.len());
-        }
-        let mut length = self.data.len();
-        for (offsets, lengths) in [
-            (
-                TAG_JPEG_INTERCHANGE_FORMAT,
-                TAG_JPEG_INTERCHANGE_FORMAT_LENGTH,
-            ),
-            (TAG_STRIP_OFFSETS, TAG_STRIP_BYTE_COUNTS),
-        ] {
-            let (Some(offsets), Some(lengths)) = (
-                self.entry(thumbnail, offsets)
-                    .and_then(|entry| self.values(entry)),
-                self.entry(thumbnail, lengths)
-                    .and_then(|entry| self.values(entry)),
-            ) else {
-                continue;
-            };
-            for (start, size) in offsets.into_iter().zip(lengths) {
-                let end = start.saturating_add(size).min(self.data.len());
-                if start >= TIFF_HEADER_SIZE
-                    && let Some(bytes) = self.data.get_mut(start..end)
-                {
-                    bytes.fill(0);
-                    if end == length {
-                        length = start;
-                    }
-                }
-            }
-        }
-        self.erase_directory(thumbnail)?;
-        Some(length)
-    }
-
-    /// Numbers of a SHORT or LONG entry, stored inline or as an array at its offset.
-    fn values(&self, entry: usize) -> Option<Vec<usize>> {
-        let size = match self.u16_at(entry + 2)? {
-            TYPE_SHORT => 2,
-            TYPE_LONG => 4,
-            _ => return None,
-        };
-        let count = usize::try_from(self.u32_at(entry + 4)?).ok()?;
-        let start = if count.checked_mul(size)? <= 4 {
-            entry + 8
-        } else {
-            usize::try_from(self.u32_at(entry + 8)?).ok()?
-        };
-        (0..count)
-            .map(|index| {
-                let at = start.checked_add(index * size)?;
-                if size == 2 {
-                    self.u16_at(at).map(usize::from)
-                } else {
-                    usize::try_from(self.u32_at(at)?).ok()
-                }
-            })
-            .collect()
-    }
-
-    /// Updates `PixelXDimension` and `PixelYDimension` if present, so they do not keep the
-    /// source size after a resize.
-    fn set_pixel_dimensions(&mut self, width: u32, height: u32) -> Option<()> {
-        let pointer = self.entry(self.first_ifd()?, TAG_EXIF_IFD)?;
-        let exif_ifd = usize::try_from(self.u32_at(pointer + 8)?).ok()?;
-        for (tag, value) in [
-            (TAG_PIXEL_X_DIMENSION, width),
-            (TAG_PIXEL_Y_DIMENSION, height),
-        ] {
-            let Some(entry) = self.entry(exif_ifd, tag) else {
-                continue;
-            };
-            if self.u32_at(entry + 4) != Some(1) {
-                continue;
-            }
-            match self.u16_at(entry + 2) {
-                Some(TYPE_SHORT) => {
-                    if let Ok(value) = u16::try_from(value) {
-                        self.put_u16(entry + 8, value)?;
-                    }
-                }
-                Some(TYPE_LONG) => self.put_u32(entry + 8, value)?,
-                _ => {}
-            }
-        }
-        Some(())
-    }
-
-    /// Offset of the value of the single RATIONAL `tag` in the first directory.
-    fn rational_at(&self, tag: u16) -> Option<usize> {
-        let entry = self.entry(self.first_ifd()?, tag)?;
-        if self.u16_at(entry + 2) != Some(TYPE_RATIONAL) || self.u32_at(entry + 4) != Some(1) {
-            return None;
-        }
-        usize::try_from(self.u32_at(entry + 8)?).ok()
-    }
-
-    /// Offset of the inline value of the single SHORT `ResolutionUnit` in the first directory.
-    fn unit_at(&self) -> Option<usize> {
-        let entry = self.entry(self.first_ifd()?, TAG_RESOLUTION_UNIT)?;
-        (self.u16_at(entry + 2) == Some(TYPE_SHORT) && self.u32_at(entry + 4) == Some(1))
-            .then_some(entry + 8)
-    }
-
-    /// `XResolution`, `YResolution` and `ResolutionUnit` of the image, not of the thumbnail.
-    fn resolution(&self) -> Option<Resolution> {
-        let fraction = |tag| {
-            let at = self.rational_at(tag)?;
-            Some((self.u32_at(at)?, self.u32_at(at + 4)?))
-        };
-        let unit = self
-            .unit_at()
-            .and_then(|at| self.u16_at(at))
-            .unwrap_or(crate::resolution::UNIT_INCH);
-        Resolution::new(
-            fraction(TAG_X_RESOLUTION)?,
-            fraction(TAG_Y_RESOLUTION)?,
-            unit,
-        )
-    }
-
-    /// Stores `resolution` in the fields the block has. A missing field stays missing, since the
-    /// block is not rebuilt.
-    fn set_resolution(&mut self, resolution: Resolution) -> Option<()> {
-        for (tag, (numerator, denominator)) in [
-            (TAG_X_RESOLUTION, resolution.x()),
-            (TAG_Y_RESOLUTION, resolution.y()),
-        ] {
-            if let Some(at) = self.rational_at(tag) {
-                self.put_u32(at, numerator)?;
-                self.put_u32(at + 4, denominator)?;
-            }
-        }
-        if let Some(at) = self.unit_at() {
-            self.put_u16(at, resolution.unit())?;
-        }
-        Some(())
-    }
-
-    /// Unlinks the GPS directory and zeroes it and its values. `None` if the block does not parse
-    /// or points to several GPS directories, so it may still hold coordinates.
-    fn drop_gps(&mut self) -> Option<()> {
-        let ifd = self.first_ifd()?;
-        let count = usize::from(self.u16_at(ifd)?);
-        let entries_end = ifd.checked_add(2 + count * ENTRY_SIZE)?;
-        self.u32_at(entries_end)?;
-        let pointer = {
-            let mut pointers = self.entries(ifd, TAG_GPS_IFD, count);
-            match (pointers.next(), pointers.next()) {
-                (None, _) => return Some(()),
-                (Some(pointer), None) => pointer,
-                (Some(_), Some(_)) => return None,
-            }
-        };
-        self.erase_directory(usize::try_from(self.u32_at(pointer + 8)?).ok()?)?;
-        let tail_end = entries_end + 4;
-        self.data
-            .copy_within(pointer + ENTRY_SIZE..tail_end, pointer);
-        self.data.get_mut(tail_end - ENTRY_SIZE..tail_end)?.fill(0);
-        self.put_u16(ifd, u16::try_from(count - 1).ok()?)
-    }
-
-    /// Zeroes the directory at offset `ifd` and the values its entries store out of line.
-    fn erase_directory(&mut self, ifd: usize) -> Option<()> {
-        let count = usize::from(self.u16_at(ifd)?);
-        let entries_end = ifd.checked_add(2 + count * ENTRY_SIZE)?;
-        self.data.get(ifd..entries_end)?;
-        for entry in (0..count).map(|index| ifd + 2 + index * ENTRY_SIZE) {
-            let size = type_size(self.u16_at(entry + 2)?)?
-                .checked_mul(usize::try_from(self.u32_at(entry + 4)?).ok()?)?;
-            if size > 4 {
-                let at = usize::try_from(self.u32_at(entry + 8)?).ok()?;
-                self.data.get_mut(at..at.checked_add(size)?)?.fill(0);
-            }
-        }
-        let end = entries_end.saturating_add(4).min(self.data.len());
-        self.data.get_mut(ifd..end)?.fill(0);
-        Some(())
-    }
-}
-
-/// Bytes per value of a TIFF entry type; `None` for an unknown type, whose value extent is unknown.
-fn type_size(kind: u16) -> Option<usize> {
-    match kind {
-        1 | 2 | 6 | 7 => Some(1),
-        3 | 8 => Some(2),
-        4 | 9 | 11 | 13 => Some(4),
-        5 | 10 | 12 => Some(8),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Little-endian EXIF block: orientation 6 and an EXIF subdirectory with 40×20 dimensions, and
-    /// a second directory standing in for a thumbnail.
-    fn sample_exif() -> Vec<u8> {
-        let mut data = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
-        // First directory at offset 8: two entries and a link to the next.
-        data.extend_from_slice(&2u16.to_le_bytes());
-        data.extend_from_slice(&0x0112u16.to_le_bytes());
-        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&[6, 0, 0, 0]);
-        data.extend_from_slice(&TAG_EXIF_IFD.to_le_bytes());
-        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&38u32.to_le_bytes());
-        data.extend_from_slice(&68u32.to_le_bytes());
-        // EXIF subdirectory at offset 38.
-        data.extend_from_slice(&2u16.to_le_bytes());
-        data.extend_from_slice(&TAG_PIXEL_X_DIMENSION.to_le_bytes());
-        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&[40, 0, 0, 0]);
-        data.extend_from_slice(&TAG_PIXEL_Y_DIMENSION.to_le_bytes());
-        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&20u32.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        // Second directory at offset 68, empty but linked.
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data
-    }
-
-    /// EXIF block with a GPS directory at bytes 50..92 whose latitude is three out-of-line
-    /// fractions at offset 68; the EXIF subdirectory is at 92 and the second directory at 110.
-    fn exif_with_gps() -> Vec<u8> {
-        let mut data = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
-        data.extend_from_slice(&3u16.to_le_bytes());
-        data.extend_from_slice(&0x0112u16.to_le_bytes());
-        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&[6, 0, 0, 0]);
-        data.extend_from_slice(&TAG_GPS_IFD.to_le_bytes());
-        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&50u32.to_le_bytes());
-        data.extend_from_slice(&TAG_EXIF_IFD.to_le_bytes());
-        data.extend_from_slice(&TYPE_LONG.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&92u32.to_le_bytes());
-        data.extend_from_slice(&110u32.to_le_bytes());
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&0x0002u16.to_le_bytes());
-        data.extend_from_slice(&5u16.to_le_bytes());
-        data.extend_from_slice(&3u32.to_le_bytes());
-        data.extend_from_slice(&68u32.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        for value in [31u32, 1, 0, 1, 0, 1] {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&TAG_PIXEL_X_DIMENSION.to_le_bytes());
-        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&[40, 0, 0, 0]);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data
-    }
-
-    /// EXIF block with a JPEG thumbnail: its directory is bytes 26..56, the thumbnail six bytes
-    /// from 56, and `trailer` follows.
-    fn exif_with_thumbnail(trailer: &[u8]) -> Vec<u8> {
-        let mut data = vec![0x49, 0x49, 42, 0, 8, 0, 0, 0];
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&0x0112u16.to_le_bytes());
-        data.extend_from_slice(&TYPE_SHORT.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&[6, 0, 0, 0]);
-        data.extend_from_slice(&26u32.to_le_bytes());
-        data.extend_from_slice(&2u16.to_le_bytes());
-        for (tag, value) in [
-            (TAG_JPEG_INTERCHANGE_FORMAT, 56u32),
-            (TAG_JPEG_INTERCHANGE_FORMAT_LENGTH, 6),
-        ] {
-            data.extend_from_slice(&tag.to_le_bytes());
-            data.extend_from_slice(&TYPE_LONG.to_le_bytes());
-            data.extend_from_slice(&1u32.to_le_bytes());
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&[0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xD9]);
-        data.extend_from_slice(trailer);
-        data
-    }
-
-    /// A thumbnail at the end of the block is cut off; in the middle it is zeroed so later
-    /// offsets stay valid.
-    #[test]
-    fn dropping_the_thumbnail_erases_its_directory_and_bytes() {
-        let tail = upright_exif(exif_with_thumbnail(&[]));
-        assert_eq!(tail.len(), 56);
-        assert!(tail[26..].iter().all(|&byte| byte == 0));
-
-        let middle = upright_exif(exif_with_thumbnail(&[7, 7]));
-        assert_eq!(middle.len(), 64);
-        assert!(middle[26..62].iter().all(|&byte| byte == 0));
-        assert_eq!(middle[62..], [7, 7]);
-        let mut middle = middle;
-        let block = ExifBlock::new(&mut middle).expect("block");
-        assert_eq!(block.u32_at(8 + 2 + ENTRY_SIZE), Some(0));
-    }
-
-    #[test]
-    fn dropping_gps_erases_the_directory_and_keeps_the_other_entries() {
-        let mut chunk = exif_with_gps();
-        ExifBlock::new(&mut chunk)
-            .expect("block")
-            .drop_gps()
-            .expect("drop gps");
-
-        assert!(chunk[50..92].iter().all(|&byte| byte == 0));
-        assert_eq!(
-            Orientation::from_exif_chunk(&chunk),
-            Some(Orientation::Rotate90)
-        );
-        let block = ExifBlock::new(&mut chunk).expect("block");
-        assert_eq!(block.u16_at(8), Some(2));
-        assert_eq!(block.entry(8, TAG_GPS_IFD), None);
-        let exif_ifd = block.entry(8, TAG_EXIF_IFD).expect("exif entry");
-        assert_eq!(block.u32_at(exif_ifd + 8), Some(92));
-        assert_eq!(block.u32_at(8 + 2 + 2 * ENTRY_SIZE), Some(110));
-    }
+    use crate::exif_block::fixtures;
 
     /// Readers may follow either pointer, and only one directory could be erased for certain.
     #[test]
     fn a_block_with_two_gps_directories_is_not_exported_without_gps() {
-        let mut exif = exif_with_gps();
-        let third_entry = TIFF_HEADER_SIZE + 2 + 2 * ENTRY_SIZE;
-        ExifBlock::new(&mut exif)
-            .expect("block")
-            .put_u16(third_entry, TAG_GPS_IFD)
-            .expect("second pointer");
+        let mut exif = fixtures::with_gps();
+        let third_entry = 8 + 2 + 2 * 12;
+        exif[third_entry..third_entry + 2].copy_from_slice(&0x8825u16.to_le_bytes());
         let metadata = CarriedMetadata {
             exif: Some(exif),
             ..CarriedMetadata::default()
@@ -1200,45 +738,14 @@ mod tests {
 
     #[test]
     fn an_upright_block_has_no_rotation_and_no_thumbnail() {
-        let chunk = upright_exif(sample_exif());
+        let chunk = upright_exif(fixtures::sample());
 
         assert_eq!(
             Orientation::from_exif_chunk(&chunk),
             Some(Orientation::NoTransforms)
         );
-        let mut chunk = chunk;
-        let block = ExifBlock::new(&mut chunk).expect("block");
-        assert_eq!(block.u32_at(8 + 2 + 2 * ENTRY_SIZE), Some(0));
-    }
-
-    #[test]
-    fn pixel_dimensions_follow_the_new_frame_in_both_entry_types() {
-        let mut chunk = sample_exif();
-        ExifBlock::new(&mut chunk)
-            .expect("block")
-            .set_pixel_dimensions(320, 70000)
-            .expect("dimensions");
-
-        let block = ExifBlock::new(&mut chunk).expect("block");
-        let x = block.entry(38, TAG_PIXEL_X_DIMENSION).expect("x entry");
-        let y = block.entry(38, TAG_PIXEL_Y_DIMENSION).expect("y entry");
-        assert_eq!(block.u16_at(x + 8), Some(320));
-        assert_eq!(block.u32_at(y + 8), Some(70000));
-    }
-
-    /// The density is rewritten in the fields the block has, so a turned frame swaps them.
-    #[test]
-    fn the_resolution_of_a_block_is_read_and_rewritten_in_place() {
-        let resolution =
-            Resolution::new((204, 1), (98, 1), crate::resolution::UNIT_INCH).expect("resolution");
-        let mut chunk = with_resolution_fields(&[], resolution).expect("new block");
-        let turned = resolution.turned(crate::utils::Orientation::from_exif(6));
-
-        let mut block = ExifBlock::new(&mut chunk).expect("block");
-        assert_eq!(block.resolution(), Some(resolution));
-        block.set_resolution(turned).expect("set resolution");
-        assert_eq!(block.resolution(), Some(turned));
-        assert_eq!(turned.x(), (98, 1));
+        let link = 8 + 2 + 2 * 12;
+        assert_eq!(chunk[link..link + 4], [0; 4]);
     }
 
     /// A block without the density fields gets them and keeps its other fields.
@@ -1247,37 +754,33 @@ mod tests {
         let resolution =
             Resolution::new((300, 1), (300, 1), crate::resolution::UNIT_INCH).expect("resolution");
         let metadata = CarriedMetadata {
-            exif: Some(sample_exif()),
+            exif: Some(fixtures::sample()),
             resolution: Some(resolution),
             ..CarriedMetadata::default()
         };
 
-        let mut chunk = metadata.exif_for(40, 20).expect("exif");
+        let chunk = metadata.exif_for(40, 20).expect("exif");
 
         assert_eq!(
             Orientation::from_exif_chunk(&chunk),
             Some(Orientation::Rotate90)
         );
-        let block = ExifBlock::new(&mut chunk).expect("block");
+        let block = ExifBlock::parse(chunk).expect("block");
         assert_eq!(block.resolution(), Some(resolution));
     }
 
     #[test]
     fn a_truncated_block_does_not_panic() {
-        let full = sample_exif();
-        for length in 0..full.len() {
-            let mut chunk = upright_exif(full[..length].to_vec());
-            if let Some(mut block) = ExifBlock::new(&mut chunk) {
-                let _ = block.set_pixel_dimensions(1, 1);
+        for full in [
+            fixtures::sample(),
+            fixtures::with_gps(),
+            fixtures::with_thumbnail(&[]),
+        ] {
+            for length in 0..full.len() {
+                let chunk = full[..length].to_vec();
+                let _ = exif_without_gps(chunk.clone());
+                let _ = upright_exif(chunk);
             }
-        }
-        let with_gps = exif_with_gps();
-        for length in 0..with_gps.len() {
-            let _ = exif_without_gps(with_gps[..length].to_vec());
-        }
-        let with_thumbnail = exif_with_thumbnail(&[]);
-        for length in 0..with_thumbnail.len() {
-            let _ = upright_exif(with_thumbnail[..length].to_vec());
         }
     }
 
@@ -1292,7 +795,7 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             let metadata = CarriedMetadata {
-                exif: Some(sample_exif()),
+                exif: Some(fixtures::sample()),
                 ..CarriedMetadata::default()
             };
             let mut file = std::fs::File::create(&path).expect("create source");

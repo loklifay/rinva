@@ -32,6 +32,7 @@ mod app_icon;
 mod blocking;
 mod bmff;
 mod bmff_metadata;
+mod exif_block;
 mod explorer_sort;
 mod frame_geometry;
 mod frame_rewrite;

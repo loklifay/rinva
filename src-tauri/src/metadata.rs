@@ -627,25 +627,23 @@ impl MetadataPatch {
 /// A JPEG copy with the captions in the tags Explorer reads. Without it only the Explorer
 /// columns lag, and the captions go to XMP alone.
 fn exif_mirror(edit: &FileEdit, current: &Metadata, metadata: &Metadata) -> Option<StagedExif> {
-    use little_exif::exif_tag::ExifTag;
+    use crate::exif_block::{Tag, Value};
 
     let path = edit.path();
-    let mut tags = Vec::new();
+    let mut captions = Vec::new();
     if current.description != metadata.description {
-        tags.push(ExifTag::ImageDescription(metadata.description.clone()));
+        captions.push((Tag::IMAGE_DESCRIPTION, metadata.description.clone()));
     }
     if current.creators != metadata.creators {
-        tags.push(ExifTag::Artist(metadata.creators.join("; ")));
+        captions.push((Tag::ARTIST, metadata.creators.join("; ")));
     }
     if current.copyright != metadata.copyright {
-        tags.push(ExifTag::Copyright(metadata.copyright.clone()));
+        captions.push((Tag::COPYRIGHT, metadata.copyright.clone()));
     }
     // Explorer does not index these columns for other containers.
-    if tags.is_empty() || !matches!(ext_of(path).as_str(), "jpg" | "jpeg") {
+    if captions.is_empty() || !matches!(ext_of(path).as_str(), "jpg" | "jpeg") {
         return None;
     }
-
-    let file_path = std::path::Path::new(path);
 
     // Creating EXIF for three empty tags is pointless.
     let nothing_to_mirror = metadata.description.is_empty()
@@ -654,18 +652,17 @@ fn exif_mirror(edit: &FileEdit, current: &Metadata, metadata: &Metadata) -> Opti
     if nothing_to_mirror && crate::commands::exif::read_sync(path).is_none() {
         return None;
     }
-    let Ok(mut exif) = crate::commands::exif::open_for_write(file_path) else {
-        // Writing from scratch would erase tags that failed to parse.
-        tracing::warn!("captions not mirrored into EXIF {path}: metadata is unreadable");
-        return None;
-    };
-
-    // A removed caption is written as an empty string because `little_exif` cannot remove a tag.
-    for tag in tags {
-        exif.set_tag(tag);
-    }
-
-    StagedExif::new(&mut exif, edit)
+    crate::commands::exif::open_for_write(std::path::Path::new(path))
+        .and_then(|mut block| {
+            for (tag, text) in captions {
+                if text.is_empty() {
+                    block.remove(&[tag])?;
+                } else {
+                    block.set(&[(tag, Value::Ascii(text))])?;
+                }
+            }
+            StagedExif::new(&block, edit)
+        })
         .inspect_err(|error| tracing::warn!("captions not mirrored into EXIF {path}: {error}"))
         .ok()
 }
@@ -687,8 +684,8 @@ mod tests {
     /// Sets tags bypassing the application, as another program would.
     fn set_exif_tags(path: &str, tags: &[little_exif::exif_tag::ExifTag]) {
         let file_path = Path::new(path);
-        let mut exif =
-            crate::commands::exif::open_for_write(file_path).expect("open exif for write");
+        let mut exif = little_exif::metadata::Metadata::new_from_path(file_path)
+            .unwrap_or_else(|_| little_exif::metadata::Metadata::new());
         for tag in tags {
             exif.set_tag(tag.clone());
         }

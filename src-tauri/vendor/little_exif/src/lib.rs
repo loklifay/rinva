@@ -50,6 +50,7 @@ mod webp;
 mod xmp;
 mod util;
 
+pub mod block;
 pub mod endian;
 pub mod rational;
 pub mod u8conversion;

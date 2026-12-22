@@ -1,12 +1,11 @@
 use crate::atomic_write::{TempExtension, TempFile};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::exif_block::{self, ExifBlock};
 use crate::file_edit::{FileEdit, FileRevision};
 use crate::models::{BasicExifInfo, ExifData, ExifWriteData, FieldEdit, FrameSize, GpsCoords};
-use crate::utils::ext_of;
+use crate::utils::{container_ext, ext_of};
 use crate::xmp;
 use exif::{In, Reader, Tag, Value};
-use little_exif::exif_tag::ExifTag;
-use little_exif::metadata::Metadata;
 use std::fs::{File, FileTimes};
 use std::io::{BufReader, Seek};
 use std::path::Path;
@@ -294,47 +293,84 @@ fn to_dms(value: f64) -> (u32, u32, u32) {
     (degrees as u32, minutes as u32, seconds as u32)
 }
 
-/// Coordinate magnitude as three EXIF rationals; the hemisphere goes in a separate tag.
-fn dms_rationals(coordinate: f64) -> Vec<little_exif::rational::uR64> {
-    use little_exif::rational::uR64;
-
+/// Degrees, minutes and seconds of the magnitude. The hemisphere goes in a separate tag.
+fn dms_fractions(coordinate: f64) -> Vec<(u32, u32)> {
     let (degrees, minutes, seconds) = to_dms(coordinate.abs());
-    vec![
-        uR64 {
-            nominator: degrees,
-            denominator: 1,
-        },
-        uR64 {
-            nominator: minutes,
-            denominator: 1,
-        },
-        uR64 {
-            nominator: seconds,
-            denominator: DMS_SECOND_SCALE,
-        },
-    ]
+    vec![(degrees, 1), (minutes, 1), (seconds, DMS_SECOND_SCALE)]
 }
 
-/// `GPSLatitudeRef`, `GPSLatitude`, `GPSLongitudeRef`, `GPSLongitude`.
-const GPS_POSITION_TAGS: [u16; 4] = [0x0001, 0x0002, 0x0003, 0x0004];
-/// `GPSAltitudeRef`, `GPSAltitude`.
-const GPS_ALTITUDE_TAGS: [u16; 2] = [0x0005, 0x0006];
+const GPS_POSITION_TAGS: [exif_block::Tag; 4] = [
+    exif_block::Tag::GPS_LATITUDE_REF,
+    exif_block::Tag::GPS_LATITUDE,
+    exif_block::Tag::GPS_LONGITUDE_REF,
+    exif_block::Tag::GPS_LONGITUDE,
+];
+const GPS_ALTITUDE_TAGS: [exif_block::Tag; 2] = [
+    exif_block::Tag::GPS_ALTITUDE_REF,
+    exif_block::Tag::GPS_ALTITUDE,
+];
 
-fn remove_gps_tags<'a>(metadata: &mut Metadata, tags: impl IntoIterator<Item = &'a u16>) {
-    for &tag in tags {
-        metadata.remove_tag_by_hex_group(tag, little_exif::ifd::ExifTagGroup::GPS);
+fn set_gps(block: &mut ExifBlock, gps: &GpsCoords) -> CommandResult<()> {
+    use exif_block::{Tag, Value};
+
+    // The range check also rejects NaN and infinity.
+    if !(-90.0..=90.0).contains(&gps.latitude) || !(-180.0..=180.0).contains(&gps.longitude) {
+        return Err(CommandError::new(
+            ErrorCode::ExifWriteFailed,
+            format!(
+                "GPS coordinates out of range: {}, {}",
+                gps.latitude, gps.longitude
+            ),
+        ));
     }
+    let hemisphere = |coordinate: f64, positive: &str, negative: &str| {
+        let letter = if coordinate >= 0.0 {
+            positive
+        } else {
+            negative
+        };
+        Value::Ascii(letter.to_string())
+    };
+    let mut fields = vec![
+        (Tag::GPS_LATITUDE_REF, hemisphere(gps.latitude, "N", "S")),
+        (
+            Tag::GPS_LATITUDE,
+            Value::Rationals(dms_fractions(gps.latitude)),
+        ),
+        (Tag::GPS_LONGITUDE_REF, hemisphere(gps.longitude, "E", "W")),
+        (
+            Tag::GPS_LONGITUDE,
+            Value::Rationals(dms_fractions(gps.longitude)),
+        ),
+    ];
+    match gps.altitude {
+        Some(altitude) if !altitude.is_finite() => {
+            return Err(CommandError::new(
+                ErrorCode::ExifWriteFailed,
+                format!("GPS altitude is not a number: {altitude}"),
+            ));
+        }
+        Some(altitude) => {
+            let centimeters = (altitude.abs() * 100.0).round() as u32;
+            fields.extend([
+                (Tag::GPS_ALTITUDE_REF, Value::Byte(u8::from(altitude < 0.0))),
+                (
+                    Tag::GPS_ALTITUDE,
+                    Value::Rationals(vec![(centimeters, 100)]),
+                ),
+            ]);
+        }
+        None => block.remove(&GPS_ALTITUDE_TAGS)?,
+    }
+    block.set(&fields)
 }
 
 #[tauri::command]
 pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
     crate::read_only::deny_write(&path)?;
     crate::blocking::spawn(move || -> CommandResult<()> {
-        use little_exif::rational::uR64;
-
         let edit = FileEdit::begin(&path);
-        let file_path = Path::new(&path);
-        let mut metadata = open_for_write(file_path)?;
+        let mut block = open_for_write(Path::new(&path))?;
 
         let date_taken = match &data.date_taken {
             FieldEdit::Keep => FieldEdit::Keep,
@@ -347,57 +383,19 @@ pub async fn set_exif(path: String, data: ExifWriteData) -> CommandResult<()> {
         };
         match &date_taken {
             FieldEdit::Keep => {}
-            FieldEdit::Set(value) => crate::date_taken::set_exif_tags(&mut metadata, *value),
-            FieldEdit::Remove => crate::date_taken::remove_exif_tags(&mut metadata),
+            FieldEdit::Set(value) => crate::date_taken::set_exif_tags(&mut block, *value)?,
+            FieldEdit::Remove => crate::date_taken::remove_exif_tags(&mut block)?,
         }
-        if let FieldEdit::Remove = data.gps {
-            remove_gps_tags(
-                &mut metadata,
-                GPS_POSITION_TAGS.iter().chain(&GPS_ALTITUDE_TAGS),
-            );
-        }
-        if let FieldEdit::Set(gps) = &data.gps {
-            if !(-90.0..=90.0).contains(&gps.latitude) || !(-180.0..=180.0).contains(&gps.longitude)
-            {
-                return Err(CommandError::new(
-                    ErrorCode::ExifWriteFailed,
-                    format!(
-                        "GPS coordinates out of range: {}, {}",
-                        gps.latitude, gps.longitude
-                    ),
-                ));
-            }
-            // The range check above also rejects NaN and infinity.
-
-            metadata.set_tag(ExifTag::GPSLatitude(dms_rationals(gps.latitude)));
-            metadata.set_tag(ExifTag::GPSLatitudeRef(
-                if gps.latitude >= 0.0 { "N" } else { "S" }.to_string(),
-            ));
-
-            metadata.set_tag(ExifTag::GPSLongitude(dms_rationals(gps.longitude)));
-            metadata.set_tag(ExifTag::GPSLongitudeRef(
-                if gps.longitude >= 0.0 { "E" } else { "W" }.to_string(),
-            ));
-
-            match gps.altitude {
-                Some(alt) => {
-                    if !alt.is_finite() {
-                        return Err(CommandError::new(
-                            ErrorCode::ExifWriteFailed,
-                            format!("GPS altitude is not a number: {alt}"),
-                        ));
-                    }
-                    metadata.set_tag(ExifTag::GPSAltitude(vec![uR64 {
-                        nominator: (alt.abs() * 100.0).round() as u32,
-                        denominator: 100,
-                    }]));
-                    metadata.set_tag(ExifTag::GPSAltitudeRef(vec![u8::from(alt < 0.0)]));
-                }
-                None => remove_gps_tags(&mut metadata, &GPS_ALTITUDE_TAGS),
+        match &data.gps {
+            FieldEdit::Keep => {}
+            FieldEdit::Set(gps) => set_gps(&mut block, gps)?,
+            FieldEdit::Remove => {
+                block.remove(&GPS_POSITION_TAGS)?;
+                block.remove(&GPS_ALTITUDE_TAGS)?;
             }
         }
 
-        write_metadata_with_xmp(&mut metadata, &edit, |properties| match date_taken {
+        write_metadata_with_xmp(&block, &edit, |properties| match date_taken {
             FieldEdit::Keep => Vec::new(),
             FieldEdit::Set(value) => crate::date_taken::xmp_edits(properties, value),
             FieldEdit::Remove => crate::date_taken::xmp_removals(properties),
@@ -433,47 +431,66 @@ pub async fn update_date_taken(
     .await
 }
 
-/// An empty set is created only if neither `little_exif` nor kamadak-exif finds tags; otherwise
-/// the write would erase EXIF `little_exif` cannot parse.
-pub(crate) fn open_for_write(file_path: &Path) -> CommandResult<Metadata> {
-    match Metadata::new_from_path(file_path) {
-        Ok(metadata) => Ok(metadata),
-        Err(_) => {
-            let existing = File::open(file_path).ok().and_then(|f| {
-                Reader::new()
-                    .read_from_container(&mut BufReader::new(f))
-                    .ok()
-            });
-            if existing.is_some() {
-                return Err(CommandError::new(
-                    ErrorCode::ExifReadFailed,
-                    "Failed to read existing EXIF; refusing to overwrite it",
-                ));
-            }
-            Ok(Metadata::new())
-        }
+/// A TIFF is an EXIF block as a whole. RAW formats with its signature do not count.
+fn is_tiff(path: &Path) -> bool {
+    matches!(
+        container_ext(&path.to_string_lossy()).as_str(),
+        "tif" | "tiff"
+    )
+}
+
+/// An empty block comes back only if neither `little_exif` nor kamadak-exif finds tags, so the
+/// write never erases EXIF that cannot be parsed.
+pub(crate) fn open_for_write(file_path: &Path) -> CommandResult<ExifBlock> {
+    let unreadable = || {
+        CommandError::new(
+            ErrorCode::ExifReadFailed,
+            "Failed to read existing EXIF; refusing to overwrite it",
+        )
+    };
+    if is_tiff(file_path) {
+        let file = std::fs::read(file_path).context("Failed to read TIFF")?;
+        return ExifBlock::parse(file)
+            .ok()
+            .filter(ExifBlock::has_directory)
+            .ok_or_else(unreadable);
+    }
+    let block = little_exif::block::read(file_path)
+        .ok()
+        .and_then(|block| ExifBlock::parse(block).ok())
+        .filter(ExifBlock::has_directory);
+    if let Some(block) = block {
+        return Ok(block);
+    }
+    let existing = File::open(file_path).ok().and_then(|file| {
+        Reader::new()
+            .read_from_container(&mut BufReader::new(file))
+            .ok()
+    });
+    match existing {
+        Some(_) => Err(unreadable()),
+        None => Ok(ExifBlock::empty()),
     }
 }
 
-/// Writes `source` with `metadata` to the edit's path through a [`TempFile`] with the
-/// destination's extension, which `little_exif` uses to pick the format.
-fn write_metadata_from(
-    source: &Path,
-    metadata: &mut Metadata,
-    edit: &FileEdit,
-) -> CommandResult<()> {
+/// The [`TempFile`] keeps the destination's extension, which `little_exif` uses to pick the format.
+fn write_metadata_from(source: &Path, block: &ExifBlock, edit: &FileEdit) -> CommandResult<()> {
     // Replacing by rename brings in the temporary copy's times.
     let original_times = file_times(source);
-    let staged = stage_metadata(source, metadata, Path::new(edit.path()))?;
+    let staged = stage_metadata(source, block, Path::new(edit.path()))?;
     publish_staged(staged, edit, original_times)
 }
 
-/// Copy of `source` beside `dest` with `metadata` written into it, not yet published.
-fn stage_metadata(source: &Path, metadata: &mut Metadata, dest: &Path) -> CommandResult<TempFile> {
+fn stage_metadata(source: &Path, block: &ExifBlock, dest: &Path) -> CommandResult<TempFile> {
     let tmp = TempFile::beside(dest, TempExtension::SameAsDestination)?;
     std::fs::copy(source, tmp.path())
         .map_err(|e| CommandError::from(e).context("Failed to create temp copy"))?;
-    metadata.write_to_file(tmp.path()).map_err(|e| {
+    let written = if is_tiff(source) {
+        std::fs::write(tmp.path(), block.as_bytes())
+    } else {
+        little_exif::block::write(tmp.path(), block.as_bytes())
+    };
+    written.map_err(|e| {
         CommandError::new(
             ErrorCode::ExifWriteFailed,
             format!("Failed to write EXIF: {e}"),
@@ -508,11 +525,11 @@ type XmpEdits = Vec<(xmp::Property, Option<xmp::Value>)>;
 /// Writes EXIF with the XMP properties `xmp_edits` derives from it. A JPEG or PNG is published
 /// once with both, other formats get the sidecar between staging and publishing.
 pub(crate) fn write_metadata_with_xmp(
-    metadata: &mut Metadata,
+    block: &ExifBlock,
     edit: &FileEdit,
     xmp_edits: impl FnOnce(&xmp::Properties) -> XmpEdits,
 ) -> CommandResult<()> {
-    let staged = StagedExif::new(metadata, edit)?;
+    let staged = StagedExif::new(block, edit)?;
     let path = edit.path();
     if matches!(ext_of(path).as_str(), "jpg" | "jpeg" | "png") {
         return staged.publish_with_xmp(edit, xmp_edits, None);
@@ -539,11 +556,11 @@ pub(crate) struct StagedExif {
 }
 
 impl StagedExif {
-    pub(crate) fn new(metadata: &mut Metadata, edit: &FileEdit) -> CommandResult<Self> {
+    pub(crate) fn new(block: &ExifBlock, edit: &FileEdit) -> CommandResult<Self> {
         let file_path = Path::new(edit.path());
         // Replacing by rename brings in the copy's times.
         let original_times = file_times(file_path);
-        let copy = stage_metadata(file_path, metadata, file_path)?;
+        let copy = stage_metadata(file_path, block, file_path)?;
         Ok(Self {
             copy,
             original_times,
@@ -591,16 +608,18 @@ pub fn read_orientation(path: &Path) -> crate::utils::Orientation {
     crate::utils::Orientation::from_exif(tag as u8)
 }
 
-/// Writes only the orientation tag, for lossless JPEG rotation. `metadata` is `source`'s tags
-/// from [`open_for_write`].
+/// For lossless JPEG rotation. `block` is the EXIF of `source` from [`open_for_write`].
 pub(crate) fn write_orientation(
     source: &Path,
-    mut metadata: Metadata,
+    mut block: ExifBlock,
     edit: &FileEdit,
     orientation: crate::utils::Orientation,
 ) -> CommandResult<()> {
-    metadata.set_tag(ExifTag::Orientation(vec![u16::from(orientation.to_exif())]));
-    write_metadata_from(source, &mut metadata, edit)
+    block.set(&[(
+        exif_block::Tag::ORIENTATION,
+        exif_block::Value::Short(u16::from(orientation.to_exif())),
+    )])?;
+    write_metadata_from(source, &block, edit)
 }
 
 #[tauri::command]
@@ -803,7 +822,9 @@ mod tests {
 
     #[test]
     fn gps_altitude_below_sea_level_round_trips() {
-        use super::{ExifTag, Metadata, read_sync};
+        use super::read_sync;
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
         use little_exif::rational::uR64;
 
         let dir = tempfile::tempdir().expect("tempdir");

@@ -18,7 +18,7 @@ pub(crate) enum TempExtension {
     /// Service extension (`rinva_tmp17_d3`); the file stays out of the gallery and batch operations.
     Service,
     /// The destination's extension, for libraries that pick the format by extension
-    /// (`little_exif::Metadata::write_to_file`). The gallery sees it while written.
+    /// (`little_exif::block::write`). The gallery sees it while written.
     SameAsDestination,
 }
 

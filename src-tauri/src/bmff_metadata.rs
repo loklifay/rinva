@@ -334,11 +334,11 @@ mod tests {
         boxed(kind, &body)
     }
 
-    fn item_info(id: u16, kind: &[u8; 4], content_type: &[u8]) -> Vec<u8> {
+    fn item_info(id: u16, kind: &[u8; 4], name: &[u8], content_type: &[u8]) -> Vec<u8> {
         let mut entry = id.to_be_bytes().to_vec();
         entry.extend_from_slice(&[0, 0]);
         entry.extend_from_slice(kind);
-        entry.extend_from_slice(b"Item\0");
+        entry.extend_from_slice(name);
         entry.extend_from_slice(content_type);
         full_box(b"infe", 2, &entry)
     }
@@ -357,9 +357,9 @@ mod tests {
         let ftyp = boxed(b"ftyp", &ftyp);
 
         let mut infos = 3u16.to_be_bytes().to_vec();
-        infos.extend(item_info(1, b"hvc1", b""));
-        infos.extend(item_info(2, b"Exif", b""));
-        infos.extend(item_info(3, b"mime", b"application/rdf+xml\0"));
+        infos.extend(item_info(1, b"hvc1", b"Item\0", b""));
+        infos.extend(item_info(2, b"Exif", b"\0", b""));
+        infos.extend(item_info(3, b"mime", b"Item\0", b"application/rdf+xml\0"));
         let iinf = full_box(b"iinf", 0, &infos);
 
         // Four-byte offsets and lengths, no base offset, one extent per entry.
@@ -390,8 +390,10 @@ mod tests {
         } else {
             Vec::new()
         };
+        let handler = [&[0; 4], b"pict".as_slice(), &[0; 13]].concat();
         let meta = |mdat_start: usize| {
-            let mut content = iinf.clone();
+            let mut content = full_box(b"hdlr", 0, &handler);
+            content.extend(&iinf);
             content.extend(iloc(mdat_start));
             content.extend(&idat);
             full_box(b"meta", 0, &content)
@@ -425,6 +427,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The XMP item follows the EXIF item, so its offset moves when the EXIF grows.
+    #[test]
+    fn a_date_written_into_a_heif_keeps_its_other_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("photo.heic").to_string_lossy().to_string();
+        std::fs::write(&path, heif_file(b"heic", false)).expect("write heif");
+        let date = crate::date_taken::parse_exif("2024:01:15 10:30:00").expect("date");
+
+        crate::date_taken::write(&path, date).expect("write date");
+
+        assert_eq!(crate::date_taken::read(&path), Some(date));
+        let embedded = heif(&path);
+        assert!(embedded.exif.is_some_and(|exif| exif.len() > TIFF.len()));
+        assert_eq!(embedded.xmp.as_deref(), Some(PACKET));
     }
 
     #[test]

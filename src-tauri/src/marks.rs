@@ -6,7 +6,8 @@
 //! Windows Explorer reads its Rating column (`System.Rating`) from EXIF tag 18249, not XMP, and
 //! only for JPEG and TIFF. PNG has no Explorer rating, so the EXIF mirror is written for JPEG only.
 
-use crate::error::CommandResult;
+use crate::error::{CommandError, CommandResult};
+use crate::exif_block::{self, ExifBlock, Tag};
 use crate::file_edit::FileEdit;
 use crate::utils::ext_of;
 use crate::xmp::{self, Property, Value};
@@ -112,11 +113,9 @@ fn write_edits(path: &str, changes: &[MarkEdit]) -> CommandResult<()> {
     });
     if matches!(ext_of(path).as_str(), "jpg" | "jpeg")
         && let Some(rating) = rating
-        && let Some(mut metadata) = exif_needing_mirror(path, rating)
+        && let Some(block) = exif_needing_mirror(path, rating)
     {
-        match crate::commands::exif::write_metadata_with_xmp(&mut metadata, &edit, |_| {
-            edits.clone()
-        }) {
+        match crate::commands::exif::write_metadata_with_xmp(&block, &edit, |_| edits.clone()) {
             Ok(()) => return Ok(()),
             // Nothing was published, so the marks still go to XMP, only Explorer's column lags.
             Err(error) => tracing::warn!("rating not mirrored into EXIF {path}: {error}"),
@@ -126,47 +125,35 @@ fn write_edits(path: &str, changes: &[MarkEdit]) -> CommandResult<()> {
 }
 
 /// 0x4746 holds the star rating, 0x4749 the Microsoft percent rating that Explorer reads.
-const EXPLORER_RATING_TAGS: [u16; 2] = [0x4746, 0x4749];
+const EXPLORER_RATING_TAGS: [Tag; 2] = [Tag::main(0x4746), Tag::main(0x4749)];
 
 /// The file's EXIF with the Explorer rating tags set to `rating`, or `None` if they already hold
-/// it (absent tags hold zero) or EXIF is unreadable.
-fn exif_needing_mirror(path: &str, rating: u8) -> Option<little_exif::metadata::Metadata> {
-    use little_exif::exif_tag::ExifTag;
-    use little_exif::ifd::ExifTagGroup;
-
+/// it (absent tags hold zero) or EXIF cannot be edited.
+fn exif_needing_mirror(path: &str, rating: u8) -> Option<ExifBlock> {
     // Microsoft's percent scale: five stars is 99, not 100.
     const PERCENT_BY_RATING: [u16; 6] = [0, 1, 25, 50, 75, 99];
 
-    let Ok(mut metadata) = crate::commands::exif::open_for_write(Path::new(path)) else {
-        // Writing from scratch would erase tags that failed to parse.
-        tracing::warn!("rating not mirrored into EXIF {path}: metadata is unreadable");
-        return None;
-    };
     let wanted = [
         u16::from(rating),
         PERCENT_BY_RATING[usize::from(rating.min(MAX_RATING))],
     ];
-    let stored = EXPLORER_RATING_TAGS.map(|tag| {
-        metadata
-            .get_tag_by_hex(tag, None)
-            .next()
-            .and_then(|stored| match stored {
-                ExifTag::UnknownINT16U(values, _, _) => values.first().copied(),
-                _ => None,
-            })
-            .unwrap_or(0)
-    });
-    if stored == wanted {
+    let not_mirrored =
+        |error: &CommandError| tracing::warn!("rating not mirrored into EXIF {path}: {error}");
+    let mut block = crate::commands::exif::open_for_write(Path::new(path))
+        .inspect_err(not_mirrored)
+        .ok()?;
+    if EXPLORER_RATING_TAGS.map(|tag| block.short(tag).unwrap_or(0)) == wanted {
         return None;
     }
-    for (tag, value) in EXPLORER_RATING_TAGS.into_iter().zip(wanted) {
-        metadata.set_tag(ExifTag::UnknownINT16U(
-            vec![value],
-            tag,
-            ExifTagGroup::GENERIC,
-        ));
-    }
-    Some(metadata)
+    let [stars, percent] = EXPLORER_RATING_TAGS;
+    block
+        .set(&[
+            (stars, exif_block::Value::Short(wanted[0])),
+            (percent, exif_block::Value::Short(wanted[1])),
+        ])
+        .inspect_err(not_mirrored)
+        .ok()?;
+    Some(block)
 }
 
 /// Some catalogers write fractional ratings (`4.5`); they round to the nearest star.
@@ -506,7 +493,7 @@ xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = sample(dir.path(), "photo.jpg");
         let mut exif = little_exif::metadata::Metadata::new();
-        for (tag, value) in EXPLORER_RATING_TAGS.into_iter().zip([4, 75]) {
+        for (tag, value) in [(0x4746, 4), (0x4749, 75)] {
             exif.set_tag(ExifTag::UnknownINT16U(
                 vec![value],
                 tag,

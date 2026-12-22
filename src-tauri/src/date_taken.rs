@@ -7,9 +7,9 @@
 
 use crate::commands::exif::{open_for_write, write_metadata_with_xmp};
 use crate::error::{CommandError, CommandResult, ErrorCode};
+use crate::exif_block::{self, ExifBlock, Tag};
 use crate::file_edit::FileEdit;
 use crate::xmp::{self, Property, Value};
-use little_exif::exif_tag::ExifTag;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
@@ -172,32 +172,28 @@ pub fn preview(path: &str, change: &DateChange) -> DatePreview {
     }
 }
 
-/// Sets the date tags in a metadata set that is later written to the file in one pass.
-pub(crate) fn set_exif_tags(
-    metadata: &mut little_exif::metadata::Metadata,
-    value: PrimitiveDateTime,
-) {
-    let text = format_exif(value);
-    metadata.set_tag(ExifTag::DateTimeOriginal(text.clone()));
-    metadata.set_tag(ExifTag::CreateDate(text));
+pub(crate) fn set_exif_tags(block: &mut ExifBlock, value: PrimitiveDateTime) -> CommandResult<()> {
+    let text = exif_block::Value::Ascii(format_exif(value));
+    block.set(&[
+        (Tag::DATE_TIME_ORIGINAL, text.clone()),
+        (Tag::DATE_TIME_DIGITIZED, text),
+    ])
 }
 
 /// Removes the tags [`read`] takes the date from and [`set_exif_tags`] writes, with the
 /// sub-second and zone tags that qualify them: left alone, they would attach to a date set later.
-pub(crate) fn remove_exif_tags(metadata: &mut little_exif::metadata::Metadata) {
-    for tag in [
-        ExifTag::DateTimeOriginal(String::new()),
-        ExifTag::CreateDate(String::new()),
-        ExifTag::ModifyDate(String::new()),
-        ExifTag::SubSecTimeOriginal(String::new()),
-        ExifTag::SubSecTimeDigitized(String::new()),
-        ExifTag::SubSecTime(String::new()),
-        ExifTag::OffsetTimeOriginal(String::new()),
-        ExifTag::OffsetTimeDigitized(String::new()),
-        ExifTag::OffsetTime(String::new()),
-    ] {
-        metadata.remove_tag(tag);
-    }
+pub(crate) fn remove_exif_tags(block: &mut ExifBlock) -> CommandResult<()> {
+    block.remove(&[
+        Tag::DATE_TIME_ORIGINAL,
+        Tag::DATE_TIME_DIGITIZED,
+        Tag::DATE_TIME,
+        Tag::SUB_SEC_TIME_ORIGINAL,
+        Tag::SUB_SEC_TIME_DIGITIZED,
+        Tag::SUB_SEC_TIME,
+        Tag::OFFSET_TIME_ORIGINAL,
+        Tag::OFFSET_TIME_DIGITIZED,
+        Tag::OFFSET_TIME,
+    ])
 }
 
 /// Writes the date taken to all its locations.
@@ -213,11 +209,9 @@ pub fn apply(path: &str, change: &DateChange) -> CommandResult<()> {
 }
 
 fn write_locked(edit: &FileEdit, value: PrimitiveDateTime) -> CommandResult<()> {
-    let mut metadata = open_for_write(Path::new(edit.path()))?;
-    set_exif_tags(&mut metadata, value);
-    write_metadata_with_xmp(&mut metadata, edit, |properties| {
-        xmp_edits(properties, value)
-    })
+    let mut block = open_for_write(Path::new(edit.path()))?;
+    set_exif_tags(&mut block, value)?;
+    write_metadata_with_xmp(&block, edit, |properties| xmp_edits(properties, value))
 }
 
 /// New values for the XMP date properties already in the packet.
@@ -497,6 +491,8 @@ xmp:CreateDate=\"2024-01-15T10:30:00\"/></rdf:RDF></x:xmpmeta>";
 
     #[test]
     fn a_tag_without_a_date_gives_way_to_the_next_one() {
+        use little_exif::exif_tag::ExifTag;
+
         let dir = tempfile::tempdir().expect("create tempdir");
         for placeholder in ["0000:00:00 00:00:00", "2024:01:15", "    :  :     :  :  "] {
             let path = sample(dir.path(), "photo.jpg");
@@ -565,10 +561,10 @@ xmp:CreateDate=\"2024-01-15T10:30:00.123+03:00\"/></rdf:RDF></x:xmpmeta>";
     fn an_xmp_date_after_the_pixels_is_removed_with_the_date() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = png_dated_after_the_pixels(dir.path());
-        let mut metadata = open_for_write(Path::new(&path)).expect("open exif");
-        remove_exif_tags(&mut metadata);
+        let mut block = open_for_write(Path::new(&path)).expect("open exif");
+        remove_exif_tags(&mut block).expect("remove tags");
 
-        write_metadata_with_xmp(&mut metadata, &FileEdit::begin(&path), xmp_removals)
+        write_metadata_with_xmp(&block, &FileEdit::begin(&path), xmp_removals)
             .expect("remove date");
 
         let bytes = std::fs::read(&path).expect("read png");

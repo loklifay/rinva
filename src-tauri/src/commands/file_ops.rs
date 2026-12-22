@@ -1824,13 +1824,13 @@ fn save_jpeg_losslessly(
     }
 
     let source = Path::new(source_path);
-    let Ok(metadata) = crate::commands::exif::open_for_write(source) else {
+    let Ok(block) = crate::commands::exif::open_for_write(source) else {
         return Ok(false);
     };
     let requested = Orientation::from_view(rotation, flip_horizontal, flip_vertical);
     let combined = requested.after(crate::commands::exif::read_orientation(source));
 
-    crate::commands::exif::write_orientation(source, metadata, edit, combined)?;
+    crate::commands::exif::write_orientation(source, block, edit, combined)?;
     Ok(true)
 }
 

@@ -44,6 +44,281 @@ async fn exif_written_into_a_png_drops_an_array_field_from_its_xmp_whole() {
     insta::assert_snapshot!(xmp::read_packet(&path_text).expect("read packet"));
 }
 
+/// Bytes of `MakerNote` in [`camera_exif`]: a directory whose text is addressed from the start of
+/// the block, as Canon and Panasonic do.
+const MAKER_NOTE: std::ops::Range<usize> = 8..34;
+
+/// "Ivanov" in Cyrillic, in Windows-1251.
+const ARTIST: &[u8] = b"\xC8\xE2\xE0\xED\xEE\xE2";
+
+fn entry(tag: u16, kind: u16, count: u32, field: u32) -> [u8; 12] {
+    let mut entry = [0; 12];
+    entry[..2].copy_from_slice(&tag.to_le_bytes());
+    entry[2..4].copy_from_slice(&kind.to_le_bytes());
+    entry[4..8].copy_from_slice(&count.to_le_bytes());
+    entry[8..].copy_from_slice(&field.to_le_bytes());
+    entry
+}
+
+fn directory(entries: &[[u8; 12]]) -> Vec<u8> {
+    let count = u16::try_from(entries.len()).expect("entry count");
+    [&count.to_le_bytes(), entries.as_flattened(), &[0; 4]].concat()
+}
+
+/// EXIF block of a camera with a date taken, [`ARTIST`] and [`MAKER_NOTE`]. The main directory,
+/// at the end, also gets the `image` entries.
+fn camera_exif(image: &[[u8; 12]]) -> Vec<u8> {
+    const ASCII: u16 = 2;
+    const LONG: u16 = 4;
+    const UNDEFINED: u16 = 7;
+
+    let mut main = [
+        image,
+        &[entry(0x013B, ASCII, 7, 54), entry(0x8769, LONG, 1, 62)],
+    ]
+    .concat();
+    main.sort_by_key(|entry| u16::from_le_bytes([entry[0], entry[1]]));
+    [
+        b"II*\0".as_slice(),
+        &92u32.to_le_bytes(),
+        &directory(&[entry(6, ASCII, 8, 26)]),
+        b"IMG:S40\0",
+        b"2003:12:14 12:01:44\0",
+        ARTIST,
+        b"\0\0",
+        &directory(&[
+            entry(0x9003, ASCII, 20, 34),
+            entry(0x927C, UNDEFINED, 26, 8),
+        ]),
+        &directory(&main),
+    ]
+    .concat()
+}
+
+/// A 16×16 gray TIFF of one tile with [`camera_exif`].
+fn camera_tiff() -> Vec<u8> {
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+
+    let tile = 242;
+    let mut file = camera_exif(&[
+        entry(256, LONG, 1, 16),
+        entry(257, LONG, 1, 16),
+        entry(258, SHORT, 1, 8),
+        entry(259, SHORT, 1, 1),
+        entry(262, SHORT, 1, 1),
+        entry(277, SHORT, 1, 1),
+        entry(322, LONG, 1, 16),
+        entry(323, LONG, 1, 16),
+        entry(324, LONG, 1, tile),
+        entry(325, LONG, 1, 256),
+    ]);
+    assert_eq!(file.len(), tile as usize);
+    file.extend(0..=255u8);
+    file
+}
+
+/// Text of the field as stored, without an encoding applied.
+fn stored_text(block: &[u8], tag: exif::Tag) -> Vec<u8> {
+    let exif = exif::Reader::new()
+        .read_raw(block.to_vec())
+        .expect("readable block");
+    match &exif.get_field(tag, exif::In::PRIMARY).expect("field").value {
+        exif::Value::Ascii(parts) => parts.concat(),
+        other => panic!("unexpected value {other:?}"),
+    }
+}
+
+fn dated(date: &str) -> ExifWriteData {
+    ExifWriteData {
+        date_taken: FieldEdit::Set(date.to_string()),
+        gps: coordinates(10.0, Some(120.0)),
+    }
+}
+
+#[tokio::test]
+async fn edits_of_a_jpeg_leave_the_maker_note_and_foreign_text_as_they_were() {
+    use rinva_lib::commands::exif::read_orientation;
+    use rinva_lib::commands::file_ops::{ExistingDestination, save_image_as};
+    use rinva_lib::marks::{self, MarkEdit};
+    use rinva_lib::metadata::{self, MetadataPatch};
+    use rinva_lib::utils::Orientation;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = located_jpeg(dir.path());
+    let file = std::path::Path::new(&path);
+    let original = camera_exif(&[]);
+    little_exif::block::write(file, &original).expect("write exif");
+    let assert_kept = |edit: &str| {
+        let block = little_exif::block::read(file).expect("read exif");
+        assert_eq!(block[MAKER_NOTE], original[MAKER_NOTE], "{edit}");
+        assert_eq!(stored_text(&block, exif::Tag::Artist), ARTIST, "{edit}");
+    };
+
+    set_exif(path.clone(), dated("2024:01:15 10:30:00"))
+        .await
+        .expect("set date and coordinates");
+    assert_kept("date and coordinates");
+    marks::update(&path, &MarkEdit::Rating(4)).expect("rate");
+    assert_kept("rating");
+    let caption = MetadataPatch {
+        description: Some("Пристань".to_string()),
+        ..MetadataPatch::default()
+    };
+    metadata::update(&path, &caption).expect("caption");
+    assert_kept("caption");
+    save_image_as(
+        path.clone(),
+        path.clone(),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("rotate");
+    assert_kept("rotation");
+
+    let exif = read_sync(&path).expect("exif");
+    assert_eq!(exif.date_taken.as_deref(), Some("2024:01:15 10:30:00"));
+    assert_eq!(exif.description.as_deref(), Some("Пристань"));
+    assert_eq!(exif.gps.and_then(|gps| gps.altitude), Some(120.0));
+    assert_eq!(read_orientation(file), Orientation::from_exif(6));
+
+    set_exif(
+        path.clone(),
+        ExifWriteData {
+            date_taken: FieldEdit::Remove,
+            gps: FieldEdit::Remove,
+        },
+    )
+    .await
+    .expect("remove date and coordinates");
+    assert_kept("removal");
+}
+
+/// A 6×4 lossless JPEG XL codestream of one color, encoded by libjxl.
+const JXL_CODESTREAM: &[u8] = &[
+    0xFF, 0x0A, 0x18, 0x40, 0x10, 0x09, 0x08, 0x04, 0x01, 0x00, 0x54, 0x00, 0x4B, 0x18, 0x8B, 0x15,
+    0xC2, 0x41, 0xC2, 0xE1, 0x01, 0x9C, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x4C, 0x00, 0x00,
+    0x00,
+];
+
+fn plain_picture(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    if name.ends_with(".jxl") {
+        std::fs::write(&path, JXL_CODESTREAM).expect("write jxl");
+    } else {
+        image::RgbImage::from_pixel(8, 8, image::Rgb([3, 4, 5]))
+            .save(&path)
+            .expect("write sample");
+    }
+    path
+}
+
+fn assert_dated_over_camera_exif(block: &[u8], original: &[u8], name: &str) {
+    assert_eq!(block[MAKER_NOTE], original[MAKER_NOTE], "{name}");
+    assert_eq!(stored_text(block, exif::Tag::Artist), ARTIST, "{name}");
+    assert_eq!(
+        stored_text(block, exif::Tag::DateTimeOriginal),
+        b"2024:01:15 10:30:00",
+        "{name}"
+    );
+    assert_eq!(
+        stored_text(block, exif::Tag::GPSLatitudeRef),
+        b"N",
+        "{name}"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_leaves_the_maker_note_as_it_was_in_every_container() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original = camera_exif(&[]);
+    for name in ["photo.png", "photo.webp", "photo.jxl"] {
+        let path = plain_picture(dir.path(), name);
+        little_exif::block::write(&path, &original).expect("write exif");
+
+        set_exif(
+            path.to_string_lossy().to_string(),
+            dated("2024:01:15 10:30:00"),
+        )
+        .await
+        .expect("write exif");
+
+        let block = little_exif::block::read(&path).expect("read exif");
+        assert_dated_over_camera_exif(&block, &original, name);
+    }
+}
+
+/// A TIFF is an EXIF block itself, with the pixels among its values.
+#[tokio::test]
+async fn an_edit_of_a_tiled_tiff_leaves_its_pixels_and_maker_note_as_they_were() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.tif");
+    let original = camera_tiff();
+    std::fs::write(&path, &original).expect("write tiff");
+
+    set_exif(
+        path.to_string_lossy().to_string(),
+        dated("2024:01:15 10:30:00"),
+    )
+    .await
+    .expect("write exif");
+
+    let edited = std::fs::read(&path).expect("read tiff");
+    assert_dated_over_camera_exif(&edited, &original, "photo.tif");
+    let pixels = image::open(&path).expect("decode tiff").to_luma8();
+    assert!(pixels.into_raw().into_iter().eq(0..=255));
+}
+
+#[test]
+fn a_shorter_block_leaves_nothing_of_a_longer_one_in_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let short = camera_exif(&[]);
+    let long = [short.as_slice(), &[7; 400]].concat();
+    for extension in ["jpg", "png", "webp", "jxl"] {
+        let direct = plain_picture(dir.path(), &format!("direct.{extension}"));
+        little_exif::block::write(&direct, &short).expect("write short block");
+        let replaced = plain_picture(dir.path(), &format!("replaced.{extension}"));
+        little_exif::block::write(&replaced, &long).expect("write long block");
+
+        little_exif::block::write(&replaced, &short).expect("write short block");
+
+        assert!(
+            std::fs::read(&replaced).expect("read replaced")
+                == std::fs::read(&direct).expect("read direct"),
+            "{extension}"
+        );
+    }
+}
+
+/// The length field of a JPEG segment has 16 bits, so a block that grows past it cannot be stored.
+#[tokio::test]
+async fn a_jpeg_without_room_for_more_exif_stays_as_it_was_and_takes_the_rating_in_xmp() {
+    use rinva_lib::marks::{self, MarkEdit};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = located_jpeg(dir.path());
+    let mut full = camera_exif(&[]);
+    full.resize(usize::from(u16::MAX) - 8, 0);
+    little_exif::block::write(std::path::Path::new(&path), &full).expect("write exif");
+    let before = std::fs::read(&path).expect("read file");
+
+    let refused = set_exif(path.clone(), dated("2024:01:15 10:30:00")).await;
+
+    assert!(refused.is_err());
+    assert!(std::fs::read(&path).expect("read file") == before);
+    assert_eq!(std::fs::read_dir(dir.path()).expect("list dir").count(), 1);
+
+    marks::update(&path, &MarkEdit::Rating(4)).expect("rate");
+    assert_eq!(marks::read(&path).rating, 4);
+    let block = little_exif::block::read(std::path::Path::new(&path)).expect("read exif");
+    assert!(block == full);
+}
+
 fn located_jpeg(dir: &std::path::Path) -> String {
     let path = dir.join("photo.jpg");
     image::RgbImage::from_pixel(8, 8, image::Rgb([3, 4, 5]))

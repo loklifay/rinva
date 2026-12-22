@@ -98,13 +98,24 @@ Metadata
     /// 
     /// let mut metadata: Metadata = Metadata::new_from_path(std::path::Path::new("image.png")).unwrap();
     /// ```
-    #[allow(unreachable_patterns)]
     pub fn
     new_from_path
     (
         path: &Path
     )
     -> Result<Metadata, std::io::Error>
+    {
+        return Self::general_decoding_wrapper(Self::read_raw(path));
+    }
+
+    /// Reads the metadata from the image at the specified path without decoding it.
+    #[allow(unreachable_patterns)]
+    pub(crate) fn
+    read_raw
+    (
+        path: &Path
+    )
+    -> Result<Vec<u8>, std::io::Error>
     {
         // First, try to get the type based on the file extension
         let extension_based_file_type_result = get_file_type(path);
@@ -156,7 +167,7 @@ Metadata
 
         // Call the file specific decoders as a starting point for obtaining
         // the raw EXIF data that gets further processed
-        let raw_pre_decode_general = match file_type
+        return match file_type
         {
             FileExtension::HEIF
                 => heif::file_read_metadata(path),
@@ -174,13 +185,11 @@ Metadata
                 => return io_error!(
                     Other, 
                     format!(
-                        "Function 'new_from_path' not yet implemented for {:?}", 
+                        "Function 'new_from_path' not yet implemented for {:?}",
                         file_type
                     )
                 ),
         };
-
-        return Self::general_decoding_wrapper(raw_pre_decode_general);
     }
 
     #[allow(unreachable_patterns)]
