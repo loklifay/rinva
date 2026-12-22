@@ -874,6 +874,50 @@ async fn a_replacement_covers_only_the_file_the_save_dialog_asked_about() {
     assert!(tmp_leftovers(dir.path()).is_empty());
 }
 
+#[tokio::test]
+async fn saving_over_the_shown_file_refuses_a_version_the_viewer_did_not_show() {
+    use rinva_lib::commands::image::load_image_frame_cancellable;
+    use rinva_lib::error::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let source = dir.path().join("photo.jpg");
+    write_source(&source);
+    let shown = load_image_frame_cancellable(path_of(&source), 0, None, None, None)
+        .await
+        .expect("show")
+        .revision
+        .expect("revision of the shown file");
+    let rotate = || {
+        save_image_as(
+            path_of(&source),
+            path_of(&source),
+            ExistingDestination::Replace(shown),
+            90,
+            false,
+            false,
+            false,
+            None,
+        )
+    };
+
+    let rating = rinva_lib::marks::Marks {
+        rating: 4,
+        label: None,
+    };
+    rinva_lib::marks::write(&path_of(&source), &rating).expect("rate in the app");
+    rotate().await.expect("a rating from the app is accepted");
+
+    let other = dir.path().join("other.jpg");
+    write_source(&other);
+    std::fs::rename(&other, &source).expect("replace outside");
+    let before = std::fs::read(&source).expect("read");
+
+    let error = rotate().await.expect_err("the file was replaced outside");
+
+    assert_eq!(error.code(), ErrorCode::FileExists);
+    assert_eq!(std::fs::read(&source).expect("read"), before);
+}
+
 /// An orphan sidecar would pass to the result with foreign ratings, and consent to replace
 /// covers the image itself, which does not exist under that name.
 #[tokio::test]
@@ -2755,10 +2799,48 @@ async fn a_square_jfif_placeholder_leaves_the_density_to_exif() {
     assert_eq!(stored_density(&converted), "JFIF unit 1 300x150");
 }
 
-/// The application stores EXIF of a PNG in a text chunk the decoder does not report. Its
-/// orientation turns nothing in the viewer, so it must not turn the result either.
+/// Turns the `eXIf` chunk of a PNG into the text chunk other programs store EXIF in.
+fn move_exif_into_a_text_chunk(path: &Path) {
+    let png = std::fs::read(path).expect("read png");
+    let kind_at = png
+        .windows(4)
+        .position(|window| window == b"eXIf")
+        .expect("eXIf chunk");
+    let length = png[kind_at - 4..kind_at].try_into().expect("length");
+    let data_end = kind_at + 4 + u32::from_be_bytes(length) as usize;
+
+    let exif = [b"Exif\0\0", &png[kind_at + 4..data_end]].concat();
+    let hex: String = exif.iter().map(|byte| format!("{byte:02x}")).collect();
+    let text = format!("\nexif\n{:8}\n{hex}\n", exif.len());
+    let chunk = [
+        b"zTXtRaw profile type exif\0\0".as_slice(),
+        &miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6),
+    ]
+    .concat();
+
+    let moved = [
+        &png[..kind_at - 4],
+        &u32::try_from(chunk.len() - 4)
+            .expect("length")
+            .to_be_bytes(),
+        &chunk,
+        &crc32fast::hash(&chunk).to_be_bytes(),
+        &png[data_end + 4..],
+    ]
+    .concat();
+    std::fs::write(path, moved).expect("write png");
+}
+
+/// The decoder does not report EXIF of a text chunk. Its orientation turns nothing in the viewer,
+/// so it must not turn the result either.
 #[tokio::test]
-async fn resizing_a_png_keeps_the_date_and_coordinates_the_application_wrote() {
+async fn resizing_a_png_keeps_the_date_and_coordinates_from_either_exif_chunk() {
+    for (in_text_chunk, expected) in [(false, (2, 3)), (true, (3, 2))] {
+        resize_a_turned_png(in_text_chunk, expected).await;
+    }
+}
+
+async fn resize_a_turned_png(in_text_chunk: bool, expected: (u32, u32)) {
     use little_exif::exif_tag::ExifTag;
     use rinva_lib::commands::exif::{read_sync, set_exif};
     use rinva_lib::commands::file_ops::resize_image;
@@ -2786,6 +2868,9 @@ async fn resizing_a_png_keeps_the_date_and_coordinates_the_application_wrote() {
     )
     .await
     .expect("write exif");
+    if in_text_chunk {
+        move_exif_into_a_text_chunk(&source);
+    }
 
     resize_image(
         path.clone(),
@@ -2801,7 +2886,7 @@ async fn resizing_a_png_keeps_the_date_and_coordinates_the_application_wrote() {
     .expect("resize");
 
     let (dimensions, _, orientation) = decoded_facts(&source);
-    assert_eq!(dimensions, (3, 2));
+    assert_eq!(dimensions, expected);
     assert_eq!(orientation, image::metadata::Orientation::NoTransforms);
     let exif = read_sync(&path).expect("exif");
     assert_eq!(exif.date_taken.as_deref(), Some("2024:01:15 10:30:00"));

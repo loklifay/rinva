@@ -337,6 +337,7 @@ impl RenderIdentity {
             height: descriptor.height,
             format: descriptor.format,
             vector: false,
+            revision: None,
         })
     }
 
@@ -389,6 +390,7 @@ impl RenderIdentity {
             height,
             format,
             vector: false,
+            revision: None,
         };
         let descriptor = std::fs::metadata(path).map(|metadata| RenderDescriptor {
             identity: self.text.clone(),
@@ -457,6 +459,10 @@ fn source_icc_profile(path: &str, ext: &str) -> Option<Vec<u8>> {
     crate::utils::decoder_with_tags(reader, image::Limits::default(), read_profile)
         .ok()?
         .1
+}
+
+pub(crate) fn embedded_profile(path: &str) -> Option<Vec<u8>> {
+    source_icc_profile(path, &container_ext(path))
 }
 
 /// Whether to apply the embedded profile to the displayed frame. `Ignore` means the "Apply
@@ -1120,6 +1126,28 @@ fn load_image_routed(
     ticket: &DecodeTicket,
     route: Option<FrameRoute>,
 ) -> CommandResult<ImageData> {
+    versioned(path, || routed_image(path, frame, policy, ticket, route))
+}
+
+/// The version is taken before the pixels, so a file replaced in between counts as changed.
+fn versioned(
+    path: &str,
+    load: impl FnOnce() -> CommandResult<ImageData>,
+) -> CommandResult<ImageData> {
+    let revision = FileRevision::of(Path::new(path)).ok();
+    Ok(ImageData {
+        revision,
+        ..load()?
+    })
+}
+
+fn routed_image(
+    path: &str,
+    frame: u32,
+    policy: ProfilePolicy,
+    ticket: &DecodeTicket,
+    route: Option<FrameRoute>,
+) -> CommandResult<ImageData> {
     ticket.interrupted()?;
     let named = ext_of(path);
     let early =
@@ -1156,6 +1184,7 @@ fn load_image_routed(
                 height,
                 format: named,
                 vector: false,
+                revision: None,
             }));
         }
         FrameRoute::Raw => "raw".to_string(),
@@ -1309,6 +1338,7 @@ fn load_avif_sync(path: &str) -> CommandResult<ImageData> {
         height,
         format: "avif".to_string(),
         vector: false,
+        revision: None,
     })
 }
 
@@ -1344,6 +1374,7 @@ fn load_svg_sync(path: &str, ticket: &DecodeTicket) -> CommandResult<ImageData> 
         height: svg.height,
         format: "svg".to_string(),
         vector: true,
+        revision: None,
     })
 }
 
@@ -1649,10 +1680,11 @@ enum PrefetchStep {
 /// Looks up a ready render before reading the header (a head seek on an HDD), as
 /// [`load_image_routed`] does. An archive entry must be unpacked.
 fn prefetch_step(path: &str) -> PrefetchStep {
-    if !may_show_source(&ext_of(path))
-        && let Some(ready) = RenderIdentity::frame(path, 0, ProfilePolicy::Apply).ready()
-    {
-        return PrefetchStep::Ready(ready);
+    if !may_show_source(&ext_of(path)) {
+        let revision = FileRevision::of(Path::new(path)).ok();
+        if let Some(ready) = RenderIdentity::frame(path, 0, ProfilePolicy::Apply).ready() {
+            return PrefetchStep::Ready(ImageData { revision, ..ready });
+        }
     }
     let (route, footprint) = prefetch_plan(path);
     PrefetchStep::Decode(route, footprint)

@@ -642,6 +642,8 @@
         "settingsNotSavedTitle": "Settings Not Saved",
         "settingsNotSavedMessage": "The settings file could not be written. Changes since the last save will be lost when the app closes. Close anyway?",
         "exitWithoutSettings": "Close Without Saving",
+        "changedSinceShown": "“{name}” was changed by another program after it was shown. Apply the rotation and other view changes to the new version?",
+        "applyToNewVersion": "Apply to New Version",
         "confirmDelete": "Delete",
         "confirmReset": "Reset",
         "confirmImport": "Import",

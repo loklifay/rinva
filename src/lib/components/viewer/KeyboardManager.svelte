@@ -34,6 +34,7 @@
         duplicateFiles,
         writeResolvingConflict
     } from '#lib/services/file-transfer.svelte.js';
+    import { saveShownView, type ShownView } from '#lib/services/save-shown-view.js';
     import { openFromClipboard } from '#lib/services/open-image.js';
     import { rateViewerFile } from '../gallery/gridRating';
 
@@ -84,7 +85,7 @@
     /**
      * The view of `path`, taken before any wait. A file still loading opens untransformed.
      */
-    function viewOf(path: string) {
+    function viewOf(path: string): ShownView {
         if (!imageStore.shows(path)) {
             return {
                 rotation: 0,
@@ -116,20 +117,7 @@
         }
 
         try {
-            await imageStore.writeFrom(path, async () => {
-                await saveImageAs(
-                    path,
-                    path,
-                    'overwrite',
-                    view.rotation,
-                    view.flipHorizontal,
-                    view.flipVertical,
-                    view.inverted,
-                    view.frameIndex
-                );
-                return path;
-            });
-            toast.success($t('toast.imageSaved'));
+            if (await saveShownView(path, view)) toast.success($t('toast.imageSaved'));
         } catch (e) {
             toast.error(`${$t('toast.saveFailed')}: ${errorText(e)}`);
         }

@@ -1,3 +1,4 @@
+use crate::file_edit::FileRevision;
 use serde::{Deserialize, Serialize};
 
 /// Directory listing entry; mirrors the type in `src/lib/types/image.ts`.
@@ -26,4 +27,6 @@ pub struct ImageData {
     /// Vector (SVG): the frontend hands the original to the WebView, which re-rasterizes on zoom.
     #[serde(default)]
     pub vector: bool,
+    #[serde(default)]
+    pub revision: Option<FileRevision>,
 }

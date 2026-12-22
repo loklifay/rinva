@@ -879,6 +879,7 @@ pub async fn remove_background_with(
         height: cut_out.height,
         format: "png".to_string(),
         vector: false,
+        revision: None,
     })
 }
 

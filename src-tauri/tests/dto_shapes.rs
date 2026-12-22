@@ -41,6 +41,7 @@ fn dto_shapes_snapshot() {
         height: 4,
         format: "jpeg".into(),
         vector: false,
+        revision: Some(FileRevision::try_from("1.2.3.4".to_string()).expect("revision")),
     };
 
     let deleted = DeletedImageInfo {

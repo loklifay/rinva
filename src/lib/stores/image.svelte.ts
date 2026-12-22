@@ -8,6 +8,7 @@ import {
     loadImagesBatch,
     pagedFrameCount,
     transformImage,
+    type FileRevision,
     type FrameKind
 } from '#lib/services/tauri/index.js';
 import { cancelBatch, nextBatchId } from '#lib/services/batch-cancel.js';
@@ -323,6 +324,9 @@ function createImageStore() {
      */
     let shownFile = $state<string | null>(null);
 
+    /** Version of [`shownFile`] its frame was read from, `null` if unknown. */
+    let shownRevision: FileRevision | null = null;
+
     /** Files being written over with their shown view. */
     const beingWritten = new SvelteSet<string>();
 
@@ -606,6 +610,10 @@ function createImageStore() {
             }
         },
 
+        get shownRevision(): FileRevision | null {
+            return shownRevision;
+        },
+
         isBeingWritten(path: string): boolean {
             return beingWritten.has(path);
         },
@@ -684,6 +692,7 @@ function createImageStore() {
                 };
 
                 shownFile = path;
+                shownRevision = result.revision ?? null;
                 state.path = path;
                 state.data = result.data;
                 state.width = result.width;

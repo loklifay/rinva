@@ -133,6 +133,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
     "data": "asset:C:\\photos\\a.jpg",
     "format": "jpeg",
     "height": 4,
+    "revision": "1.2.3.4",
     "vector": false,
     "width": 3
   },

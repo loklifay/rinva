@@ -1,3 +1,5 @@
+import type { FileRevision } from '#lib/services/tauri/fileService.js';
+
 export interface ImageEntry {
     path: string;
     name: string;
@@ -17,6 +19,8 @@ export interface ImageData {
     height: number;
     format: string;
     vector: boolean;
+    /** Version the frame was read from, absent or `null` if unknown. */
+    revision?: FileRevision | null;
 }
 
 export interface ThumbnailResult {
