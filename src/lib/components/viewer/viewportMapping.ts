@@ -37,10 +37,7 @@ export interface DisplayedRect {
     height: number;
 }
 
-/**
- * Frame rectangle in window coordinates. Pan is added after centering; with `cover` the
- * rectangle describes pixels, not the CSS box.
- */
+/** Frame rectangle in window coordinates. Pan is added after centering. */
 export function displayedRect(v: ViewportGeometry): DisplayedRect | null {
     const fit = fittedSize(
         v.fitMode,

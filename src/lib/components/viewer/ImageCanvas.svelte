@@ -109,17 +109,23 @@
     let snappedZoom = $state(1);
     const SNAP_DELAY = 150;
 
-    let vectorSize = $derived.by(() => {
-        if (!imageStore.state.vector) return null;
-        const { width: iw, height: ih, fitMode } = imageStore.state;
+    /**
+     * Layout size set from the formula: of a vector, and of a raster in `cover` mode, whose CSS
+     * box would crop the frame before the pan reveals it. `null` leaves the size to CSS.
+     */
+    let boxSize = $derived.by(() => {
+        const { width: iw, height: ih, fitMode, vector } = imageStore.state;
+        if (!vector && fitMode !== 'cover') return null;
         if (!iw || !ih || !containerWidth || !containerHeight) return null;
         const fit = fittedSize(
             fitMode,
             { width: iw, height: ih },
             { width: containerWidth, height: containerHeight }
         );
-        return { w: fit.width * snappedZoom, h: fit.height * snappedZoom };
+        const scale = vector ? snappedZoom : 1;
+        return { w: fit.width * scale, h: fit.height * scale };
     });
+    let vectorSized = $derived(boxSize !== null && imageStore.state.vector);
 
     $effect(() => {
         void imageStore.state.data;
@@ -521,11 +527,12 @@
             class:height={imageStore.state.fitMode === 'height'}
             class:actual={imageStore.state.fitMode === 'actual'}
             class:dragging-out={isDraggingOut}
-            class:vector={!!vectorSize}
+            class:sized={boxSize !== null}
+            class:vector={vectorSized}
             class:pixelated
-            style:width={vectorSize ? `${vectorSize.w}px` : null}
-            style:height={vectorSize ? `${vectorSize.h}px` : null}
-            style:transform={`translate(${imageStore.state.panX}px, ${imageStore.state.panY}px) scale(${(imageStore.state.zoom * rasterUnscale) / (vectorSize ? snappedZoom : 1)})${straightenTransform}`}
+            style:width={boxSize ? `${boxSize.w}px` : null}
+            style:height={boxSize ? `${boxSize.h}px` : null}
+            style:transform={`translate(${imageStore.state.panX}px, ${imageStore.state.panY}px) scale(${(imageStore.state.zoom * rasterUnscale) / (vectorSized ? snappedZoom : 1)})${straightenTransform}`}
             draggable={modifiers.alt ? 'true' : 'false'}
             ondragstart={handleImageDragStart}
             ondragend={handleImageDragEnd}
@@ -664,15 +671,18 @@
         image-rendering: pixelated;
     }
 
-    .image.vector {
+    .image.sized {
         max-width: none;
         max-height: none;
         flex: none;
+    }
+
+    .image.vector {
         /* Committing the zoom changes width and scale in one frame; a transition would blip. */
         transition: none;
     }
 
-    /* The box equals the container and object-fit crops; displayedRect() relies on this. */
+    /* The look until the container is measured and `sized` gives the box the whole frame. */
     .image.cover {
         width: 100%;
         height: 100%;
