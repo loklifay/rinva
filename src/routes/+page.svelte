@@ -692,7 +692,11 @@
      */
     let lastPrefetchPath: string | null = null;
 
+    /** The slideshow covers the viewer and loads its own slides. The viewer catches up on exit. */
+    const viewerCovered = $derived(overlayStore.isOpen('slideshow'));
+
     $effect(() => {
+        if (viewerCovered) return;
         const currentImage = galleryStore.currentImage;
         const path = currentImage?.path ?? galleryStore.state.pendingPath;
         if (!path) return;
