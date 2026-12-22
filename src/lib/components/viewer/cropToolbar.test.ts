@@ -193,6 +193,21 @@ describe('crop toolbar', () => {
         expect(onApply).toHaveBeenCalledWith(0, 0, 399, 300, 0);
     });
 
+    it('resizing from the keyboard keeps the chosen proportion', () => {
+        const onApply = vi.fn();
+        render(onApply);
+        [...target.querySelectorAll('button')]
+            .find((button) => button.textContent?.trim() === '1:1')
+            ?.click();
+        flushSync();
+        selectWhole();
+
+        press('ArrowLeft', { ctrlKey: true, shiftKey: true });
+        press('Enter');
+
+        expect(onApply).toHaveBeenCalledWith(50, 0, 290, 290, 0);
+    });
+
     it('a box from the previous frame is not applied while the next file loads', () => {
         const onApply = vi.fn();
         render(onApply);

@@ -20,6 +20,7 @@
         type ViewportGeometry
     } from './viewportMapping';
     import { MAX_STRAIGHTEN, angleFromLine, clampAngle } from './straighten';
+    import { resizeCropBox, type CropHandle } from './cropBox';
 
     const HANDLE_DIRECTIONS = ['nw', 'n', 'ne', 'w', 'e', 'sw', 's', 'se'] as const;
     const TOOLBAR_KEY_STEP = 10;
@@ -199,7 +200,7 @@
 
     let isDragging = $state(false);
     let isResizing = $state(false);
-    let resizeHandle = $state<string | null>(null);
+    let resizeHandle = $state<CropHandle | null>(null);
     let dragStartX = 0;
     let dragStartY = 0;
     let dragStartSelX = 0;
@@ -361,41 +362,33 @@
     }
 
     function handleResize(e: MouseEvent) {
+        if (!resizeHandle) return;
         const imgCoords = screenToImage(e.clientX, e.clientY);
 
-        let newX = selectionX;
-        let newY = selectionY;
-        let newW = selectionWidth;
-        let newH = selectionHeight;
-
-        if (resizeHandle?.includes('w')) {
-            const right = selectionX + selectionWidth;
-            newX = Math.min(right - 10, Math.max(0, imgCoords.x));
-            newW = right - newX;
-        }
-        if (resizeHandle?.includes('e')) {
-            newW = Math.max(10, Math.min(imageWidth - selectionX, imgCoords.x - selectionX));
-        }
-        if (resizeHandle?.includes('n')) {
-            const bottom = selectionY + selectionHeight;
-            newY = Math.min(bottom - 10, Math.max(0, imgCoords.y));
-            newH = bottom - newY;
-        }
-        if (resizeHandle?.includes('s')) {
-            newH = Math.max(10, Math.min(imageHeight - selectionY, imgCoords.y - selectionY));
-        }
-
-        selectionX = newX;
-        selectionY = newY;
-        selectionWidth = newW;
-        selectionHeight = newH;
-
-        if (aspectRatio) {
-            adjustToAspectRatio();
-        }
+        let width = selectionWidth;
+        let height = selectionHeight;
+        if (resizeHandle.includes('w')) width = selectionX + selectionWidth - imgCoords.x;
+        if (resizeHandle.includes('e')) width = imgCoords.x - selectionX;
+        if (resizeHandle.includes('n')) height = selectionY + selectionHeight - imgCoords.y;
+        if (resizeHandle.includes('s')) height = imgCoords.y - selectionY;
+        resizeSelection(resizeHandle, width, height);
     }
 
-    function startResize(handle: string, e: MouseEvent) {
+    function resizeSelection(handle: CropHandle, width: number, height: number) {
+        const box = resizeCropBox(
+            { x: selectionX, y: selectionY, width: selectionWidth, height: selectionHeight },
+            handle,
+            { width, height },
+            aspectRatio,
+            { width: imageWidth, height: imageHeight }
+        );
+        selectionX = box.x;
+        selectionY = box.y;
+        selectionWidth = box.width;
+        selectionHeight = box.height;
+    }
+
+    function startResize(handle: CropHandle, e: MouseEvent) {
         e.stopPropagation();
         isResizing = true;
         beginGesture();
@@ -413,6 +406,7 @@
         );
     }
 
+    /** Proportion of a box being drawn, which may still be smaller than a resize allows. */
     function adjustToAspectRatio() {
         if (!aspectRatio) return;
 
@@ -453,7 +447,7 @@
                 break;
         }
         if (hasSelection && aspectRatio) {
-            adjustToAspectRatio();
+            resizeSelection('se', selectionWidth, selectionHeight);
         }
     }
 
@@ -519,21 +513,19 @@
 
         switch (e.key) {
             case 'ArrowLeft':
-                if (resizing) selectionWidth = Math.max(1, selectionWidth - step);
+                if (resizing) resizeSelection('e', selectionWidth - step, selectionHeight);
                 else selectionX = Math.max(0, selectionX - step);
                 break;
             case 'ArrowRight':
-                if (resizing)
-                    selectionWidth = Math.min(imageWidth - selectionX, selectionWidth + step);
+                if (resizing) resizeSelection('e', selectionWidth + step, selectionHeight);
                 else selectionX = Math.min(imageWidth - selectionWidth, selectionX + step);
                 break;
             case 'ArrowUp':
-                if (resizing) selectionHeight = Math.max(1, selectionHeight - step);
+                if (resizing) resizeSelection('s', selectionWidth, selectionHeight - step);
                 else selectionY = Math.max(0, selectionY - step);
                 break;
             case 'ArrowDown':
-                if (resizing)
-                    selectionHeight = Math.min(imageHeight - selectionY, selectionHeight + step);
+                if (resizing) resizeSelection('s', selectionWidth, selectionHeight + step);
                 else selectionY = Math.min(imageHeight - selectionHeight, selectionY + step);
                 break;
             case 'Enter':
