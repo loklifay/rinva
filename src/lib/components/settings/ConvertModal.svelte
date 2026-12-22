@@ -33,6 +33,7 @@
         writeResolvingConflict
     } from '#lib/services/file-transfer.svelte.js';
     import { HexDraft } from '#lib/components/ui/hexDraft.svelte.js';
+    import { splitExtension } from '#lib/paths.js';
 
     interface Props {
         open?: boolean;
@@ -125,7 +126,7 @@
         if (open) {
             const currentImage = galleryStore.currentImage;
             if (currentImage) {
-                const ext = currentImage.name.split('.').pop()?.toLowerCase() || '';
+                const ext = splitExtension(currentImage.name).extension.toLowerCase();
                 sourceFormat = ext;
                 isSourceSvg = ext === 'svg';
                 sourceHasAlpha = false;
@@ -264,10 +265,10 @@
         error = '';
 
         try {
-            const baseName = currentImage.name.replace(/\.[^.]+$/, '');
+            const { stem } = splitExtension(currentImage.name);
 
             const destination = await chooseSaveTarget({
-                defaultPath: besideCurrentImage(`${baseName}.${format}`),
+                defaultPath: besideCurrentImage(`${stem}.${format}`),
                 filters: [{ name: getFormatName(format), extensions: [format] }]
             });
 

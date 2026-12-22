@@ -20,7 +20,7 @@
     import { createFileDates, shownDateRows } from '#lib/services/file-date-editor.svelte.js';
     import { renameResolvingConflict } from '#lib/services/file-transfer.svelte.js';
     import { revealInExplorerReporting } from '#lib/services/file-actions.js';
-    import { fileNameOf, isBareFileName } from '#lib/paths.js';
+    import { fileNameOf, isBareFileName, splitExtension } from '#lib/paths.js';
     import { historyStore } from '#lib/stores/history.svelte.js';
     import { formatDateTimeDisplay, formatFileSize } from '#lib/utils.js';
     import { errorText } from '#lib/errors.js';
@@ -422,12 +422,9 @@
         }
     }
 
-    function getFileExtension(): string {
-        const currentImage = galleryStore.currentImage;
-        if (!currentImage) return '';
-        const parts = currentImage.name.split('.');
-        return parts.length > 1 ? parts.pop()?.toUpperCase() || '' : '';
-    }
+    const formatChip = $derived(
+        selected ? splitExtension(selected.name).extension.toUpperCase() : ''
+    );
 
     const frameShown = $derived(selected !== null && imageStore.shows(selected.path));
 
@@ -489,8 +486,8 @@
                 </button>
             {/if}
             <div class="chips">
-                {#if getFileExtension()}
-                    <span class="chip chip-format">{getFileExtension()}</span>
+                {#if formatChip}
+                    <span class="chip chip-format">{formatChip}</span>
                 {/if}
                 {#if dimensions}
                     <span class="chip">{dimensions.width} × {dimensions.height}</span>

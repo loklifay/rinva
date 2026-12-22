@@ -16,7 +16,7 @@ import { settingsStore } from './settings.svelte';
 import { errorText, isCancelled } from '#lib/errors.js';
 import { actualSizeZoom, fittedSize, type Size } from '#lib/components/viewer/fit.js';
 import { viewAfterNavigation } from '#lib/components/viewer/navigationView.js';
-import { folderOf, samePath } from '#lib/paths.js';
+import { folderOf, samePath, splitExtension } from '#lib/paths.js';
 import { ownWritesApplied } from '#lib/services/own-writes.js';
 
 // Nothing reads the cache reactively.
@@ -548,7 +548,7 @@ function createImageStore() {
 
     /** Queried after display so the first frame is not delayed by the browse strip. */
     async function refreshFrameInfo(path: string, token: number) {
-        const extension = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+        const extension = splitExtension(path).extension.toLowerCase();
         if (!MULTI_FRAME_EXTENSIONS.includes(extension)) return;
 
         try {

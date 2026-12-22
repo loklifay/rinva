@@ -38,6 +38,7 @@
         type LayoutItem
     } from './masonryLayout';
     import { groupLabel } from '#lib/grouping.js';
+    import { splitExtension } from '#lib/paths.js';
     import type { ImageEntry } from '#lib/types/index.js';
 
     interface Props {
@@ -313,8 +314,7 @@
     });
 
     function getFileExtension(filename: string): string {
-        const ext = filename.split('.').pop()?.toUpperCase() || '';
-        return ext;
+        return splitExtension(filename).extension.toUpperCase();
     }
 
     const dimensionFlush = createDimensionFlush({

@@ -13,6 +13,7 @@
     import { errorText } from '#lib/errors.js';
     import { saveImageFilters } from '#lib/services/extensions.js';
     import { MAX_IMAGE_SIDE } from '#lib/limits.js';
+    import { splitExtension } from '#lib/paths.js';
     import DimensionFields from './DimensionFields.svelte';
 
     interface Props {
@@ -98,9 +99,9 @@
         error = '';
 
         try {
-            const ext = currentImage.name.split('.').pop()?.toLowerCase() || 'png';
-            const baseName = currentImage.name.replace(/\.[^.]+$/, '');
-            const defaultName = `${baseName}_${order.width}x${order.height}.${ext}`;
+            const { stem, extension } = splitExtension(currentImage.name);
+            const ext = extension.toLowerCase() || 'png';
+            const defaultName = `${stem}_${order.width}x${order.height}.${ext}`;
 
             const destination = await chooseSaveTarget({
                 defaultPath: besideCurrentImage(defaultName),

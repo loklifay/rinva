@@ -7,7 +7,7 @@
         type FileRevision
     } from '#lib/services/tauri/index.js';
     import { toast } from '#lib/stores/toast.svelte.js';
-    import { fileNameOf, pathKey, withFileName } from '#lib/paths.js';
+    import { fileNameOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
     import { SvelteSet } from 'svelte/reactivity';
 
     interface Props {
@@ -40,10 +40,7 @@
         start: number,
         padding: number
     ): string {
-        const fileName = fileNameOf(filePath);
-        const dotIdx = fileName.lastIndexOf('.');
-        const name = dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
-        const ext = dotIdx > 0 ? fileName.substring(dotIdx + 1) : '';
+        const { stem: name, extension: ext } = splitExtension(filePath);
 
         const safeStart = Number.isFinite(start) ? start : 0;
         const safePad = Number.isFinite(padding) && padding >= 1 ? padding : 1;
