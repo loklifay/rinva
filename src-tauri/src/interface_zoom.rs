@@ -18,13 +18,13 @@ fn clamp_zoom(zoom: f64) -> f64 {
     }
 }
 
-/// Zoom the window starts with, set before the frontend's first frame to avoid a jump from 100%.
-/// Mirrors `interfaceZoom` in the frontend's `uiScale` store.
-pub fn startup_zoom(settings: &AppSettings) -> f64 {
+/// Zoom of the window before the frontend's first frame, to avoid a jump from 100%. Mirrors
+/// `interfaceZoom` in the `uiScale` store. A launch with a file opens the viewer in any saved mode.
+pub fn startup_zoom(settings: &AppSettings, open_with_file: bool) -> f64 {
     let appearance = &settings.appearance;
     let mode = match settings.view_mode {
-        ViewMode::Gallery => appearance.mode_scale.gallery,
-        ViewMode::Viewer | ViewMode::Designer => appearance.mode_scale.viewer,
+        ViewMode::Gallery if !open_with_file => appearance.mode_scale.gallery,
+        ViewMode::Gallery | ViewMode::Viewer | ViewMode::Designer => appearance.mode_scale.viewer,
     };
     clamp_zoom(f64::from(appearance.interface_scale) / 100.0 * f64::from(mode) / 100.0)
 }
@@ -51,21 +51,32 @@ mod tests {
 
     #[test]
     fn startup_zoom_multiplies_interface_and_mode_scales() {
-        assert_eq!(startup_zoom(&settings(150, 120, 80, ViewMode::Viewer)), 1.8);
         assert_eq!(
-            startup_zoom(&settings(150, 120, 80, ViewMode::Gallery)),
+            startup_zoom(&settings(150, 120, 80, ViewMode::Viewer), false),
+            1.8
+        );
+        assert_eq!(
+            startup_zoom(&settings(150, 120, 80, ViewMode::Gallery), false),
             1.2
+        );
+    }
+
+    #[test]
+    fn a_launch_with_a_file_starts_at_the_viewer_scale() {
+        assert_eq!(
+            startup_zoom(&settings(150, 120, 80, ViewMode::Gallery), true),
+            1.8
         );
     }
 
     #[test]
     fn startup_zoom_stays_within_the_supported_range() {
         assert_eq!(
-            startup_zoom(&settings(10, 10, 100, ViewMode::Viewer)),
+            startup_zoom(&settings(10, 10, 100, ViewMode::Viewer), false),
             MIN_ZOOM
         );
         assert_eq!(
-            startup_zoom(&settings(1000, 1000, 100, ViewMode::Viewer)),
+            startup_zoom(&settings(1000, 1000, 100, ViewMode::Viewer), false),
             MAX_ZOOM
         );
     }

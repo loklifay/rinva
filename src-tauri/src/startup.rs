@@ -355,7 +355,10 @@ pub fn create_main_window(
     #[cfg(windows)]
     crate::window_native::set_see_through(&window, settings.appearance.window_opacity < 100);
 
-    let _ = window.set_zoom(crate::interface_zoom::startup_zoom(settings));
+    let _ = window.set_zoom(crate::interface_zoom::startup_zoom(
+        settings,
+        boot_file.is_some(),
+    ));
     if let Some(r) = rect {
         let _ = window.set_position(PhysicalPosition::new(r.x, r.y));
         let _ = window.set_size(PhysicalSize::new(r.w, r.h));
