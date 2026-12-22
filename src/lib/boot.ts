@@ -12,10 +12,13 @@ export interface RinvaBoot {
 declare global {
     interface Window {
         __RINVA_BOOT__?: RinvaBoot;
+        /** Boot file requested ahead of the page, freed by {@link releaseWarmFrame}. */
+        __RINVA_WARM__?: HTMLImageElement;
     }
 }
 
-const SEEN_MARKER = 'rinva.bootPayloadSeen';
+/** The boot script checks the same marker before it requests the boot file. */
+export const SEEN_MARKER = 'rinva.bootPayloadSeen';
 
 let reloadedDocument: boolean | undefined;
 
@@ -38,6 +41,11 @@ function isReloadedDocument(): boolean {
 export function getBoot(): RinvaBoot | null {
     if (typeof window === 'undefined' || isReloadedDocument()) return null;
     return window.__RINVA_BOOT__ ?? null;
+}
+
+/** Once a frame is on screen, the warmed copy only holds memory. */
+export function releaseWarmFrame(): void {
+    delete window.__RINVA_WARM__;
 }
 
 /** Single use: later calls return `null`. */

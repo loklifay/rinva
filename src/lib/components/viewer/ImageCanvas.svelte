@@ -18,6 +18,7 @@
     } from '#lib/services/thumbnail-cache.js';
     import { t } from '#lib/i18n/index.js';
     import { fileUriOf } from '#lib/paths.js';
+    import { releaseWarmFrame } from '#lib/boot.js';
     import { observeSize } from '#lib/services/observe-size.js';
     import Magnifier from './Magnifier.svelte';
     import ColorPicker from './ColorPicker.svelte';
@@ -98,6 +99,12 @@
     /** The preview stays until onload; a large file takes noticeable time to decode. */
     let loadedData = $state<string | null>(null);
     let browserLoading = $derived(!!imageStore.state.data && imageStore.state.data !== loadedData);
+
+    function settleFrame() {
+        loadedData = imageStore.state.data;
+        releaseWarmFrame();
+    }
+
     let frameElement = $state<HTMLImageElement | null>(null);
     /** The displayed frame once loaded, for measuring already decoded pixels. */
     let loadedFrame = $derived(browserLoading ? null : frameElement);
@@ -536,9 +543,9 @@
             draggable={modifiers.alt ? 'true' : 'false'}
             ondragstart={handleImageDragStart}
             ondragend={handleImageDragEnd}
-            onload={() => (loadedData = imageStore.state.data)}
+            onload={settleFrame}
             onerror={(event) => {
-                loadedData = imageStore.state.data;
+                settleFrame();
                 imageStore.setDecodeError(
                     event.currentTarget.getAttribute('src'),
                     $t('errors.image.decodeFailed')

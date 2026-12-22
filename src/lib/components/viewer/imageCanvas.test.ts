@@ -94,6 +94,14 @@ describe('image canvas', () => {
         expect(frame().style.transform).toMatch(/^translate\(500px\b.*scale\(1\)$/);
     });
 
+    it('the frame warmed at launch is released once the viewer has its own', () => {
+        window.__RINVA_WARM__ = new Image();
+
+        frame().dispatchEvent(new Event('load'));
+
+        expect(window.__RINVA_WARM__).toBeUndefined();
+    });
+
     it('other modes leave the size of a raster to CSS', () => {
         expect(frame().style.width).toBe('');
         expect(frame().classList.contains('sized')).toBe(false);

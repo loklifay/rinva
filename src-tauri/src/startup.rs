@@ -283,7 +283,11 @@ fn asset_fast_path_eligible(path: &str) -> bool {
     )
 }
 
-/// Script run before HTML parsing: boot data, asset URL warm-up and the first-frame signal.
+/// Session key the page sets once it has taken the boot data. A reload of the document finds it.
+const SEEN_MARKER: &str = "rinva.bootPayloadSeen";
+
+/// Script run before HTML parsing: boot data, asset URL warm-up and the first-frame signal. The
+/// page releases the warmed image when its own frame is loaded.
 fn build_boot_script(boot_file: Option<&str>, theme: &str, settings: &AppSettings) -> String {
     let warm = boot_file.is_some_and(asset_fast_path_eligible);
     let payload = serde_json::json!({
@@ -297,7 +301,8 @@ fn build_boot_script(boot_file: Option<&str>, theme: &str, settings: &AppSetting
 (function () {{
     var boot = window.__RINVA_BOOT__;
     try {{
-        if (boot.file && boot.warm && window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.convertFileSrc) {{
+        var reloaded = sessionStorage.getItem('{SEEN_MARKER}') !== null;
+        if (!reloaded && boot.file && boot.warm && window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.convertFileSrc) {{
             var img = new Image();
             img.src = window.__TAURI_INTERNALS__.convertFileSrc(boot.file, 'asset');
             window.__RINVA_WARM__ = img;
