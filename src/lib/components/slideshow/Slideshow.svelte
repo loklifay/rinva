@@ -1,6 +1,8 @@
 <script lang="ts">
     import { CloseIcon, Icon, IconButton } from '#lib/components/ui/index.js';
     import { untrack, onDestroy } from 'svelte';
+    import { prefersReducedMotion } from 'svelte/motion';
+    import type { ImageEntry } from '#lib/types/index.js';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { generateThumbnail, setKeepAwake } from '#lib/services/tauri/index.js';
@@ -18,20 +20,29 @@
 
     let { onExit }: Props = $props();
 
-    let playing = $state(true);
+    /**
+     * The listing replaces the entry when the file is rewritten, so comparing entries compares
+     * contents. Each slide owns its Blob URL.
+     */
+    interface Slide {
+        entry: ImageEntry;
+        data: string;
+    }
+
+    let playing = $state(!prefersReducedMotion.current);
     let timer: ReturnType<typeof setTimeout> | null = null;
-    let currentPath = $state<string | null>(null);
-    let currentData = $state<string | null>(null);
-    let nextData = $state<string | null>(null);
-    let transitioning = $state(false);
+    /** The slide on screen. It stays until another one has been decoded. */
+    let shown = $state.raw<Slide | null>(null);
+    /** The slide replacing it, set only during a transition. */
+    let incoming = $state.raw<Slide | null>(null);
+    let skippedName = $state<string | null>(null);
     let transitionDirection = $state<'next' | 'prev'>('next');
     let progress = $state(0);
     let progressTimer: ReturnType<typeof setInterval> | null = null;
     let controlsVisible = $state(true);
     let pageVisible = $state(!document.hidden);
-    let advancing = false;
-    /** A step requested during another step; runs right after it. */
-    let pendingStep: 'next' | 'prev' | null = null;
+    /** {@link present} is running and picks up any change of the current file by itself. */
+    let presenting = false;
     /** Completes the running transition; set only while one is in progress. */
     let finishTransition: (() => void) | null = null;
     /**
@@ -40,8 +51,8 @@
     let order: string[] = [];
     let orderPosition = 0;
     /** The next slide, decoded ahead so the pause does not include decode time. */
-    let prefetched = $state<{ path: string; data: string } | null>(null);
-    let prefetching: string | null = null;
+    let prefetched: Slide | null = null;
+    let prefetching: { entry: ImageEntry; done: Promise<void> } | null = null;
     /** Stops late promises from writing state and leaking a slide Blob URL after exit. */
     let destroyed = false;
 
@@ -62,10 +73,18 @@
         orderPosition = 0;
     }
 
-    function peekPath(step: 1 | -1): string | null {
-        if (!shuffleOn) return galleryStore.peek(step, loop)?.path ?? null;
+    function stepOf(direction: 'next' | 'prev'): 1 | -1 {
+        return direction === 'prev' ? -1 : 1;
+    }
+
+    /** The warm-up neighbour follows the direction of the last transition. */
+    function upcomingEntry(): ImageEntry | null {
+        const step = stepOf(transitionDirection);
+        if (!shuffleOn) return galleryStore.peek(step, loop);
         const position = stepPosition(orderPosition, step, order.length, loop);
-        return position === null ? null : order[position];
+        if (position === null) return null;
+        const path = order[position];
+        return galleryStore.navigableImages.find((image) => image.path === path) ?? null;
     }
 
     /** In random order, an image deleted mid-show is skipped. */
@@ -89,93 +108,135 @@
         return false;
     }
 
-    /** Keeps the timer and transition from starting while the screen is still empty. */
-    async function decodeSlide(url: string | null) {
-        if (!url) return;
+    async function decodes(url: string): Promise<boolean> {
         const image = new Image();
         image.src = url;
         try {
             await image.decode();
-        } catch {}
-    }
-
-    async function loadImageData(path: string): Promise<string | null> {
-        try {
-            const w = Math.max(1, Math.round(window.innerWidth * devicePixelRatio));
-            const h = Math.max(1, Math.round(window.innerHeight * devicePixelRatio));
-            const result = await generateThumbnail(path, w, h);
-            return result.data || null;
+            return true;
         } catch {
-            return null;
+            return false;
         }
     }
 
-    let liveUrls = new Set<string>();
-    $effect(() => {
-        // The effect writes to liveUrls itself, so a SvelteSet would loop.
-        // eslint-disable-next-line svelte/prefer-svelte-reactivity
-        const next = new Set<string>();
-        if (currentData) next.add(currentData);
-        if (nextData) next.add(nextData);
-        if (prefetched) next.add(prefetched.data);
-        for (const url of liveUrls) {
-            if (!next.has(url)) discardThumbUrl(url);
-        }
-        liveUrls = next;
-    });
+    /** `null` when the file cannot be read or its picture does not decode. */
+    async function loadSlide(entry: ImageEntry): Promise<Slide | null> {
+        const w = Math.max(1, Math.round(window.innerWidth * devicePixelRatio));
+        const h = Math.max(1, Math.round(window.innerHeight * devicePixelRatio));
+        const data = await generateThumbnail(entry.path, w, h).then(
+            (result) => result.data,
+            () => ''
+        );
+        if (!data) return null;
+        if (await decodes(data)) return { entry, data };
+        discardThumbUrl(data);
+        return null;
+    }
+
+    function discard(slide: Slide | null) {
+        if (slide) discardThumbUrl(slide.data);
+    }
 
     onDestroy(() => {
         destroyed = true;
-        // A warmed slide is usually in liveUrls already; releasing twice revokes a live URL.
-        // eslint-disable-next-line svelte/prefer-svelte-reactivity
-        const owned = new Set(liveUrls);
-        if (prefetched) owned.add(prefetched.data);
-        for (const url of owned) discardThumbUrl(url);
+        finishTransition?.();
+        for (const slide of [shown, incoming, prefetched]) discard(slide);
     });
 
-    /** The warm-up neighbour follows the direction of the last transition. */
-    async function prefetchNext() {
-        const step: 1 | -1 = transitionDirection === 'prev' ? -1 : 1;
-        const upcoming = peekPath(step);
-        if (!upcoming) return;
-        if (prefetched?.path === upcoming || prefetching === upcoming) return;
+    function prefetchNext() {
+        if (destroyed || prefetching) return;
+        const entry = upcomingEntry();
+        if (!entry || prefetched?.entry === entry) return;
+        discard(prefetched);
+        prefetched = null;
 
-        prefetching = upcoming;
-        const data = await loadImageData(upcoming);
-        prefetching = null;
+        const done = loadSlide(entry).then((slide) => {
+            prefetching = null;
+            const upcoming = upcomingEntry();
+            if (!destroyed && (entry === upcoming || entry === galleryStore.currentImage)) {
+                prefetched = slide;
+            } else {
+                discard(slide);
+            }
+            if (entry !== upcoming) prefetchNext();
+        });
+        prefetching = { entry, done };
+    }
 
-        if (destroyed || !data || peekPath(step) !== upcoming) {
-            discardThumbUrl(data);
-            return;
+    async function readySlide(entry: ImageEntry): Promise<Slide | null> {
+        if (prefetching?.entry === entry) await prefetching.done;
+        if (prefetched?.entry === entry) {
+            const warmed = prefetched;
+            prefetched = null;
+            // Decoded pixels may have been evicted since the warm-up.
+            if (await decodes(warmed.data)) return warmed;
+            discard(warmed);
         }
-        if (prefetched) discardThumbUrl(prefetched.data);
-        prefetched = { path: upcoming, data };
+        return loadSlide(entry);
+    }
+
+    async function replaceShown(slide: Slide) {
+        const replaced = shown;
+        if (replaced && transition !== 'none' && replaced.entry.path !== slide.entry.path) {
+            incoming = slide;
+            await new Promise<void>((resolve) => {
+                const timeout = setTimeout(resolve, motionDuration(TRANSITION_MS));
+                finishTransition = () => {
+                    clearTimeout(timeout);
+                    resolve();
+                };
+            });
+            finishTransition = null;
+            if (destroyed) return;
+        }
+        shown = slide;
+        incoming = null;
+        discard(replaced);
     }
 
     /**
-     * Hands the warmed slide to the caller and removes it from `liveUrls`, so the effect does not
-     * revoke a URL about to be displayed.
+     * Brings the gallery's current file to the screen, whatever changed it. One slide loads at a
+     * time, and a result overtaken by a later change is dropped. The timer starts only after the
+     * transition, so a slow file keeps its full display time.
      */
-    function takePrefetched(path: string): string | null {
-        if (prefetched?.path !== path) return null;
-        const data = prefetched.data;
-        liveUrls = new Set([...liveUrls].filter((url) => url !== data));
-        prefetched = null;
-        return data;
-    }
+    async function present() {
+        if (presenting) return;
+        presenting = true;
+        let changed = false;
+        let skipped = 0;
+        while (!destroyed) {
+            const entry = galleryStore.currentImage;
+            if (!entry || entry === shown?.entry) break;
+            changed = true;
+            stopTimer();
 
-    async function loadCurrent() {
-        const img = galleryStore.currentImage;
-        if (!img) return;
-        if (img.path === currentPath && currentData) return;
-        currentPath = img.path;
-        const data = takePrefetched(img.path) ?? (await loadImageData(img.path));
-        await decodeSlide(data);
-        if (destroyed) {
-            discardThumbUrl(data);
-            return;
+            const slide = await readySlide(entry);
+            if (destroyed || galleryStore.currentImage !== entry) {
+                discard(slide);
+                continue;
+            }
+            if (slide) {
+                await replaceShown(slide);
+                continue;
+            }
+            if (shown?.entry.path === entry.path) {
+                // An unreadable rewrite of the slide on screen leaves the picture.
+                shown = { ...shown, entry };
+                break;
+            }
+
+            skippedName = entry.name;
+            skipped += 1;
+            showControls(true);
+            if (skipped >= navigable.count || !moveBy(stepOf(transitionDirection))) {
+                playing = false;
+                break;
+            }
         }
-        currentData = data;
+        presenting = false;
+        if (destroyed) return;
+        if (changed) scheduleNext();
+        prefetchNext();
     }
 
     function startProgressTimer() {
@@ -202,9 +263,10 @@
         return playing && !destroyed && !document.hidden;
     }
 
+    /** {@link present} schedules by itself once its slide is on screen. */
     function scheduleNext() {
         stopTimer();
-        if (!canAutoAdvance()) return;
+        if (presenting || !canAutoAdvance()) return;
         startProgressTimer();
         timer = setTimeout(() => {
             timer = null;
@@ -221,74 +283,20 @@
         progress = 0;
     }
 
-    /** During another step the running transition is finished at once and this one runs next. */
+    /** The gallery moves at once. A running transition is finished, a load is overtaken. */
     function requestStep(direction: 'next' | 'prev') {
         stopTimer();
-        if (advancing) {
-            pendingStep = direction;
-            finishTransition?.();
-            return;
-        }
-        void advance(direction);
-    }
-
-    /** The timer starts after decode and transition so a slow file keeps its full display time. */
-    async function advance(direction: 'next' | 'prev') {
-        advancing = true;
-        try {
-            transitionDirection = direction;
-            if (!moveBy(direction === 'next' ? 1 : -1)) {
-                playing = false;
-                stopTimer();
-                return;
-            }
-
-            const nextImg = galleryStore.currentImage;
-            if (!nextImg) return;
-
-            const data = takePrefetched(nextImg.path) ?? (await loadImageData(nextImg.path));
-            await decodeSlide(data);
-            if (destroyed) {
-                discardThumbUrl(data);
-                return;
-            }
-
-            if (transition !== 'none' && pendingStep === null) {
-                nextData = data;
-                transitioning = true;
-                await new Promise<void>((resolve) => {
-                    const timeout = setTimeout(resolve, motionDuration(TRANSITION_MS));
-                    finishTransition = () => {
-                        clearTimeout(timeout);
-                        resolve();
-                    };
-                });
-                finishTransition = null;
-                if (destroyed) return;
-            }
-            currentData = data;
-            currentPath = nextImg.path;
-            transitioning = false;
-            nextData = null;
-        } finally {
-            advancing = false;
-        }
-
-        if (destroyed) return;
-        const queued = pendingStep;
-        pendingStep = null;
-        if (queued) {
-            void advance(queued);
-        } else if (playing) {
-            scheduleNext();
-            void prefetchNext();
-        }
+        skippedName = null;
+        finishTransition?.();
+        transitionDirection = direction;
+        if (moveBy(stepOf(direction))) void present();
+        else playing = false;
     }
 
     function toggleShuffle() {
         settingsStore.setSlideshowShuffle(!shuffleOn);
         rebuildOrder();
-        void prefetchNext();
+        prefetchNext();
     }
 
     function togglePlay() {
@@ -361,10 +369,6 @@
     $effect(() => {
         untrack(() => {
             rebuildOrder();
-            loadCurrent().then(() => {
-                if (playing) scheduleNext();
-                void prefetchNext();
-            });
             showControls(true);
         });
 
@@ -373,6 +377,12 @@
             autoHide.cancel();
         };
     });
+
+    $effect(() => {
+        void galleryStore.currentImage;
+        void galleryStore.navigableImages;
+        untrack(() => void present());
+    });
 </script>
 
 <svelte:document onvisibilitychange={handleVisibilityChange} />
@@ -380,23 +390,23 @@
 
 <div class="slideshow">
     <div class="slideshow-canvas">
-        {#if currentData}
+        {#if shown}
             <img
-                src={currentData}
+                src={shown.data}
                 alt=""
                 class="slide current"
-                class:fade-out={transitioning && transition === 'fade'}
-                class:slide-out-left={transitioning &&
+                class:fade-out={incoming && transition === 'fade'}
+                class:slide-out-left={incoming &&
                     transition === 'slide' &&
                     transitionDirection === 'next'}
-                class:slide-out-right={transitioning &&
+                class:slide-out-right={incoming &&
                     transition === 'slide' &&
                     transitionDirection === 'prev'}
             />
         {/if}
-        {#if nextData && transitioning}
+        {#if incoming}
             <img
-                src={nextData}
+                src={incoming.data}
                 alt=""
                 class="slide incoming"
                 class:fade-in={transition === 'fade'}
@@ -414,6 +424,11 @@
         <div class="controls-row">
             <div class="controls-left">
                 <span class="counter">{navigable.position || '–'} / {navigable.count}</span>
+                <span class="skipped" role="status">
+                    {#if skippedName}
+                        {$t('slideshow.skipped', { values: { name: skippedName } })}
+                    {/if}
+                </span>
             </div>
 
             <div class="controls-center">
@@ -637,6 +652,13 @@
         color: var(--on-dark-secondary);
         font-size: var(--font-md);
         font-variant-numeric: tabular-nums;
+    }
+
+    .skipped {
+        margin-left: var(--space-md);
+        color: var(--on-dark-secondary);
+        font-size: var(--font-md);
+        overflow-wrap: anywhere;
     }
 
     .controls-center :global(.play-btn) {

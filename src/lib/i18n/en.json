@@ -89,7 +89,8 @@
         "resume": "Resume",
         "next": "Next",
         "prev": "Previous",
-        "shuffle": "Shuffle"
+        "shuffle": "Shuffle",
+        "skipped": "Could not show {name}"
     },
     "wallpaper": {
         "menu": "Set as desktop background",
