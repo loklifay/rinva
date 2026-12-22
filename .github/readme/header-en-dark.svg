@@ -16,5 +16,5 @@
 <text x="526" y="196" fill="#ffffff" fill-opacity=".5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15" letter-spacing="3">WINDOWS 10 · 11</text>
 <text x="600" y="240" text-anchor="middle" fill="#ffffff" fill-opacity=".72" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="20">A fast photo viewer for Windows, with a layered editor built in.</text>
 <rect x="535.5" y="264" width="129" height="30" rx="15" fill="none" stroke="#ffffff" stroke-opacity=".45"/>
-<text id="version" x="600" y="284" text-anchor="middle" fill="#ffffff" fill-opacity=".85" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">v2026.12.12</text>
+<text id="version" x="600" y="284" text-anchor="middle" fill="#ffffff" fill-opacity=".85" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">v2026.12.22</text>
 </svg>
