@@ -193,6 +193,40 @@ async fn removing_the_date_clears_every_place_it_is_read_from() {
     }
 }
 
+#[tokio::test]
+async fn a_date_edit_keeps_the_rotation_of_a_png() {
+    use image::ImageDecoder;
+    use little_exif::exif_tag::ExifTag;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.png");
+    image::RgbImage::from_pixel(8, 4, image::Rgb([3, 4, 5]))
+        .save(&path)
+        .expect("write sample");
+    let mut exif = little_exif::metadata::Metadata::new();
+    exif.set_tag(ExifTag::Orientation(vec![6]));
+    exif.write_to_file(&path).expect("write exif");
+
+    set_exif(
+        path.to_string_lossy().to_string(),
+        ExifWriteData {
+            date_taken: FieldEdit::Set("2024:01:15 10:30:00".to_string()),
+            gps: FieldEdit::Keep,
+        },
+    )
+    .await
+    .expect("write exif");
+
+    let mut decoder = image::ImageReader::open(&path)
+        .expect("open")
+        .into_decoder()
+        .expect("decoder");
+    assert_eq!(
+        decoder.orientation().expect("orientation"),
+        image::metadata::Orientation::Rotate90
+    );
+}
+
 /// Chunk CRCs that `little_exif` writes into a PNG match an independent CRC-32 in big-endian
 /// order, and a chunk with a damaged CRC is refused on read.
 #[test]
@@ -220,7 +254,7 @@ fn exif_written_into_a_png_carries_valid_chunk_crcs() {
         kinds.push(kind);
         rest = after_chunk;
     }
-    assert!(kinds.iter().any(|kind| kind == "zTXt"), "{kinds:?}");
+    assert!(kinds.iter().any(|kind| kind == "eXIf"), "{kinds:?}");
 
     let last = bytes.last_mut().expect("non-empty file");
     *last ^= 0xFF;

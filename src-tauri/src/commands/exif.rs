@@ -130,7 +130,7 @@ pub(crate) fn exif_of(file: File) -> Result<exif::Exif, exif::Error> {
 /// length comes from an untrusted file.
 const MAX_PNG_EXIF_BYTES: u32 = 16 * 1024 * 1024;
 
-/// Keyword of the text chunk where ImageMagick and `little_exif` (used by the app) store EXIF.
+/// Keyword of the text chunk where ImageMagick and early releases of the app store EXIF.
 const RAW_PROFILE_EXIF: &[u8] = b"Raw profile type exif";
 
 /// PNG EXIF as TIFF, from `eXIf` or a [`RAW_PROFILE_EXIF`] chunk. Stops at the first `IDAT`; the

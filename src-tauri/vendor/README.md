@@ -25,6 +25,7 @@ changes.
 | `little_exif` | 0.6.23 | Errors instead of a truncated packet and `assert_eq!` in `remove_exif_from_xmp` | An XMP parse error wrote a truncated packet into the file, and an unclosed `exif:` element crashed the process (`panic = "abort"`). |
 | `little_exif` | 0.6.23 | `miniz_oxide` 0.8 → 0.9 | A single DEFLATE implementation, shared with `flate2`. The zlib functions the crate calls have the same signatures in both versions. |
 | `little_exif` | 0.6.23 | `crc` 3 → `crc32fast` (`src/png/mod.rs`) | PNG chunk CRCs use the CRC-32 that Rinva, `png` and `zip` already link, instead of a second implementation. The hasher reads the name and data in place, without copying them into one buffer. |
+| `little_exif` | 0.6.23 | EXIF goes to PNG files as an `eXIf` chunk (`src/png/mod.rs`) | The crate removed `eXIf` and wrote a `zTXt` chunk "Raw profile type exif". Decoders take the orientation only from `eXIf`, so a rotated PNG lost its rotation after a date edit. Both chunks are still read. Test: `tests/exif_writes.rs`. |
 | `little_exif` | 0.6.23 | Length checks in `src/jxl.rs` | An `Exif`/`brob` box shorter than four bytes, or decompressed EXIF shorter than its header, caused an overflow or a panic on a foreign file. |
 
 ## How to update

@@ -665,22 +665,17 @@ generic_write_metadata
         IHDR_length = chunks[0].length();
     }
 
-    // Encode the data specifically for PNG and open the image file
-    let encoded_metadata = encode_metadata_png(&metadata.encode()?);
     let seek_start = 0u64         // Skip ...
     + PNG_SIGNATURE.len() as u64  // PNG Signature
     + IHDR_length         as u64  // IHDR data section
     + 12                        ; // rest of IHDR chunk (length, type, CRC)
 
-    // Build data of new chunk using zlib compression (level=8 -> default)
-    let zTXt_chunk_data: Vec<u8> = construct_zTXt_chunk_data(
-        &Vec::new(),
-        &encoded_metadata
-    );
+    // The eXIf chunk holds the TIFF data as is
+    let eXIf_chunk_data: Vec<u8> = metadata.encode()?;
 
     // Seek to insert position and write the chunk
     cursor.seek(SeekFrom::Start(seek_start))?;
-    return write_chunk(cursor, "zTXt", &zTXt_chunk_data);
+    return write_chunk(cursor, "eXIf", &eXIf_chunk_data);
 }
 
 

@@ -576,8 +576,7 @@ xmp:CreateDate=\"2024-01-15T10:30:00.123+03:00\"/></rdf:RDF></x:xmpmeta>";
         assert_eq!(read(&path), None);
     }
 
-    /// `little_exif` stores EXIF in PNG as a "Raw profile type exif" chunk. Metadata is searched
-    /// only before `IDAT`, so that not every PNG has to be read in full.
+    /// Metadata is searched only before `IDAT`, so that not every PNG has to be read in full.
     #[test]
     fn png_date_is_read_back_from_before_the_pixels_only() {
         let dir = tempfile::tempdir().expect("create tempdir");
@@ -587,14 +586,14 @@ xmp:CreateDate=\"2024-01-15T10:30:00.123+03:00\"/></rdf:RDF></x:xmpmeta>";
 
         let bytes = std::fs::read(&path).expect("read png");
         let chunks: Vec<crate::png_chunks::Chunk> = crate::png_chunks::in_memory(&bytes).collect();
-        let profile = chunks
+        let exif = chunks
             .iter()
-            .find(|chunk| &chunk.kind == b"zTXt")
-            .expect("raw profile chunk");
+            .find(|chunk| &chunk.kind == b"eXIf")
+            .expect("eXIf chunk");
         let mut moved = crate::png_chunks::SIGNATURE.to_vec();
-        for chunk in chunks.iter().filter(|chunk| &chunk.kind != b"zTXt") {
+        for chunk in chunks.iter().filter(|chunk| &chunk.kind != b"eXIf") {
             if &chunk.kind == b"IEND" {
-                moved.extend_from_slice(&bytes[profile.whole.clone()]);
+                moved.extend_from_slice(&bytes[exif.whole.clone()]);
             }
             moved.extend_from_slice(&bytes[chunk.whole.clone()]);
         }
