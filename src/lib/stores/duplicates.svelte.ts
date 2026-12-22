@@ -258,13 +258,9 @@ function createDuplicatesStore() {
             return selectedForDeletion.has(path);
         },
 
-        /** Unmarks the best copy of every group marked whole and returns the number of groups. */
-        spareWipedGroups(): number {
-            const wiped = groups.filter((group) => isGroupWiped(group, selectedForDeletion));
-            for (const { images } of wiped) {
-                selectedForDeletion.delete((images.find((img) => img.isBest) ?? images[0]).path);
-            }
-            return wiped.length;
+        /** Groups that would have no copy left after the deletion. */
+        get wipedGroupCount(): number {
+            return groups.filter((group) => isGroupWiped(group, selectedForDeletion)).length;
         },
 
         /**

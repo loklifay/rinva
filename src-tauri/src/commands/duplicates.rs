@@ -928,8 +928,11 @@ fn similar_groups(
     Ok(())
 }
 
-/// Compares dimensions, pixel format and decoded bytes. [`HASH_MEMORY`] is acquired for two
-/// frames at once: separate acquisitions can deadlock on an exhausted budget.
+/// What gives equal pixel bytes the same look: dimensions, pixel format and color profile.
+type PixelLayout = (u32, u32, image::ColorType, Option<Vec<u8>>);
+
+/// Compares [`PixelLayout`] and decoded bytes. [`HASH_MEMORY`] is acquired for two frames at once:
+/// separate acquisitions can deadlock on an exhausted budget.
 fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<bool> {
     // A RAW is decoded from its embedded preview, so differing sensor data would go unseen.
     if files.iter().any(|file| is_raw_format(&ext_of(&file.path))) {
@@ -951,7 +954,7 @@ fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<b
         .min(HASH_MEMORY_BUDGET_MIB);
     let _memory = crate::commands::image::acquire_memory_blocking(&HASH_MEMORY, pair)?;
 
-    let mut reference: Option<((u32, u32, image::ColorType), Vec<u8>)> = None;
+    let mut reference: Option<(PixelLayout, Vec<u8>)> = None;
     for file in files {
         if is_cancelled(token) {
             return Err(cancelled());
@@ -966,14 +969,15 @@ fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<b
         let Ok(image) = crate::commands::image::decode_oriented(&file.path) else {
             return Ok(false);
         };
+        let profile = crate::commands::image::embedded_profile(&file.path);
         if !file.is_scanned_version(&held) {
             return Ok(false);
         }
-        let shape = (image.width(), image.height(), image.color());
+        let layout = (image.width(), image.height(), image.color(), profile);
         match &reference {
-            None => reference = Some((shape, image.into_bytes())),
-            Some((reference_shape, bytes)) => {
-                if *reference_shape != shape || bytes.as_slice() != image.as_bytes() {
+            None => reference = Some((layout, image.into_bytes())),
+            Some((reference_layout, bytes)) => {
+                if *reference_layout != layout || bytes.as_slice() != image.as_bytes() {
                     return Ok(false);
                 }
             }
@@ -1225,6 +1229,7 @@ impl DuplicateCopy {
     }
 }
 
+/// `keep` is empty when the user confirmed deleting every copy.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GroupDeletion {
     pub keep: Vec<DuplicateCopy>,
@@ -1232,7 +1237,8 @@ pub struct GroupDeletion {
 }
 
 impl GroupDeletion {
-    /// The kept copies are checked before each deletion, so the last copy of a group stays.
+    /// The kept copies are checked before each deletion, so a group never loses its last copy
+    /// because a kept one has changed or disappeared.
     fn run(
         &self,
         delete: impl Fn(&Path) -> Result<(), trash::Error>,
@@ -1254,7 +1260,7 @@ impl GroupDeletion {
                 .keep
                 .iter()
                 .any(|kept| same_file(Path::new(&kept.path), Path::new(&copy.path)));
-            if self.keep.is_empty() || !stale.is_empty() || is_kept {
+            if !stale.is_empty() || is_kept {
                 tracing::warn!("Not deleting {}: no copy is sure to remain", copy.path);
                 outcome.outdated.extend(stale);
                 outcome
@@ -1659,6 +1665,33 @@ mod tests {
         assert!(!pixels_match(&opaque, &transparent));
     }
 
+    #[test]
+    fn identical_pixels_rejects_equal_bytes_with_different_profiles() {
+        use image::ImageEncoder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, profile: Option<&[u8]>| {
+            let path = dir.path().join(name);
+            let mut encoder =
+                image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+            if let Some(profile) = profile {
+                encoder.set_icc_profile(profile.to_vec()).unwrap();
+            }
+            pattern_image(64, 48, 0.0)
+                .write_with_encoder(encoder)
+                .unwrap();
+            path
+        };
+        let plain = write("plain.png", None);
+        let wide = write("wide.png", Some(b"wide gamut"));
+        let wide_copy = write("wide-copy.png", Some(b"wide gamut"));
+        let other = write("other.png", Some(b"other gamut"));
+
+        assert!(!pixels_match(&plain, &wide));
+        assert!(!pixels_match(&other, &wide));
+        assert!(pixels_match(&wide, &wide_copy));
+    }
+
     /// A TIFF directory with one JPEG preview, followed by `sensor` bytes nothing refers to.
     fn write_raw(path: &Path, width: u32, height: u32, sensor: &[u8]) {
         let mut preview = Vec::new();
@@ -1848,19 +1881,39 @@ mod tests {
     }
 
     #[test]
-    fn a_group_without_a_kept_copy_is_not_deleted() {
+    fn a_copy_listed_as_kept_is_not_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("only.bmp");
         write_pattern(&path, 8, 8, 0.0);
+        let mut outcome = DeleteDuplicatesOutcome::default();
 
-        for keep in [vec![], vec![copy_of(&path)]] {
-            let mut outcome = DeleteDuplicatesOutcome::default();
-            let delete = vec![copy_of(&path)];
-            GroupDeletion { keep, delete }.run(remove, &mut outcome);
-
-            assert!(path.exists());
-            assert_eq!(file_names(&outcome.withheld), ["only.bmp"]);
+        GroupDeletion {
+            keep: vec![copy_of(&path)],
+            delete: vec![copy_of(&path)],
         }
+        .run(remove, &mut outcome);
+
+        assert!(path.exists());
+        assert_eq!(file_names(&outcome.withheld), ["only.bmp"]);
+    }
+
+    #[test]
+    fn a_group_marked_whole_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let copies = ["first.bmp", "second.bmp"].map(|name| dir.path().join(name));
+        for path in &copies {
+            write_pattern(path, 8, 8, 0.0);
+        }
+        let mut outcome = DeleteDuplicatesOutcome::default();
+
+        GroupDeletion {
+            keep: Vec::new(),
+            delete: copies.iter().map(|path| copy_of(path)).collect(),
+        }
+        .run(remove, &mut outcome);
+
+        assert!(copies.iter().all(|path| !path.exists()));
+        assert!(outcome.withheld.is_empty() && outcome.outdated.is_empty());
     }
 
     #[test]

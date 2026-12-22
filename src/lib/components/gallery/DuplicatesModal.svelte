@@ -309,13 +309,9 @@
     let confirmPreview = $derived(duplicatesStore.selectedImages.slice(0, CONFIRM_PREVIEW_LIMIT));
     let confirmOverflow = $derived(duplicatesStore.selectedCount - confirmPreview.length);
 
-    /** Groups marked whole whose best copy was unmarked when the confirmation opened. */
-    let sparedGroups = $state(0);
-
     /** The confirmation strip may show copies never scrolled to. */
     function handleDelete() {
         if (duplicatesStore.selectedCount === 0 || deleting) return;
-        sparedGroups = duplicatesStore.spareWipedGroups();
         confirmOpen = true;
         requestPreviews(confirmPreview.map((img) => img.path));
     }
@@ -803,10 +799,14 @@
             <span class="confirm-more">+{confirmOverflow}</span>
         {/if}
     </div>
-    {#if sparedGroups > 0}
+    {#if duplicatesStore.wipedGroupCount > 0}
         <p class="confirm-warning" role="alert">
             <Icon name="alert" size={16} />
-            <span>{$t('duplicates.sparedBest', { values: { count: sparedGroups } })}</span>
+            <span>
+                {$t('duplicates.wipedWarning', {
+                    values: { count: duplicatesStore.wipedGroupCount }
+                })}
+            </span>
         </p>
     {/if}
 </ConfirmDialog>

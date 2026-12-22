@@ -516,7 +516,7 @@ describe('duplicate search window', () => {
     });
 
     /// "Select all duplicates" spares the best copy, but tile clicks can mark a whole group.
-    it('keeps the best copy of a group marked whole and says so', async () => {
+    it('warns when all copies of a group are marked and deletes them all', async () => {
         await scanWithResults();
         duplicatesStore.selectAllNonBest();
         flushSync();
@@ -532,10 +532,13 @@ describe('duplicate search window', () => {
         flushSync();
 
         expect(confirmDialog().querySelector('.confirm-warning')?.textContent).toContain(
-            'duplicates.sparedBest'
+            'duplicates.wipedWarning'
         );
-        expect(duplicatesStore.isSelected('C:/photos/a.jpg')).toBe(false);
-        expect(duplicatesStore.selectedCount).toBe(3);
+
+        const outcome = await duplicatesStore.deleteSelected();
+
+        expect(outcome.deleted).toBe(4);
+        expect(deleteDuplicates.mock.calls[0][0]).toContain('C:/photos/a.jpg');
     });
 
     /// All copies share one folder.
