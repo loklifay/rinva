@@ -377,6 +377,17 @@ describe('imageStore', () => {
                 expect(imageStore.shows('C:\\photos\\b.png')).toBe(false);
             });
 
+            it('a rotation does not replace the error of an unreadable file with the previous frame', async () => {
+                mockLoadImage.mockRejectedValueOnce(new Error('File not found'));
+                await imageStore.load('C:\\photos\\b.png');
+                mockTransformImage.mockClear();
+
+                await imageStore.rotate(90);
+
+                expect(mockTransformImage).not.toHaveBeenCalled();
+                expect(imageStore.state.error).toContain('File not found');
+            });
+
             it('a frame being reread does not belong to the changed file yet', async () => {
                 const reread = deferred<ReturnType<typeof frame>>();
                 mockLoadImage.mockReturnValueOnce(reread.promise);

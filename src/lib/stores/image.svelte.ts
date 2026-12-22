@@ -319,7 +319,7 @@ function createImageStore() {
 
     /**
      * The file whose current contents are on screen. `null` from the start of any load, a reread
-     * included, until its frame is published.
+     * included, until its frame is published. Transforms and page steps wait for it.
      */
     let shownFile = $state<string | null>(null);
 
@@ -825,28 +825,28 @@ function createImageStore() {
         },
 
         async rotate(degrees: number) {
-            if (!state.path) return;
+            if (shownFile === null) return;
 
             state.rotation = (state.rotation + degrees + 360) % 360;
             await retransform();
         },
 
         async flipH() {
-            if (!state.path) return;
+            if (shownFile === null) return;
 
             state.flipHorizontal = !state.flipHorizontal;
             await retransform();
         },
 
         async flipV() {
-            if (!state.path) return;
+            if (shownFile === null) return;
 
             state.flipVertical = !state.flipVertical;
             await retransform();
         },
 
         async invert() {
-            if (!state.path) return;
+            if (shownFile === null) return;
 
             state.inverted = !state.inverted;
             await retransform();
@@ -857,7 +857,7 @@ function createImageStore() {
          * pause an animation on a frame.
          */
         async setFrame(index: number) {
-            if (!state.path || state.frameCount <= 1) return;
+            if (shownFile === null || state.frameCount <= 1) return;
 
             const frameIndex = Math.max(0, Math.min(state.frameCount - 1, index));
             const playing = state.frameKind === 'animation' && !target.still;
@@ -874,7 +874,7 @@ function createImageStore() {
 
         /** Hands the file back to the WebView, which plays the animation from the start. */
         async play() {
-            if (!state.path || state.frameKind !== 'animation' || !target.still) return;
+            if (shownFile === null || state.frameKind !== 'animation' || !target.still) return;
             if (hasViewTransform()) return;
 
             target = { ...target, frameIndex: 0, still: false };
@@ -883,7 +883,7 @@ function createImageStore() {
 
         /** Without the profile the frame is a separate copy, which also changes what reset returns to. */
         async setColorManaged(value: boolean) {
-            if (!state.path || target.colorManaged === value) return;
+            if (shownFile === null || target.colorManaged === value) return;
 
             target = { ...target, colorManaged: value };
             await showTarget();
@@ -903,7 +903,7 @@ function createImageStore() {
         },
 
         async resetTransforms() {
-            if (!state.path) return;
+            if (shownFile === null) return;
 
             state.rotation = 0;
             state.flipHorizontal = false;
