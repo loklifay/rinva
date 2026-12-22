@@ -299,6 +299,25 @@ describe('caption editor', () => {
         expect(stored.get('C:/photos/a.jpg')).toMatchObject({ title: 'My edit', city: 'Kazan' });
     });
 
+    it('saving a keyword added here keeps the one another program added meanwhile', async () => {
+        stored.set('C:/photos/a.jpg', { ...emptyMetadata(), keywords: ['sea'] });
+        await render('C:/photos/a.jpg');
+        toggle();
+        const field = [...target.querySelectorAll<HTMLInputElement>('input')].at(-1);
+        if (!field) throw new Error('keyword field not found');
+        type(field, 'sun');
+        field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        flushSync();
+
+        stored.set('C:/photos/a.jpg', { ...emptyMetadata(), keywords: ['sea', 'wind'] });
+        touch();
+        await settle();
+        buttons()[1].click();
+        await settle();
+
+        expect(stored.get('C:/photos/a.jpg')?.keywords).toEqual(['sea', 'sun', 'wind']);
+    });
+
     it('an unreadable file blocks editing and saving', async () => {
         readFails = true;
         await render('C:/photos/a.jpg');

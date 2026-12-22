@@ -1,6 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { emptyMetadata, type ImageMetadata } from '#lib/services/tauri/index.js';
-import { buildPatch, changedFields, summarize, TEXT_FIELDS, type TextField } from './batchMetadata';
+import {
+    buildPatch,
+    changedFields,
+    rebaseDraft,
+    summarize,
+    TEXT_FIELDS,
+    type TextField
+} from './batchMetadata';
 
 function file(fields: Partial<ImageMetadata>): ImageMetadata {
     return { ...emptyMetadata(), ...fields };
@@ -85,6 +92,51 @@ describe('single file caption edit', () => {
 
         expect(changedFields(read, { ...read })).toEqual({});
         expect(changedFields(read, { ...read, city: '' })).toEqual({ city: '' });
+    });
+
+    describe('a draft over a file changed since', () => {
+        it.each([
+            ['both add', ['sea'], ['sea', 'sun'], ['sea', 'wind'], ['sea', 'sun', 'wind']],
+            [
+                'a value removed outside',
+                ['sea', 'sky'],
+                ['sea', 'sky', 'sun'],
+                ['sky'],
+                ['sky', 'sun']
+            ],
+            [
+                'a value removed in the form',
+                ['sea', 'sky'],
+                ['sky'],
+                ['sea', 'sky', 'wind'],
+                ['sky', 'wind']
+            ],
+            ['the form is untouched', ['sea'], ['sea'], ['wind'], ['wind']],
+            ['both add the same', ['sea'], ['sea', 'sun'], ['sea', 'sun'], ['sea', 'sun']]
+        ])('lists keep the changes of both sides: %s', (_name, before, edited, fresh, expected) => {
+            const read = file({ creators: before, keywords: before });
+
+            const draft = rebaseDraft(
+                read,
+                { ...read, creators: edited, keywords: edited },
+                file({ creators: fresh, keywords: fresh })
+            );
+
+            expect(draft.creators).toEqual(expected);
+            expect(draft.keywords).toEqual(expected);
+        });
+
+        it('an edited text field stays and the others follow the file', () => {
+            const read = file({ title: 'First', city: 'Sochi' });
+
+            expect(
+                rebaseDraft(
+                    read,
+                    { ...read, title: 'Mine' },
+                    file({ title: 'Foreign', city: 'Kazan' })
+                )
+            ).toEqual(file({ title: 'Mine', city: 'Kazan' }));
+        });
     });
 
     it('an edited list replaces the read values in the form order', () => {

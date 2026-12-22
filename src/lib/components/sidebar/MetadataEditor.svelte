@@ -5,7 +5,11 @@
     import { errorText } from '#lib/errors.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { rankKeywords } from '#lib/services/keyword-dictionary.js';
-    import { changedFields, TEXT_FIELDS } from '#lib/components/settings/batchMetadata.js';
+    import {
+        changedFields,
+        rebaseDraft,
+        TEXT_FIELDS
+    } from '#lib/components/settings/batchMetadata.js';
     import MetadataTextField from '#lib/components/settings/MetadataTextField.svelte';
     import {
         emptyMetadata,
@@ -84,18 +88,7 @@
             return;
         }
         if (token !== loadToken || loadedFor !== target) return;
-        const previous = $state.snapshot(stored);
-        const edited = $state.snapshot(draft);
-        const fresh = structuredClone(metadata);
-        const keys = Object.keys(fresh) as (keyof ImageMetadata)[];
-        draft = Object.fromEntries(
-            keys.map((key) => [
-                key,
-                JSON.stringify(edited[key]) === JSON.stringify(previous[key])
-                    ? fresh[key]
-                    : edited[key]
-            ])
-        ) as unknown as ImageMetadata;
+        draft = rebaseDraft($state.snapshot(stored), $state.snapshot(draft), metadata);
         stored = metadata;
         readable = true;
     }

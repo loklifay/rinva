@@ -18,7 +18,9 @@ export type TextField = (typeof TEXT_FIELDS)[number];
 
 export const MULTILINE_FIELDS: ReadonlySet<TextField> = new Set(['description', 'instructions']);
 
-export type ListField = 'creators' | 'keywords';
+const LIST_FIELDS = ['creators', 'keywords'] as const;
+
+export type ListField = (typeof LIST_FIELDS)[number];
 
 /** List values across the selection: on every file, or on only some. */
 export interface ListState {
@@ -78,12 +80,41 @@ export function changedFields(read: ImageMetadata, edited: ImageMetadata): Metad
     for (const field of TEXT_FIELDS) {
         if (edited[field] !== read[field]) patch[field] = edited[field];
     }
-    for (const field of ['creators', 'keywords'] as const) {
+    for (const field of LIST_FIELDS) {
         if (JSON.stringify(edited[field]) !== JSON.stringify(read[field])) {
             patch[field] = { add: [...edited[field]], remove: [...read[field]] };
         }
     }
     return patch;
+}
+
+/** The form's order with its own additions, followed by values changed in the file since `read`. */
+function rebaseList(
+    read: readonly string[],
+    edited: readonly string[],
+    fresh: readonly string[]
+): string[] {
+    if (JSON.stringify(edited) === JSON.stringify(read)) return [...fresh];
+    return [
+        ...edited.filter((item) => fresh.includes(item) || !read.includes(item)),
+        ...fresh.filter((item) => !read.includes(item) && !edited.includes(item))
+    ];
+}
+
+/** An edited text field stays, lists take the additions and removals of both sides. */
+export function rebaseDraft(
+    read: ImageMetadata,
+    edited: ImageMetadata,
+    fresh: ImageMetadata
+): ImageMetadata {
+    const draft: ImageMetadata = { ...fresh };
+    for (const field of TEXT_FIELDS) {
+        if (edited[field] !== read[field]) draft[field] = edited[field];
+    }
+    for (const field of LIST_FIELDS) {
+        draft[field] = rebaseList(read[field], edited[field], fresh[field]);
+    }
+    return draft;
 }
 
 /**
