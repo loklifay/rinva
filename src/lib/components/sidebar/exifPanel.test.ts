@@ -6,7 +6,7 @@ import { historyStore } from '#lib/stores/history.svelte.js';
 import { imageStore } from '#lib/stores/image.svelte.js';
 import type { FileRename } from '#lib/services/file-transfer.svelte.js';
 import type { FileDates } from '#lib/services/tauri/index.js';
-import type { ExifData, ExifWriteData, ImageEntry } from '#lib/types/index.js';
+import type { BasicExifInfo, ExifData, ExifWriteData, ImageEntry } from '#lib/types/index.js';
 import { formatDateTimeDisplay } from '#lib/utils.js';
 
 vi.hoisted(() => {
@@ -36,6 +36,11 @@ const exifWrites: { path: string; data: ExifWriteData }[] = [];
 let pendingExif: { path: string; resolve: () => void }[] = [];
 let holdExif = false;
 
+const basicByPath = new Map<string, BasicExifInfo>();
+const basicReads: string[] = [];
+/** Reads of the panel's own sections that the test releases itself. */
+const heldBasicReads = new Map<string, Promise<void>>();
+
 const datesByPath = new Map<string, FileDates>();
 /** Pending date writes; the test releases them. */
 let dateWrites: { path: string; created: number | null; resolve: () => void }[] = [];
@@ -44,7 +49,11 @@ vi.mock('#lib/services/tauri/index.js', async (original) => {
     const real = await original<typeof import('#lib/services/tauri/index.js')>();
     return {
         ...real,
-        getBasicExif: async () => null,
+        getBasicExif: async (path: string) => {
+            basicReads.push(path);
+            await heldBasicReads.get(path);
+            return basicByPath.get(path) ?? null;
+        },
         getFileDates: async (path: string) => datesByPath.get(path) ?? null,
         setFileDates: (path: string, created: number | null) =>
             new Promise<void>((resolve) => dateWrites.push({ path, created, resolve })),
@@ -100,6 +109,9 @@ describe('EXIF editor', () => {
         historyStore.clear();
         pendingExif = [];
         holdExif = false;
+        basicByPath.clear();
+        basicReads.length = 0;
+        heldBasicReads.clear();
         datesByPath.clear();
         dateWrites = [];
         exifByPath.set('C:/photos/a.jpg', {
@@ -350,6 +362,66 @@ describe('EXIF editor', () => {
         expect(galleryStore.currentImage?.path).toBe('D:/other/z.jpg');
         expect(load).not.toHaveBeenCalled();
         load.mockRestore();
+    });
+
+    describe('sections read from the file', () => {
+        const place = { gps: { latitude: 10, longitude: 20 } } as BasicExifInfo;
+
+        async function afterPause(ms = 200) {
+            await new Promise((resolve) => setTimeout(resolve, ms));
+            flushSync();
+        }
+
+        it('the coordinates of the previous file are not offered for the next one', async () => {
+            basicByPath.set('C:/photos/a.jpg', place);
+            await render();
+            await afterPause();
+            expect(target.querySelector('.map-link')).not.toBeNull();
+
+            goTo(1);
+            expect(target.querySelector('.map-link')).toBeNull();
+            await afterPause();
+            expect(target.querySelector('.map-link')).toBeNull();
+        });
+
+        it('a reply that arrives after a frame switch is dropped', async () => {
+            let release = () => {};
+            heldBasicReads.set('C:/photos/a.jpg', new Promise((resolve) => (release = resolve)));
+            basicByPath.set('C:/photos/a.jpg', place);
+            await render();
+            await afterPause();
+
+            goTo(1);
+            release();
+            await settle();
+
+            expect(target.querySelector('.map-link')).toBeNull();
+        });
+
+        it('a caption draft survives a slow reread and a file added to the folder', async () => {
+            await render();
+            await afterPause();
+            (target.querySelector('.metadata-toggle') as HTMLButtonElement).click();
+            flushSync();
+            const title = () => target.querySelector<HTMLInputElement>('.metadata-fields input');
+            type(title(), 'Draft');
+
+            galleryStore.state.images = [...galleryStore.state.images, entry('C:/photos/c.jpg')];
+            flushSync();
+            await afterPause();
+            expect(basicReads).toEqual(['C:/photos/a.jpg']);
+
+            heldBasicReads.set('C:/photos/a.jpg', new Promise(() => {}));
+            galleryStore.state.images = [
+                { ...entry('C:/photos/a.jpg'), size: 2 },
+                ...galleryStore.state.images.slice(1)
+            ];
+            flushSync();
+            await afterPause(400);
+
+            expect(basicReads).toHaveLength(2);
+            expect(title()?.value).toBe('Draft');
+        });
     });
 
     describe('file dates', () => {

@@ -25,7 +25,13 @@
     import { formatDateTimeDisplay, formatFileSize } from '#lib/utils.js';
     import { errorText } from '#lib/errors.js';
     import { exifToInput, inputToExif } from '#lib/components/settings/batchDate.js';
-    import type { BasicExifInfo, ExifData, ExifWriteData, GpsCoords } from '#lib/types/index.js';
+    import type {
+        BasicExifInfo,
+        ExifData,
+        ExifWriteData,
+        GpsCoords,
+        ImageEntry
+    } from '#lib/types/index.js';
 
     interface Props {
         /** Path of the file to start renaming (F2 hotkey), taken once through `onRenameTaken`. */
@@ -35,9 +41,19 @@
 
     let { renameRequest = null, onRenameTaken }: Props = $props();
 
-    let exifData = $state<BasicExifInfo | null>(null);
-    let colorProfile = $state<ColorProfileInfo | null>(null);
-    let loading = $state(false);
+    /** Derived, so that a change elsewhere in the folder does not reread the file. */
+    const selected = $derived(galleryStore.currentImage);
+
+    /** The last file read, shown only while that file is selected. */
+    let details = $state.raw<{
+        path: string;
+        exif: BasicExifInfo | null;
+        profile: ColorProfileInfo | null;
+    } | null>(null);
+    const ownDetails = $derived(details?.path === selected?.path ? details : null);
+    const exifData = $derived(ownDetails?.exif ?? null);
+    const colorProfile = $derived(ownDetails?.profile ?? null);
+
     let showLoading = $state(false);
     let loadingShowTimeout: ReturnType<typeof setTimeout> | null = null;
     let editingName = $state(false);
@@ -135,46 +151,53 @@
         exifLoaded = emptyExifFields();
     }
 
+    /** Path the panel was last on, to tell another file from a new entry of the same one. */
+    let followedPath: string | null = null;
+
     $effect(() => {
-        const currentImage = galleryStore.currentImage;
-        if (currentImage?.path !== editorPath) untrack(closeExifEditor);
-        untrack(() => fileDates.target(currentImage?.path ?? null));
-
-        if (exifLoadTimeout) {
-            clearTimeout(exifLoadTimeout);
-            exifLoadTimeout = null;
-        }
-
-        if (currentImage) {
-            editedName = currentImage.name;
-            exifLoadTimeout = setTimeout(() => {
-                loadExif(currentImage.path);
-                exifLoadTimeout = null;
-            }, 150);
-        } else {
-            exifData = null;
-            colorProfile = null;
-            editedName = '';
-        }
+        const image = selected;
+        untrack(() => follow(image));
     });
+
+    function follow(image: ImageEntry | null) {
+        const path = image?.path ?? null;
+        if (path !== editorPath) closeExifEditor();
+        fileDates.target(path);
+        if (path !== followedPath) {
+            followedPath = path;
+            abandonRead();
+            editedName = image?.name ?? '';
+        }
+
+        if (exifLoadTimeout) clearTimeout(exifLoadTimeout);
+        exifLoadTimeout = null;
+        if (path === null) return;
+        exifLoadTimeout = setTimeout(() => {
+            exifLoadTimeout = null;
+            void loadExif(path);
+        }, 150);
+    }
 
     onDestroy(() => {
         if (exifLoadTimeout) clearTimeout(exifLoadTimeout);
-        if (loadingShowTimeout) clearTimeout(loadingShowTimeout);
+        abandonRead();
     });
 
-    async function loadExif(path: string) {
-        const token = ++loadToken;
-        loading = true;
+    function hideLoading() {
+        if (loadingShowTimeout) clearTimeout(loadingShowTimeout);
+        loadingShowTimeout = null;
+        showLoading = false;
+    }
 
-        if (loadingShowTimeout) {
-            clearTimeout(loadingShowTimeout);
-        }
-        loadingShowTimeout = setTimeout(() => {
-            if (loading && token === loadToken) {
-                showLoading = true;
-            }
-        }, 200);
+    function abandonRead() {
+        loadToken++;
+        hideLoading();
+    }
+
+    async function loadExif(path: string) {
+        abandonRead();
+        const token = loadToken;
+        loadingShowTimeout = setTimeout(() => (showLoading = true), 200);
 
         try {
             const [exif, dates, profile] = await Promise.all([
@@ -185,24 +208,14 @@
 
             if (token !== loadToken) return;
 
-            exifData = exif;
+            details = { path, exif, profile };
             fileDates.loaded(path, dates);
-            colorProfile = profile;
         } catch {
             if (token !== loadToken) return;
-            exifData = null;
+            details = { path, exif: null, profile: null };
             fileDates.loaded(path, null);
-            colorProfile = null;
-        } finally {
-            if (token === loadToken) {
-                loading = false;
-                showLoading = false;
-                if (loadingShowTimeout) {
-                    clearTimeout(loadingShowTimeout);
-                    loadingShowTimeout = null;
-                }
-            }
         }
+        hideLoading();
     }
 
     function formatDate(dateStr: string | undefined): { time: string; date: string } | null {
@@ -416,9 +429,12 @@
         return parts.length > 1 ? parts.pop()?.toUpperCase() || '' : '';
     }
 
+    const frameShown = $derived(selected !== null && imageStore.shows(selected.path));
+
     /** Dimensions from the file header, falling back to the displayed frame. */
     let dimensions = $derived.by((): { width: number; height: number } | null => {
         if (exifData?.dimensions) return exifData.dimensions;
+        if (!frameShown) return null;
         const { width, height } = imageStore.state;
         return width && height ? { width, height } : null;
     });
@@ -444,12 +460,8 @@
 </script>
 
 <div class="details-panel" data-theme="dark" role="region" aria-label={$t('details.title')}>
-    {#if showLoading}
-        <div class="loading" role="status" aria-label={$t('app.loading')}>
-            <div class="spinner"></div>
-        </div>
-    {:else if galleryStore.currentImage}
-        {@const image = galleryStore.currentImage}
+    {#if selected}
+        {@const image = selected}
         <header class="hero">
             {#if editingName}
                 <!-- The field appears only on an explicit rename request. -->
@@ -491,6 +503,12 @@
                 <span class="chip">{formatFileSize(image.size, $locale ?? undefined)}</span>
             </div>
         </header>
+
+        {#if showLoading && !ownDetails}
+            <div class="loading" role="status" aria-label={$t('app.loading')}>
+                <div class="spinner"></div>
+            </div>
+        {/if}
 
         {#if exifData?.camera || shooting.length > 0 || shotDate}
             <section class="group">
@@ -567,6 +585,7 @@
                     <Switch
                         checked={imageStore.state.colorManaged}
                         label={$t('details.applyColorProfile')}
+                        disabled={!frameShown}
                         onchange={(checked) => imageStore.setColorManaged(checked)}
                     />
                 {/if}
