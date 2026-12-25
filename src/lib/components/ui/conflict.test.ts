@@ -104,8 +104,15 @@ describe('name conflict window', () => {
         }
     );
 
-    it('a folder in the way offers no "Replace"', () => {
-        void ask({ ...QUESTION, folder: true });
+    it.each([
+        { name: 'a folder', reason: { folder: true }, message: 'fileTransfer.folderMessage' },
+        {
+            name: 'a file still to be processed',
+            reason: { unprocessed: true },
+            message: 'fileTransfer.unprocessedMessage'
+        }
+    ] as const)('$name in the way offers no "Replace"', ({ reason, message }) => {
+        void ask({ ...QUESTION, ...reason });
 
         const buttons = Array.from(
             document.querySelectorAll<HTMLButtonElement>('.modal-footer button')
@@ -114,9 +121,7 @@ describe('name conflict window', () => {
             'fileTransfer.rename',
             'fileTransfer.skip'
         ]);
-        expect(document.querySelector('.conflict-message')?.textContent?.trim()).toBe(
-            'fileTransfer.folderMessage'
-        );
+        expect(document.querySelector('.conflict-message')?.textContent?.trim()).toBe(message);
     });
 
     it('"Apply to all" is sent together with the answer', async () => {

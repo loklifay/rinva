@@ -29,6 +29,8 @@ export interface TransferDeps {
     trash(target: string, expected: FileRevision): Promise<void>;
     restore(target: string): Promise<unknown>;
     ask(question: ConflictQuestion): Promise<ConflictAnswer>;
+    /** Whether a later step still has to read `occupied`. */
+    stillNeeded?(occupied: string): boolean;
     onProgress?(done: number, total: number): void;
     stopped?(): boolean;
     /** The first entry in `failed` starts no further steps. */
@@ -73,7 +75,7 @@ interface Conflict {
     /** Version the user is asked about. Without it nothing is replaced. */
     revision?: FileRevision;
     /** Why "Replace" cannot resolve the conflict, shown by the question. */
-    irreplaceable?: Pick<ConflictQuestion, 'sharedSidecar' | 'folder'>;
+    irreplaceable?: Pick<ConflictQuestion, 'sharedSidecar' | 'folder' | 'unprocessed'>;
 }
 
 /** `null` when the failure is not a question for the user. */
@@ -223,6 +225,7 @@ export async function runTransfer(
                 failure = error;
             }
             const { occupied } = conflict;
+            if (deps.stillNeeded?.(occupied)) conflict.irreplaceable ??= { unprocessed: true };
 
             const answer = await resolveConflict(index, step.source, target, conflict, askAgain);
             askAgain = false;

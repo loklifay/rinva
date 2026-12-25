@@ -46,7 +46,9 @@
     /** The incoming side is unsaved pixels with no file to preview. */
     const changed = $derived(question.operation === 'saveChanged');
     const sharedSidecar = $derived(question.sharedSidecar);
-    const replaceable = $derived(sharedSidecar === undefined && !question.folder);
+    const replaceable = $derived(
+        sharedSidecar === undefined && !question.folder && !question.unprocessed
+    );
     const trimmedName = $derived(newName.trim());
     const renameAllowed = $derived(
         trimmedName.length > 0 &&
@@ -147,6 +149,8 @@
                 })}
             {:else if question.folder}
                 {$t('fileTransfer.folderMessage', { values: { name: targetName } })}
+            {:else if question.unprocessed}
+                {$t('fileTransfer.unprocessedMessage', { values: { name: targetName } })}
             {:else}
                 {$t(changed ? 'fileTransfer.changedMessage' : 'fileTransfer.conflictMessage', {
                     values: { name: targetName }

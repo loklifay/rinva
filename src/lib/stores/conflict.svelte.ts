@@ -19,6 +19,8 @@ export interface ConflictQuestion {
     sharedSidecar?: string;
     /** `target` is a folder, which is never replaced. */
     folder?: true;
+    /** `target` is a file the same batch has yet to process. */
+    unprocessed?: true;
 }
 
 export type ConflictAnswer =

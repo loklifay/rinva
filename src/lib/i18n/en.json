@@ -601,6 +601,7 @@
         "conflictTitle": "Name already taken",
         "conflictMessage": "The folder already has a file named “{name}”. What to do with the new one?",
         "folderMessage": "“{name}” is the name of a folder, which a file cannot replace. Choose another name or skip the file.",
+        "unprocessedMessage": "“{name}” is also selected for processing and has not been reached yet. It cannot be replaced now, because it would be processed twice. Choose another name or skip the file.",
         "sidecarSharedMessage": "The folder has “{name}” with the same base name. Under this name, the sidecar “{sidecar}” with the rating and captions would be shared by both files and no longer read. Choose another name or skip the file.",
         "changedTitle": "File changed on disk",
         "changedMessage": "“{name}” was changed by another program after it was opened. Replace it with your version or save yours under a new name?",

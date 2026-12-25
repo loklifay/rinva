@@ -1,5 +1,5 @@
 import { cancellation, isFileExists, type BackendError } from '#lib/errors.js';
-import { fileNameOf, joinPath, splitExtension, withFileName } from '#lib/paths.js';
+import { fileNameOf, joinPath, pathKey, splitExtension, withFileName } from '#lib/paths.js';
 import type { ExistingDestination, FileRevision } from '#lib/services/tauri/index.js';
 import { runTransfer, type TransferDeps, type TransferFailure } from '#lib/services/transfer.js';
 import type { PngBytes } from '#lib/types/designer.js';
@@ -99,6 +99,8 @@ export async function runActionBatch(
         target: batchTarget(source, options.destination, overwrite ? 'source' : options.format)
     }));
 
+    const unread = new Set(paths.map(pathKey));
+
     const outcome = await runTransfer(steps, {
         operation: 'convert',
         perform: async (source, target) => {
@@ -106,6 +108,7 @@ export async function runActionBatch(
                 let current = rendered?.source === source ? rendered : null;
                 if (!current) {
                     rendered = null;
+                    unread.delete(pathKey(source));
                     // Before the read, so a change during the steps is never missed.
                     const revision = await deps.revision(source);
                     const png = await deps.render(source, options.steps).catch((error: unknown) => {
@@ -140,6 +143,7 @@ export async function runActionBatch(
         trash: deps.trash,
         restore: deps.restore,
         ask: deps.ask,
+        stillNeeded: (occupied) => unread.has(pathKey(occupied)),
         stopped: deps.stopped,
         stopOnFailure: options.onError === 'stop',
         onProgress: deps.onProgress

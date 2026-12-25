@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { ConflictAnswer } from '#lib/stores/conflict.svelte.js';
+import type { ConflictAnswer, ConflictQuestion } from '#lib/stores/conflict.svelte.js';
 import type { PngBytes } from '#lib/types/designer.js';
 import {
     batchTarget,
@@ -15,7 +15,7 @@ vi.mock('#lib/i18n/index.js', () => ({
     locale: { subscribe: () => () => {} }
 }));
 
-const EXISTS = { code: 'file.exists', params: {}, detail: 'exists' };
+const EXISTS = { code: 'file.exists', params: { revision: 'occupant' }, detail: 'exists' };
 
 const SOURCES = ['C:\\src\\a.jpg', 'C:\\src\\b.png', 'C:\\src\\c.jpg'];
 
@@ -180,6 +180,35 @@ describe('batch processing with an action', () => {
         expect(outcome.done).toBe(1);
         expect(backend.rendered).toEqual(['C:\\src\\a.jpg']);
         expect(backend.saved.map((args) => args.path)).toEqual(['C:\\src\\a_edited (2).jpg']);
+    });
+
+    it('a source still in the queue is not replaced by the result of an earlier one', async () => {
+        const sources = ['C:\\src\\a.jpg', 'C:\\src\\a_edited.jpg'];
+        const backend = fakeBackend(sources);
+        const questions: ConflictQuestion[] = [];
+        backend.deps.ask = async (question) => {
+            questions.push(question);
+            return { action: 'replace', applyToAll: true };
+        };
+
+        const outcome = await runActionBatch(sources, OPTIONS, backend.deps);
+
+        expect(questions.map((question) => question.unprocessed)).toEqual([true]);
+        expect(outcome.failed.map((failure) => failure.source)).toEqual([sources[0]]);
+        expect(backend.saved.map((args) => args.path)).toEqual(['C:\\src\\a_edited_edited.jpg']);
+    });
+
+    it('a source already processed may be replaced', async () => {
+        const sources = ['C:\\src\\a_edited.jpg', 'C:\\src\\a.jpg'];
+        const backend = fakeBackend(sources, [{ action: 'replace', applyToAll: false }]);
+
+        const outcome = await runActionBatch(sources, OPTIONS, backend.deps);
+
+        expect(outcome.done).toBe(2);
+        expect(backend.saved.map((args) => args.path)).toEqual([
+            'C:\\src\\a_edited_edited.jpg',
+            'C:\\src\\a_edited.jpg'
+        ]);
     });
 
     it('with "skip" chosen, one failing file does not abort the batch', async () => {
