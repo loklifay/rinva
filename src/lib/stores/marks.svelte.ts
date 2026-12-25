@@ -261,7 +261,7 @@ function createMarksStore() {
 
         /** The file was renamed, deleted or rewritten; its marks are reread immediately. */
         refresh(path: string) {
-            if (drop(path)) bumpRevision();
+            this.forget([path]);
             return this.ensure(path);
         },
 

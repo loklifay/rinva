@@ -239,6 +239,37 @@ describe('marksStore', () => {
         });
     });
 
+    describe('refresh', () => {
+        const path = 'C:\\a\\1.jpg';
+
+        it('a folder response started before it does not override the new marks', async () => {
+            const read = pending<Marks[]>();
+            vi.mocked(getMarksBatch).mockReturnValueOnce(read.promise);
+            vi.mocked(getMarks).mockResolvedValueOnce({ rating: 5, label: null });
+
+            const loading = marksStore.loadDirectory('C:\\a', [{ path }]);
+            await marksStore.refresh(path);
+            read.resolve([{ rating: 1, label: null }]);
+            await loading;
+
+            expect(marksStore.of(path).rating).toBe(5);
+        });
+
+        it('the response of an earlier refresh does not override the later one', async () => {
+            const read = pending<Marks>();
+            vi.mocked(getMarks)
+                .mockReturnValueOnce(read.promise)
+                .mockResolvedValueOnce({ rating: 5, label: null });
+
+            const earlier = marksStore.refresh(path);
+            await marksStore.refresh(path);
+            read.resolve({ rating: 1, label: null });
+            await earlier;
+
+            expect(marksStore.of(path).rating).toBe(5);
+        });
+    });
+
     describe('apply', () => {
         const path = 'C:\\dir\\a.jpg';
 
