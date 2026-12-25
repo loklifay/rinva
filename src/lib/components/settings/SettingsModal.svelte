@@ -30,7 +30,9 @@
     import { Tween } from 'svelte/motion';
     import { cubicOut } from 'svelte/easing';
     import { motionDuration } from '#lib/motion.js';
-    import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog';
+    import { open as openDialog } from '@tauri-apps/plugin-dialog';
+    import { errorText } from '#lib/errors.js';
+    import { chooseSaveTarget } from '#lib/services/file-transfer.svelte.js';
     import { confirm } from '#lib/stores/confirm.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
 
@@ -110,17 +112,17 @@
 
     async function handleExport() {
         try {
-            const path = await saveDialog({
+            const target = await chooseSaveTarget({
                 defaultPath: 'rinva-settings.json',
                 filters: [{ name: 'JSON', extensions: ['json'] }]
             });
-            if (path) {
-                await settingsStore.exportTo(path);
+            if (target) {
+                await settingsStore.exportTo(target.path, target.existing);
                 toast.success($t('settings.exportSuccess'));
             }
         } catch (e) {
             console.error('Failed to export settings:', e);
-            toast.error($t('toast.settingsSaveFailed'));
+            toast.error(`${$t('toast.settingsSaveFailed')}: ${errorText(e)}`);
         }
     }
 

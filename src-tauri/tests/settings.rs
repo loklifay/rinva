@@ -1,5 +1,6 @@
 //! Parsing of `settings.json` as the application sees it.
 
+use rinva_lib::commands::file_ops::ExistingDestination;
 use rinva_lib::commands::settings::{
     load_settings_at, parse_settings, read_imported_settings, write_settings_at,
 };
@@ -458,7 +459,8 @@ fn actions_file_round_trips_through_an_atomic_write() {
         "set": { "id": "a", "name": "Ретушь", "actions": [] }
     });
 
-    save_actions_file_at(&path.to_string_lossy(), &contents).expect("save");
+    let refuse = ExistingDestination::Refuse;
+    save_actions_file_at(&path.to_string_lossy(), refuse, &contents).expect("save");
 
     assert_eq!(load_actions_file_at(&path).expect("load"), contents);
     let leftovers: Vec<_> = std::fs::read_dir(dir.path())
@@ -497,7 +499,9 @@ fn actions_set_too_large_to_load_is_not_written() {
     let padding = "x".repeat(usize::try_from(MAX_ACTIONS_FILE_BYTES).expect("fits usize"));
     let contents = serde_json::json!({ "format": "rinva-actions", "padding": padding });
 
-    let error = save_actions_file_at(&path.to_string_lossy(), &contents).expect_err("too large");
+    let refuse = ExistingDestination::Refuse;
+    let error =
+        save_actions_file_at(&path.to_string_lossy(), refuse, &contents).expect_err("too large");
 
     assert_eq!(error.code(), ErrorCode::FileTooLarge);
     assert!(!path.exists());
@@ -515,8 +519,46 @@ fn settings_too_large_to_import_are_not_exported() {
     let count = usize::try_from(MAX_SETTINGS_BYTES).expect("fits usize") / folder.len() + 1;
     settings.recent_folders = vec![folder; count];
 
-    let error = export_settings_at(&path, &settings).expect_err("too large");
+    let error =
+        export_settings_at(&path, ExistingDestination::Refuse, &settings).expect_err("too large");
 
     assert_eq!(error.code(), ErrorCode::FileTooLarge);
     assert!(!path.exists());
+}
+
+#[test]
+fn an_export_replaces_only_the_file_the_dialog_asked_about() {
+    use rinva_lib::commands::action_sets::save_actions_file_at;
+    use rinva_lib::commands::settings::export_settings_at;
+    use rinva_lib::error::ErrorCode;
+    use rinva_lib::file_edit::FileRevision;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("rinva-settings.json");
+    let settings = AppSettings::default();
+    let contents = serde_json::json!({ "format": "rinva-actions" });
+    std::fs::write(&path, b"asked about").expect("write");
+    let asked = ExistingDestination::Replace(FileRevision::of(&path).expect("revision"));
+    std::fs::write(&path, b"saved outside since").expect("replace");
+
+    for existing in [asked, ExistingDestination::Refuse] {
+        for result in [
+            export_settings_at(&path, existing, &settings),
+            save_actions_file_at(&path.to_string_lossy(), existing, &contents),
+        ] {
+            let error = result.expect_err("another file must stay");
+            assert_eq!(error.code(), ErrorCode::FileExists);
+        }
+    }
+    assert_eq!(
+        std::fs::read(&path).expect("re-read"),
+        b"saved outside since"
+    );
+
+    let current = ExistingDestination::Replace(FileRevision::of(&path).expect("revision"));
+    export_settings_at(&path, current, &settings).expect("replace the file asked about");
+    assert_ne!(
+        std::fs::read(&path).expect("re-read"),
+        b"saved outside since"
+    );
 }

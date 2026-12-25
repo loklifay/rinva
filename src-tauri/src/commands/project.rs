@@ -7,9 +7,9 @@
 
 use crate::atomic_write::{Durability, write_file_atomic};
 use crate::commands::envelope::{pack_reply_with, split_parts, unpack_call_checked};
-use crate::commands::file_ops::{ExistingDestination, write_image_atomic};
+use crate::commands::file_ops::{ExistingDestination, write_chosen_file};
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
-use crate::file_edit::{FileEdit, FileRevision};
+use crate::file_edit::FileRevision;
 use crate::utils::resolve_output_path;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -162,17 +162,9 @@ fn write_project(args: SaveProjectArgs, payload: &[u8]) -> CommandResult<Option<
     let entries = container_entries(&args.blobs, payload, manifest.len() as u64)?;
 
     let path = resolve_output_path(&args.path)?;
-    // Declared before the reservation, so a failure removes the placeholder under the edit.
-    let mut edit = FileEdit::begin(&path.to_string_lossy());
-    let (reserved, replaces) = args.existing.reserve(&path)?;
-    edit = edit.replacing(replaces);
-    write_image_atomic(&edit, None, |writer| {
+    write_chosen_file(&path, args.existing, |writer| {
         write_container(writer, &manifest, &entries)
-    })?;
-    if let Some(reserved) = reserved {
-        reserved.commit();
-    }
-    Ok(edit.published())
+    })
 }
 
 /// Reads an archive entry into `out`, at most the length declared in the directory, which a

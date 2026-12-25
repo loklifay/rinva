@@ -53,7 +53,8 @@ import {
     setResidentMode as setResidentModeApi,
     setAppIcon as setAppIconApi,
     setSvgExplorerThumbnails as setSvgExplorerThumbnailsApi,
-    encryptSecret
+    encryptSecret,
+    type ExistingDestination
 } from '#lib/services/tauri/index.js';
 import { takeBootSettings } from '#lib/boot.js';
 import { clampScalePercent, INTERFACE_SCALE_RANGE, MODE_SCALE_RANGE } from '#lib/interfaceScale.js';
@@ -504,8 +505,8 @@ function createSettingsStore() {
         },
 
         /** Writes what the user sees, including changes still waiting for the autosave. */
-        async exportTo(path: string): Promise<void> {
-            await exportSettingsApi(path, snapshotForSave(state));
+        async exportTo(path: string, existing: ExistingDestination): Promise<void> {
+            await exportSettingsApi(path, existing, snapshotForSave(state));
         },
 
         async save() {

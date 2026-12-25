@@ -1,4 +1,5 @@
 use crate::app_dirs;
+use crate::commands::file_ops::{ExistingDestination, write_chosen_file};
 use crate::models::AppSettings;
 use std::fs;
 use std::io::{Read, Write};
@@ -210,21 +211,35 @@ pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 /// Takes the frontend's settings: the file on disk may still lack its pending autosave.
 #[tauri::command]
-pub async fn export_settings(dest_path: String, settings: AppSettings) -> CommandResult<()> {
+pub async fn export_settings(
+    dest_path: String,
+    existing: ExistingDestination,
+    settings: AppSettings,
+) -> CommandResult<()> {
     crate::blocking::spawn(move || {
-        export_settings_at(&crate::utils::resolve_output_path(&dest_path)?, &settings)
+        let dest = crate::utils::resolve_output_path(&dest_path)?;
+        export_settings_at(&dest, existing, &settings)
     })
     .await?
 }
 
 /// Refuses settings that [`import_settings`] would reject for their size.
-pub fn export_settings_at(dest: &std::path::Path, settings: &AppSettings) -> CommandResult<()> {
+pub fn export_settings_at(
+    dest: &std::path::Path,
+    existing: ExistingDestination,
+    settings: &AppSettings,
+) -> CommandResult<()> {
     let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
     let size = content.len() as u64;
     if size > MAX_SETTINGS_BYTES {
         return Err(settings_too_large(size));
     }
-    write_settings_content(dest, &content)
+    write_chosen_file(dest, existing, |writer| {
+        writer
+            .write_all(content.as_bytes())
+            .context("Failed to write settings")
+    })?;
+    Ok(())
 }
 
 fn settings_too_large(size: u64) -> CommandError {

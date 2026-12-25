@@ -2496,6 +2496,27 @@ impl ExistingDestination {
     }
 }
 
+/// Writes a file that has no sidecars, such as a project or exported settings, under a name from
+/// the save dialog. Returns the version written, `None` if it cannot be read back.
+pub(crate) fn write_chosen_file<F>(
+    path: &Path,
+    existing: ExistingDestination,
+    encode: F,
+) -> CommandResult<Option<FileRevision>>
+where
+    F: FnOnce(&mut BufWriter<File>) -> CommandResult<()>,
+{
+    // Declared before the reservation, so a failure removes the placeholder under the edit.
+    let mut edit = FileEdit::begin(&path.to_string_lossy()).made_from(None);
+    let (reserved, replaces) = existing.reserve(path)?;
+    edit = edit.replacing(replaces);
+    write_image_atomic(&edit, None, encode)?;
+    if let Some(reserved) = reserved {
+        reserved.commit();
+    }
+    Ok(edit.published())
+}
+
 /// A destination name under a held [`FileEdit`], reserved per [`ExistingDestination`]. Dropped
 /// without [`ChosenDestination::commit`], it removes its placeholder.
 pub(crate) struct ChosenDestination {

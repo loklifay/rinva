@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { AppIconStyle, AppSettings } from '#lib/types/index.js';
+import type { ExistingDestination } from './fileService';
 
 export async function loadSettings(): Promise<AppSettings> {
     return await invoke<AppSettings>('load_settings');
@@ -70,8 +71,12 @@ export async function setSvgExplorerThumbnails(enabled: boolean): Promise<void> 
     return await invoke('set_svg_explorer_thumbnails', { enabled });
 }
 
-export async function exportSettings(destPath: string, settings: AppSettings): Promise<void> {
-    return await invoke('export_settings', { destPath, settings });
+export async function exportSettings(
+    destPath: string,
+    existing: ExistingDestination,
+    settings: AppSettings
+): Promise<void> {
+    return await invoke('export_settings', { destPath, existing, settings });
 }
 
 export async function importSettings(sourcePath: string): Promise<AppSettings> {
@@ -79,8 +84,12 @@ export async function importSettings(sourcePath: string): Promise<AppSettings> {
 }
 
 /** An action set file (`.rinva-actions`); `parseActionsFile` validates its contents. */
-export async function saveActionsFile(path: string, contents: unknown): Promise<void> {
-    return await invoke('save_actions_file', { path, contents });
+export async function saveActionsFile(
+    path: string,
+    existing: ExistingDestination,
+    contents: unknown
+): Promise<void> {
+    return await invoke('save_actions_file', { path, existing, contents });
 }
 
 export async function loadActionsFile(path: string): Promise<unknown> {

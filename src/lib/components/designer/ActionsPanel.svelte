@@ -1,9 +1,10 @@
 <script lang="ts">
-    import { open, save } from '@tauri-apps/plugin-dialog';
+    import { open } from '@tauri-apps/plugin-dialog';
     import { Icon, IconButton } from '#lib/components/ui/index.js';
     import { t } from '#lib/i18n/index.js';
     import { errorText } from '#lib/errors.js';
     import { loadActionsFile, saveActionsFile } from '#lib/services/tauri/index.js';
+    import { chooseSaveTarget } from '#lib/services/file-transfer.svelte.js';
     import { logError } from '#lib/services/diagnostics.js';
     import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
@@ -136,7 +137,7 @@
 
     async function exportSet(set: ActionSet) {
         try {
-            const path = await save({
+            const target = await chooseSaveTarget({
                 defaultPath: `${set.name}.${ACTIONS_FILE_EXTENSION}`,
                 filters: [
                     {
@@ -145,8 +146,8 @@
                     }
                 ]
             });
-            if (!path) return;
-            await saveActionsFile(path, actionsFile(set));
+            if (!target) return;
+            await saveActionsFile(target.path, target.existing, actionsFile(set));
             toast.success($t('designer.actions.exported'));
         } catch (error) {
             logError('Actions export failed', error);

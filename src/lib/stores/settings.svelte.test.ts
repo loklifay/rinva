@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { ExistingDestination } from '#lib/services/tauri/index.js';
 import type { AppSettings } from '#lib/types/index.js';
 
 const loadSettingsMock = vi.fn().mockResolvedValue({});
@@ -529,10 +530,14 @@ describe('deferred settings saving', () => {
     it('export writes a change still waiting for the autosave', async () => {
         settingsStore.setSlideshowInterval(3000);
 
-        await settingsStore.exportTo('D:/backup.json');
+        await settingsStore.exportTo('D:/backup.json', { replace: 'asked' });
 
-        const [path, exported] = exportSettingsMock.mock.calls.at(-1) as [string, AppSettings];
-        expect(path).toBe('D:/backup.json');
+        const [path, existing, exported] = exportSettingsMock.mock.calls.at(-1) as [
+            string,
+            ExistingDestination,
+            AppSettings
+        ];
+        expect([path, existing]).toEqual(['D:/backup.json', { replace: 'asked' }]);
         expect(exported.slideshow.interval).toBe(3000);
     });
 
