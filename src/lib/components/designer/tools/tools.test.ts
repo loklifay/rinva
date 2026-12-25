@@ -842,7 +842,12 @@ describe('lifted selection without a shift', () => {
      * Red background and a half-coverage selection: at half coverage, plain compositing of the
      * cutout over the erased spot would give alpha 0.75 instead of one.
      */
-    function prepare(): { target: ToolContext; pixels: () => number[]; saved: string[] } {
+    function prepare(): {
+        target: ToolContext;
+        pixels: () => number[];
+        saved: string[];
+        stepOpen: () => boolean;
+    } {
         const layer = designerStore.state.layers[0].canvas?.getContext('2d');
         if (!layer) throw new Error('no layer canvas');
         layer.fillStyle = '#ff0000';
@@ -852,22 +857,29 @@ describe('lifted selection without a shift', () => {
         designerStore.setSelection(selectionFromMask(mask, true));
 
         const saved: string[] = [];
+        let open = false;
         const target: ToolContext = {
             ...ctx,
             activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
+            markDirty: () => (open = true),
             canvasApi: {
-                saveHistoryState: (action: string) => saved.push(action)
+                saveHistoryState: (action: string) => {
+                    saved.push(action);
+                    open = false;
+                },
+                discardStep: () => (open = false)
             } as unknown as CanvasApi
         };
         return {
             target,
             pixels: () => Array.from(layer.getImageData(0, 0, WIDTH, HEIGHT).data),
-            saved
+            saved,
+            stepOpen: () => open
         };
     }
 
     it('a click with the move tool restores the layer as it was and records no step', () => {
-        const { target, pixels, saved } = prepare();
+        const { target, pixels, saved, stepOpen } = prepare();
         const before = pixels();
         const move = getTool('move');
         if (!move) throw new Error('no move tool');
@@ -877,10 +889,26 @@ describe('lifted selection without a shift', () => {
 
         expect(pixels()).toEqual(before);
         expect(saved).toEqual([]);
+        expect(stepOpen()).toBe(false);
+    });
+
+    it('an unfinished move cancelled by undo leaves no open step', () => {
+        const { target, pixels, saved, stepOpen } = prepare();
+        const before = pixels();
+        const move = getTool('move');
+        if (!move) throw new Error('no move tool');
+
+        move.onMouseDown({ x: 40, y: 40, pressure: 1 }, target, press);
+        move.onMouseMove({ x: 60, y: 50, pressure: 1 }, target, press);
+        move.beforeHistoryTravel(target);
+
+        expect(pixels()).toEqual(before);
+        expect(saved).toEqual([]);
+        expect(stepOpen()).toBe(false);
     });
 
     it('Escape and Enter without movement leave the layer unchanged in the transform tool', () => {
-        const { target, pixels, saved } = prepare();
+        const { target, pixels, saved, stepOpen } = prepare();
         const before = pixels();
         const transform = getTool('transform');
         if (!transform) throw new Error('no transform tool');
@@ -888,10 +916,12 @@ describe('lifted selection without a shift', () => {
         transform.onActivate(target);
         transform.onKeyDown(escape, target);
         expect(pixels()).toEqual(before);
+        expect(stepOpen()).toBe(false);
 
         transform.onActivate(target);
         transform.onKeyDown(enter, target);
         expect(pixels()).toEqual(before);
+        expect(stepOpen()).toBe(false);
         expect(saved).toEqual([]);
     });
 
@@ -924,7 +954,10 @@ describe('transform frame handles', () => {
         const target: ToolContext = {
             ...ctx,
             activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
-            canvasApi: { saveHistoryState: () => {} } as unknown as CanvasApi
+            canvasApi: {
+                saveHistoryState: () => {},
+                discardStep: () => {}
+            } as unknown as CanvasApi
         };
         const transform = getTool('transform');
         if (!transform) throw new Error('no transform tool');
@@ -992,7 +1025,8 @@ describe('mesh and puppet warp', () => {
             ...ctx,
             activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
             canvasApi: {
-                saveHistoryState: (action: string) => saved.push(action)
+                saveHistoryState: (action: string) => saved.push(action),
+                discardStep: () => {}
             } as unknown as CanvasApi
         };
         const transform = getTool('transform');
@@ -1402,7 +1436,8 @@ describe('moving with the transform frame', () => {
             ...ctx,
             activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
             canvasApi: {
-                saveHistoryState: (action: string) => saved.push(action)
+                saveHistoryState: (action: string) => saved.push(action),
+                discardStep: () => {}
             } as unknown as CanvasApi
         };
         const transform = getTool('transform');
@@ -1481,7 +1516,8 @@ describe('linked layers', () => {
             ...ctx,
             activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
             canvasApi: {
-                saveHistoryState: (action: string) => saved.push(action)
+                saveHistoryState: (action: string) => saved.push(action),
+                discardStep: () => {}
             } as unknown as CanvasApi
         };
         return { target, saved, linked, shape };

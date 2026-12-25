@@ -1028,6 +1028,26 @@ describe('selection into the mask of a new layer', () => {
         expect(designerStore.getActiveLayer()?.mask).toBeNull();
         expect(designerStore.state.selection?.bounds).toEqual(area);
     });
+
+    it('adding and deleting a mask are undone and redone even when a tile was marked before', () => {
+        const layerId = designerStore.state.activeLayerId ?? '';
+        select();
+
+        ops.markDirty(area);
+        toggleLayerMask(layerId, ops.saveHistoryState);
+        undo();
+        expect(designerStore.getActiveLayer()?.mask).toBeNull();
+        redo();
+        expect(maskAlpha(layerId, 15, 15)).toBe(255);
+
+        ops.markDirty(area);
+        toggleLayerMask(layerId, ops.saveHistoryState);
+        undo();
+        expect(maskAlpha(layerId, 15, 15)).toBe(255);
+        expect(maskAlpha(layerId, 5, 5)).toBe(0);
+        redo();
+        expect(designerStore.getActiveLayer()?.mask).toBeNull();
+    });
 });
 
 describe('linked layers', () => {

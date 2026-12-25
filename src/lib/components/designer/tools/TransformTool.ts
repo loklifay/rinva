@@ -182,19 +182,22 @@ export class TransformTool extends BaseTool {
         ctx.markDirty({ x: 0, y: 0, width: ctx.canvasWidth, height: ctx.canvasHeight });
 
         const piece = liftSelection(layerCtx, layer.canvas, sel, ctx.canvasWidth, ctx.canvasHeight);
-        if (!piece) return null;
+        if (!piece) {
+            ctx.canvasApi?.discardStep();
+            return null;
+        }
 
         if (meshKind) {
             this.mesh = this.beginMesh(meshKind, piece, sel !== null, ctx);
             if (!this.mesh) {
-                piece.restore(layerCtx);
+                this.putBack(piece, layerCtx, ctx);
                 return null;
             }
         }
         if (kind === 'contentAware') {
             this.scaling = this.beginScaling(piece, sel !== null);
             if (!this.scaling) {
-                piece.restore(layerCtx);
+                this.putBack(piece, layerCtx, ctx);
                 return null;
             }
         }
@@ -217,6 +220,16 @@ export class TransformTool extends BaseTool {
         ctx.compositeToMain?.();
         ctx.repaintChrome();
         return this.box;
+    }
+
+    /** Returns the layer to its state before the lift and drops the step the lift opened. */
+    private putBack(
+        piece: LiftedSelection,
+        layerCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+        ctx: ToolContext
+    ): void {
+        piece.restore(layerCtx);
+        ctx.canvasApi?.discardStep();
     }
 
     /** Without a selection the mesh covers the opaque area, so nodes do not miss the picture. */
@@ -694,7 +707,7 @@ export class TransformTool extends BaseTool {
                 toast.error(`${get(t)('designer.contentAwareScale.failed')}: ${errorText(error)}`);
             }
             if (this.scaling !== session) {
-                lifted.piece.restore(lifted.layerCtx);
+                this.putBack(lifted.piece, lifted.layerCtx, ctx);
                 ctx.compositeToMain?.();
             }
         } finally {
@@ -716,7 +729,7 @@ export class TransformTool extends BaseTool {
 
         const lifted = this.lifted;
         if (lifted) {
-            lifted.piece.restore(lifted.layerCtx);
+            this.putBack(lifted.piece, lifted.layerCtx, ctx);
             ctx.compositeToMain?.();
         }
         this.clearOverlay(ctx);

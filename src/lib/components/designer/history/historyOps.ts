@@ -370,7 +370,8 @@ export function createHistoryOps(deps: HistoryOpsDeps): HistoryOps {
 
         if (!isNew && !rebuilt) {
             if (!rewritten.has(layer.id)) return { kind: 'unchanged' };
-            const tiles = tiledPixels(layer, grid, width, height);
+            // Tiles describe edits within the same surfaces, not a mask added, removed or replaced.
+            const tiles = shot.mask === layer.mask ? tiledPixels(layer, grid, width, height) : null;
             if (tiles) return tiles;
         }
         return fullPixels(layer, isNew, previous);

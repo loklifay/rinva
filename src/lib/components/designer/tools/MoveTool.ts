@@ -202,7 +202,10 @@ export class MoveTool extends BaseTool {
         // Only the source is marked here; `place` marks the destination.
         ctx.markDirty(selectionBounds(sel, width, height));
         const piece = liftSelection(layerCtx, layer.canvas, sel, width, height);
-        if (!piece) return false;
+        if (!piece) {
+            ctx.canvasApi?.discardStep();
+            return false;
+        }
 
         this.lifted = { piece, layerCtx, selection: sel };
         this.offset = { x: 0, y: 0 };
@@ -258,6 +261,7 @@ export class MoveTool extends BaseTool {
         const lifted = this.lifted;
         if (lifted) {
             lifted.piece.restore(lifted.layerCtx);
+            ctx.canvasApi?.discardStep();
             this.clearOverlay(ctx);
             this.store.endDrawing();
         }
@@ -322,6 +326,7 @@ export class MoveTool extends BaseTool {
 
         if (dx === 0 && dy === 0) {
             piece.restore(layerCtx);
+            ctx.canvasApi?.discardStep();
             ctx.compositeToMain?.();
             return false;
         }

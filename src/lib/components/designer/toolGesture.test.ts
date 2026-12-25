@@ -44,7 +44,10 @@ function context(): ToolContext {
         screenCtx: null,
         canvasWidth: SIZE,
         canvasHeight: SIZE,
-        canvasApi: { saveHistoryState: ops.saveHistoryState } as unknown as CanvasApi,
+        canvasApi: {
+            saveHistoryState: ops.saveHistoryState,
+            discardStep: ops.discardStep
+        } as unknown as CanvasApi,
         activeLayerCtx: layerCtx,
         sampleCtx: () => layerCtx ?? main,
         compositeToMain: () => {},

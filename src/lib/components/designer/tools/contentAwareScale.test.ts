@@ -70,7 +70,8 @@ function scene(): Scene {
         canvasWidth: WIDTH,
         canvasHeight: HEIGHT,
         canvasApi: {
-            saveHistoryState: (action: string) => log.push(`step ${action}`)
+            saveHistoryState: (action: string) => log.push(`step ${action}`),
+            discardStep: () => {}
         } as unknown as CanvasApi,
         activeLayerCtx: layer,
         sampleCtx: () => layer,
