@@ -525,11 +525,11 @@ export async function clearDesignerRecovery(): Promise<void> {
 }
 
 /**
- * Moves the draft aside until the user decides about it. Fails without moving anything when the
- * aside slots are taken. Returns whether there was a draft.
+ * Fails without moving anything when the aside slots are taken. An `unopened` draft is offered
+ * after the others. Returns whether there was a draft.
  */
-export function setAsideDesignerRecovery(): Promise<boolean> {
-    return invoke<boolean>('set_aside_designer_recovery');
+export function setAsideDesignerRecovery(unopened: boolean): Promise<boolean> {
+    return invoke<boolean>('set_aside_designer_recovery', { unopened });
 }
 
 /** Patterns and brush tips in the project container; the manifest is `null` until first saved. */

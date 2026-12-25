@@ -8,7 +8,7 @@ function fakeStorage(drafts: { current: string | null; aside: string[] }, slots 
         discard: vi.fn(async () => {
             drafts.current = null;
         }),
-        setAside: vi.fn(async () => {
+        setAside: vi.fn(async (_unopened: boolean) => {
             if (drafts.current === null) return false;
             if (drafts.aside.length >= slots) throw new Error('both aside slots are taken');
             drafts.aside.push(drafts.current);
@@ -109,6 +109,17 @@ describe('a crash draft left undecided', () => {
         expect(storage.offered()).toBe('crash');
         next.draft.checked(true);
         expect(next.draft.holding).toBe(true);
+    });
+
+    it('only a draft that did not open is set aside behind the others', async () => {
+        const closed = keeper(fakeStorage({ current: 'closed', aside: [] }));
+        await closed.draft.undecided();
+        expect(closed.storage.setAside).toHaveBeenCalledWith(false);
+
+        const damaged = keeper(fakeStorage({ current: 'damaged', aside: [] }));
+        await damaged.draft.failedToOpen();
+        expect(damaged.storage.setAside).toHaveBeenCalledWith(true);
+        expect(damaged.draft.holding).toBe(false);
     });
 
     it('a failed check sets aside whatever draft there is and autosave goes on', async () => {

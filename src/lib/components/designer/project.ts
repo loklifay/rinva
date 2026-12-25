@@ -395,11 +395,11 @@ export function discardRecovery(): Promise<void> {
     });
 }
 
-/** Moves the draft aside, after earlier writes and clears. */
-export function setAsideRecovery(): Promise<void> {
+/** Runs after earlier writes and clears. `unopened`: reading the draft failed. */
+export function setAsideRecovery(unopened: boolean): Promise<void> {
     return enqueueRecovery(async () => {
         storedSurfaces = new Set();
-        await setAsideDesignerRecovery();
+        await setAsideDesignerRecovery(unopened);
     });
 }
 

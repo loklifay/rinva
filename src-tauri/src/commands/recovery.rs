@@ -27,6 +27,9 @@ const SURFACE_EXTENSION: &str = ".png";
 const DRAFT_VERSION: u32 = 1;
 const MAX_SURFACE_ID_LEN: usize = 64;
 
+/// Empty file in an aside slot whose draft did not open.
+const UNOPENED_MARK: &str = "unopened";
+
 /// Concurrent surface writes; each is synced to disk separately, so sequential syncs of a
 /// large document are much slower than a ZIP.
 const SURFACE_WRITERS: usize = 4;
@@ -174,8 +177,27 @@ impl RecoveryDraft {
     /// Moves the draft into a free aside slot and returns whether there was one to move. A slot
     /// holding a draft is never reused: with both taken it fails and nothing moves.
     pub fn set_aside(&self) -> CommandResult<bool> {
-        let Some((source, _)) = self.current()? else {
+        Ok(self.move_aside()?.is_some())
+    }
+
+    /// [`RecoveryDraft::set_aside`] for a draft that did not open: it is offered after the others.
+    pub fn set_aside_unopened(&self) -> CommandResult<bool> {
+        let Some(slot) = self.move_aside()? else {
             return Ok(false);
+        };
+        if let Err(error) = std::fs::write(slot.unopened_mark(), []) {
+            tracing::warn!("aside draft not marked as unopened: {error}");
+        }
+        Ok(true)
+    }
+
+    fn unopened_mark(&self) -> PathBuf {
+        self.root.join(UNOPENED_MARK)
+    }
+
+    fn move_aside(&self) -> CommandResult<Option<RecoveryDraft>> {
+        let Some((source, _)) = self.current()? else {
+            return Ok(None);
         };
         let slot = self
             .aside_slots()
@@ -192,11 +214,11 @@ impl RecoveryDraft {
             &slot.legacy
         };
         std::fs::rename(&source, target).context("Failed to set the recovery draft aside")?;
-        Ok(true)
+        Ok(Some(slot))
     }
 
     /// Brings the oldest aside draft back when there is no draft, so it is offered like one left by
-    /// a crash. A slot that cannot be read stays as it is.
+    /// a crash. Drafts that did not open go last. A slot that cannot be read stays as it is.
     fn take_back_aside(&self) -> CommandResult<()> {
         if self.current()?.is_some() {
             return Ok(());
@@ -204,13 +226,15 @@ impl RecoveryDraft {
         let mut waiting = Vec::new();
         for slot in self.aside_slots() {
             match slot.dated() {
-                Ok(Some((source, saved_at))) => waiting.push((saved_at, source, slot)),
+                Ok(Some((source, saved_at))) => {
+                    let unopened = slot.unopened_mark().exists();
+                    waiting.push(((unopened, saved_at), source, slot));
+                }
                 Ok(None) => {}
                 Err(error) => tracing::warn!("aside draft not checked: {error}"),
             }
         }
-        let Some((_, source, oldest)) =
-            waiting.into_iter().min_by_key(|(saved_at, _, _)| *saved_at)
+        let Some((_, source, oldest)) = waiting.into_iter().min_by_key(|(order, _, _)| *order)
         else {
             return Ok(());
         };
@@ -425,10 +449,17 @@ pub async fn designer_recovery_saved_at() -> CommandResult<Option<i64>> {
     crate::blocking::spawn(|| recovery_draft()?.offered_at()).await?
 }
 
-/// [`RecoveryDraft::set_aside`].
 #[tauri::command]
-pub async fn set_aside_designer_recovery() -> CommandResult<bool> {
-    crate::blocking::spawn(|| recovery_draft()?.set_aside()).await?
+pub async fn set_aside_designer_recovery(unopened: bool) -> CommandResult<bool> {
+    crate::blocking::spawn(move || {
+        let draft = recovery_draft()?;
+        if unopened {
+            draft.set_aside_unopened()
+        } else {
+            draft.set_aside()
+        }
+    })
+    .await?
 }
 
 /// Returns the surfaces whose bytes must be sent ([`RecoveryDraft::save`]).

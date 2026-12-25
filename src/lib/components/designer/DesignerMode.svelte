@@ -724,8 +724,7 @@
             } catch (error) {
                 logError('Recovery failed', error);
                 toast.error(`${$t('designer.project.openFailed')}: ${projectErrorText(error)}`);
-                // The draft that did not open is offered again on the next entry.
-                void draftKeeper.undecided();
+                void draftKeeper.failedToOpen();
             }
         });
     }

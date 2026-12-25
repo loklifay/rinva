@@ -238,7 +238,7 @@ describe('autosave draft', () => {
     it('a write after the draft was set aside treats no file as written', async () => {
         await saveRecovery();
 
-        const aside = setAsideRecovery();
+        const aside = setAsideRecovery(false);
         await saveRecovery();
         await aside;
 

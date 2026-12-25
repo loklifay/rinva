@@ -398,6 +398,22 @@ fn with_both_aside_slots_taken_setting_aside_fails_and_keeps_every_draft() {
 }
 
 #[test]
+fn a_draft_that_did_not_open_is_offered_after_a_newer_one() {
+    let root = tempfile::tempdir().expect("create tempdir");
+    let draft = RecoveryDraft::in_data_dir(root.path());
+    save_marked(&draft, root.path(), 1, 120);
+    assert!(draft.set_aside_unopened().expect("set aside the damaged"));
+    save_marked(&draft, root.path(), 2, 60);
+    draft.set_aside().expect("set aside the newer");
+
+    for revision in [2, 1] {
+        assert!(draft.offered_at().expect("offer").is_some());
+        assert_eq!(load(&draft).0, serde_json::json!({ "revision": revision }));
+        draft.clear().expect("decide about the offered draft");
+    }
+}
+
+#[test]
 fn a_superseded_container_does_not_hide_the_draft_set_aside() {
     let root = tempfile::tempdir().expect("create tempdir");
     let draft = RecoveryDraft::in_data_dir(root.path());

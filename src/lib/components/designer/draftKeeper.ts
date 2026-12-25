@@ -1,8 +1,8 @@
 /** Draft operations the keeper needs. Both run through the draft queue. */
 export interface DraftStorage {
     discard(): Promise<void>;
-    /** Moves the draft where it waits for the user's decision and is offered on the next entry. */
-    setAside(): Promise<unknown>;
+    /** Keeps the draft for the next entry, an `unopened` one after the others. */
+    setAside(unopened: boolean): Promise<unknown>;
 }
 
 /**
@@ -18,9 +18,9 @@ export function createDraftKeeper(storage: DraftStorage, log: (reason: unknown) 
     let deletions = 0;
 
     /** Autosave stays off only when the draft cannot be moved out of its way. */
-    async function setAside(): Promise<void> {
+    async function setAside(unopened = false): Promise<void> {
         try {
-            await storage.setAside();
+            await storage.setAside(unopened);
             holding = false;
         } catch (error) {
             log(error);
@@ -51,6 +51,10 @@ export function createDraftKeeper(storage: DraftStorage, log: (reason: unknown) 
         /** The offer was closed without restoring or discarding the draft. */
         undecided(): Promise<void> {
             return setAside();
+        },
+
+        failedToOpen(): Promise<void> {
+            return setAside(true);
         },
 
         /** `content` is in the draft, or needed none when the draft was deleted. */
