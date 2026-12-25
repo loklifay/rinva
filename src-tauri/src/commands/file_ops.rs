@@ -722,7 +722,7 @@ impl<'a> SetLayout<'a> {
 
     /// Fails before the first rename with `FileExists` if a target would take over a sidecar left
     /// in place, and with `SidecarShared` if a carried `<stem>.xmp` would land next to another
-    /// image with its stem.
+    /// image with its stem or would be the full-name sidecar of another image.
     fn refuse_misplaced_sidecars(mut self, carried: &[(&Path, PathBuf)]) -> CommandResult<()> {
         let mut arriving: HashMap<String, Vec<&(PathBuf, PathBuf)>> = HashMap::new();
         let mut left_in_place = Vec::new();
@@ -777,8 +777,23 @@ impl<'a> SetLayout<'a> {
             if let Some(neighbor) = neighbor {
                 return Err(sidecar_shared(neighbor, sidecar));
             }
+            if let Some(owner) = self.full_name_owner(sidecar) {
+                return Err(sidecar_shared(&owner, sidecar));
+            }
         }
         Ok(())
+    }
+
+    /// The image next to `sidecar` once the set is in place that reads it as `<file name>.xmp`:
+    /// `a.tif` for the `a.tif.xmp` carried with `a.tif.png`.
+    fn full_name_owner(&mut self, sidecar: &Path) -> Option<PathBuf> {
+        let image = sidecar.with_extension("");
+        crate::xmp::image_stem(&image)?;
+        let key = self.key(&image);
+        let moves = self.moves;
+        let is_there =
+            self.stays(&image) || moves.iter().any(|(_, target)| self.key(target) == key);
+        is_there.then_some(image)
     }
 
     /// Images the set leaves next to the `<stem>.xmp` of `sidecars`, by the sidecar's key.

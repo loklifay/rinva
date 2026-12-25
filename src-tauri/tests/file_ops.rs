@@ -2113,6 +2113,46 @@ async fn moving_a_base_name_sidecar_next_to_an_image_with_its_stem_is_refused() 
 }
 
 #[tokio::test]
+async fn moving_a_base_name_sidecar_that_an_image_there_would_read_by_full_name_is_refused() {
+    use rinva_lib::commands::file_ops::{BatchRenameEntry, batch_rename, move_file};
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("scan.tif.png");
+    std::fs::write(&source, b"png").expect("write source");
+    std::fs::write(source_dir.path().join("scan.tif.xmp"), b"marks").expect("write sidecar");
+    std::fs::write(dest_dir.path().join("scan.tif"), b"tiff").expect("write neighbor");
+
+    let error = move_file(
+        path_of(&source),
+        path_of(&dest_dir.path().join("scan.tif.png")),
+        None,
+    )
+    .await
+    .expect_err("the sidecar must not pass to the other image");
+
+    assert_eq!(error.code(), ErrorCode::SidecarShared);
+    assert!(source.exists(), "the source must stay in place");
+    assert!(!dest_dir.path().join("scan.tif.xmp").exists());
+
+    let raw = source_dir.path().join("raw.tif");
+    std::fs::write(&raw, b"tiff").expect("write raw");
+    let rename = |path: &Path, new_name: &str| BatchRenameEntry {
+        path: path_of(path),
+        new_name: new_name.to_string(),
+        expected: None,
+    };
+    let refused = batch_rename(vec![rename(&source, "b.tif.png"), rename(&raw, "b.tif")])
+        .await
+        .expect("the command must return results, not an error as a whole");
+    assert!(
+        refused.iter().all(|result| !result.success),
+        "an image arriving in the same batch must refuse it too"
+    );
+}
+
+#[tokio::test]
 async fn copying_a_base_name_sidecar_next_to_an_image_with_its_stem_is_refused() {
     use rinva_lib::commands::file_ops::copy_file;
     use rinva_lib::error::ErrorCode;
