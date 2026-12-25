@@ -263,8 +263,18 @@ struct Sources {
 
 impl Sources {
     fn read(path: &str) -> Self {
+        Self::of(path, xmp::read_packet(path))
+    }
+
+    /// Sources with the packet the writer changes, which in a PNG may follow the pixels.
+    fn read_for_edit(path: &str) -> Self {
+        let packet = xmp::read_packet_for_edit(path, std::path::Path::new(path));
+        Self::of(path, packet)
+    }
+
+    fn of(path: &str, packet: Option<String>) -> Self {
         Self {
-            packet: xmp::read_packet(path).map(|packet| xmp::parse(&packet)),
+            packet: packet.map(|packet| xmp::parse(&packet)),
             iim: iptc::read(path),
         }
     }
@@ -447,7 +457,7 @@ pub fn update(path: &str, patch: &MetadataPatch) -> CommandResult<()> {
 /// here after `next` so full replacement and patch cannot diverge.
 fn rewrite(path: &str, next: impl FnOnce(&Metadata) -> Metadata) -> CommandResult<()> {
     let edit = FileEdit::begin(path);
-    let sources = Sources::read(path);
+    let sources = Sources::read_for_edit(path);
     let current = sources.metadata(path);
     write_changes(&edit, &sources, &current, &next(&current).sanitized())
 }

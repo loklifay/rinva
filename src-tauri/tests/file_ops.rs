@@ -3116,6 +3116,37 @@ async fn resizing_in_place_keeps_an_xmp_packet_after_the_pixels() {
     assert_eq!(xmp::parse(&packet).list(SUBJECT), keywords.as_slice());
 }
 
+#[test]
+fn a_caption_edit_keeps_the_keywords_of_an_xmp_packet_after_the_pixels() {
+    use rinva_lib::metadata::{self, ListEdit, MetadataPatch};
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.png");
+    write_source(&path);
+    let packet = xmp::new_packet(&[(SUBJECT, Some(Value::Bag(vec!["sea".to_string()])))]);
+    append_png_packet(&path, &[0, 0, 0, 0], packet.as_bytes());
+    let path_text = path.to_string_lossy().to_string();
+
+    metadata::update(
+        &path_text,
+        &MetadataPatch {
+            keywords: Some(ListEdit {
+                add: vec!["evening".to_string()],
+                remove: Vec::new(),
+            }),
+            ..MetadataPatch::default()
+        },
+    )
+    .expect("add a keyword");
+
+    assert_eq!(metadata::read(&path_text).keywords, ["sea", "evening"]);
+}
+
 /// The writer drops every packet it recognizes, so a packet it cannot carry would be erased.
 #[tokio::test]
 async fn pixel_writes_over_a_file_whose_xmp_cannot_be_carried_are_refused() {
