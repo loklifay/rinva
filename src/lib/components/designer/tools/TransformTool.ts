@@ -62,7 +62,7 @@ import { t } from '#lib/i18n/index.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { errorText, isCancelled } from '#lib/errors.js';
 import { logError } from '#lib/services/diagnostics.js';
-import { nextBatchId } from '#lib/services/batch-cancel.js';
+import { ensureNotCancelled, nextBatchId } from '#lib/services/batch-cancel.js';
 import { watchContentFillProgress } from '#lib/services/tauri/index.js';
 
 const MESH_HISTORY: Record<MeshKind, string> = { warp: 'warp', puppet: 'puppetWarp' };
@@ -667,6 +667,7 @@ export class TransformTool extends BaseTool {
                 this.store.setProcessingJob({ requestId, progress })
             );
             const result = await session.scale(size.width, size.height, requestId);
+            ensureNotCancelled(requestId);
             lifted.layerCtx.drawImage(result, x, y);
             if (selection) {
                 const origin = session.origin;

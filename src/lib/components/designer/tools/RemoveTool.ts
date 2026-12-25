@@ -4,7 +4,7 @@ import { t } from '#lib/i18n/index.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { errorText, isCancelled } from '#lib/errors.js';
 import { logError } from '#lib/services/diagnostics.js';
-import { nextBatchId } from '#lib/services/batch-cancel.js';
+import { ensureNotCancelled, nextBatchId } from '#lib/services/batch-cancel.js';
 import { removeObject, watchContentFillProgress } from '#lib/services/tauri/index.js';
 import type { BrushPoint, PixelRect, Point, ToolType } from '#lib/types/designer.js';
 import { BaseTool, eachStrokePoint, type ToolContext } from './BaseTool';
@@ -165,13 +165,14 @@ export class RemoveTool extends BaseTool {
 
             const left = Math.max(0, touched.left - DIRTY_PAD);
             const top = Math.max(0, touched.top - DIRTY_PAD);
-            ctx.markDirty({
-                x: left,
-                y: top,
-                width: Math.min(width, touched.right + DIRTY_PAD) - left,
-                height: Math.min(height, touched.bottom + DIRTY_PAD) - top
-            });
             await withPngBitmap(result, (bitmap) => {
+                ensureNotCancelled(requestId);
+                ctx.markDirty({
+                    x: left,
+                    y: top,
+                    width: Math.min(width, touched.right + DIRTY_PAD) - left,
+                    height: Math.min(height, touched.bottom + DIRTY_PAD) - top
+                });
                 layer.clearRect(0, 0, width, height);
                 layer.drawImage(bitmap, 0, 0);
             });

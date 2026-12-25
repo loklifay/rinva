@@ -1,7 +1,7 @@
 import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
 import { errorText, isCancelled } from '#lib/errors.js';
-import { nextBatchId } from '#lib/services/batch-cancel.js';
+import { ensureNotCancelled, nextBatchId } from '#lib/services/batch-cancel.js';
 import { contentAwareMove, watchContentFillProgress } from '#lib/services/tauri/index.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import type {
@@ -395,8 +395,9 @@ export class ContentAwareMoveTool extends BaseTool {
             );
             const before = selectionBounds(selection, width, height);
             const rect = move.placed ? unionRect(before, move.placed) : before;
-            ctx.markDirty(rect);
             await withPngBitmap(result, (bitmap) => {
+                ensureNotCancelled(requestId);
+                ctx.markDirty(rect);
                 target.clearRect(rect.x, rect.y, rect.width, rect.height);
                 target.drawImage(
                     bitmap,

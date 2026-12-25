@@ -7,6 +7,7 @@ import {
     type ToolOptions
 } from '#lib/types/designer.js';
 import { designerStore } from '#lib/stores/designer.svelte.js';
+import { cancelBatch } from '#lib/services/batch-cancel.js';
 import type { RemoveObjectPayload } from '#lib/services/tauri/index.js';
 import { installFakeCanvas } from '../history/fakeCanvas';
 import type { ToolContext } from './BaseTool';
@@ -20,6 +21,7 @@ let progress: ((event: { payload: { requestId: number; percent: number } }) => v
 
 vi.mock('#lib/services/tauri/index.js', async (original) => ({
     ...(await original<typeof import('#lib/services/tauri/index.js')>()),
+    cancelBatches: async () => {},
     removeObject: async (_png: PngBytes, stroke: PngBytes, options: RemoveObjectPayload) => {
         requests.push({ stroke: Array.from(stroke), options });
         return answer();
@@ -198,6 +200,22 @@ describe('remove', () => {
         expect(target.log).toEqual([]);
         expect(row(target.layer, 1)[3]).toEqual([255, 0, 0, 255]);
         expect(row(target.overlay, 1)[3][3]).toBe(0);
+    });
+
+    it('a removal cancelled after the reply was sent leaves the layer alone', async () => {
+        options({ size: 1 });
+        const target = scene(surface('#ff0000'), surface('#0000ff'));
+        answer = async () => {
+            cancelBatch(requests[0].options.requestId);
+            return new Uint8Array([1]);
+        };
+
+        drag(new RemoveTool(), target);
+        await vi.waitFor(() => expect(requests).toHaveLength(1));
+        await vi.waitFor(() => expect(designerStore.state.isProcessing).toBe(false));
+
+        expect(target.log).toEqual([]);
+        expect(row(target.layer, 1)[3]).toEqual([255, 0, 0, 255]);
     });
 
     it('does not paint on a locked layer and sends nothing', async () => {

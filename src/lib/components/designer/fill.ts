@@ -1,4 +1,5 @@
 import { designerStore } from '#lib/stores/designer.svelte.js';
+import { ensureNotCancelled } from '#lib/services/batch-cancel.js';
 import { blendModeToComposite } from './blendCatalog';
 import {
     contentAwareFill,
@@ -217,6 +218,7 @@ export async function fillLayerWithContent(
     });
 
     await withPngBitmap(result, (bitmap) => {
+        ensureNotCancelled(requestId);
         layerCtx.clearRect(0, 0, width, height);
         layerCtx.drawImage(bitmap, 0, 0);
     });

@@ -1,4 +1,4 @@
-import { isFileExists, type BackendError } from '#lib/errors.js';
+import { cancellation, isFileExists, type BackendError } from '#lib/errors.js';
 import { fileNameOf, joinPath, splitExtension, withFileName } from '#lib/paths.js';
 import type { ExistingDestination, FileRevision } from '#lib/services/tauri/index.js';
 import { runTransfer, type TransferDeps, type TransferFailure } from '#lib/services/transfer.js';
@@ -109,12 +109,12 @@ export async function runActionBatch(
                     // Before the read, so a change during the steps is never missed.
                     const revision = await deps.revision(source);
                     const png = await deps.render(source, options.steps).catch((error: unknown) => {
-                        throw deps.stopped() ? cancelled() : error;
+                        throw deps.stopped() ? cancellation() : error;
                     });
                     current = { source, revision, png };
                     rendered = current;
                 }
-                if (deps.stopped()) throw cancelled();
+                if (deps.stopped()) throw cancellation();
                 const requestId = deps.nextRequestId();
                 const { png, revision } = current;
                 const save = () =>
@@ -153,11 +153,6 @@ export async function runActionBatch(
         cancelled: outcome.cancelled,
         halted: stopped ? (outcome.failed[0] ?? null) : null
     };
-}
-
-/** Batch cancellation shaped like a backend error; `runTransfer` recognises it by code. */
-export function cancelled(): BackendError {
-    return { code: 'cancelled', params: {}, detail: 'cancelled' };
 }
 
 /** The backend names the same failure this way. */

@@ -27,4 +27,17 @@ describe('batch ids', () => {
         expect(first).toBeGreaterThan(Math.max(...issued));
         expect(Number.isSafeInteger(first)).toBe(true);
     });
+
+    it('a reply is refused only for a cancelled id, however many were cancelled before', async () => {
+        const { cancelBatch, ensureNotCancelled, nextBatchId } = await loadPage();
+        cancelBatch(...Array.from({ length: 5000 }, () => nextBatchId()));
+        const [kept, dropped] = [nextBatchId(), nextBatchId()];
+
+        cancelBatch(dropped);
+
+        expect(() => ensureNotCancelled(kept)).not.toThrow();
+        expect(() => ensureNotCancelled(dropped)).toThrow(
+            expect.objectContaining({ code: 'cancelled' })
+        );
+    });
 });

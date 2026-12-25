@@ -21,6 +21,10 @@ export function isCancelled(error: unknown): boolean {
     return isBackendError(error) && error.code === CANCELLED_CODE;
 }
 
+export function cancellation(): BackendError {
+    return { code: CANCELLED_CODE, params: {}, detail: CANCELLED_CODE };
+}
+
 /** The destination already exists; the user is asked what to do. */
 export function isFileExists(error: unknown): error is BackendError {
     return isBackendError(error) && error.code === 'file.exists';
