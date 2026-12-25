@@ -13,6 +13,10 @@ export function createDraftKeeper(storage: DraftStorage, log: (reason: unknown) 
     // Until the check for a crash draft answers, any draft on disk may be one.
     let holding = true;
 
+    /** Content that needs no draft write, so an untouched document is not rewritten. */
+    let covered: string | null = null;
+    let deletions = 0;
+
     /** Autosave stays off only when the draft cannot be moved out of its way. */
     async function setAside(): Promise<void> {
         try {
@@ -49,12 +53,27 @@ export function createDraftKeeper(storage: DraftStorage, log: (reason: unknown) 
             return setAside();
         },
 
+        /** `content` is in the draft, or needed none when the draft was deleted. */
+        covers(content: string): boolean {
+            return covered === content;
+        },
+
+        /** Runs `write`, which stores `content`. A deletion requested meanwhile runs after it. */
+        async store(content: string, write: () => Promise<void>): Promise<void> {
+            const before = deletions;
+            await write();
+            if (deletions === before) covered = content;
+        },
+
         /**
-         * `clean`: the document matches what is saved, or the user discarded its edits.
+         * `clean`: the document, at `content`, matches what is saved, or its edits are discarded.
          * @returns the deletion, started at once, or `null` when the draft stays.
          */
-        dropIfCovered(clean: boolean): Promise<void> | null {
-            return holding || !clean ? null : storage.discard();
+        dropIfCovered(clean: boolean, content: string): Promise<void> | null {
+            if (holding || !clean) return null;
+            deletions += 1;
+            covered = content;
+            return storage.discard();
         }
     };
 }

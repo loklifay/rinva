@@ -337,8 +337,6 @@
     let autosaveTimer: ReturnType<typeof setInterval> | null = null;
     /** A draft write is in progress, so a slow document does not stack writes. */
     let autosaveBusy = false;
-    /** `contentKey` stored in the draft, so an untouched document is not rewritten. */
-    let autosavedContent: string | null = null;
     /** Downscaled document copy for the navigator and histogram. */
     let navigatorPreview = $state.raw<OffscreenCanvas | null>(null);
 
@@ -676,11 +674,10 @@
         if (canvasApi?.editInProgress()) return;
         if (previewing) return;
         const content = designerStore.contentKey;
-        if (content === autosavedContent) return;
+        if (draftKeeper.covers(content)) return;
         autosaveBusy = true;
         try {
-            await saveRecovery();
-            autosavedContent = content;
+            await draftKeeper.store(content, saveRecovery);
             autosaveFailing = false;
         } catch (error) {
             logError('Autosave failed', error);
@@ -709,10 +706,7 @@
      * it is now needs no draft. Autosave resumes after the next edit.
      */
     function dropRecovery(clean: boolean): Promise<void> {
-        const dropping = draftKeeper.dropIfCovered(clean);
-        if (!dropping) return Promise.resolve();
-        autosavedContent = designerStore.contentKey;
-        return dropping;
+        return draftKeeper.dropIfCovered(clean, designerStore.contentKey) ?? Promise.resolve();
     }
 
     $effect(() => registerDraftCleanup(() => dropRecovery(!designerStore.state.hasUnsavedChanges)));

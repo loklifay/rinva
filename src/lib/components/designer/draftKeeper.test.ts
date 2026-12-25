@@ -32,7 +32,7 @@ describe('autosave draft cleanup', () => {
     it('keeps any draft until the check for a crash draft answers', () => {
         const { storage, draft } = keeper();
 
-        expect(draft.dropIfCovered(true)).toBeNull();
+        expect(draft.dropIfCovered(true, 'saved')).toBeNull();
         expect(draft.holding).toBe(true);
         expect(storage.discard).not.toHaveBeenCalled();
     });
@@ -41,7 +41,7 @@ describe('autosave draft cleanup', () => {
         const { storage, draft } = keeper();
         draft.checked(false);
 
-        await draft.dropIfCovered(true);
+        await draft.dropIfCovered(true, 'saved');
 
         expect(storage.discard).toHaveBeenCalledTimes(1);
     });
@@ -50,7 +50,7 @@ describe('autosave draft cleanup', () => {
         const { storage, draft } = keeper();
         draft.checked(false);
 
-        expect(draft.dropIfCovered(false)).toBeNull();
+        expect(draft.dropIfCovered(false, 'edited')).toBeNull();
         expect(storage.discard).not.toHaveBeenCalled();
     });
 
@@ -58,7 +58,7 @@ describe('autosave draft cleanup', () => {
         const { storage, draft } = keeper();
         draft.checked(true);
 
-        expect(draft.dropIfCovered(true)).toBeNull();
+        expect(draft.dropIfCovered(true, 'saved')).toBeNull();
         expect(draft.holding).toBe(true);
         expect(storage.discard).not.toHaveBeenCalled();
     });
@@ -68,10 +68,27 @@ describe('autosave draft cleanup', () => {
         draft.checked(true);
         draft.decided();
 
-        await draft.dropIfCovered(true);
+        await draft.dropIfCovered(true, 'saved');
 
         expect(draft.holding).toBe(false);
         expect(storage.discard).toHaveBeenCalledTimes(1);
+    });
+
+    it('content written before a deletion that ran after it needs a new draft', async () => {
+        const { draft } = keeper();
+        draft.checked(false);
+        let finish = () => {};
+        const writing = draft.store('edited', () => new Promise((resolve) => (finish = resolve)));
+
+        const dropping = draft.dropIfCovered(true, 'saved');
+        finish();
+        await Promise.all([writing, dropping]);
+
+        expect(draft.covers('edited')).toBe(false);
+        expect(draft.covers('saved')).toBe(true);
+
+        await draft.store('edited', async () => {});
+        expect(draft.covers('edited')).toBe(true);
     });
 });
 
@@ -85,7 +102,7 @@ describe('a crash draft left undecided', () => {
 
         expect(first.draft.holding).toBe(false);
         storage.drafts.current = 'this session';
-        await first.draft.dropIfCovered(true);
+        await first.draft.dropIfCovered(true, 'saved');
         expect(storage.drafts).toEqual({ current: null, aside: ['crash'] });
 
         const next = keeper(storage);
