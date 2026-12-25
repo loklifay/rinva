@@ -23,7 +23,7 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     suggestFreeName: vi.fn(async () => 'photo (2).png'),
     copyFile: vi.fn(async (_source: string, target: string) => {
         if (occupied.has(target) && !trashed.includes(target)) {
-            throw { code: 'file.exists', params: { name: 'photo.png' }, detail: 'exists' };
+            throw takenBy('photo.png');
         }
         return { path: target, revision: `copy:${target}` };
     }),
@@ -34,15 +34,19 @@ vi.mock('#lib/services/tauri/index.js', () => ({
     renameFile: vi.fn(async (path: string, name: string) => {
         const target = path.slice(0, path.lastIndexOf('\\') + 1) + name;
         if (occupied.has(target) && !trashed.includes(target)) {
-            throw {
-                code: 'file.exists',
-                params: { name, revision: `occupant:${target}` },
-                detail: 'exists'
-            };
+            throw takenBy(name);
         }
         return { path: target, revision: `rename:${target}` };
     })
 }));
+
+function takenBy(name: string) {
+    return {
+        code: 'file.exists',
+        params: { name, revision: `occupant:${name}` },
+        detail: 'exists'
+    };
+}
 
 /** Destination names taken before the transfer. */
 const occupied = new Set(['C:\\photos\\photo.png']);
@@ -118,7 +122,7 @@ function writeBesideOrphan() {
     const written: string[] = [];
     const write = vi.fn(async (target: string) => {
         if (!trashed.includes(ORPHAN)) {
-            throw { code: 'file.exists', params: { name: 'photo.png.xmp' }, detail: 'exists' };
+            throw takenBy('photo.png.xmp');
         }
         written.push(target);
     });
@@ -170,9 +174,7 @@ describe('writing under a name from the save dialog', () => {
     it('replaces only the file the dialog asked about, and a new name only while it is free', async () => {
         answer = { action: 'rename', newName: 'photo (2).png', applyToAll: false };
         const write = vi.fn(async (target: string) => {
-            if (target === DESTINATION) {
-                throw { code: 'file.exists', params: { name: 'photo.png' }, detail: 'exists' };
-            }
+            if (target === DESTINATION) throw takenBy('photo.png');
         });
 
         const saved = await writeResolvingConflict(SOURCE, ASKED, write);
@@ -221,8 +223,38 @@ describe('undoing a rename that replaced a file', () => {
             [DESTINATION, 'photo.jpg', `rename:${DESTINATION}`],
             [SOURCE, 'photo.png', `rename:${SOURCE}`]
         ]);
-        expect(trashedVersions).toEqual([`occupant:${DESTINATION}`, `restored:${DESTINATION}`]);
+        expect(trashedVersions).toEqual(['occupant:photo.png', `restored:${DESTINATION}`]);
         expect(trashStore.restoreItem).toHaveBeenCalledTimes(1);
+    });
+
+    it('a step whose previous one left no version is refused', async () => {
+        const { renameFile } = await import('#lib/services/tauri/index.js');
+        const refused = { code: 'file.outdated' };
+        const free = 'C:\\photos\\free.jpg';
+        vi.mocked(renameFile).mockClear();
+
+        vi.mocked(renameFile).mockResolvedValueOnce({ path: free, revision: null });
+        const renamed = await renameResolvingConflict(SOURCE, 'free.jpg');
+        await expect(renamed?.undo()).rejects.toMatchObject(refused);
+        expect(renameFile).toHaveBeenCalledTimes(1);
+
+        const again = await renameResolvingConflict(SOURCE, 'free.jpg');
+        vi.mocked(renameFile).mockResolvedValueOnce({ path: SOURCE, revision: null });
+        await again?.undo();
+        await expect(again?.redo()).rejects.toMatchObject(refused);
+        expect(renameFile).toHaveBeenCalledTimes(3);
+    });
+
+    it('a restored file without a version is not trashed again by redo', async () => {
+        const { trashStore } = await import('#lib/stores/trash.svelte.js');
+        const renamed = await renameResolvingConflict(SOURCE, 'photo.png');
+        vi.mocked(trashStore.restoreItem).mockResolvedValueOnce(null);
+        await renamed?.undo();
+        trashed.length = 0;
+
+        await expect(renamed?.redo()).rejects.toMatchObject({ code: 'file.outdated' });
+
+        expect(trashed).toEqual([]);
     });
 
     it('a replaced file that does not come back is offered again', async () => {
@@ -238,7 +270,7 @@ describe('undoing a rename that replaced a file', () => {
         restoreFailure = new Error('trash unavailable');
         const write = vi.fn(async () => {
             if (trashed.length > 0) throw new Error('disk full');
-            throw { code: 'file.exists', params: { name: 'photo.png' }, detail: 'exists' };
+            throw takenBy('photo.png');
         });
 
         await expect(writeResolvingConflict(SOURCE, ASKED, write)).rejects.toThrow('disk full');
@@ -288,7 +320,7 @@ describe('rolling back a copy that replaced a file', () => {
         const published = new Set<string>();
         vi.mocked(moveFile).mockImplementation(async (source: string, target: string) => {
             if (published.has(target) && !trashed.includes(target)) {
-                throw { code: 'file.exists', params: { name: 'shared.png' }, detail: 'exists' };
+                throw takenBy('shared.png');
             }
             published.add(target);
             return { revision: `move:${source}`, sidecarFailures: [] };
@@ -325,6 +357,20 @@ describe('rolling back a copy that replaced a file', () => {
 
         expect(trashed).toEqual(['C:\\photos\\photo.png', 'C:\\photos\\photo (2).png']);
         expect(warnings).toEqual(['fileTransfer.sidecarLeftBehind']);
+    });
+
+    it('a copy moved aside without a version stays, while the original comes back', async () => {
+        answer = { action: 'replace', applyToAll: false };
+        const { moveFile } = await import('#lib/services/tauri/index.js');
+        vi.mocked(moveFile).mockResolvedValueOnce({ revision: null, sidecarFailures: [] });
+        const { trashStore } = await import('#lib/stores/trash.svelte.js');
+        vi.mocked(trashStore.restoreItem).mockClear();
+
+        await transferFiles(['D:\\camera\\photo.png'], 'C:\\photos', 'copy');
+        await successes[0].options?.action?.run();
+
+        expect(trashed).toEqual(['C:\\photos\\photo.png']);
+        expect(trashStore.restoreItem).toHaveBeenCalledTimes(1);
     });
 
     it('restores the deletion of the replaced file, not a later one of its path', async () => {

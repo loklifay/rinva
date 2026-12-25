@@ -1,7 +1,7 @@
 import { get } from 'svelte/store';
 import { open, save, type SaveDialogOptions } from '@tauri-apps/plugin-dialog';
 import { t } from '#lib/i18n/index.js';
-import { errorText } from '#lib/errors.js';
+import { errorText, unknownVersion } from '#lib/errors.js';
 import {
     copyFile,
     destinationRevision,
@@ -111,18 +111,17 @@ async function undoTransfer(
             if (mode === 'move') {
                 const moved = await moveFile(item.target, item.source, revision);
                 sidecarWarnings.add('leftBehind', moved.sidecarFailures);
+                await replaced.restoreAll(item.replaced, sidecarWarnings);
             } else if (item.replaced.length > 0) {
                 const aside = withFileName(item.target, await suggestFreeName(item.target));
                 const moved = await moveFile(item.target, aside, revision);
                 sidecarWarnings.add('leftBehind', moved.sidecarFailures);
-                await deleteToTrash(aside, {
-                    ...trashOptions,
-                    expected: moved.revision ?? undefined
-                });
+                await replaced.restoreAll(item.replaced, sidecarWarnings);
+                if (moved.revision === null) throw unknownVersion(aside);
+                await deleteToTrash(aside, { ...trashOptions, expected: moved.revision });
             } else {
                 await deleteToTrash(item.target, { ...trashOptions, expected: revision });
             }
-            await replaced.restoreAll(item.replaced, sidecarWarnings);
         }
         toast.info(get(t)('toast.undone'));
     } catch (e) {
@@ -305,18 +304,22 @@ export async function renameResolvingConflict(
 ): Promise<FileRename | null> {
     const replaced = replacedFiles();
     let revision: FileRevision | null = null;
-    const rename = async (source: string, target: string): Promise<string> => {
-        const renamed = await renameFile(source, fileNameOf(target), revision ?? undefined);
+    const rename = async (source: string, target: string, expected?: FileRevision) => {
+        const renamed = await renameFile(source, fileNameOf(target), expected);
         revision = renamed.revision;
         return renamed.path;
     };
     const done = await performResolvingConflict(
         { source: path, target: withFileName(path, newName) },
         'rename',
-        rename,
+        (source, target) => rename(source, target),
         replaced
     );
     if (!done) return null;
+    const renameBack = async (source: string, target: string) => {
+        if (revision === null) throw unknownVersion(source);
+        await rename(source, target, revision);
+    };
 
     const newPath = done.target;
     let returned: ReturnedFile[] = [];
@@ -324,17 +327,18 @@ export async function renameResolvingConflict(
         path: newPath,
         replaced: done.replaced.length > 0,
         undo: async () => {
-            await rename(newPath, path);
+            await renameBack(newPath, path);
             returned = await replaced.restoreAll(done.replaced);
         },
         redo: async () => {
             const trashed: string[] = [];
             try {
                 for (const { target, revision } of returned) {
-                    await replaced.trash(target, revision ?? undefined);
+                    if (revision === null) throw unknownVersion(target);
+                    await replaced.trash(target, revision);
                     trashed.push(target);
                 }
-                await rename(path, newPath);
+                await renameBack(path, newPath);
             } catch (error) {
                 const untouched = returned.slice(trashed.length);
                 returned = [...(await replaced.restoreAll(trashed)), ...untouched];
