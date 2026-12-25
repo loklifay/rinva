@@ -3,6 +3,7 @@
  * recomputed on every composite frame, too often for a Rust round trip with PNG encoding.
  */
 
+import { numberIn } from '../storedValues';
 import { canonicalHueBounds, wrapHue } from './hueBounds';
 
 export type ChannelKey = 'rgb' | 'red' | 'green' | 'blue';
@@ -454,12 +455,6 @@ type LegacyAdjustment =
 
 /** Correction as stored in `project.json`; older projects must still open. */
 export type StoredAdjustment = Adjustment | LegacyAdjustment;
-
-function numberIn(value: unknown, min: number, max: number, fallback: number): number {
-    return typeof value === 'number' && Number.isFinite(value)
-        ? Math.min(max, Math.max(min, value))
-        : fallback;
-}
 
 function hexOr(value: unknown, fallback: string): string {
     return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;

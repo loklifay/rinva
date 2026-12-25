@@ -2,10 +2,7 @@ import type { LayerStyle } from '#lib/types/designer.js';
 import type { DesignerLibraryStyle } from '#lib/types/settings.js';
 import { normalizeLayerStyle } from './layerStyleFormat';
 import { isPatternRef } from './patterns';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+import { isRecord } from './storedValues';
 
 /** Reads styles from hand-editable settings, dropping malformed entries and duplicate ids. */
 export function readLibraryStyles(stored: readonly unknown[] | undefined): DesignerLibraryStyle[] {

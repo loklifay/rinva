@@ -18,6 +18,7 @@ import {
     type PatternCheck,
     type PatternRef
 } from './patterns';
+import { numberIn } from './storedValues';
 
 export type { DocumentSize };
 
@@ -76,12 +77,6 @@ export function defaultFill(kind: FillKind, foreground = '#000000', background =
         case 'patternFill':
             return { kind, pattern: 'checker', scale: 100 };
     }
-}
-
-function numberIn(value: unknown, min: number, max: number, fallback: number): number {
-    return typeof value === 'number' && Number.isFinite(value)
-        ? Math.min(max, Math.max(min, value))
-        : fallback;
 }
 
 function isHex(value: unknown): value is string {

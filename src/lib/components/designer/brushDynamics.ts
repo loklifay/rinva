@@ -1,5 +1,6 @@
 import { monotoneCurve } from './adjustments/apply';
 import { identityCurve, type CurvePoint } from './adjustments/types';
+import { isFiniteNumber, isRecord } from './storedValues';
 
 /** What is measured per dab; each value is normalized to 0…1. */
 export type DynamicsSensor = 'pressure' | 'tilt' | 'speed' | 'direction' | 'random';
@@ -248,12 +249,8 @@ export function sameDynamics(a: readonly DynamicsLink[], b: readonly DynamicsLin
     return JSON.stringify(significant(a)) === JSON.stringify(significant(b));
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null;
-}
-
 function isLevel(value: unknown): value is number {
-    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 255;
+    return isFiniteNumber(value) && value >= 0 && value <= 255;
 }
 
 /**

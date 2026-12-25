@@ -30,6 +30,7 @@ import { CONTOUR_IDS } from './contours';
 import { isGradientShape } from './gradientGeometry';
 import { isBlendMode } from './blendCatalog';
 import { PATTERN_SCALE, isKnownPattern, type PatternCheck } from './patterns';
+import { isRecord, numberInRange } from './storedValues';
 
 /**
  * Style parameter limits for the style dialog and for normalizing loaded styles. Stroke width and
@@ -260,10 +261,14 @@ export function sameGlobalLight(a: GlobalLight, b: GlobalLight): boolean {
 
 /** Document lighting from a project; an invalid field takes the Photoshop default (120°, 30°). */
 export function normalizeGlobalLight(value: unknown): GlobalLight {
-    if (!isFields(value)) return DEFAULT_GLOBAL_LIGHT;
+    if (!isRecord(value)) return DEFAULT_GLOBAL_LIGHT;
     return {
         angle: angleOf(value.angle, DEFAULT_GLOBAL_LIGHT.angle),
-        altitude: numberIn(value.altitude, STYLE_LIMITS.altitude, DEFAULT_GLOBAL_LIGHT.altitude)
+        altitude: numberInRange(
+            value.altitude,
+            STYLE_LIMITS.altitude,
+            DEFAULT_GLOBAL_LIGHT.altitude
+        )
     };
 }
 
@@ -276,15 +281,6 @@ export function withEffect<K extends StyleEffectKey>(
 }
 
 type Fields = Record<string, unknown>;
-
-function isFields(value: unknown): value is Fields {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function numberIn(value: unknown, range: { min: number; max: number }, fallback: number): number {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-    return Math.min(range.max, Math.max(range.min, value));
-}
 
 /** Wraps an angle into (−180, 180]; 270° becomes −90°, not 180°. */
 function angleOf(value: unknown, fallback: number): number {
@@ -320,7 +316,7 @@ function effectOf<T extends { enabled: boolean; blendMode: BlendMode; opacity: n
     return {
         enabled: legacy ? true : flagOf(raw.enabled, false),
         blendMode: legacy ? 'normal' : modeOf(raw.blendMode, defaults.blendMode),
-        opacity: numberIn(raw.opacity, STYLE_LIMITS.opacity, defaults.opacity)
+        opacity: numberInRange(raw.opacity, STYLE_LIMITS.opacity, defaults.opacity)
     };
 }
 
@@ -341,7 +337,7 @@ function gradientOf(raw: Fields, base: StyleGradient): StyleGradient {
         stops: stopsOf(raw.stops),
         kind: isGradientShape(raw.kind) ? raw.kind : base.kind,
         angle: angleOf(raw.angle, base.angle),
-        scale: numberIn(raw.scale, STYLE_LIMITS.gradientScale, base.scale),
+        scale: numberInRange(raw.scale, STYLE_LIMITS.gradientScale, base.scale),
         reverse: flagOf(raw.reverse, base.reverse)
     };
 }
@@ -350,7 +346,7 @@ function strokeOf(raw: Fields, accepts: PatternCheck): StrokeStyle {
     const base = DEFAULT_LAYER_STYLE.stroke;
     return {
         ...effectOf(raw, base),
-        width: numberIn(raw.width, STYLE_LIMITS.strokeWidth, base.width),
+        width: numberInRange(raw.width, STYLE_LIMITS.strokeWidth, base.width),
         position: oneOf<StrokePosition>(
             raw.position,
             ['outside', 'inside', 'center'],
@@ -358,9 +354,9 @@ function strokeOf(raw: Fields, accepts: PatternCheck): StrokeStyle {
         ),
         fill: oneOf<StrokeFill>(raw.fill, ['color', 'gradient', 'pattern'], base.fill),
         color: colorOf(raw.color, base.color),
-        gradient: gradientOf(isFields(raw.gradient) ? raw.gradient : {}, base.gradient),
+        gradient: gradientOf(isRecord(raw.gradient) ? raw.gradient : {}, base.gradient),
         pattern: accepts(raw.pattern) ? raw.pattern : base.pattern,
-        patternScale: numberIn(raw.patternScale, STYLE_LIMITS.patternScale, base.patternScale)
+        patternScale: numberInRange(raw.patternScale, STYLE_LIMITS.patternScale, base.patternScale)
     };
 }
 
@@ -370,8 +366,8 @@ function dropShadowOf(raw: Fields): DropShadowStyle {
     const legacy = raw.enabled === undefined;
     let { angle, distance, size } = raw;
     if (legacy) {
-        const offsetX = numberIn(raw.offsetX, { min: -Infinity, max: Infinity }, 0);
-        const offsetY = numberIn(raw.offsetY, { min: -Infinity, max: Infinity }, 0);
+        const offsetX = numberInRange(raw.offsetX, { min: -Infinity, max: Infinity }, 0);
+        const offsetY = numberInRange(raw.offsetY, { min: -Infinity, max: Infinity }, 0);
         angle = (Math.atan2(offsetY, -offsetX) * 180) / Math.PI;
         distance = Math.hypot(offsetX, offsetY);
         size = raw.blur;
@@ -382,10 +378,10 @@ function dropShadowOf(raw: Fields): DropShadowStyle {
         color: colorOf(raw.color, base.color),
         useGlobalLight: globalLightFlagOf(raw),
         angle: angleOf(angle, base.angle),
-        distance: numberIn(distance, STYLE_LIMITS.distance, base.distance),
-        spread: numberIn(raw.spread, STYLE_LIMITS.percent, base.spread),
-        size: numberIn(size, STYLE_LIMITS.size, base.size),
-        noise: numberIn(raw.noise, STYLE_LIMITS.percent, base.noise),
+        distance: numberInRange(distance, STYLE_LIMITS.distance, base.distance),
+        spread: numberInRange(raw.spread, STYLE_LIMITS.percent, base.spread),
+        size: numberInRange(size, STYLE_LIMITS.size, base.size),
+        noise: numberInRange(raw.noise, STYLE_LIMITS.percent, base.noise),
         knockout: flagOf(raw.knockout, base.knockout)
     };
 }
@@ -397,10 +393,10 @@ function outerGlowOf(raw: Fields): OuterGlowStyle {
         ...effectOf(raw, base),
         ...contourOf(raw),
         color: colorOf(raw.color, base.color),
-        spread: numberIn(raw.spread, STYLE_LIMITS.percent, base.spread),
-        size: numberIn(size, STYLE_LIMITS.size, base.size),
-        noise: numberIn(raw.noise, STYLE_LIMITS.percent, base.noise),
-        range: numberIn(raw.range, STYLE_LIMITS.range, base.range)
+        spread: numberInRange(raw.spread, STYLE_LIMITS.percent, base.spread),
+        size: numberInRange(size, STYLE_LIMITS.size, base.size),
+        noise: numberInRange(raw.noise, STYLE_LIMITS.percent, base.noise),
+        range: numberInRange(raw.range, STYLE_LIMITS.range, base.range)
     };
 }
 
@@ -412,10 +408,10 @@ function innerShadowOf(raw: Fields): InnerShadowStyle {
         color: colorOf(raw.color, base.color),
         useGlobalLight: globalLightFlagOf(raw),
         angle: angleOf(raw.angle, base.angle),
-        distance: numberIn(raw.distance, STYLE_LIMITS.distance, base.distance),
-        choke: numberIn(raw.choke, STYLE_LIMITS.percent, base.choke),
-        size: numberIn(raw.size, STYLE_LIMITS.size, base.size),
-        noise: numberIn(raw.noise, STYLE_LIMITS.percent, base.noise)
+        distance: numberInRange(raw.distance, STYLE_LIMITS.distance, base.distance),
+        choke: numberInRange(raw.choke, STYLE_LIMITS.percent, base.choke),
+        size: numberInRange(raw.size, STYLE_LIMITS.size, base.size),
+        noise: numberInRange(raw.noise, STYLE_LIMITS.percent, base.noise)
     };
 }
 
@@ -426,10 +422,10 @@ function innerGlowOf(raw: Fields): InnerGlowStyle {
         ...contourOf(raw),
         color: colorOf(raw.color, base.color),
         source: oneOf<GlowSource>(raw.source, ['edge', 'center'], base.source),
-        choke: numberIn(raw.choke, STYLE_LIMITS.percent, base.choke),
-        size: numberIn(raw.size, STYLE_LIMITS.size, base.size),
-        noise: numberIn(raw.noise, STYLE_LIMITS.percent, base.noise),
-        range: numberIn(raw.range, STYLE_LIMITS.range, base.range)
+        choke: numberInRange(raw.choke, STYLE_LIMITS.percent, base.choke),
+        size: numberInRange(raw.size, STYLE_LIMITS.size, base.size),
+        noise: numberInRange(raw.noise, STYLE_LIMITS.percent, base.noise),
+        range: numberInRange(raw.range, STYLE_LIMITS.range, base.range)
     };
 }
 
@@ -440,8 +436,8 @@ function satinOf(raw: Fields): SatinStyle {
         ...contourOf(raw),
         color: colorOf(raw.color, base.color),
         angle: angleOf(raw.angle, base.angle),
-        distance: numberIn(raw.distance, STYLE_LIMITS.distance, base.distance),
-        size: numberIn(raw.size, STYLE_LIMITS.size, base.size),
+        distance: numberInRange(raw.distance, STYLE_LIMITS.distance, base.distance),
+        size: numberInRange(raw.size, STYLE_LIMITS.size, base.size),
         invert: flagOf(raw.invert, base.invert)
     };
 }
@@ -456,12 +452,12 @@ function stopsOf(value: unknown): GradientStop[] {
     const base = DEFAULT_LAYER_STYLE.gradientOverlay.stops;
     if (!Array.isArray(value)) return base;
     const stops = value
-        .filter(isFields)
+        .filter(isRecord)
         .slice(0, STYLE_LIMITS.gradientStops.max)
         .map((stop) => ({
-            position: numberIn(stop.position, STYLE_LIMITS.percent, 0),
+            position: numberInRange(stop.position, STYLE_LIMITS.percent, 0),
             color: colorOf(stop.color, '#000000'),
-            opacity: numberIn(stop.opacity, STYLE_LIMITS.opacity, 100)
+            opacity: numberInRange(stop.opacity, STYLE_LIMITS.opacity, 100)
         }))
         .sort((a, b) => a.position - b.position);
     return stops.length >= STYLE_LIMITS.gradientStops.min ? stops : base;
@@ -477,7 +473,7 @@ function patternOverlayOf(raw: Fields, accepts: PatternCheck): PatternOverlaySty
     return {
         ...effectOf(raw, base),
         pattern: accepts(raw.pattern) ? raw.pattern : base.pattern,
-        scale: numberIn(raw.scale, STYLE_LIMITS.patternScale, base.scale)
+        scale: numberInRange(raw.scale, STYLE_LIMITS.patternScale, base.scale)
     };
 }
 
@@ -493,34 +489,34 @@ function bevelOf(raw: Fields): BevelStyle {
         ),
         useGlobalLight: globalLightFlagOf(raw),
         ...contourOf(raw),
-        depth: numberIn(raw.depth, STYLE_LIMITS.depth, base.depth),
+        depth: numberInRange(raw.depth, STYLE_LIMITS.depth, base.depth),
         direction: oneOf(raw.direction, ['up', 'down'] as const, base.direction),
-        size: numberIn(raw.size, STYLE_LIMITS.size, base.size),
-        soften: numberIn(raw.soften, STYLE_LIMITS.soften, base.soften),
+        size: numberInRange(raw.size, STYLE_LIMITS.size, base.size),
+        soften: numberInRange(raw.soften, STYLE_LIMITS.soften, base.soften),
         angle: angleOf(raw.angle, base.angle),
-        altitude: numberIn(raw.altitude, STYLE_LIMITS.altitude, base.altitude),
+        altitude: numberInRange(raw.altitude, STYLE_LIMITS.altitude, base.altitude),
         highlightColor: colorOf(raw.highlightColor, base.highlightColor),
         highlightMode: modeOf(raw.highlightMode, base.highlightMode),
-        highlightOpacity: numberIn(
+        highlightOpacity: numberInRange(
             raw.highlightOpacity,
             STYLE_LIMITS.opacity,
             base.highlightOpacity
         ),
         shadowColor: colorOf(raw.shadowColor, base.shadowColor),
         shadowMode: modeOf(raw.shadowMode, base.shadowMode),
-        shadowOpacity: numberIn(raw.shadowOpacity, STYLE_LIMITS.opacity, base.shadowOpacity)
+        shadowOpacity: numberInRange(raw.shadowOpacity, STYLE_LIMITS.opacity, base.shadowOpacity)
     };
 }
 
 /** A "Blend If" slider as ordered integers 0…255; each half is no further left than the last. */
 function blendIfRangeOf(value: unknown): BlendIfRange {
-    const raw = isFields(value) ? value : {};
+    const raw = isRecord(value) ? value : {};
     const pair = (pairValue: unknown): unknown[] => (Array.isArray(pairValue) ? pairValue : []);
     const [blackFrom, blackTo] = pair(raw.black);
     const [whiteFrom, whiteTo] = pair(raw.white);
     let floor: number = STYLE_LIMITS.blendIf.min;
     const next = (point: unknown, fallback: number) => {
-        floor = Math.max(floor, Math.round(numberIn(point, STYLE_LIMITS.blendIf, fallback)));
+        floor = Math.max(floor, Math.round(numberInRange(point, STYLE_LIMITS.blendIf, fallback)));
         return floor;
     };
     const black: [number, number] = [next(blackFrom, 0), next(blackTo, 0)];
@@ -529,9 +525,9 @@ function blendIfRangeOf(value: unknown): BlendIfRange {
 }
 
 function blendIfOf(value: unknown): BlendIf {
-    const raw = isFields(value) ? value : {};
+    const raw = isRecord(value) ? value : {};
     const channelOf = (channel: unknown): BlendIfChannel => {
-        const fields = isFields(channel) ? channel : {};
+        const fields = isRecord(channel) ? channel : {};
         return {
             layer: blendIfRangeOf(fields.layer),
             underlying: blendIfRangeOf(fields.underlying)
@@ -554,17 +550,17 @@ export function normalizeLayerStyle(
     value: unknown,
     accepts: PatternCheck = isKnownPattern
 ): LayerStyle | null {
-    if (!isFields(value)) return null;
+    if (!isRecord(value)) return null;
     const section = (key: string, legacyKey?: string): Fields | null => {
         const raw = value[key] ?? (legacyKey ? value[legacyKey] : undefined);
-        return isFields(raw) ? raw : null;
+        return isRecord(raw) ? raw : null;
     };
     const read = <T>(raw: Fields | null, parse: (raw: Fields) => T, fallback: T): T =>
         raw ? parse(raw) : fallback;
     const base = DEFAULT_LAYER_STYLE;
-    const channels = isFields(value.channels) ? value.channels : {};
+    const channels = isRecord(value.channels) ? value.channels : {};
     return {
-        fillOpacity: numberIn(value.fillOpacity, STYLE_LIMITS.opacity, base.fillOpacity),
+        fillOpacity: numberInRange(value.fillOpacity, STYLE_LIMITS.opacity, base.fillOpacity),
         blendInteriorAsGroup: flagOf(value.blendInteriorAsGroup, base.blendInteriorAsGroup),
         channels: {
             red: flagOf(channels.red, true),

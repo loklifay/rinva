@@ -1,5 +1,7 @@
 /** Spatial document filters; sizes are in document pixels (`FilterFrame.scale` converts). */
 
+import { numberInRange } from '../storedValues';
+
 export type NoiseDistribution = 'uniform' | 'gaussian';
 
 /** Which blur Smart Sharpen removes. */
@@ -250,11 +252,6 @@ export function isNeutralFilter(filter: Filter): boolean {
     }
 }
 
-function clampNumber(value: unknown, limits: { min: number; max: number }, fallback: number) {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-    return Math.min(limits.max, Math.max(limits.min, value));
-}
-
 function normalizeSeed(value: unknown, fallback: number): number {
     return typeof value === 'number' && Number.isInteger(value) ? value : fallback;
 }
@@ -266,39 +263,39 @@ export function normalizeFilter(stored: { kind: FilterKind } & Record<string, un
         case 'cameraRaw': {
             const next = { ...base, seed: normalizeSeed(stored.seed, base.seed) };
             for (const field of CAMERA_RAW_FIELDS) {
-                next[field] = clampNumber(stored[field], CAMERA_RAW_LIMITS[field], base[field]);
+                next[field] = numberInRange(stored[field], CAMERA_RAW_LIMITS[field], base[field]);
             }
             return next;
         }
         case 'shadowsHighlights':
             return {
                 ...base,
-                shadowsAmount: clampNumber(
+                shadowsAmount: numberInRange(
                     stored.shadowsAmount,
                     FILTER_LIMITS.percent,
                     base.shadowsAmount
                 ),
-                shadowsTone: clampNumber(
+                shadowsTone: numberInRange(
                     stored.shadowsTone,
                     FILTER_LIMITS.percent,
                     base.shadowsTone
                 ),
-                shadowsRadius: clampNumber(
+                shadowsRadius: numberInRange(
                     stored.shadowsRadius,
                     FILTER_LIMITS.radius,
                     base.shadowsRadius
                 ),
-                highlightsAmount: clampNumber(
+                highlightsAmount: numberInRange(
                     stored.highlightsAmount,
                     FILTER_LIMITS.percent,
                     base.highlightsAmount
                 ),
-                highlightsTone: clampNumber(
+                highlightsTone: numberInRange(
                     stored.highlightsTone,
                     FILTER_LIMITS.percent,
                     base.highlightsTone
                 ),
-                highlightsRadius: clampNumber(
+                highlightsRadius: numberInRange(
                     stored.highlightsRadius,
                     FILTER_LIMITS.radius,
                     base.highlightsRadius
@@ -307,19 +304,19 @@ export function normalizeFilter(stored: { kind: FilterKind } & Record<string, un
         case 'smartSharpen':
             return {
                 ...base,
-                amount: clampNumber(stored.amount, FILTER_LIMITS.amount, base.amount),
-                radius: clampNumber(stored.radius, FILTER_LIMITS.sharpenRadius, base.radius),
-                noise: clampNumber(stored.noise, FILTER_LIMITS.percent, base.noise),
+                amount: numberInRange(stored.amount, FILTER_LIMITS.amount, base.amount),
+                radius: numberInRange(stored.radius, FILTER_LIMITS.sharpenRadius, base.radius),
+                noise: numberInRange(stored.noise, FILTER_LIMITS.percent, base.noise),
                 remove: stored.remove === 'motion' ? 'motion' : 'gaussian',
-                angle: clampNumber(stored.angle, FILTER_LIMITS.angle, base.angle)
+                angle: numberInRange(stored.angle, FILTER_LIMITS.angle, base.angle)
             };
         case 'surfaceBlur':
             return {
                 ...base,
                 radius: Math.round(
-                    clampNumber(stored.radius, FILTER_LIMITS.surfaceRadius, base.radius)
+                    numberInRange(stored.radius, FILTER_LIMITS.surfaceRadius, base.radius)
                 ),
-                threshold: clampNumber(
+                threshold: numberInRange(
                     stored.threshold,
                     FILTER_LIMITS.surfaceThreshold,
                     base.threshold
@@ -328,35 +325,35 @@ export function normalizeFilter(stored: { kind: FilterKind } & Record<string, un
         case 'highPass':
             return {
                 ...base,
-                radius: clampNumber(stored.radius, FILTER_LIMITS.radius, base.radius)
+                radius: numberInRange(stored.radius, FILTER_LIMITS.radius, base.radius)
             };
         case 'gaussianBlur':
             return {
                 ...base,
-                radius: clampNumber(stored.radius, FILTER_LIMITS.radius, base.radius)
+                radius: numberInRange(stored.radius, FILTER_LIMITS.radius, base.radius)
             };
         case 'median':
             return {
                 ...base,
-                radius: clampNumber(stored.radius, FILTER_LIMITS.medianRadius, base.radius)
+                radius: numberInRange(stored.radius, FILTER_LIMITS.medianRadius, base.radius)
             };
         case 'unsharpMask':
             return {
                 ...base,
-                amount: clampNumber(stored.amount, FILTER_LIMITS.amount, base.amount),
-                radius: clampNumber(stored.radius, FILTER_LIMITS.radius, base.radius),
-                threshold: clampNumber(stored.threshold, FILTER_LIMITS.threshold, base.threshold)
+                amount: numberInRange(stored.amount, FILTER_LIMITS.amount, base.amount),
+                radius: numberInRange(stored.radius, FILTER_LIMITS.radius, base.radius),
+                threshold: numberInRange(stored.threshold, FILTER_LIMITS.threshold, base.threshold)
             };
         case 'motionBlur':
             return {
                 ...base,
-                angle: clampNumber(stored.angle, FILTER_LIMITS.angle, base.angle),
-                distance: clampNumber(stored.distance, FILTER_LIMITS.distance, base.distance)
+                angle: numberInRange(stored.angle, FILTER_LIMITS.angle, base.angle),
+                distance: numberInRange(stored.distance, FILTER_LIMITS.distance, base.distance)
             };
         case 'addNoise':
             return {
                 ...base,
-                amount: clampNumber(stored.amount, FILTER_LIMITS.noise, base.amount),
+                amount: numberInRange(stored.amount, FILTER_LIMITS.noise, base.amount),
                 monochrome:
                     typeof stored.monochrome === 'boolean' ? stored.monochrome : base.monochrome,
                 distribution: stored.distribution === 'uniform' ? 'uniform' : 'gaussian',
@@ -366,7 +363,7 @@ export function normalizeFilter(stored: { kind: FilterKind } & Record<string, un
             return {
                 ...base,
                 cellSize: Math.round(
-                    clampNumber(stored.cellSize, FILTER_LIMITS.cellSize, base.cellSize)
+                    numberInRange(stored.cellSize, FILTER_LIMITS.cellSize, base.cellSize)
                 )
             };
     }

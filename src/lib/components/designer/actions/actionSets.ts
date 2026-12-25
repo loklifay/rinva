@@ -1,4 +1,5 @@
 import type { DesignerActionSet } from '#lib/types/settings.js';
+import { isRecord } from '../storedValues';
 import { newStepId, readStep, storedStep, type ActionStep } from './steps';
 
 export interface Action {
@@ -17,10 +18,6 @@ export interface ActionSet {
 export interface ActionRef {
     setId: string;
     actionId: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function name(value: unknown): string | null {

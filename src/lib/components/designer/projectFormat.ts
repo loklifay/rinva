@@ -14,6 +14,7 @@ import type { StoredCorrection } from './corrections';
 import { MAX_PATTERN_SIDE, isUserPatternId, type UserPatternId } from './patterns';
 import { pngSize } from './png';
 import type { StoredSmartObject } from './smartObjects';
+import { isFiniteNumber, isRecord } from './storedValues';
 import type { StoredColorizeMask } from './colorizeMask';
 
 /**
@@ -130,14 +131,6 @@ export class ProjectFormatError extends Error {
 
 type Fields = Record<string, unknown>;
 
-function isObject(value: unknown): value is Fields {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isFiniteNumber(value: unknown): value is number {
-    return typeof value === 'number' && Number.isFinite(value);
-}
-
 function isOptional(value: unknown, check: (value: unknown) => boolean): boolean {
     return value === undefined || check(value);
 }
@@ -151,7 +144,7 @@ function isBoolean(value: unknown): value is boolean {
 }
 
 function isPoint(value: unknown): boolean {
-    return isObject(value) && isFiniteNumber(value.x) && isFiniteNumber(value.y);
+    return isRecord(value) && isFiniteNumber(value.x) && isFiniteNumber(value.y);
 }
 
 function isAffine(value: unknown): boolean {
@@ -176,7 +169,7 @@ const SHAPE_KINDS: Record<ShapeKind, true> = {
 /** Validated in full because a missing field would break compositing. */
 function isTextData(value: unknown): value is TextLayerData {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isString(value.text) &&
         isFiniteNumber(value.x) &&
         isFiniteNumber(value.y) &&
@@ -204,7 +197,7 @@ function isTextData(value: unknown): value is TextLayerData {
 
 function isShapeData(value: unknown): value is ShapeLayerData {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isString(value.shape) &&
         Object.hasOwn(SHAPE_KINDS, value.shape) &&
         isFiniteNumber(value.x) &&
@@ -226,13 +219,13 @@ function isShapeData(value: unknown): value is ShapeLayerData {
 /** Shape check only; `normalizeSmartFilters` clamps the filters. */
 function isSmartData(value: unknown): value is StoredSmartObject {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isString(value.source) &&
         isAffine(value.transform) &&
         Array.isArray(value.filters) &&
         value.filters.every(
             (filter) =>
-                isObject(filter) && isObject(filter.correction) && isString(filter.correction.kind)
+                isRecord(filter) && isRecord(filter.correction) && isString(filter.correction.kind)
         ) &&
         isBoolean(value.filtersVisible) &&
         isOptional(value.filterMask, isString) &&
@@ -240,7 +233,7 @@ function isSmartData(value: unknown): value is StoredSmartObject {
         isOptional(
             value.link,
             (link) =>
-                isObject(link) && isString(link.path) && isOptional(link.relativePath, isString)
+                isRecord(link) && isString(link.path) && isOptional(link.relativePath, isString)
         )
     );
 }
@@ -254,7 +247,7 @@ function hasContent(value: Fields, kind: unknown): boolean {
         case 'adjustment':
             return (
                 value.image === undefined &&
-                isObject(value.adjustment) &&
+                isRecord(value.adjustment) &&
                 isString(value.adjustment.kind) &&
                 noVector
             );
@@ -287,7 +280,7 @@ function hasContent(value: Fields, kind: unknown): boolean {
                 value.image === undefined &&
                 value.adjustment === undefined &&
                 noVector &&
-                isObject(value.clone) &&
+                isRecord(value.clone) &&
                 isString(value.clone.sourceId) &&
                 isAffine(value.clone.transform)
             );
@@ -307,7 +300,7 @@ function hasCloneSources(layers: readonly ProjectLayer[]): boolean {
 }
 
 function isLayer(value: unknown): value is ProjectLayer {
-    if (!isObject(value)) return false;
+    if (!isRecord(value)) return false;
     return (
         hasContent(value, value.kind ?? 'raster') &&
         isString(value.id) &&
@@ -328,9 +321,9 @@ function isLayer(value: unknown): value is ProjectLayer {
         isOptional(value.maskFeather, isFiniteNumber) &&
         (value.groupId === null || isString(value.groupId)) &&
         isOptional(value.mask, isString) &&
-        isOptional(value.adjustment, isObject) &&
+        isOptional(value.adjustment, isRecord) &&
         isOptional(value.clipped, isBoolean) &&
-        isOptional(value.style, (style) => style === null || isObject(style)) &&
+        isOptional(value.style, (style) => style === null || isRecord(style)) &&
         isOptional(value.colorize, (colorize) => isColorizeData(colorize, value.kind ?? 'raster'))
     );
 }
@@ -339,7 +332,7 @@ function isLayer(value: unknown): value is ProjectLayer {
 function isColorizeData(value: unknown, kind: unknown): value is StoredColorizeMask {
     return (
         kind === 'raster' &&
-        isObject(value) &&
+        isRecord(value) &&
         isOptional(value.result, isString) &&
         isBoolean(value.showHints) &&
         isFiniteNumber(value.gap) &&
@@ -352,7 +345,7 @@ function isColorizeData(value: unknown, kind: unknown): value is StoredColorizeM
 /** A dangling parent reference is allowed; compositing places such a group at the root. */
 function isGroup(value: unknown): value is LayerGroup {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isString(value.id) &&
         isString(value.name) &&
         isBoolean(value.visible) &&
@@ -365,7 +358,7 @@ function isGroup(value: unknown): value is LayerGroup {
 
 function isGuide(value: unknown): value is Guide {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isString(value.id) &&
         (value.orientation === 'horizontal' || value.orientation === 'vertical') &&
         isFiniteNumber(value.position)
@@ -374,14 +367,14 @@ function isGuide(value: unknown): value is Guide {
 
 function isPath(value: unknown): value is VectorPath {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isString(value.id) &&
         isString(value.name) &&
         isBoolean(value.closed) &&
         Array.isArray(value.nodes) &&
         value.nodes.every(
             (node) =>
-                isObject(node) &&
+                isRecord(node) &&
                 isPoint(node.point) &&
                 isOptional(node.in, (handle) => handle === null || isPoint(handle)) &&
                 isOptional(node.out, (handle) => handle === null || isPoint(handle))
@@ -395,7 +388,7 @@ function hasUniqueIds(items: { id: string }[]): boolean {
 
 function isProjectPattern(value: unknown): value is ProjectPattern {
     return (
-        isObject(value) &&
+        isRecord(value) &&
         isUserPatternId(value.id) &&
         isString(value.name) &&
         isString(value.image)
@@ -408,7 +401,7 @@ function isCanvasSide(value: unknown): value is number {
 
 /** Validates the manifest; style and correction parameters get shape checks only. */
 export function parseManifest(value: unknown): ProjectManifest {
-    if (!isObject(value)) throw new ProjectFormatError('malformed');
+    if (!isRecord(value)) throw new ProjectFormatError('malformed');
     const version = value.version;
     if (!Number.isSafeInteger(version) || (version as number) < 1) {
         throw new ProjectFormatError('malformed');
@@ -445,14 +438,14 @@ export function parseManifest(value: unknown): ProjectManifest {
         isOptional(value.backgroundColor, isString) &&
         isOptional(
             selection,
-            (item) => isObject(item) && isString(item.mask) && isBoolean(item.antiAlias)
+            (item) => isRecord(item) && isString(item.mask) && isBoolean(item.antiAlias)
         ) &&
         isOptional(value.samplingArea, isString) &&
         isOptional(
             saved,
             (items) =>
                 Array.isArray(items) &&
-                items.every((item) => isObject(item) && isString(item.name) && isString(item.mask))
+                items.every((item) => isRecord(item) && isString(item.name) && isString(item.mask))
         ) &&
         isOptional(paths, (items) => Array.isArray(items) && items.every(isPath)) &&
         isOptional(

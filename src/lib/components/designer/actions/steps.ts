@@ -12,6 +12,7 @@ import { FILL_KINDS } from '../fills';
 import { FILTER_KINDS } from '../filters/types';
 import { normalizeLayerStyle } from '../layerStyleFormat';
 import { isPatternRef } from '../patterns';
+import { isFiniteNumber, isRecord } from '../storedValues';
 
 /** Step schema version. A step of another version is not run: unknown fields may alter it. */
 export const RECORDED_STEP_VERSION = 1;
@@ -75,16 +76,8 @@ export function isReadable(step: ActionStep): step is RecordedStep {
     return step.command !== null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function finite(value: unknown): value is number {
-    return typeof value === 'number' && Number.isFinite(value);
-}
-
 function side(value: unknown): number | null {
-    return finite(value) && isImageSide(value) ? value : null;
+    return isFiniteNumber(value) && isImageSide(value) ? value : null;
 }
 
 function anchor(value: unknown): Anchor | null {
@@ -135,7 +128,7 @@ function command(value: unknown): StepCommand | null {
             return { kind: 'canvasSize', width, height, anchorX, anchorY };
         }
         case 'rotate':
-            return finite(value.angle)
+            return isFiniteNumber(value.angle)
                 ? { kind: 'rotate', angle: value.angle, smooth: flag(value.smooth, true) }
                 : null;
         case 'flip':
@@ -145,16 +138,26 @@ function command(value: unknown): StepCommand | null {
         case 'crop': {
             const width = side(value.width);
             const height = side(value.height);
-            if (!finite(value.x) || !finite(value.y) || width === null || height === null) {
+            if (
+                !isFiniteNumber(value.x) ||
+                !isFiniteNumber(value.y) ||
+                width === null ||
+                height === null
+            ) {
                 return null;
             }
             const angle = value.angle === undefined ? 0 : value.angle;
-            if (!finite(angle)) return null;
+            if (!isFiniteNumber(angle)) return null;
             return { kind: 'crop', x: value.x, y: value.y, width, height, angle };
         }
         case 'export': {
             const format = EXPORT_FORMATS.find((item) => item === value.format);
-            if (!format || !finite(value.quality) || !finite(value.scale) || value.scale <= 0) {
+            if (
+                !format ||
+                !isFiniteNumber(value.quality) ||
+                !isFiniteNumber(value.scale) ||
+                value.scale <= 0
+            ) {
                 return null;
             }
             return {

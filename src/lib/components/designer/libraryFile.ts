@@ -7,6 +7,7 @@ import {
     type PatternTile,
     type UserPatternId
 } from './patterns';
+import { isRecord } from './storedValues';
 
 /**
  * User library of patterns and brush tips, stored as a ZIP container in the data folder.
@@ -30,10 +31,6 @@ export interface LibraryManifest {
     version: number;
     patterns: LibraryPatternEntry[];
     brushTips: LibraryTipEntry[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function fitsFile(files: ReadonlyMap<string, Uint8Array>, file: unknown): file is string {
