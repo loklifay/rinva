@@ -88,26 +88,42 @@ impl ReservedPath {
         &self.path
     }
 
-    fn placeholder(&self) -> Option<Replaces> {
-        self.holds.map(Replaces::Placeholder)
+    fn placeholder(&self) -> Replaces {
+        Replaces::Placeholder(self.holds)
     }
 
     /// The edit of the reserved name, which publishes only over the placeholder.
     pub(crate) fn edit(&self) -> FileEdit {
-        FileEdit::begin(&self.path.to_string_lossy()).replacing(self.placeholder())
+        FileEdit::begin(&self.path.to_string_lossy()).replacing(Some(self.placeholder()))
     }
 
     /// Publishes `staged` over the placeholder. Until [`ReservedPath::commit`] the reservation
     /// removes the published file on drop.
     fn publish(&mut self, staged: TempFile) -> CommandResult<()> {
-        self.ensure_placeholder()?;
+        self.placeholder().ensure_held(&self.path)?;
         self.holds = staged.commit(&self.path)?;
         Ok(())
     }
 
-    fn ensure_placeholder(&self) -> CommandResult<()> {
-        self.placeholder()
-            .map_or(Ok(()), |placeholder| placeholder.ensure_held(&self.path))
+    /// Fails unless the published file is still under the name. The file index is not compared,
+    /// since some file systems renumber a file. A volume that never tells versions passes.
+    fn ensure_published(&self) -> CommandResult<()> {
+        let is_there = match (self.holds, FileRevision::of_existing(&self.path)) {
+            (Some(holds), Ok(Some(current))) => current.looks_like(holds),
+            (None, Err(_)) => true,
+            _ => false,
+        };
+        if is_there {
+            return Ok(());
+        }
+        if self.path.exists() {
+            return Err(name_taken(&self.path));
+        }
+        Err(CommandError::new(
+            ErrorCode::FileOutdated,
+            format!("The copy at {} is gone", self.path.display()),
+        )
+        .with("name", file_name_param(&self.path)))
     }
 
     /// The result is in place, so there is nothing left to clean up.
@@ -121,11 +137,13 @@ impl Drop for ReservedPath {
         if self.committed {
             return;
         }
-        let is_own = self.holds.is_none_or(|holds| {
-            FileRevision::of_existing(&self.path).is_ok_and(|current| {
+        let is_own = match self.holds {
+            Some(holds) => FileRevision::of_existing(&self.path).is_ok_and(|current| {
                 current.is_some_and(|current| current == holds || holds.is_same_empty_file(current))
-            })
-        });
+            }),
+            // Only a placeholder is recognized without a version: it is empty.
+            None => std::fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() == 0),
+        };
         if is_own {
             let _own = crate::own_writes::begin([&self.path]);
             let _ = std::fs::remove_file(&self.path);
@@ -213,11 +231,27 @@ fn move_across_volumes(moves: Vec<(PathBuf, PathBuf)>) -> CommandResult<Moved> {
     let mut claimed = claim_targets(moves)?;
     let staged = stage_beside(claimed.iter().map(|(source, _)| source.as_path()))?;
 
-    let image_moved = claimed
+    let copied = claimed
         .iter_mut()
         .zip(&staged)
         .try_for_each(|((_, reserved), (_, staging))| {
             copy_onto(staging, reserved, Durability::Synced)
+        });
+    finish_move(copied, claimed, staged)
+}
+
+/// Deletes the staged sources of a set once every copy is confirmed at its target, or undoes the
+/// whole move.
+fn finish_move(
+    copied: CommandResult<()>,
+    claimed: Vec<(PathBuf, ReservedPath)>,
+    staged: Vec<(PathBuf, PathBuf)>,
+) -> CommandResult<Moved> {
+    let image_moved = copied
+        .and_then(|()| {
+            claimed
+                .iter()
+                .try_for_each(|(_, reserved)| reserved.ensure_published())
         })
         .and_then(|()| match staged.first() {
             Some((_, staging)) => std::fs::remove_file(staging).map_err(|e| {
@@ -536,7 +570,7 @@ fn undo_renames(staged: &[StagedRename], published: &[Option<FileRevision>]) -> 
 /// the version of the renamed file.
 fn rename_onto_free_name(from: &Path, to: &Path) -> CommandResult<Option<FileRevision>> {
     let reserved = ReservedPath::claim(to.to_path_buf())?;
-    reserved.ensure_placeholder()?;
+    reserved.placeholder().ensure_held(to)?;
     let revision = FileRevision::across_rename(from, || std::fs::rename(from, reserved.path()))?;
     reserved.commit();
     Ok(revision)
@@ -2443,7 +2477,7 @@ impl ExistingDestination {
         }
         let reserved = ReservedPath::claim(path.to_path_buf())?;
         let placeholder = reserved.placeholder();
-        Ok((Some(reserved), placeholder))
+        Ok((Some(reserved), Some(placeholder)))
     }
 }
 
@@ -3341,6 +3375,72 @@ mod tests {
         );
         assert!(tmp_leftovers(source_dir.path()).is_empty());
         assert!(tmp_leftovers(dest_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_move_across_volumes_keeps_the_source_when_a_copy_was_replaced_meanwhile() {
+        for replaced in ["photo.png", "photo.png.xmp"] {
+            let source_dir = tempfile::tempdir().expect("tempdir");
+            let dest_dir = tempfile::tempdir().expect("tempdir");
+            let source = source_dir.path().join("photo.png");
+            std::fs::write(&source, b"original bytes").expect("write source");
+            let sidecar = source_dir.path().join("photo.png.xmp");
+            std::fs::write(&sidecar, b"marks").expect("write sidecar");
+            let moves = with_sidecars(
+                &[(source.clone(), dest_dir.path().join("photo.png"))],
+                Transfer::Move,
+            )
+            .expect("set");
+            let mut claimed = claim_targets(moves).expect("claim");
+            let staged =
+                stage_beside(claimed.iter().map(|(source, _)| source.as_path())).expect("stage");
+            for ((_, reserved), (_, staging)) in claimed.iter_mut().zip(&staged) {
+                copy_onto(staging, reserved, Durability::Synced).expect("copy");
+            }
+            save_outside(&dest_dir.path().join(replaced), b"saved outside");
+
+            let error = finish_move(Ok(()), claimed, staged)
+                .expect_err("the sources must not be deleted without their copies");
+
+            assert_eq!(error.code(), ErrorCode::FileExists, "{replaced}");
+            assert_eq!(
+                std::fs::read(&source).expect("read source"),
+                b"original bytes"
+            );
+            assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), b"marks");
+            let left: Vec<_> = std::fs::read_dir(dest_dir.path())
+                .expect("list")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert_eq!(left, [replaced], "only the saved file must stay");
+            assert!(tmp_leftovers(source_dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reservation_without_a_known_version_touches_only_an_empty_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("photo.png");
+        let reserve = || {
+            let mut reserved = ReservedPath::claim(path.clone()).expect("claim");
+            reserved.holds = None;
+            reserved
+        };
+
+        drop(reserve());
+        assert!(!path.exists(), "the placeholder must be removed");
+
+        let mut reserved = reserve();
+        save_outside(&path, b"saved outside");
+        let staged = TempFile::beside(&path, TempExtension::Service).expect("stage");
+        let error = reserved
+            .publish(staged)
+            .expect_err("the saved file must not be replaced");
+        drop(reserved);
+
+        assert_eq!(error.code(), ErrorCode::FileExists);
+        assert_eq!(std::fs::read(&path).expect("read"), b"saved outside");
     }
 
     #[cfg(target_os = "windows")]

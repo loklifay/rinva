@@ -133,8 +133,8 @@ pub struct FileEdit {
 /// What must still be at the destination when a result is published over it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Replaces {
-    /// The empty file this process reserved the name with.
-    Placeholder(FileRevision),
+    /// The empty file this process reserved the name with. Without its version, any empty file.
+    Placeholder(Option<FileRevision>),
     /// The version the user agreed to replace, or one this app's own edits made from it.
     Version(FileRevision),
 }
@@ -142,10 +142,15 @@ pub(crate) enum Replaces {
 impl Replaces {
     /// Fails with `FileExists` if another file is at `path`. A name freed meanwhile is accepted.
     pub(crate) fn ensure_held(self, path: &Path) -> CommandResult<()> {
-        let held = FileRevision::of_existing(path)?.is_none_or(|current| match self {
-            Self::Placeholder(placeholder) => placeholder.is_same_empty_file(current),
-            Self::Version(version) => version.leads_to(current, OwnEdits::Accept),
-        });
+        let held = match self {
+            Self::Placeholder(Some(placeholder)) => FileRevision::of_existing(path)?
+                .is_none_or(|current| placeholder.is_same_empty_file(current)),
+            Self::Placeholder(None) => {
+                std::fs::metadata(path).map_or_else(|_| !path.exists(), |file| file.len() == 0)
+            }
+            Self::Version(version) => FileRevision::of_existing(path)?
+                .is_none_or(|current| version.leads_to(current, OwnEdits::Accept)),
+        };
         if held { Ok(()) } else { Err(name_taken(path)) }
     }
 }
