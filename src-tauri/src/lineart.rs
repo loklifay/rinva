@@ -249,7 +249,8 @@ fn close_gaps(
     let core = |local: usize| region[rect.global(local, width)] && 4.0 * distances[local] > reach;
 
     let mut labels = vec![0u32; rect.width * rect.height];
-    let mut wave = Vec::new();
+    // Pixel indices of an image within the side limit fit in `u32`.
+    let mut wave: Vec<u32> = Vec::new();
     let mut label = 0;
     for first in 0..labels.len() {
         if labels[first] != 0 || !core(first) {
@@ -258,17 +259,18 @@ fn close_gaps(
         label += 1;
         labels[first] = label;
         let mut at = wave.len();
-        wave.push(first);
+        wave.push(first as u32);
         while let Some(&pixel) = wave.get(at) {
             at += 1;
-            for next in neighbours(pixel, rect.width, rect.height) {
+            for next in neighbours(pixel as usize, rect.width, rect.height) {
                 if labels[next] == 0 && core(next) {
                     labels[next] = label;
-                    wave.push(next);
+                    wave.push(next as u32);
                 }
             }
         }
     }
+    drop(distances);
     if label == 0 {
         return region;
     }
@@ -276,13 +278,15 @@ fn close_gaps(
     let mut at = 0;
     while let Some(&pixel) = wave.get(at) {
         at += 1;
+        let pixel = pixel as usize;
         for next in neighbours(pixel, rect.width, rect.height) {
             if labels[next] == 0 && region[rect.global(next, width)] {
                 labels[next] = labels[pixel];
-                wave.push(next);
+                wave.push(next as u32);
             }
         }
     }
+    drop(wave);
 
     let seed = labels[(start / width - rect.y) * rect.width + start % width - rect.x];
     let mut closed = vec![false; width * height];
