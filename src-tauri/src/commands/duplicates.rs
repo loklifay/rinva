@@ -931,11 +931,31 @@ fn similar_groups(
 /// What gives equal pixel bytes the same look: dimensions, pixel format and color profile.
 type PixelLayout = (u32, u32, image::ColorType, Option<Vec<u8>>);
 
+/// Whether the decoded frame is all the file holds. A RAW is decoded from its embedded preview, an
+/// SVG at one size out of any, and an ICO by its best size out of those listed in the header.
+fn raster_is_whole_content(path: &str) -> bool {
+    let ext = crate::utils::container_ext(path);
+    if is_raw_format(&ext) || ext == "svg" {
+        return false;
+    }
+    ext != "ico" || icon_sizes(path) == Some(1)
+}
+
+/// Image count from the header of an ICO file.
+fn icon_sizes(path: &str) -> Option<u16> {
+    use std::io::Read;
+
+    let mut header = [0; 6];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .ok()?;
+    Some(u16::from_le_bytes([header[4], header[5]]))
+}
+
 /// Compares [`PixelLayout`] and decoded bytes. [`HASH_MEMORY`] is acquired for two frames at once:
 /// separate acquisitions can deadlock on an exhausted budget.
 fn identical_pixels(files: &[&FileEntry], token: &AtomicBool) -> CommandResult<bool> {
-    // A RAW is decoded from its embedded preview, so differing sensor data would go unseen.
-    if files.iter().any(|file| is_raw_format(&ext_of(&file.path))) {
+    if !files.iter().all(|file| raster_is_whole_content(&file.path)) {
         return Ok(false);
     }
     let dimensions = files
@@ -1724,6 +1744,55 @@ mod tests {
         write_raw(&second, 1200, 800, &[2; 64]);
 
         assert!(!pixels_match(&first, &second));
+    }
+
+    #[test]
+    fn identical_pixels_rejects_a_vector_and_its_raster() {
+        let dir = tempfile::tempdir().unwrap();
+        let vector = dir.path().join("logo.svg");
+        let raster = dir.path().join("logo.png");
+        std::fs::write(
+            &vector,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <rect width="8" height="8" fill="#336699"/>
+            </svg>"##,
+        )
+        .unwrap();
+        crate::commands::image::decode_oriented(vector.to_str().unwrap())
+            .unwrap()
+            .save(&raster)
+            .unwrap();
+
+        assert!(!pixels_match(&vector, &raster));
+    }
+
+    #[test]
+    fn identical_pixels_accepts_an_icon_only_with_one_size() {
+        use image::codecs::ico::{IcoEncoder, IcoFrame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, sizes: &[(u32, u8)]| {
+            let path = dir.path().join(name);
+            let frames: Vec<IcoFrame<'_>> = sizes
+                .iter()
+                .map(|&(side, shade)| {
+                    let pixels = image::RgbaImage::from_pixel(side, side, image::Rgba([shade; 4]));
+                    IcoFrame::as_png(&pixels, side, side, image::ExtendedColorType::Rgba8).unwrap()
+                })
+                .collect();
+            IcoEncoder::new(std::fs::File::create(&path).unwrap())
+                .encode_images(&frames)
+                .unwrap();
+            path
+        };
+
+        let first = write("first.ico", &[(32, 200), (16, 50)]);
+        let second = write("second.ico", &[(32, 200), (16, 90)]);
+        assert!(!pixels_match(&first, &second));
+
+        let single = write("single.ico", &[(32, 200)]);
+        let copy = write("copy.ico", &[(32, 200)]);
+        assert!(pixels_match(&single, &copy));
     }
 
     #[test]
