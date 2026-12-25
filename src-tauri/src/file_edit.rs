@@ -104,6 +104,8 @@ pub struct FileEdit {
     replaced: OnceLock<Option<FileRevision>>,
     /// What [`FileEdit::publish`] may replace, anything when `None`.
     replaces: Option<Replaces>,
+    /// Whether the result continues the file it replaces, see [`FileEdit::made_from`].
+    continues: bool,
     published: Mutex<Option<FileRevision>>,
 }
 
@@ -162,8 +164,16 @@ impl FileEdit {
             key,
             replaced: OnceLock::new(),
             replaces: None,
+            continues: true,
             published: Mutex::new(None),
         }
+    }
+
+    /// The result is made from `source`. Over any other file it is another document, which is not
+    /// recorded as an own edit of the replaced one.
+    pub(crate) fn made_from(mut self, source: Option<&str>) -> Self {
+        self.continues = source.is_some_and(|source| self.targets(source));
+        self
     }
 
     pub(crate) fn replacing(mut self, replaces: Option<Replaces>) -> Self {
@@ -224,7 +234,8 @@ impl FileEdit {
 impl Drop for FileEdit {
     fn drop(&mut self) {
         // Taken while the edit is still held, so no queued edit of this process can interleave.
-        if let Some(Some(before)) = self.replaced.get()
+        if self.continues
+            && let Some(Some(before)) = self.replaced.get()
             && let Ok(after) = FileRevision::of(Path::new(&self.path))
             && after != *before
             && was_published(after)

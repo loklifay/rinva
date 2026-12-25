@@ -739,7 +739,8 @@ impl CutOut {
     ) -> CommandResult<String> {
         cancel.interrupted()?;
         let dest = crate::utils::resolve_output_path(path)?;
-        let destination = ChosenDestination::claim(&dest.to_string_lossy(), existing)?;
+        let destination =
+            ChosenDestination::claim(&dest.to_string_lossy(), existing, Some(&self.source))?;
         self.source_revision.ensure_current(destination.edit())?;
         crate::commands::file_ops::refuse_frame_loss(&self.source, destination.edit())?;
         self.metadata.refuse_xmp_loss(destination.edit())?;

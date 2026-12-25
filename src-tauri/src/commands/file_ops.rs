@@ -1739,7 +1739,7 @@ pub async fn save_image_as(
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
-        let destination = ChosenDestination::claim(&dest_path, existing)?;
+        let destination = ChosenDestination::claim(&dest_path, existing, Some(&source_path))?;
         let turn = crate::utils::Orientation::from_view(rotation, flip_horizontal, flip_vertical);
         if replaces_frames(&source_path, destination.edit())? {
             let transform = |image| {
@@ -1911,7 +1911,7 @@ pub async fn resize_image(
         let dest_path = resolve_output_path(&dest_path)?
             .to_string_lossy()
             .to_string();
-        let destination = ChosenDestination::claim(&dest_path, existing)?;
+        let destination = ChosenDestination::claim(&dest_path, existing, Some(&source_path))?;
         if replaces_frames(&source_path, destination.edit())? {
             let resize = |image| resized(shown.apply(image), target);
             let change = FrameEdit {
@@ -2271,7 +2271,8 @@ pub async fn convert_image_cancellable(
         let dest_path = resolve_output_path(&options.dest_path)?
             .to_string_lossy()
             .to_string();
-        let destination = ChosenDestination::claim(&dest_path, options.existing)?;
+        let destination =
+            ChosenDestination::claim(&dest_path, options.existing, Some(&source_path))?;
         let several_frames = crate::frames::frame_info(&source_path)?.frame_count > 1;
         let keeps_container = crate::frame_rewrite::keeps_container(&source_path, target_format);
         // Only frames that the rewriter can page through survive a write over their own source.
@@ -2415,9 +2416,9 @@ pub(crate) fn refuse_unclaimed_sidecar(path: &Path) -> CommandResult<()> {
 }
 
 /// Replacing an image is allowed (the system dialog confirmed it), but an unclaimed sidecar
-/// still refuses ([`refuse_unclaimed_sidecar`]).
-pub(crate) fn edit_destination(path: &str) -> CommandResult<FileEdit> {
-    let edit = FileEdit::begin(path);
+/// still refuses ([`refuse_unclaimed_sidecar`]). `source` as in [`FileEdit::made_from`].
+pub(crate) fn edit_destination(path: &str, source: Option<&str>) -> CommandResult<FileEdit> {
+    let edit = FileEdit::begin(path).made_from(source);
     refuse_unclaimed_sidecar(Path::new(path))?;
     Ok(edit)
 }
@@ -2472,8 +2473,12 @@ pub(crate) fn refuse_frame_loss_early(source: &str, destination: &Path) -> Comma
 }
 
 impl ChosenDestination {
-    pub(crate) fn claim(path: &str, existing: ExistingDestination) -> CommandResult<Self> {
-        let edit = edit_destination(path)?;
+    pub(crate) fn claim(
+        path: &str,
+        existing: ExistingDestination,
+        source: Option<&str>,
+    ) -> CommandResult<Self> {
+        let edit = edit_destination(path, source)?;
         let (reserved, replaces) = existing.reserve(Path::new(path))?;
         Ok(Self {
             reserved,
@@ -2613,7 +2618,11 @@ pub(crate) async fn trace_to_svg_cancellable(
 
     crate::blocking::spawn(move || {
         let safe_dest = resolve_output_path(&options.dest_path)?;
-        let destination = ChosenDestination::claim(&safe_dest.to_string_lossy(), options.existing)?;
+        let destination = ChosenDestination::claim(
+            &safe_dest.to_string_lossy(),
+            options.existing,
+            Some(&options.source_path),
+        )?;
 
         let color_mode = match options.color_mode.as_deref() {
             Some("binary") => ColorMode::Binary,
@@ -3117,9 +3126,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let free = dir.path().join("free.png");
 
-        let destination =
-            ChosenDestination::claim(&free.to_string_lossy(), ExistingDestination::Overwrite)
-                .expect("claim");
+        let destination = ChosenDestination::claim(
+            &free.to_string_lossy(),
+            ExistingDestination::Overwrite,
+            None,
+        )
+        .expect("claim");
 
         assert_eq!(
             File::create_new(&free).map_err(|error| error.kind()).err(),
@@ -3232,7 +3244,7 @@ mod tests {
 
         for (dest, existing) in [(&free, ExistingDestination::Refuse), (&asked, replace)] {
             let destination =
-                ChosenDestination::claim(&dest.to_string_lossy(), existing).expect("claim");
+                ChosenDestination::claim(&dest.to_string_lossy(), existing, None).expect("claim");
             let result = write_image_atomic(destination.edit(), None, |writer| {
                 save_outside(dest, b"saved outside");
                 assert!(
@@ -3263,7 +3275,7 @@ mod tests {
         let dest = dir.path().join("result.png");
 
         let destination =
-            ChosenDestination::claim(&dest.to_string_lossy(), ExistingDestination::Refuse)
+            ChosenDestination::claim(&dest.to_string_lossy(), ExistingDestination::Refuse, None)
                 .expect("claim");
         write_image_atomic(destination.edit(), None, |writer| {
             writer.write_all(b"encoded").context("write")

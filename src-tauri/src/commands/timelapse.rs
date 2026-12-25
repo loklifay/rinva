@@ -81,7 +81,7 @@ impl Output {
         encoder.finish().context("Failed to save image")?;
         let size = file.metadata().context("Failed to save image")?.len();
         sync_temp(file, Durability::Synced)?;
-        match ChosenDestination::claim(&destination.to_string_lossy(), existing) {
+        match ChosenDestination::claim(&destination.to_string_lossy(), existing, None) {
             Ok(chosen) => {
                 chosen.edit().publish(temp)?;
                 chosen.commit();

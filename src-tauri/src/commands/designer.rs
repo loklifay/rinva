@@ -190,7 +190,8 @@ struct SaveArgs {
     path: String,
     format: Option<String>,
     quality: Option<u8>,
-    /// Source whose EXIF and XMP carry over to the result; without it the result has no metadata.
+    /// Source whose EXIF and XMP carry over to the result. Without it the result has no metadata.
+    /// A save over this very file edits it, a save over another one puts a new document there.
     #[serde(default)]
     metadata_from: Option<String>,
     /// Version of `metadata_from` the pixels were read from. A source this app did not derive
@@ -700,7 +701,8 @@ fn save_designer_sync(
         let _edit = carry.source.map(FileEdit::begin);
         Some(carry.read()?)
     };
-    let destination = ChosenDestination::claim(&safe_path.to_string_lossy(), args.existing)?;
+    let destination =
+        ChosenDestination::claim(&safe_path.to_string_lossy(), args.existing, carry.source)?;
     // The document is one frame: it does not replace an animation or the pages it came from.
     if let Some(source) = &args.metadata_from {
         crate::commands::file_ops::refuse_frame_loss(source, destination.edit())?;
@@ -1321,6 +1323,33 @@ mod tests {
 
         assert_eq!(written, Some(FileRevision::of(&source).expect("revision")));
         assert_eq!(crate::marks::read(&path), rerated);
+    }
+
+    #[test]
+    fn saving_the_document_refuses_another_document_saved_over_its_file() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("photo.jpg");
+        let other = dir.path().join("other.jpg");
+        for path in [&source, &other] {
+            described_jpeg(path);
+        }
+        let opened = FileRevision::of(&source).expect("revision");
+        let save = |from: &std::path::Path, existing| {
+            save_designer_sync(
+                &visible_frame_png(),
+                &SaveArgs {
+                    existing,
+                    ..document_args(&source, from, false)
+                },
+                None,
+            )
+        };
+        save(&other, ExistingDestination::Overwrite).expect("save the other document");
+
+        let error = save(&source, ExistingDestination::Replace(opened))
+            .expect_err("the other document must not be overwritten unasked");
+
+        assert_eq!(error.code(), ErrorCode::FileExists);
     }
 
     #[test]

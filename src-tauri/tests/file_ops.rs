@@ -1487,6 +1487,52 @@ async fn moving_back_takes_a_file_rated_in_the_app_but_not_its_later_replacement
     assert!(!source.exists(), "nothing must arrive at the old place");
 }
 
+#[tokio::test]
+async fn moving_back_takes_a_file_rotated_in_the_app_but_not_another_image_saved_over_it() {
+    use rinva_lib::commands::file_ops::move_file;
+    use rinva_lib::error::ErrorCode;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let dest_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("photo.png");
+    write_source(&source);
+    let target = dest_dir.path().join("photo.png");
+    let other = dest_dir.path().join("other.png");
+    write_source(&other);
+    let rotate_over_target = |from: &Path| {
+        let existing = replacing(&target);
+        save_image_as(
+            path_of(from),
+            path_of(&target),
+            existing,
+            90,
+            false,
+            false,
+            false,
+            None,
+        )
+    };
+
+    let moved = move_file(path_of(&source), path_of(&target), None)
+        .await
+        .expect("move");
+    rotate_over_target(&target).await.expect("rotate");
+    let back = move_file(path_of(&target), path_of(&source), moved.revision)
+        .await
+        .expect("a file rotated in the app goes back");
+
+    move_file(path_of(&source), path_of(&target), back.revision)
+        .await
+        .expect("move again");
+    rotate_over_target(&other).await.expect("save the other");
+    let error = move_file(path_of(&target), path_of(&source), back.revision)
+        .await
+        .expect_err("another image must not be moved back");
+
+    assert_eq!(error.code(), ErrorCode::FileOutdated);
+    assert!(!source.exists(), "nothing must arrive at the old place");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn a_move_whose_sidecar_cannot_move_leaves_both_in_place() {

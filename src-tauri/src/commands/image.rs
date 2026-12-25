@@ -1984,7 +1984,7 @@ fn crop_image_sync(
 
     let dest_edit = dest_path
         .as_deref()
-        .map(crate::commands::file_ops::edit_destination)
+        .map(|dest| crate::commands::file_ops::edit_destination(dest, Some(path)))
         .transpose()?;
     let turn = crate::utils::Orientation::from_view(
         transform.rotation,
