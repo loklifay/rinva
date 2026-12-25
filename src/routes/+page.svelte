@@ -197,6 +197,7 @@
         setDesignerSource({
             data: shown.data,
             path: currentImage.path,
+            revision: imageStore.shownRevision,
             name: currentImage.name,
             width: shown.width,
             height: shown.height,

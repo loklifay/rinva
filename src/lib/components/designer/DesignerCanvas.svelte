@@ -54,7 +54,7 @@
         releaseImageUrl,
         sameOriginImageUrl
     } from './imageLoader';
-    import { destinationRevision } from '#lib/services/tauri/index.js';
+    import type { FileRevision } from '#lib/services/tauri/index.js';
     import { createHistoryOps } from './history/historyOps';
     import { bumpAllLayerPixels, bumpLayerPixels } from './pixelRevisions';
     import { withCloneDamage } from './cloneLayers';
@@ -118,6 +118,7 @@
     interface Props {
         imageData: string;
         imagePath: string;
+        imageRevision: FileRevision | null;
         /**
          * The image cannot be replaced: the document is not bound to it, so Save falls back to
          * Save As.
@@ -133,6 +134,7 @@
     let {
         imageData,
         imagePath,
+        imageRevision,
         readOnly = false,
         width,
         height,
@@ -779,20 +781,14 @@
      */
     let imageLoadGeneration = 0;
 
-    /**
-     * Creates a document from an image. The file version is taken before its pixels are read, so
-     * a race makes Save ask needlessly but never overwrite an unseen change.
-     */
     async function loadImage() {
         if (!mainCanvas || !mainCtx) return;
 
         const generation = ++imageLoadGeneration;
         const path = imagePath;
         const data = imageData;
+        const revision = imageRevision;
         const savePath = readOnly ? null : path;
-        const opened = savePath
-            ? await destinationRevision(savePath).catch(() => undefined)
-            : undefined;
         let imageSource: string;
         try {
             imageSource = await sameOriginImageUrl(data, path);
@@ -813,9 +809,7 @@
                     return;
                 }
                 applyImageToCanvases(img, imageSource, path, savePath);
-                if (savePath && opened !== undefined) {
-                    designerStore.setFileRevision(savePath, opened);
-                }
+                if (savePath) designerStore.setFileRevision(savePath, revision);
             },
             () => {
                 releaseImageUrl(imageSource);

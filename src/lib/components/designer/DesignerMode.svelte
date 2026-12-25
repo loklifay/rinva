@@ -212,6 +212,7 @@
     interface Props {
         imageData: string;
         imagePath: string;
+        imageRevision?: FileRevision | null;
         /** Name shown to the user; for a clipboard snapshot it is not a file name. */
         imageName: string;
         /** The image is a copy in the app cache: it is never overwritten or saved next to. */
@@ -225,6 +226,7 @@
     let {
         imageData,
         imagePath,
+        imageRevision = null,
         imageName,
         readOnly = false,
         downscaled = false,
@@ -2465,6 +2467,7 @@
         <DesignerCanvas
             {imageData}
             {imagePath}
+            {imageRevision}
             {readOnly}
             {width}
             {height}

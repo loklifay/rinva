@@ -276,6 +276,7 @@
     <DesignerMode
         imageData={source.data}
         imagePath={source.path}
+        imageRevision={source.revision}
         imageName={source.name}
         readOnly={source.readOnly}
         downscaled={source.downscaled}

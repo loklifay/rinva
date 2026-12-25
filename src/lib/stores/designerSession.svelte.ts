@@ -1,3 +1,5 @@
+import type { FileRevision } from '#lib/services/tauri/index.js';
+
 /**
  * The slice of designer mode the rest of the app needs; it keeps the document code out of
  * the startup bundle. `designerStore.state.active` reads and writes this flag.
@@ -11,6 +13,8 @@ interface DesignerDocument {
 export interface DesignerSource {
     data: string;
     path: string;
+    /** Version of the file the frame was read from, `null` if unknown. */
+    revision: FileRevision | null;
     name: string;
     width: number;
     height: number;
