@@ -37,6 +37,21 @@ export function startsHandHold(event: KeyboardEvent, toolHoldsAlt: boolean): boo
     return !event.altKey || toolHoldsAlt;
 }
 
+/**
+ * Enter and Escape of an inline rename field. No key reaches the shortcuts of the mode, and keys of
+ * unfinished IME input belong to it.
+ */
+export function handleRenameKey(
+    event: KeyboardEvent,
+    actions: { commit: () => void; cancel: () => void }
+): void {
+    event.stopPropagation();
+    if (event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+    event.preventDefault();
+    if (event.key === 'Enter') actions.commit();
+    else actions.cancel();
+}
+
 /** The focused panel element. An unclaimed Escape first blurs it; the next one leaves the mode. */
 export function focusedPanelElement(root: HTMLElement | undefined): HTMLElement | null {
     const active = document.activeElement;

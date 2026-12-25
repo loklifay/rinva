@@ -8,6 +8,7 @@
     import type { HistoryActionOptions } from '#lib/types/designer.js';
     import type { DesignerLibraryStyle } from '#lib/types/settings.js';
     import { whenIdle } from './designerCommands';
+    import { handleRenameKey } from './designerKeys';
     import { applyLayerStyle } from './layerOps.svelte';
     import { DOCUMENT_FRAME } from './filters';
     import {
@@ -137,9 +138,7 @@
     }
 
     function handleRenameKeydown(event: KeyboardEvent) {
-        if (event.key === 'Enter') finishRename();
-        if (event.key === 'Escape') renamingStyle = null;
-        event.stopPropagation();
+        handleRenameKey(event, { commit: finishRename, cancel: () => (renamingStyle = null) });
     }
 
     function openStyleMenu(item: DesignerLibraryStyle, x: number, y: number) {
@@ -296,11 +295,11 @@
                             aria-label={$t('designer.library.renamePattern')}
                             bind:value={renamedPattern}
                             onblur={finishPatternRename}
-                            onkeydown={(event) => {
-                                event.stopPropagation();
-                                if (event.key === 'Enter') finishPatternRename();
-                                if (event.key === 'Escape') renamingPattern = null;
-                            }}
+                            onkeydown={(event) =>
+                                handleRenameKey(event, {
+                                    commit: finishPatternRename,
+                                    cancel: () => (renamingPattern = null)
+                                })}
                             autofocus
                         />
                     {:else}

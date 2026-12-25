@@ -10,6 +10,7 @@
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { whenIdle } from './designerCommands';
+    import { handleRenameKey } from './designerKeys';
     import {
         ACTIONS_FILE_EXTENSION,
         ActionsFileError,
@@ -117,9 +118,7 @@
     }
 
     function handleRenameKeydown(event: KeyboardEvent) {
-        if (event.key === 'Enter') finishRename();
-        if (event.key === 'Escape') renaming = null;
-        event.stopPropagation();
+        handleRenameKey(event, { commit: finishRename, cancel: () => (renaming = null) });
     }
 
     function deleteAction(ref: ActionRef) {

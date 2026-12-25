@@ -1,6 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import { controlOwnsKey, focusedPanelElement, startsHandHold } from './designerKeys';
+import {
+    controlOwnsKey,
+    focusedPanelElement,
+    handleRenameKey,
+    startsHandHold
+} from './designerKeys';
 import KeyContainment from './keyContainment.fixture.svelte';
 
 describe('who owns a key press', () => {
@@ -128,6 +133,36 @@ describe('focus on a panel element', () => {
 
         outside.blur();
         expect(focusedPanelElement(root)).toBeNull();
+    });
+});
+
+describe('rename field', () => {
+    function press(key: string, init: KeyboardEventInit = {}) {
+        const actions = { commit: vi.fn(), cancel: vi.fn() };
+        const outside = vi.fn();
+        const field = document.createElement('input');
+        document.body.append(field);
+        document.body.addEventListener('keydown', outside);
+        field.addEventListener('keydown', (event) => handleRenameKey(event, actions));
+        field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...init }));
+        document.body.removeEventListener('keydown', outside);
+        field.remove();
+        expect(outside).not.toHaveBeenCalled();
+        return {
+            commit: actions.commit.mock.calls.length,
+            cancel: actions.cancel.mock.calls.length
+        };
+    }
+
+    it('Enter commits, Escape cancels, and no key leaves the field', () => {
+        expect(press('Enter')).toEqual({ commit: 1, cancel: 0 });
+        expect(press('Escape')).toEqual({ commit: 0, cancel: 1 });
+        expect(press('b')).toEqual({ commit: 0, cancel: 0 });
+    });
+
+    it('keys of unfinished IME input neither commit nor cancel', () => {
+        expect(press('Enter', { isComposing: true })).toEqual({ commit: 0, cancel: 0 });
+        expect(press('Escape', { isComposing: true })).toEqual({ commit: 0, cancel: 0 });
     });
 });
 

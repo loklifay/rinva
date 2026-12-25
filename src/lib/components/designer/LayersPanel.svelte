@@ -28,6 +28,7 @@
     import { isLinkMissing } from './linkStatus.svelte';
     import type { ContextMenuEntry } from '#lib/stores/contextMenu.svelte.js';
     import { guardCommands, whenIdle } from './designerCommands';
+    import { handleRenameKey } from './designerKeys';
     import * as layerOps from './layerOps.svelte';
     import { correctionLabelKey, isFill } from './corrections';
     import { fillPreview, type Fill } from './fills';
@@ -363,13 +364,17 @@
      * Enter and Escape return focus to the row when the field disappears.
      */
     function handleRenameKeydown(e: KeyboardEvent) {
-        e.stopPropagation();
-        if (e.key !== 'Enter' && e.key !== 'Escape') return;
-        e.preventDefault();
         const row = (e.currentTarget as HTMLElement).closest<HTMLElement>('.layer-item');
-        if (e.key === 'Enter') finishRenaming();
-        else editingLayerName = null;
-        row?.focus();
+        handleRenameKey(e, {
+            commit: () => {
+                finishRenaming();
+                row?.focus();
+            },
+            cancel: () => {
+                editingLayerName = null;
+                row?.focus();
+            }
+        });
     }
 
     const addLayer = whenIdle(() => layerOps.addLayer(history));

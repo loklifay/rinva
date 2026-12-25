@@ -4,6 +4,7 @@
     import { t } from '#lib/i18n/index.js';
     import { designerStore } from '#lib/stores/designer.svelte.js';
     import type { SavedSelection, SelectionMode } from '#lib/types/designer.js';
+    import { handleRenameKey } from './designerKeys';
     import { selectionModeForKeys } from './selection';
     import {
         ALL_CHANNELS_VISIBLE,
@@ -87,9 +88,7 @@
     }
 
     function handleRenameKeydown(event: KeyboardEvent) {
-        if (event.key === 'Enter') finishRename();
-        if (event.key === 'Escape') renamingAlpha = null;
-        event.stopPropagation();
+        handleRenameKey(event, { commit: finishRename, cancel: () => (renamingAlpha = null) });
     }
 
     function handleAlphaKeydown(event: KeyboardEvent, saved: SavedSelection) {

@@ -4,6 +4,7 @@
     import { formatFileSize } from '#lib/utils.js';
     import { designerStore } from '#lib/stores/designer.svelte.js';
     import type { HistoryEntry, HistorySnapshot, HistorySource } from '#lib/types/designer.js';
+    import { handleRenameKey } from './designerKeys';
     import { historyIcon } from './history/historyIcons';
 
     interface Props {
@@ -73,9 +74,7 @@
     }
 
     function handleRenameKeydown(event: KeyboardEvent) {
-        if (event.key === 'Enter') finishRename();
-        if (event.key === 'Escape') renaming = null;
-        event.stopPropagation();
+        handleRenameKey(event, { commit: finishRename, cancel: () => (renaming = null) });
     }
 
     function handleSnapshotKeydown(event: KeyboardEvent, snapshot: HistorySnapshot) {
