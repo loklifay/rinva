@@ -54,7 +54,6 @@ function lacksPattern(command: StepCommand): boolean {
 
 /** Executes a step command; `false` if it does not apply to the document. */
 export async function executeStep(command: StepCommand, host: PlaybackHost): Promise<boolean> {
-    if (lacksPattern(command)) return false;
     const { ops, history } = host;
     switch (command.kind) {
         case 'correctPixels':
@@ -150,6 +149,7 @@ export function playSteps(
             if (stopped()) return { status: 'cancelled' };
             if (!isReadable(step)) return { status: 'unreadable', step };
             if (!step.enabled) continue;
+            if (lacksPattern(step.command)) return { status: 'failed', step };
             if (step.dialog && host.interactive && hasDialog(step.command)) {
                 if (!(await host.interactive(step.command))) return { status: 'cancelled' };
                 continue;

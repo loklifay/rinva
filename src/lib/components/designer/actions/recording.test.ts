@@ -12,7 +12,7 @@ import { findAction, readActionSets, storedActionSets, type ActionRef } from './
 import { playSteps, type PlaybackHost } from './playback';
 import { recordOnceDone, recorder } from './recorder.svelte';
 import { newUserPatternId, registerUserPattern } from '../patterns';
-import { readStep, recordStep } from './steps';
+import { isReadable, readStep, recordStep } from './steps';
 import {
     claimDesignerForBatch,
     releaseDesignerFromBatch
@@ -314,6 +314,12 @@ describe('recording and playback', () => {
 
         expect(step.command).toMatchObject({ correction: { pattern: id } });
         expect(await playSteps([step], host())).toMatchObject({ status: 'failed' });
+        if (!isReadable(step)) throw new Error('the step was not read');
+        const interactive = vi.fn(async () => true);
+        expect(
+            await playSteps([{ ...step, dialog: true }], { ...host(), interactive })
+        ).toMatchObject({ status: 'failed' });
+        expect(interactive).not.toHaveBeenCalled();
 
         const data = new Uint8ClampedArray(4);
         registerUserPattern({ id, name: 'Tile', tile: { width: 1, height: 1, data } });
