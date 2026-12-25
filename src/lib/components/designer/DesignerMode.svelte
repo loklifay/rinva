@@ -152,7 +152,7 @@
         writeDocumentImage,
         type DocumentWrite
     } from './documentSave';
-    import type { CanvasResizeOptions } from './documentOps';
+    import { placesSmartObject, type CanvasResizeOptions } from './documentOps';
     import { isVectorLayer } from './vectorLayers';
     import { arrangeLayers, type ArrangeRequest } from './layerAlign';
     import {
@@ -2335,7 +2335,11 @@
         }
         const image = await runExclusive(async () => {
             try {
-                return await decodeFileImage(path);
+                // A smart object keeps the whole image, which the saved project must fit too.
+                const admit = placesSmartObject(linked)
+                    ? (await sourceBudget()).replacing([])
+                    : undefined;
+                return await decodeFileImage(path, admit);
             } catch (error) {
                 logError('Place file failed', error);
                 toast.error($t('designer.placeFile.failed'));

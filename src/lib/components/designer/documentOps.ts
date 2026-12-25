@@ -226,6 +226,11 @@ export interface CanvasResizeOptions {
     anchorY: 0 | 1 | 2;
 }
 
+/** Whether an image file is placed as a smart object, which alone holds a link. */
+export function placesSmartObject(linked: boolean): boolean {
+    return linked || settingsStore.state.designer.placeAsSmartObject;
+}
+
 /** A placed image is centered, or fitted with its proportions kept if larger than the canvas. */
 export function placementRect(
     imageWidth: number,
@@ -736,7 +741,7 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
         ): boolean {
             const { width, height } = deps.docSize();
             if (imageWidth <= 0 || imageHeight <= 0) return false;
-            if (link !== undefined || settingsStore.state.designer.placeAsSmartObject) {
+            if (placesSmartObject(link !== undefined)) {
                 const rect = placementRect(imageWidth, imageHeight, width, height);
                 const smart = newSmartObject(sourceCanvas(image, imageWidth, imageHeight), [
                     rect.width / imageWidth,
