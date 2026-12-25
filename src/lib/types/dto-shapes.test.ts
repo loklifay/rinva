@@ -111,6 +111,7 @@ const samples: Record<string, unknown> = {
                         isBest: false,
                         rank: 0,
                         revision: '',
+                        epoch: '',
                         sidecars: { fullName: '', baseName: '' }
                     }
                 ],

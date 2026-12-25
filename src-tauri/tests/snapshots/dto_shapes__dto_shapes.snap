@@ -86,6 +86,7 @@ expression: "json!({\n    \"ImageEntry\": image_entry, \"ImageData\": image_data
         "id": 7,
         "images": [
           {
+            "epoch": "18",
             "height": 10,
             "isBest": true,
             "modified": 17,

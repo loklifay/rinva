@@ -40,8 +40,8 @@ interface DeletionCounts {
     withheld: number;
 }
 
-function copyOf({ path, revision, sidecars }: DuplicateImage): DuplicateCopy {
-    return { path, revision, sidecars };
+function copyOf({ path, revision, epoch, sidecars }: DuplicateImage): DuplicateCopy {
+    return { path, revision, epoch, sidecars };
 }
 
 /** After a partial deletion the best copy is the survivor the backend ranked highest. */

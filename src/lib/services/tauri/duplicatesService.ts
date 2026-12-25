@@ -17,6 +17,8 @@ export interface DuplicateImage {
     rank: number;
     /** The version the scan compared. Deletion refuses a file replaced or edited since. */
     revision: FileRevision;
+    /** Opaque content generation, which deletion checks together with the version. */
+    epoch: string;
     /** Versions of the sidecars, which deletion takes along and checks the same way. */
     sidecars: { fullName: FileRevision | null; baseName: FileRevision | null };
 }
@@ -73,7 +75,7 @@ export interface DeleteDuplicatesOutcome {
     sidecarFailures: FileFailure[];
 }
 
-export type DuplicateCopy = Pick<DuplicateImage, 'path' | 'revision' | 'sidecars'>;
+export type DuplicateCopy = Pick<DuplicateImage, 'path' | 'revision' | 'epoch' | 'sidecars'>;
 
 export interface GroupDeletion {
     keep: DuplicateCopy[];

@@ -145,6 +145,9 @@ pub struct DuplicateImage {
     pub rank: u32,
     /// The version the scan compared, taken before reading. Deletion refuses any other.
     pub revision: FileRevision,
+    /// Content generation ([`crate::content_epochs`]), which tells apart edits in place that keep
+    /// size and time. A string, since it does not fit a JavaScript number.
+    pub epoch: String,
     /// Deletion takes the sidecars along and refuses other versions of them too.
     pub sidecars: SidecarRevisions,
 }
@@ -262,6 +265,8 @@ struct FileEntry {
     size: u64,
     modified: u64,
     revision: FileRevision,
+    /// Taken before any content is read.
+    epoch: u64,
 }
 
 impl FileEntry {
@@ -445,6 +450,11 @@ fn collect_image_files(
     // Enumeration order is unspecified, but group representatives and membership depend on it.
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
+    crate::content_epochs::prefetch(files.iter().map(|file| Path::new(&file.path)));
+    for file in &mut files {
+        file.epoch = crate::content_epochs::current(Path::new(&file.path));
+    }
+
     Ok((files, unread_folders))
 }
 
@@ -466,6 +476,7 @@ fn check_image_file(path: &Path, min_file_size: u64) -> Option<FileEntry> {
         size: metadata.len(),
         modified: crate::utils::modified_unix_secs(&metadata),
         revision: FileRevision::of_file(&file).ok()?,
+        epoch: 0,
     })
 }
 
@@ -1041,6 +1052,7 @@ fn push_group_with_dimensions(
                 is_best: false,
                 rank: 0,
                 revision: files[index].revision,
+                epoch: files[index].epoch.to_string(),
                 // Unreadable sidecars count as absent, so deletion refuses the copy.
                 sidecars: SidecarRevisions::of(&files[index].path).unwrap_or_default(),
             }
@@ -1224,14 +1236,21 @@ pub struct DeleteDuplicatesOutcome {
 pub struct DuplicateCopy {
     pub path: String,
     pub revision: FileRevision,
+    pub epoch: String,
     pub sidecars: SidecarRevisions,
 }
 
 impl DuplicateCopy {
     fn is_unchanged(&self) -> bool {
-        self.revision
-            .ensure_current(Path::new(&self.path), OwnEdits::Refuse)
-            .is_ok()
+        self.is_same_generation()
+            && self
+                .revision
+                .ensure_current(Path::new(&self.path), OwnEdits::Refuse)
+                .is_ok()
+    }
+
+    fn is_same_generation(&self) -> bool {
+        crate::content_epochs::current(Path::new(&self.path)).to_string() == self.epoch
     }
 
     /// Refuses when the copy or its sidecars changed since the scan. The caller holds their edits.
@@ -1239,10 +1258,10 @@ impl DuplicateCopy {
         &self,
         delete: impl Fn(&Path) -> Result<(), trash::Error>,
     ) -> CommandResult<Vec<crate::commands::batch::FileFailure>> {
-        if SidecarRevisions::of(&self.path)? != self.sidecars {
+        if !self.is_same_generation() || SidecarRevisions::of(&self.path)? != self.sidecars {
             return Err(CommandError::new(
                 ErrorCode::FileOutdated,
-                format!("The sidecars of {} changed", self.path),
+                format!("{} or its sidecars changed", self.path),
             ));
         }
         crate::commands::trash_restore::trash_held_image(&self.path, &self.revision, delete)
@@ -1895,6 +1914,7 @@ mod tests {
         let path = path.to_string_lossy().into_owned();
         DuplicateCopy {
             revision: FileRevision::of(Path::new(&path)).expect("revision"),
+            epoch: crate::content_epochs::current(Path::new(&path)).to_string(),
             sidecars: SidecarRevisions::of(&path).expect("sidecar revisions"),
             path,
         }
@@ -1947,6 +1967,55 @@ mod tests {
             assert_eq!(file_names(&outcome.outdated), ["kept.bmp"]);
             assert_eq!(file_names(&outcome.withheld), ["second.bmp"]);
         }
+    }
+
+    #[test]
+    fn copies_edited_in_place_since_the_scan_stay_even_with_the_same_size_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, third] =
+            ["first.bmp", "second.bmp", "third.bmp"].map(|name| dir.path().join(name));
+        for path in [&first, &second, &third] {
+            write_pattern(path, 8, 8, 0.0);
+        }
+        crate::content_epochs::mark_changed([&first, &second]);
+        let scan = scan_duplicates_sync(
+            &|_, _, _| {},
+            &AtomicBool::new(false),
+            &request(dir.path(), true),
+        )
+        .expect("scan");
+        let scanned = |path: &Path| {
+            let image = scan.groups[0]
+                .images
+                .iter()
+                .find(|image| Path::new(&image.path) == path)
+                .expect("scanned copy");
+            DuplicateCopy {
+                path: image.path.clone(),
+                revision: image.revision,
+                epoch: image.epoch.clone(),
+                sidecars: image.sidecars,
+            }
+        };
+        let deletion = |keep: &Path, delete: &Path| GroupDeletion {
+            keep: vec![scanned(keep)],
+            delete: vec![scanned(delete)],
+        };
+        let mut outcome = DeleteDuplicatesOutcome::default();
+        deletion(&second, &third).run(remove, &mut outcome);
+        assert!(!third.exists(), "an untouched copy is deleted");
+
+        crate::content_epochs::mark_changed([&second]);
+        deletion(&first, &second).run(remove, &mut outcome);
+        deletion(&second, &first).run(remove, &mut outcome);
+
+        assert!(first.exists() && second.exists());
+        assert_eq!(
+            file_names(&outcome.outdated),
+            ["second.bmp", "second.bmp"],
+            "as a copy to delete and as a copy to keep"
+        );
+        assert_eq!(file_names(&outcome.withheld), ["first.bmp"]);
     }
 
     #[test]
@@ -2096,6 +2165,7 @@ mod tests {
             size,
             modified: 0,
             revision: any_revision(),
+            epoch: 0,
         }
     }
 
@@ -2161,6 +2231,7 @@ mod tests {
             is_best: false,
             rank: 0,
             revision: any_revision(),
+            epoch: "0".to_string(),
             sidecars: SidecarRevisions::default(),
         }
     }

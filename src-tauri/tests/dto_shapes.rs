@@ -66,6 +66,7 @@ fn dto_shapes_snapshot() {
             is_best: true,
             rank: 0,
             revision: FileRevision::try_from("1.2.3.4".to_string()).expect("revision"),
+            epoch: "18".into(),
             sidecars: SidecarRevisions {
                 full_name: Some(
                     FileRevision::try_from("1.5.6.7".to_string()).expect("full-name revision"),

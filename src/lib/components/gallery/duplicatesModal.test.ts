@@ -130,6 +130,7 @@ function image(name: string, rank: number) {
         isBest: rank === 0,
         rank,
         revision: `rev:C:/photos/${name}`,
+        epoch: '0',
         sidecars: { fullName: null, baseName: null }
     };
 }
