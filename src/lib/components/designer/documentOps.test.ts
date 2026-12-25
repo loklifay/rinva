@@ -822,6 +822,25 @@ describe('selection and mask', () => {
         expect(steps).toEqual(['refineEdge']);
     });
 
+    it.each(['layerMask', 'newLayerWithMask'] as const)(
+        'output "%s" without a 2D context leaves the document as it was',
+        async (output) => {
+            paintBackground();
+            designerStore.addLayerMask(designerStore.state.activeLayerId ?? '');
+            designerStore.setSelection(SELECTION);
+            ops.beginRefineEdge();
+            const { layers, selection } = designerStore.state;
+            const refused = vi.spyOn(OffscreenCanvas.prototype, 'getContext').mockReturnValue(null);
+
+            await ops.applyRefineEdge({ options: FEATHERED, output, decontaminate: null });
+            refused.mockRestore();
+
+            expect(designerStore.state.layers).toBe(layers);
+            expect(designerStore.state.selection).toBe(selection);
+            expect(steps).toEqual([]);
+        }
+    );
+
     it('with color decontamination it outputs to a new layer with a mask and hides the original', async () => {
         paintBackground();
         designerStore.setSelection(SELECTION);

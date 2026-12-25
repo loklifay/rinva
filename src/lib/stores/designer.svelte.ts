@@ -1703,10 +1703,11 @@ function createDesignerStore() {
             touch();
         },
 
-        addLayerMask(layerId: string) {
+        /** Without `ready` the mask comes from the selection, or reveals the whole layer. */
+        addLayerMask(layerId: string, ready?: OffscreenCanvas) {
             const layer = state.layers.find((l) => l.id === layerId);
             if (!layer) return;
-            const mask = newLayerMask();
+            const mask = ready ?? newLayerMask();
             state.layers = state.layers.map((l) =>
                 l.id === layerId ? { ...l, mask, maskEnabled: true, ...MASK_DEFAULTS } : l
             );

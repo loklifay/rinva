@@ -44,6 +44,7 @@ import {
     selectionCoverage,
     type CompositeView
 } from './compositeView';
+import { newLayer } from './newLayer';
 import type { LayerOverride } from './screenPreview';
 import { isImageSide } from '#lib/limits.js';
 import { rotateAround } from './cropGeometry';
@@ -542,15 +543,6 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
     } | null = null;
 
     let refine: RefineEdgeSession | null = null;
-
-    /** Replaces the layer mask coverage with that of `mask`. */
-    function paintLayerMask(layerId: string, mask: SelectionMask): void {
-        const layer = designerStore.state.layers.find((item) => item.id === layerId);
-        const context = layer?.mask?.getContext('2d');
-        if (!context) return;
-        context.clearRect(0, 0, mask.width, mask.height);
-        context.drawImage(maskToCanvas(mask), 0, 0);
-    }
 
     /**
      * A copy of the active layer with the correction, using the arithmetic "Apply" bakes and the
@@ -1433,10 +1425,10 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
 
                     const layer = designerStore.getActiveLayer();
                     if (!layer) return;
+                    const mask = maskToCanvas(refined);
                     if (target === 'layerMask') {
+                        designerStore.addLayerMask(layer.id, mask);
                         designerStore.consumeSelection();
-                        designerStore.addLayerMask(layer.id);
-                        paintLayerMask(layer.id, refined);
                         deps.composite();
                         deps.saveHistory('refineEdge', { layerIds: [layer.id] });
                         return;
@@ -1460,14 +1452,17 @@ export function createDocumentOps(deps: DocumentOpsDeps): DocumentOps {
                         context.putImageData(image, 0, 0);
                     }
 
+                    const canvas = new OffscreenCanvas(width, height);
+                    context2d(canvas).drawImage(copy, 0, 0);
+                    const added = newLayer({
+                        name: `${layer.name} ${get(t)('layers.copySuffix')}`,
+                        kind: 'raster',
+                        canvas
+                    });
                     designerStore.consumeSelection();
-                    designerStore.addLayer(`${layer.name} ${get(t)('layers.copySuffix')}`);
-                    const added = designerStore.getActiveLayer();
-                    if (!added) return;
-                    added.canvas?.getContext('2d')?.drawImage(copy, 0, 0);
-                    designerStore.addLayerMask(added.id);
+                    designerStore.insertLayer(added);
+                    designerStore.addLayerMask(added.id, mask);
                     designerStore.setMaskTarget(added.id, false);
-                    paintLayerMask(added.id, refined);
                     designerStore.setLayerVisibility(layer.id, false);
                     deps.composite();
                     deps.saveHistory('refineEdge', { layerIds: [added.id] });
