@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
+import { addMessages, init } from 'svelte-i18n';
+import en from '#lib/i18n/en.json';
 import {
     getDefaultToolOptions,
     type BrushPoint,
@@ -20,6 +22,7 @@ let reply: (bytes: Uint8Array) => void;
 let fail: (error: unknown) => void;
 let progress: ((share: number) => void) | null = null;
 let answer: OffscreenCanvas;
+let refuseListener = false;
 
 vi.mock('#lib/services/tauri/index.js', async (original) => ({
     ...(await original<typeof import('#lib/services/tauri/index.js')>()),
@@ -31,6 +34,7 @@ vi.mock('#lib/services/tauri/index.js', async (original) => ({
         });
     },
     watchContentFillProgress: async (_requestId: number, onProgress: (share: number) => void) => {
+        if (refuseListener) throw new Error('no event channel');
         progress = onProgress;
         return () => {
             progress = null;
@@ -141,6 +145,11 @@ function pixel(target: Surface, x: number, y: number): number[] {
     return Array.from(target.getImageData(x, y, 1, 1).data);
 }
 
+beforeAll(() => {
+    addMessages('en', en);
+    init({ fallbackLocale: 'en', initialLocale: 'en' });
+});
+
 beforeEach(() => {
     requests.length = 0;
     progress = null;
@@ -196,6 +205,20 @@ describe('content-aware move', () => {
         expect(target.log).toEqual([]);
         expect(pixel(target.layer, 1, 1)).toEqual([255, 0, 0, 255]);
         expect(designerStore.state.selection?.bounds).toEqual({ x: 1, y: 1, width: 2, height: 2 });
+    });
+
+    it('a refused progress listener frees the document', async () => {
+        options({});
+        designerStore.setSelection(rectangle(1, 1, 2, 2));
+        const target = scene();
+        refuseListener = true;
+
+        drag(new ContentAwareMoveTool(), target, point(1.5, 1.5), point(4.5, 2.5));
+        await vi.waitFor(() => expect(designerStore.state.isProcessing).toBe(false));
+        refuseListener = false;
+
+        expect(requests).toEqual([]);
+        expect(target.log).toEqual([]);
     });
 
     it('a click in place sends nothing', () => {

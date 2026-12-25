@@ -1,4 +1,5 @@
 import { get } from 'svelte/store';
+import type { UnlistenFn } from '@tauri-apps/api/event';
 import { t } from '#lib/i18n/index.js';
 import { errorText, isCancelled } from '#lib/errors.js';
 import { ensureNotCancelled, nextBatchId } from '#lib/services/batch-cancel.js';
@@ -377,10 +378,11 @@ export class ContentAwareMoveTool extends BaseTool {
         const requestId = nextBatchId();
         this.store.setProcessingJob({ requestId, progress: 0 });
 
-        const unlisten = await watchContentFillProgress(requestId, (share) =>
-            this.store.setProcessingJob({ requestId, progress: share })
-        );
+        let unlisten: UnlistenFn | null = null;
         try {
+            unlisten = await watchContentFillProgress(requestId, (share) =>
+                this.store.setProcessingJob({ requestId, progress: share })
+            );
             const { contentMoveMode, contentMoveStructure, contentMoveColor } = this.options;
             const result = await contentAwareMove(
                 await encodePng(layer.canvas),
@@ -418,7 +420,7 @@ export class ContentAwareMoveTool extends BaseTool {
             if (isCancelled(error)) return;
             toast.error(`${get(t)('designer.contentMove.failed')}: ${errorText(error)}`);
         } finally {
-            await unlisten();
+            unlisten?.();
             release();
         }
     }

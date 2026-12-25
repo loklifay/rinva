@@ -2059,7 +2059,7 @@
                 logError('Fill failed', error);
                 toast.error(`${$t('designer.fill.failed')}: ${errorText(error)}`);
             } finally {
-                await stopWatchingFill();
+                stopWatchingFill();
                 fillBusy = false;
                 fillProgress = undefined;
                 fillRequestId = null;
@@ -2093,10 +2093,9 @@
         if (fillRequestId !== null) cancelBatch(fillRequestId);
     }
 
-    async function stopWatchingFill() {
-        const unlisten = fillProgressUnlisten;
+    function stopWatchingFill() {
+        fillProgressUnlisten?.();
         fillProgressUnlisten = null;
-        await unlisten?.();
     }
 
     function isCancelled(error: unknown): boolean {
@@ -2442,7 +2441,7 @@
         rightDock.dispose();
         referenceWindows.clear();
         cancelFill();
-        void stopWatchingFill();
+        stopWatchingFill();
         recorder.stop();
         if (pendingStep) finishStep(pendingStep.dialog, false);
     });
