@@ -14,7 +14,7 @@
     import {
         errorText,
         isBackendError,
-        isFramesWouldBeLost,
+        isContentWouldBeLost,
         isUnsupportedFormat
     } from '#lib/errors.js';
     import { open } from '@tauri-apps/plugin-dialog';
@@ -118,7 +118,7 @@
     import { MAX_SMART_FILTERS, isSmartFilterCorrection } from './smartObjects';
     import SmartFilterBlendDialog from './SmartFilterBlendDialog.svelte';
     import { decodeFileImage, isPlaceableFile, placeFileFilters } from './placeFile';
-    import { pathKey, splitExtension } from '#lib/paths.js';
+    import { pathKey, samePath, splitExtension } from '#lib/paths.js';
     import ExportDialog from './ExportDialog.svelte';
     import {
         exportPath,
@@ -215,6 +215,7 @@
         imageName: string;
         /** The image is a copy in the app cache: it is never overwritten or saved next to. */
         readOnly?: boolean;
+        downscaled?: boolean;
         width: number;
         height: number;
         onExit?: () => void;
@@ -225,6 +226,7 @@
         imagePath,
         imageName,
         readOnly = false,
+        downscaled = false,
         width,
         height,
         onExit
@@ -1532,9 +1534,8 @@
             return true;
         }
         const path = designerStore.state.imagePath;
-        return path
-            ? writeImage({ path, existing: designerStore.saveOver(path) }, 'saveChanged')
-            : handleSaveAs();
+        if (!path || (downscaled && samePath(path, imagePath))) return handleSaveAs();
+        return writeImage({ path, existing: designerStore.saveOver(path) }, 'saveChanged');
     }
 
     /** @returns whether the copy was saved; dismissing the dialog is not a save. */
@@ -1582,8 +1583,8 @@
     }
 
     /**
-     * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC, SVG and
-     * files with several frames or pages cannot be written in place and fall back to Save As.
+     * The revision read just before `getCanvasPng` is the one marked saved. RAW, HEIC, SVG, files
+     * opened downscaled and files with several frames or pages fall back to Save As.
      */
     async function writeImage(
         destination: SaveTarget,
@@ -1616,7 +1617,7 @@
                     const format = error.params.format ?? '';
                     return $t('designer.saveFormatUnsupported', { values: { format } });
                 }
-                if (isFramesWouldBeLost(error)) return errorText(error);
+                if (isContentWouldBeLost(error)) return errorText(error);
                 logError('Save failed', error);
                 toast.error(`${$t('toast.saveFailed')}: ${errorText(error)}`);
                 return false;

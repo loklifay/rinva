@@ -327,6 +327,8 @@ function createImageStore() {
     /** Version of [`shownFile`] its frame was read from, `null` if unknown. */
     let shownRevision: FileRevision | null = null;
 
+    let shownDownscaled = false;
+
     /** Files being written over with their shown view. */
     const beingWritten = new SvelteSet<string>();
 
@@ -614,6 +616,10 @@ function createImageStore() {
             return shownRevision;
         },
 
+        get shownDownscaled(): boolean {
+            return shownDownscaled;
+        },
+
         isBeingWritten(path: string): boolean {
             return beingWritten.has(path);
         },
@@ -702,6 +708,7 @@ function createImageStore() {
 
                 shownFile = path;
                 shownRevision = result.revision ?? null;
+                shownDownscaled = result.downscaled ?? false;
                 state.path = path;
                 state.data = result.data;
                 state.width = result.width;

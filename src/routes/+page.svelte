@@ -200,7 +200,8 @@
             name: currentImage.name,
             width: shown.width,
             height: shown.height,
-            readOnly: galleryStore.readOnly
+            readOnly: galleryStore.readOnly,
+            downscaled: imageStore.shownDownscaled
         });
         showLayer('designer');
     }

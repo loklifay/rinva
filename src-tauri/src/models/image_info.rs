@@ -29,4 +29,7 @@ pub struct ImageData {
     pub vector: bool,
     #[serde(default)]
     pub revision: Option<FileRevision>,
+    /// The file exceeds the side limit, so the frame holds less detail than the file.
+    #[serde(default)]
+    pub downscaled: bool,
 }

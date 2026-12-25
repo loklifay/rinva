@@ -6,7 +6,8 @@ use crate::lineart;
 use crate::models::settings::{InferenceDevice, LocalModelType};
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder};
 use crate::utils::{
-    decode_bytes, ensure_max_dimensions, ext_of, output_format, resolve_output_path,
+    MAX_IMAGE_DIMENSIONS, decode_bytes, ensure_max_dimensions, exceeds_max_dimensions, ext_of,
+    output_format, resolve_output_path,
 };
 use image::{DynamicImage, ImageFormat};
 use serde::{Deserialize, Serialize};
@@ -696,6 +697,7 @@ fn save_designer_sync(
     let safe_path = resolve_output_path(&args.path)?;
     let carry = args.metadata();
     let read_apart = if carry.is_from(&safe_path) {
+        refuse_detail_loss(&safe_path)?;
         None
     } else {
         let _edit = carry.source.map(FileEdit::begin);
@@ -727,6 +729,23 @@ fn save_designer_sync(
     let written = destination.edit().published();
     destination.commit();
     Ok(written)
+}
+
+/// Refuses the document over a source above the side limit: its pixels came from a downscaled
+/// frame. Precedes the version check, whose answer would send the original to the trash.
+fn refuse_detail_loss(source: &Path) -> CommandResult<()> {
+    let oversized = crate::frame_geometry::header_dimensions(&source.to_string_lossy())
+        .filter(|&(width, height)| exceeds_max_dimensions(width, height));
+    let Some((width, height)) = oversized else {
+        return Ok(());
+    };
+    let name = source.file_name().unwrap_or_default().to_string_lossy();
+    Err(CommandError::new(
+        ErrorCode::DetailWouldBeLost,
+        format!("{name} is {width}x{height} and was opened downscaled"),
+    )
+    .with("name", name)
+    .with("max", MAX_IMAGE_DIMENSIONS.to_string()))
 }
 
 /// Shared by save and measure so the size estimate counts the metadata the save writes. IPC
@@ -996,7 +1015,6 @@ impl Seek for LengthCounter {
 mod tests {
     use super::*;
     use crate::commands::envelope::split_payload;
-    use crate::utils::MAX_IMAGE_DIMENSIONS;
     use image::Rgba;
 
     fn save_plain(
@@ -1224,6 +1242,30 @@ mod tests {
 
         assert_eq!(error.code(), ErrorCode::FramesWouldBeLost);
         assert_eq!(std::fs::read(&source).expect("re-read source"), before);
+    }
+
+    #[test]
+    fn save_over_a_source_opened_downscaled_is_refused() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let source = dir.path().join("panorama.jpg");
+        image::RgbImage::from_pixel(MAX_IMAGE_DIMENSIONS + 16, 8, image::Rgb([9, 8, 7]))
+            .save(&source)
+            .expect("write jpeg");
+        let before = std::fs::read(&source).expect("read source");
+
+        for args in [
+            document_args(&source, &source, false),
+            batch_args(&source, &source),
+        ] {
+            let error = save_designer_sync(&visible_frame_png(), &args, None)
+                .expect_err("a downscaled document must not replace the original");
+            assert_eq!(error.code(), ErrorCode::DetailWouldBeLost);
+        }
+        assert_eq!(std::fs::read(&source).expect("re-read source"), before);
+
+        let copy = dir.path().join("panorama_edited.jpg");
+        save_designer_sync(&visible_frame_png(), &batch_args(&copy, &source), None)
+            .expect("save a copy");
     }
 
     #[test]

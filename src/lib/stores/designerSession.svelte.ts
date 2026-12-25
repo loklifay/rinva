@@ -15,6 +15,7 @@ export interface DesignerSource {
     width: number;
     height: number;
     readOnly: boolean;
+    downscaled: boolean;
 }
 
 const session = $state({ active: false });

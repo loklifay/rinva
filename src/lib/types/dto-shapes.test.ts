@@ -83,7 +83,8 @@ const samples: Record<string, unknown> = {
         height: 0,
         format: '',
         vector: false,
-        revision: ''
+        revision: '',
+        downscaled: false
     } satisfies ImageData,
 
     DeletedImageInfo: {

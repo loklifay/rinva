@@ -57,9 +57,12 @@ export function isUnsupportedFormat(error: unknown): error is BackendError {
     return isBackendError(error) && error.code === 'image.unsupportedFormat';
 }
 
-/** A one-frame result would replace a file with several frames or pages. */
-export function isFramesWouldBeLost(error: unknown): error is BackendError {
-    return isBackendError(error) && error.code === 'image.framesWouldBeLost';
+/** The result would drop other frames or pages, or the detail of a file opened downscaled. */
+export function isContentWouldBeLost(error: unknown): error is BackendError {
+    return (
+        isBackendError(error) &&
+        (error.code === 'image.framesWouldBeLost' || error.code === 'image.detailWouldBeLost')
+    );
 }
 
 export function isBackendError(value: unknown): value is BackendError {

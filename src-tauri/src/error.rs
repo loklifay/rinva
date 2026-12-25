@@ -40,6 +40,8 @@ pub enum ErrorCode {
     RawCodecMissing,
     /// Writing one frame over a file with several pages or animation frames would drop the rest.
     FramesWouldBeLost,
+    /// The file was shown downscaled, and a result made from that frame would replace it.
+    DetailWouldBeLost,
     /// One crop box cannot fit every page: the pages of the file differ in size.
     PagesDifferInSize,
     /// A rewrite of every page would stop at [`crate::frames::MAX_FRAMES`].
@@ -130,6 +132,7 @@ impl ErrorCode {
             Self::RegionOutOfBounds => "image.regionOutOfBounds",
             Self::RawCodecMissing => "image.rawCodecMissing",
             Self::FramesWouldBeLost => "image.framesWouldBeLost",
+            Self::DetailWouldBeLost => "image.detailWouldBeLost",
             Self::PagesDifferInSize => "image.pagesDifferInSize",
             Self::TooManyPages => "image.tooManyPages",
             Self::ExifReadFailed => "exif.readFailed",
@@ -170,7 +173,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -192,6 +195,7 @@ impl ErrorCode {
         Self::RegionOutOfBounds,
         Self::RawCodecMissing,
         Self::FramesWouldBeLost,
+        Self::DetailWouldBeLost,
         Self::PagesDifferInSize,
         Self::TooManyPages,
         Self::ExifReadFailed,

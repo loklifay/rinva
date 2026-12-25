@@ -881,6 +881,7 @@ pub async fn remove_background_with(
         format: "png".to_string(),
         vector: false,
         revision: None,
+        downscaled: false,
     })
 }
 

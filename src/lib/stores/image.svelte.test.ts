@@ -95,6 +95,16 @@ describe('imageStore', () => {
             expect(imageStore.state.loading).toBe(false);
         });
 
+        it('tells a downscaled frame from a full one', async () => {
+            mockLoadImage.mockResolvedValueOnce({ ...frame('panorama'), downscaled: true });
+            await imageStore.load('C:\\panorama.tif');
+            expect(imageStore.shownDownscaled).toBe(true);
+
+            mockLoadImage.mockResolvedValueOnce({ ...frame('photo'), downscaled: false });
+            await imageStore.load('C:\\photo.tif');
+            expect(imageStore.shownDownscaled).toBe(false);
+        });
+
         it('resets transforms on load', async () => {
             mockLoadImage.mockResolvedValue({
                 data: 'data',

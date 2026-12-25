@@ -246,6 +246,8 @@ struct RenderDescriptor {
     width: u32,
     height: u32,
     format: String,
+    #[serde(default)]
+    downscaled: bool,
 }
 
 /// Source with version signature, frame, rotation and profile policy. Its hash names the file and
@@ -261,6 +263,7 @@ struct Rendered {
     image: DynamicImage,
     icc: Option<Vec<u8>>,
     memory: Option<tokio::sync::OwnedSemaphorePermit>,
+    downscaled: bool,
 }
 
 /// Renders of one key run in turn, so prefetch and display do not decode a file twice.
@@ -338,6 +341,7 @@ impl RenderIdentity {
             format: descriptor.format,
             vector: false,
             revision: None,
+            downscaled: descriptor.downscaled,
         })
     }
 
@@ -356,8 +360,14 @@ impl RenderIdentity {
             match ticket.reusable(self) {
                 Some(ready) => Ok(ready),
                 None => render().and_then(|rendered| {
-                    let published = self.publish(&rendered.image, rendered.icc, format);
-                    drop(rendered.memory);
+                    let Rendered {
+                        image,
+                        icc,
+                        memory,
+                        downscaled,
+                    } = rendered;
+                    let published = self.publish(&image, icc, format, downscaled);
+                    drop(memory);
                     published
                 }),
             }
@@ -376,13 +386,21 @@ impl RenderIdentity {
         img: &DynamicImage,
         icc: Option<Vec<u8>>,
         format: String,
+        downscaled: bool,
     ) -> CommandResult<ImageData> {
         let path = write_frame_file(img, icc, self.key())?;
-        Ok(self.describe(&path, img.width(), img.height(), format))
+        Ok(self.describe(&path, img.width(), img.height(), format, downscaled))
     }
 
     /// Records the descriptor of a frame file already written at `path`, which publishes it.
-    fn describe(&self, path: &Path, width: u32, height: u32, format: String) -> ImageData {
+    fn describe(
+        &self,
+        path: &Path,
+        width: u32,
+        height: u32,
+        format: String,
+        downscaled: bool,
+    ) -> ImageData {
         let key = self.key();
         let data = ImageData {
             data: asset_marker(path),
@@ -391,6 +409,7 @@ impl RenderIdentity {
             format,
             vector: false,
             revision: None,
+            downscaled,
         };
         let descriptor = std::fs::metadata(path).map(|metadata| RenderDescriptor {
             identity: self.text.clone(),
@@ -402,6 +421,7 @@ impl RenderIdentity {
             width: data.width,
             height: data.height,
             format: data.format.clone(),
+            downscaled,
         });
         let written = descriptor
             .map_err(CommandError::from)
@@ -577,6 +597,7 @@ fn browser_native_without_profile(
         width,
         height,
         format.to_string(),
+        false,
     )))
 }
 
@@ -1184,6 +1205,7 @@ fn routed_image(
                 format: named,
                 vector: false,
                 revision: None,
+                downscaled: false,
             }));
         }
         FrameRoute::Raw => "raw".to_string(),
@@ -1204,6 +1226,7 @@ fn routed_image(
             image,
             icc: policy.profile(path, &ext, frame),
             memory,
+            downscaled: matches!(route, FrameRoute::Oversized { .. }),
         })
     })
 }
@@ -1338,6 +1361,7 @@ fn load_avif_sync(path: &str) -> CommandResult<ImageData> {
         format: "avif".to_string(),
         vector: false,
         revision: None,
+        downscaled: false,
     })
 }
 
@@ -1361,6 +1385,7 @@ fn load_svg_sync(path: &str, ticket: &DecodeTicket) -> CommandResult<ImageData> 
                     image,
                     icc: None,
                     memory,
+                    downscaled: false,
                 })
             },
         );
@@ -1374,6 +1399,7 @@ fn load_svg_sync(path: &str, ticket: &DecodeTicket) -> CommandResult<ImageData> 
         format: "svg".to_string(),
         vector: true,
         revision: None,
+        downscaled: false,
     })
 }
 
@@ -1460,6 +1486,7 @@ fn transform_image_sync(
             image,
             icc: policy.profile(path, &container_ext(path), frame),
             memory,
+            downscaled: false,
         })
     })
 }
@@ -3587,8 +3614,11 @@ mod tests {
 
         let file = path.to_str().expect("path to str");
         let reported = load_image_sync(file).expect("load");
+        let reused = load_image_sync(file).expect("reused load");
         let pixels = viewer_frame(file, 0, None).expect("frame");
 
+        assert_eq!(reused.data, reported.data);
+        assert!(reported.downscaled && reused.downscaled);
         assert_eq!(reported.width, MAX_IMAGE_DIMENSIONS);
         assert_eq!(
             (reported.width, reported.height),
@@ -3613,6 +3643,7 @@ mod tests {
         let reported = load_image_sync(path.to_str().expect("path to str")).expect("load");
 
         assert_eq!(reported.width, MAX_IMAGE_DIMENSIONS);
+        assert!(reported.downscaled);
     }
 
     #[test]

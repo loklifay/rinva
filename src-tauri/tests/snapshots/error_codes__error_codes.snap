@@ -24,6 +24,7 @@ expression: keys
   "image.regionOutOfBounds",
   "image.rawCodecMissing",
   "image.framesWouldBeLost",
+  "image.detailWouldBeLost",
   "image.pagesDifferInSize",
   "image.tooManyPages",
   "exif.readFailed",

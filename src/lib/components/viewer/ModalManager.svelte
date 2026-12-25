@@ -278,6 +278,7 @@
         imagePath={source.path}
         imageName={source.name}
         readOnly={source.readOnly}
+        downscaled={source.downscaled}
         width={source.width}
         height={source.height}
         onExit={onCloseDesigner}

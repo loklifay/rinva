@@ -21,6 +21,8 @@ export interface ImageData {
     vector: boolean;
     /** Version the frame was read from, absent or `null` if unknown. */
     revision?: FileRevision | null;
+    /** The file exceeds the side limit, so the frame holds less detail than the file. */
+    downscaled?: boolean;
 }
 
 export interface ThumbnailResult {
