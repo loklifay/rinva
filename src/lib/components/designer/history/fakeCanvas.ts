@@ -116,6 +116,8 @@ function compositeChannel(
             return Math.min(1, source * sa + backdrop * da) / alpha;
         case 'destination-over':
             return (backdrop * da + source * sa * (1 - da)) / alpha;
+        case 'source-atop':
+            return source * sa + backdrop * (1 - sa);
         default:
             return (
                 (sa * (1 - da) * source +
@@ -172,6 +174,9 @@ function compositePixel(
             break;
         case 'destination-over':
             alpha = da + sa * (1 - da);
+            break;
+        case 'source-atop':
+            alpha = da;
             break;
         default:
             alpha = sa + da * (1 - sa);

@@ -94,20 +94,73 @@ function applyOpacityMap(
     work.putImageData(stroke, area.x, area.y);
 }
 
-let scratch: OffscreenCanvas | null = null;
-registerScratch(() => (scratch = null));
+const scratch: Record<'stroke' | 'backdrop', OffscreenCanvas | null> = {
+    stroke: null,
+    backdrop: null
+};
+registerScratch(() => {
+    scratch.stroke = null;
+    scratch.backdrop = null;
+});
 
-function scratchContext(width: number, height: number): OffscreenCanvasRenderingContext2D | null {
-    if (!scratch || scratch.width !== width || scratch.height !== height) {
-        scratch = new OffscreenCanvas(width, height);
+function scratchContext(
+    name: keyof typeof scratch,
+    width: number,
+    height: number
+): OffscreenCanvasRenderingContext2D | null {
+    let canvas = scratch[name];
+    if (!canvas || canvas.width !== width || canvas.height !== height) {
+        canvas = new OffscreenCanvas(width, height);
+        scratch[name] = canvas;
     }
-    return scratch.getContext('2d');
+    return canvas.getContext('2d');
 }
 
 function clipTo(ctx: AnyContext, rect: PixelRect): void {
     ctx.beginPath();
     ctx.rect(rect.x, rect.y, rect.width, rect.height);
     ctx.clip();
+}
+
+/** Composites that need no opaque backdrop to keep alpha. All others are blend modes. */
+const UNBLENDED: ReadonlySet<StrokeComposite> = new Set([
+    'source-over',
+    'source-atop',
+    'destination-out',
+    'dissolve'
+]);
+
+/**
+ * Blends `source` as if `target` were opaque and puts the color back at the target's own alpha,
+ * which a blend mode would raise over translucent pixels.
+ */
+function blendKeepingAlpha(
+    target: AnyContext,
+    source: CanvasImageSource,
+    composite: GlobalCompositeOperation,
+    opacity: number,
+    area: PixelRect
+): void {
+    const { width, height } = target.canvas;
+    const backdrop = scratchContext('backdrop', width, height);
+    if (!backdrop) return;
+    const pixels = target.getImageData(area.x, area.y, area.width, area.height);
+    for (let i = 3; i < pixels.data.length; i += 4) pixels.data[i] = 255;
+    backdrop.putImageData(pixels, area.x, area.y);
+
+    backdrop.save();
+    clipTo(backdrop, area);
+    backdrop.globalAlpha = opacity;
+    backdrop.globalCompositeOperation = composite;
+    backdrop.drawImage(source, 0, 0);
+    backdrop.restore();
+
+    target.save();
+    clipTo(target, area);
+    target.globalAlpha = 1;
+    target.globalCompositeOperation = 'source-atop';
+    target.drawImage(backdrop.canvas, 0, 0);
+    target.restore();
 }
 
 /**
@@ -126,11 +179,13 @@ export function paintStroke(
     const onMask = spec.surface !== 'image';
     const restore = onMask ? undefined : spec.restore;
     const dissolve = !onMask && !restore && spec.composite === 'dissolve';
+    /** The final composite applies the target's alpha itself, so the stroke is not cut by it. */
+    const atop = !onMask && spec.keepAlpha && (!!restore || !UNBLENDED.has(spec.composite));
     let source: CanvasImageSource = stroke;
     let work: OffscreenCanvasRenderingContext2D | null = null;
 
     if (spec.selection || spec.keepAlpha || onMask || restore || dissolve || spec.opacityMap) {
-        work = scratchContext(width, height);
+        work = scratchContext('stroke', width, height);
         if (!work) return;
         work.save();
         clipTo(work, area);
@@ -142,7 +197,7 @@ export function paintStroke(
         if (spec.selection) {
             work.drawImage(selectionAlphaCanvas(spec.selection, width, height), 0, 0);
         }
-        if (spec.keepAlpha && !onMask) work.drawImage(target.canvas, 0, 0);
+        if (spec.keepAlpha && !onMask && !atop) work.drawImage(target.canvas, 0, 0);
         work.restore();
         if (spec.opacityMap) applyOpacityMap(work, spec.opacityMap, area);
         source = work.canvas;
@@ -156,18 +211,25 @@ export function paintStroke(
         return;
     }
 
+    if (atop && !restore && spec.composite !== 'dissolve') {
+        blendKeepingAlpha(target, source, spec.composite, spec.opacity, area);
+        return;
+    }
+
     target.save();
     clipTo(target, area);
     target.globalAlpha = spec.opacity;
     if (restore && work) {
-        target.globalCompositeOperation = 'destination-out';
-        target.drawImage(work.canvas, 0, 0);
+        if (!atop) {
+            target.globalCompositeOperation = 'destination-out';
+            target.drawImage(work.canvas, 0, 0);
+        }
         work.save();
         clipTo(work, area);
         work.globalCompositeOperation = 'source-in';
         work.drawImage(restore, 0, 0);
         work.restore();
-        target.globalCompositeOperation = 'lighter';
+        target.globalCompositeOperation = atop ? 'source-atop' : 'lighter';
         target.drawImage(work.canvas, 0, 0);
         target.restore();
         return;

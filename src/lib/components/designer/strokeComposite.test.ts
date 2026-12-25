@@ -105,6 +105,30 @@ describe('stroke compositing', () => {
         expect(alphaAt(layer, 6, 1)).toBe(0);
     });
 
+    it('a blend mode with alpha lock changes the color of translucent pixels, not their alpha', () => {
+        const stroke = surface();
+        stroke.globalAlpha = 0.5;
+        stroke.fillStyle = '#000000';
+        stroke.fillRect(0, 0, 4, SIZE);
+        const layer = surface();
+        layer.globalAlpha = 0.5;
+        layer.fillStyle = '#ff0000';
+        layer.fillRect(0, 0, SIZE, 4);
+
+        paintStroke(
+            layer,
+            stroke.canvas,
+            spec({ composite: 'multiply', keepAlpha: true }),
+            SIZE,
+            SIZE,
+            ALL
+        );
+
+        expect(pixelAt(layer, 1, 1)).toEqual([127, 0, 0, 128]);
+        expect(pixelAt(layer, 6, 1)).toEqual([255, 0, 0, 128]);
+        expect(pixelAt(layer, 1, 6)).toEqual([0, 0, 0, 0]);
+    });
+
     it('a ceiling map limits the stroke per pixel', () => {
         const stroke = surface('#ff0000');
         const map = surface('#000000');
@@ -219,7 +243,7 @@ describe('"Dissolve" stroke', () => {
 
 describe('history brush stroke', () => {
     /** Source is blue left and transparent right; the stroke covers the top half of a red layer. */
-    function restoreScene(opacity = 1) {
+    function restoreScene(opacity = 1, keepAlpha = false) {
         const source = surface();
         source.fillStyle = '#0000ff';
         source.fillRect(0, 0, 4, SIZE);
@@ -231,7 +255,7 @@ describe('history brush stroke', () => {
         paintStroke(
             layer,
             stroke.canvas,
-            spec({ restore: source.canvas, opacity }),
+            spec({ restore: source.canvas, opacity, keepAlpha }),
             SIZE,
             SIZE,
             ALL
@@ -251,6 +275,13 @@ describe('history brush stroke', () => {
 
         expect(pixelAt(layer, 1, 6)).toEqual([255, 0, 0, 255]);
         expect(pixelAt(layer, 6, 6)).toEqual([255, 0, 0, 255]);
+    });
+
+    it('with alpha lock it restores color only', () => {
+        const layer = restoreScene(1, true);
+
+        expect(pixelAt(layer, 1, 1)).toEqual([0, 0, 255, 255]);
+        expect(pixelAt(layer, 6, 1)).toEqual([255, 0, 0, 255]);
     });
 
     it('with partial opacity it blends the layer with the source', () => {
