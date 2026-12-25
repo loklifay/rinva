@@ -30,6 +30,7 @@ import {
     toggleLayerMask
 } from '../layerOps.svelte';
 import { defaultAdjustment } from '../adjustments';
+import { defaultFillOptions, fillDamage } from '../fill';
 import { createMask, selectionFromMask, translateSelection } from '../selection';
 
 installFakeCanvas();
@@ -255,6 +256,27 @@ describe('undo and redo', () => {
 
         redo();
         expect(corners()).toEqual([128, 128, 128, 128]);
+    });
+
+    it('restore the edge a content-aware fill grows into the next tile', () => {
+        const selection: SelectionData = {
+            type: 'rectangle',
+            bounds: { x: TILE_SIZE - 32, y: 0, width: 32, height: 16 },
+            feather: 0,
+            antiAlias: true
+        };
+        const options = { ...defaultFillOptions(), contents: 'contentAware' as const };
+        ops.markDirty(fillDamage(selection, WIDTH, HEIGHT, options));
+        const ctx = layerContext();
+        const filled = ctx.createImageData(32 + options.expand, 16);
+        filled.data.fill(200);
+        ctx.putImageData(filled, TILE_SIZE - 32, 0);
+        ops.saveHistoryState('fill');
+
+        undo();
+        expect(pixelAt(TILE_SIZE + options.expand - 1, 8)).toBe(0);
+        redo();
+        expect(pixelAt(TILE_SIZE + options.expand - 1, 8)).toBe(200);
     });
 
     it('leave the pixels of a layer the step did not touch', () => {

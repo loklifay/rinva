@@ -85,6 +85,7 @@
     import {
         defaultFillOptions,
         fillColor,
+        fillDamage,
         fillLayerWithColor,
         fillLayerWithContent,
         type FillOptions
@@ -2045,7 +2046,7 @@
         const canvas = layer.canvas;
         await runExclusive(async () => {
             try {
-                canvasApi?.markDirty(selectionBounds(sel, width, height));
+                canvasApi?.markDirty(fillDamage(sel, width, height, options));
                 if (color === null && sel) {
                     await runContentAwareFill(canvas, sel, width, height, options);
                 } else if (color !== null) {

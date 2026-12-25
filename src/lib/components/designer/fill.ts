@@ -6,9 +6,10 @@ import {
     type FillRotationAdaptation,
     type FillSampling
 } from '#lib/services/tauri/index.js';
-import type { BlendMode, PngBytes, SelectionData } from '#lib/types/designer.js';
+import type { BlendMode, PixelRect, PngBytes, SelectionData } from '#lib/types/designer.js';
 import { dissolvePixels } from './customBlend';
-import { drawThroughSelection, selectionAlphaCanvas } from './selection';
+import { grownRect } from './pixelRect';
+import { drawThroughSelection, selectionAlphaCanvas, selectionBounds } from './selection';
 import { samplingAreaMask } from './samplingArea';
 import { encodePng, withPngBitmap } from './png';
 
@@ -75,6 +76,17 @@ export function fillColor(options: FillOptions): string | null {
         case 'contentAware':
             return null;
     }
+}
+
+/** Area the fill may rewrite. A content-aware one also covers the grown edge of the selection. */
+export function fillDamage(
+    sel: SelectionData | null,
+    width: number,
+    height: number,
+    options: FillOptions
+): PixelRect {
+    const bounds = selectionBounds(sel, width, height);
+    return options.contents === 'contentAware' ? grownRect(bounds, options.expand) : bounds;
 }
 
 /**
