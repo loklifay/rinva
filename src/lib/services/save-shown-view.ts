@@ -2,7 +2,12 @@ import { get } from 'svelte/store';
 import { isFileExists } from '#lib/errors.js';
 import { t } from '#lib/i18n/index.js';
 import { fileNameOf } from '#lib/paths.js';
-import { saveImageAs, type ExistingDestination } from '#lib/services/tauri/index.js';
+import {
+    destinationRevision,
+    saveImageAs,
+    type ExistingDestination,
+    type FileRevision
+} from '#lib/services/tauri/index.js';
 import { confirm } from '#lib/stores/confirm.svelte.js';
 import { imageStore } from '#lib/stores/image.svelte.js';
 
@@ -15,11 +20,11 @@ export interface ShownView {
 }
 
 /**
- * If another program changed the file since it was shown, asks first: the view would be applied to
- * a picture the user has not seen. `false` means the user declined, and the new version is shown.
+ * Asks before writing over any version but the shown one. `false` means the user declined, and the
+ * new version is shown.
  */
 export async function saveShownView(path: string, view: ShownView): Promise<boolean> {
-    const revision = imageStore.shownRevision;
+    const shownRevision = imageStore.shownRevision;
     const write = (existing: ExistingDestination) =>
         saveImageAs(
             path,
@@ -33,14 +38,27 @@ export async function saveShownView(path: string, view: ShownView): Promise<bool
         );
 
     const saved = await imageStore.writeFrom(path, async () => {
-        try {
-            await write(revision === null ? 'overwrite' : { replace: revision });
-        } catch (error) {
-            if (!isFileExists(error)) throw error;
+        let accepted: FileRevision | null = shownRevision;
+        for (;;) {
+            let found: FileRevision | null = null;
+            if (accepted !== null) {
+                try {
+                    await write({ replace: accepted });
+                    return path;
+                } catch (error) {
+                    if (!isFileExists(error)) throw error;
+                    found = error.params.revision ?? null;
+                }
+            }
+            // Read before the question, which covers only this version.
+            found ??= await destinationRevision(path);
+            if (found === null) {
+                await write('refuse');
+                return path;
+            }
             if (!(await confirmNewVersion(path))) return null;
-            await write('overwrite');
+            accepted = found;
         }
-        return path;
     });
     if (saved === null) imageStore.contentChanged(path);
     return saved !== null;

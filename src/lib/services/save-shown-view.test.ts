@@ -1,11 +1,12 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
-import { loadImage, saveImageAs } from '#lib/services/tauri/index.js';
+import { destinationRevision, loadImage, saveImageAs } from '#lib/services/tauri/index.js';
 import { confirmStore } from '#lib/stores/confirm.svelte.js';
 import { imageStore } from '#lib/stores/image.svelte.js';
 import { saveShownView } from './save-shown-view';
 
 vi.mock('#lib/services/tauri/index.js', async (importOriginal) => ({
     ...(await importOriginal<typeof import('#lib/services/tauri/index.js')>()),
+    destinationRevision: vi.fn(),
     loadImage: vi.fn(),
     saveImageAs: vi.fn()
 }));
@@ -29,7 +30,11 @@ const VIEW = {
     inverted: false,
     frameIndex: 0
 };
-const CHANGED = { code: 'file.exists', params: { name: 'a.png' }, detail: 'taken' };
+const CHANGED = {
+    code: 'file.exists',
+    params: { name: 'a.png', revision: '1.2.3.5' },
+    detail: 'taken'
+};
 
 function shownWith(revision: string | null) {
     vi.mocked(loadImage).mockResolvedValue({
@@ -78,7 +83,31 @@ describe('saving the shown view over its file', () => {
         confirmStore.settle(true);
 
         expect(await saving).toBe(true);
-        expect(replaced()).toEqual([{ replace: '1.2.3.4' }, 'overwrite']);
+        expect(replaced()).toEqual([{ replace: '1.2.3.4' }, { replace: '1.2.3.5' }]);
+    });
+
+    it('consent covers only the version asked about: a newer one is a new question', async () => {
+        await shownWith('1.2.3.4');
+        vi.mocked(saveImageAs)
+            .mockRejectedValueOnce(CHANGED)
+            .mockRejectedValueOnce({
+                ...CHANGED,
+                params: { ...CHANGED.params, revision: '1.2.3.6' }
+            });
+
+        const saving = saveShownView(PATH, VIEW);
+        for (const writes of [1, 2]) {
+            await vi.waitFor(() => expect(confirmStore.current).not.toBeNull());
+            expect(saveImageAs).toHaveBeenCalledTimes(writes);
+            confirmStore.settle(true);
+        }
+
+        expect(await saving).toBe(true);
+        expect(replaced()).toEqual([
+            { replace: '1.2.3.4' },
+            { replace: '1.2.3.5' },
+            { replace: '1.2.3.6' }
+        ]);
     });
 
     it('declining writes nothing and shows the new version', async () => {
@@ -95,11 +124,16 @@ describe('saving the shown view over its file', () => {
         expect(loadImage).toHaveBeenCalledTimes(1);
     });
 
-    it('a file whose version is unknown is written over without a question', async () => {
+    it('a file shown without a known version is read from the disk and asked about', async () => {
         await shownWith(null);
+        vi.mocked(destinationRevision).mockResolvedValueOnce('1.2.3.7');
 
-        expect(await saveShownView(PATH, VIEW)).toBe(true);
+        const saving = saveShownView(PATH, VIEW);
+        await vi.waitFor(() => expect(confirmStore.current).not.toBeNull());
+        expect(saveImageAs).not.toHaveBeenCalled();
+        confirmStore.settle(true);
 
-        expect(replaced()).toEqual(['overwrite']);
+        expect(await saving).toBe(true);
+        expect(replaced()).toEqual([{ replace: '1.2.3.7' }]);
     });
 });
