@@ -1341,3 +1341,32 @@ fn samples_can_come_from_another_image() {
         "outside the mask the layer must stay itself"
     );
 }
+
+#[test]
+fn a_soft_edge_on_an_empty_layer_keeps_the_fill_color() {
+    let layer = RgbaImage::new(96, 96);
+    let composite = RgbaImage::from_pixel(96, 96, Rgba([255, 0, 0, 255]));
+    let hole = Hole {
+        x: 32,
+        y: 32,
+        width: 24,
+        height: 24,
+    };
+    let mut mask = rect_mask(96, 96, &hole);
+    for y in 32..56 {
+        mask[y * 96 + 32] = 128;
+    }
+
+    let filled = fill_with(
+        &layer,
+        &mask,
+        &FillOptions {
+            source: Some(&composite),
+            color_adaptation: ColorAdaptation::None,
+            ..FillOptions::default()
+        },
+    );
+
+    assert_eq!(filled.get_pixel(32, 44).0, [255, 0, 0, 128]);
+    assert_eq!(filled.get_pixel(44, 44).0, [255, 0, 0, 255]);
+}

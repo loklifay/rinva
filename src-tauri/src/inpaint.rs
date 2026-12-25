@@ -640,17 +640,36 @@ pub fn content_aware_fill_with(
 
             let i = (y * bounds.width + x) as usize * 4;
             let original = image.get_pixel(gx, gy).0;
-            let mut blended = [0u8; 4];
-            for (c, channel) in blended.iter_mut().enumerate() {
-                let value = original[c] as f32 + (fill[i + c] - original[c] as f32) * weight;
-                *channel = value.round().clamp(0.0, 255.0) as u8;
-            }
-            out.put_pixel(gx, gy, Rgba(blended));
+            let filled = [fill[i], fill[i + 1], fill[i + 2], fill[i + 3]];
+            out.put_pixel(gx, gy, Rgba(blend_straight(original, filled, weight)));
         }
     }
 
     work.finished();
     Some(out)
+}
+
+/// `original` replaced by `fill` with `weight` in straight alpha. Each color counts by its share of
+/// the resulting alpha, so a transparent side adds none of its color.
+fn blend_straight(original: [u8; 4], fill: [f32; 4], weight: f32) -> [u8; 4] {
+    let original = original.map(f32::from);
+    let mix = |from: f32, to: f32, share: f32| {
+        (from + (to - from) * share).round().clamp(0.0, 255.0) as u8
+    };
+    let alpha = original[3] + (fill[3] - original[3]) * weight;
+    let opaque = original[3] >= 255.0 && fill[3].round() >= 255.0;
+    // The division would shift rounding of opaque pixels, whose share is the weight itself.
+    let share = if opaque || alpha <= 0.0 {
+        weight
+    } else {
+        fill[3] * weight / alpha
+    };
+    [
+        mix(original[0], fill[0], share),
+        mix(original[1], fill[1], share),
+        mix(original[2], fill[2], share),
+        mix(original[3], fill[3], weight),
+    ]
 }
 
 const MIN_WORK_SIDE: u32 = PATCH as u32 * 4;
@@ -2841,6 +2860,28 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_pixels_blend_by_the_mask_weight_alone() {
+        for original in 0..=255u8 {
+            for coverage in 1..=255u8 {
+                let weight = f32::from(coverage) / 255.0;
+                let fill = 97.3;
+                let from = f32::from(original);
+                let mixed = (from + (fill - from) * weight).round() as u8;
+
+                assert_eq!(
+                    blend_straight(
+                        [original, original, original, 255],
+                        [fill, fill, fill, 255.0],
+                        weight
+                    ),
+                    [mixed, mixed, mixed, 255],
+                    "{original} at {coverage}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn covering_centers_matches_the_definition() {
