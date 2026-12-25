@@ -86,6 +86,21 @@ describe('designer library', () => {
         expect(savedPatterns()).toEqual(['user:kept', expect.stringMatching(/^user:/)]);
     });
 
+    it.each([
+        { name: 'another version', manifest: { version: 2, patterns: [], brushTips: [] } },
+        { name: 'no version', manifest: { patterns: [], brushTips: [] } },
+        { name: 'no lists', manifest: { version: 1 } },
+        { name: 'not an object', manifest: 'library' }
+    ])('is never written over a file with $name', async ({ manifest }) => {
+        vi.mocked(loadDesignerLibrary).mockResolvedValue({ manifest, blobs: [] });
+        const designerLibrary = await freshLibrary();
+
+        await expect(designerLibrary.load()).resolves.toBe(false);
+        await expect(designerLibrary.addPattern('Dots', TILE)).rejects.toThrow();
+
+        expect(saveDesignerLibrary).not.toHaveBeenCalled();
+    });
+
     it('a flush waits for every edit made before it and retries a failed write', async () => {
         vi.mocked(loadDesignerLibrary).mockResolvedValue(
             library([{ id: 'user:kept', name: 'Kept', bytes: pngHeader(2, 2) }])

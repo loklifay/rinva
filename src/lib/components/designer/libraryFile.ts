@@ -43,16 +43,25 @@ function fitsFile(files: ReadonlyMap<string, Uint8Array>, file: unknown): file i
     return !!size && size.width <= MAX_PATTERN_SIDE && size.height <= MAX_PATTERN_SIDE;
 }
 
-/** Lenient manifest parse: entries without a unique id, a name or a fitting image are dropped. */
+/**
+ * Entries without a unique id, a name or a fitting image are dropped. Throws on another version or
+ * structure, whose entries the next write would lose. `null` means there is no file yet.
+ */
 export function parseLibraryManifest(
     raw: unknown,
     files: ReadonlyMap<string, Uint8Array>
 ): Pick<LibraryManifest, 'patterns' | 'brushTips'> {
     const patterns: LibraryPatternEntry[] = [];
     const brushTips: LibraryTipEntry[] = [];
-    if (!isRecord(raw)) return { patterns, brushTips };
+    if (raw === null) return { patterns, brushTips };
+    if (!isRecord(raw) || raw.version !== LIBRARY_VERSION) {
+        throw new Error('The designer library has an unknown version');
+    }
+    if (!Array.isArray(raw.patterns) || !Array.isArray(raw.brushTips)) {
+        throw new Error('The designer library manifest is damaged');
+    }
     const seen = new Set<string>();
-    for (const item of Array.isArray(raw.patterns) ? raw.patterns : []) {
+    for (const item of raw.patterns) {
         if (!isRecord(item)) continue;
         const { id, name, file } = item;
         if (!isUserPatternId(id) || seen.has(id)) continue;
@@ -60,7 +69,7 @@ export function parseLibraryManifest(
         seen.add(id);
         patterns.push({ id, name, file });
     }
-    for (const item of Array.isArray(raw.brushTips) ? raw.brushTips : []) {
+    for (const item of raw.brushTips) {
         if (!isRecord(item)) continue;
         const { id, file } = item;
         if (!isBrushTipId(id) || seen.has(id) || !fitsFile(files, file)) continue;
