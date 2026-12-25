@@ -584,17 +584,16 @@ fn hash_key(input: &str) -> u64 {
     xxhash_rust::xxh3::xxh3_64(input.as_bytes())
 }
 
-/// File version: size, modification time and content epoch, the same that distinguishes versions
-/// in the thumbnail key when size and time coincide. An empty string means the file was unreadable.
+/// File version and content epoch, which tells apart edits in place that keep size and time. An
+/// empty string means the file was unreadable.
 fn file_signature(path: &str) -> String {
-    match std::fs::metadata(path) {
-        Ok(m) => {
-            let mtime = crate::utils::since_unix_epoch(m.modified()).map_or(0, |d| d.as_nanos());
+    FileRevision::of(Path::new(path)).map_or_else(
+        |_| String::new(),
+        |revision| {
             let epoch = crate::content_epochs::current(Path::new(path));
-            format!("{}:{}:{epoch}", m.len(), mtime)
-        }
-        Err(_) => String::new(),
-    }
+            format!("{}:{epoch}", String::from(revision))
+        },
+    )
 }
 
 fn sample_pixel(img: &DynamicImage, x: u32, y: u32) -> CommandResult<[u8; 4]> {
@@ -2857,6 +2856,27 @@ mod tests {
                 .expect("render again");
         assert_eq!(rendered_again.data, changed.data);
         assert!(cached_path(&rendered_again.data).exists());
+    }
+
+    #[test]
+    fn a_file_replaced_unseen_with_the_same_size_and_time_is_rendered_again() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("scan.tiff");
+        write_flat_tiff(&path, [10, 20, 30]);
+        let file = path.to_str().expect("path to str");
+        let load = || {
+            load_image_with(file, 0, ProfilePolicy::Apply, &DecodeTicket::viewer(None))
+                .expect("load")
+        };
+        let first = load();
+
+        replace_keeping_size_and_time(&path, |path| {
+            let staged = path.with_extension("staged.tiff");
+            write_flat_tiff(&staged, [200, 100, 50]);
+            std::fs::rename(&staged, path).expect("replace");
+        });
+
+        assert_ne!(load().data, first.data);
     }
 
     #[test]
