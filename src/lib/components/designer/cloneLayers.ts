@@ -2,7 +2,7 @@ import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { CloneLayerData, Layer, PixelRect } from '#lib/types/designer.js';
 import type { CompositeDamage } from './canvasCompositor';
 import { idOf } from './compositePlan';
-import { layerBounds } from './layerBounds';
+import { canvasAlphaBounds, layerBounds } from './layerBounds';
 import { layerPixelRevision } from './pixelRevisions';
 import { newLayer } from './newLayer';
 import { intersectRect, unionRect } from './pixelRect';
@@ -59,13 +59,34 @@ function sourcePrint(source: Layer): string {
     ].join(':');
 }
 
+/** Bounds of colorized pixels, whose canvas is redrawn in place, by the canvas with the hints. */
+const colorizedBounds = new WeakMap<OffscreenCanvas, { print: string; bounds: PixelRect | null }>();
+
+/** A colorize result covers more than the hints, which are all the layer's own canvas holds. */
+function sourceBounds(source: Layer, pixels: CloneSourceContent['pixels']): PixelRect | null {
+    if (!source.canvas || !source.colorize?.result || !pixels) return layerBounds(source);
+    const print = sourcePrint(source);
+    const cached = colorizedBounds.get(source.canvas);
+    if (cached?.print === print) return cached.bounds;
+    const bounds = canvasAlphaBounds(pixels.image, pixels.x, pixels.y);
+    colorizedBounds.set(source.canvas, { print, bounds });
+    return bounds;
+}
+
 provideCloneSource((clone): CloneSourceContent | null => {
     const source = cloneSourceLayer(clone);
     if (!source) return null;
     const { canvasWidth: width, canvasHeight: height } = designerStore.state;
+    // Lazy: most callers compare only the key, on every frame.
     return {
-        pixels: filteredSmartContent(source, width, height) ?? layerPixels(source, width, height),
-        bounds: layerBounds(source),
+        get pixels() {
+            return (
+                filteredSmartContent(source, width, height) ?? layerPixels(source, width, height)
+            );
+        },
+        get bounds() {
+            return sourceBounds(source, this.pixels);
+        },
         key: [sourcePrint(source), width, height]
     };
 });

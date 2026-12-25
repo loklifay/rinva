@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { designerStore } from '#lib/stores/designer.svelte.js';
 import type { Layer } from '#lib/types/designer.js';
 import { installFakeCanvas } from './history/fakeCanvas';
@@ -7,7 +7,7 @@ import { bumpLayerPixels } from './pixelRevisions';
 import { newColorizeMask } from './colorizeMask';
 import { convertToSmartObject } from './smartObjectOps';
 import { sharedSurface } from './smartObjects';
-import { layerPixels, translation } from './vectorLayers';
+import { layerPixels, translation, vectorBounds } from './vectorLayers';
 
 installFakeCanvas();
 
@@ -90,6 +90,37 @@ describe('clone layer', () => {
 
         expect(pixelsOf(layerOf(cloneId))).not.toEqual(before);
         expect(pixelsOf(layerOf(cloneId))).toEqual(pixelsOf(layerOf(sourceId), 12, 6));
+    });
+
+    it('is framed by the colorize result of its source, not by the hints', () => {
+        const result = new OffscreenCanvas(SIZE, SIZE);
+        const ctx = result.getContext('2d');
+        if (!ctx) throw new Error('no context');
+        ctx.fillRect(2, 0, 16, 8);
+        const hints = layerOf(sourceId).canvas?.getContext('2d');
+        hints?.clearRect(0, 0, SIZE, SIZE);
+        bumpLayerPixels(sourceId);
+
+        designerStore.setLayerColorize(sourceId, {
+            ...newColorizeMask(),
+            result: sharedSurface(result)
+        });
+        expect(vectorBounds(layerOf(cloneId))).toEqual({ x: 14, y: 6, width: 16, height: 8 });
+
+        hints?.fillRect(24, 0, 4, 4);
+        bumpLayerPixels(sourceId);
+        expect(vectorBounds(layerOf(cloneId))).toEqual({ x: 14, y: 6, width: 26, height: 8 });
+    });
+
+    it('is redrawn after a source edit without measuring the source', () => {
+        const source = layerOf(sourceId).canvas?.getContext('2d');
+        if (!source) throw new Error('no context');
+        bumpLayerPixels(sourceId);
+        const read = vi.spyOn(source, 'getImageData');
+
+        layerPixels(layerOf(cloneId), SIZE, SIZE);
+
+        expect(read).not.toHaveBeenCalled();
     });
 
     it('a clone of a clone points to the original source with the same matrix', () => {
