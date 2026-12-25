@@ -75,9 +75,15 @@ struct Deletion {
 
 #[derive(Clone, Default)]
 struct TrashedSidecars {
-    paths: Vec<PathBuf>,
+    files: Vec<TrashedSidecar>,
     /// Second the last of them was deleted.
     finished_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrashedSidecar {
+    path: PathBuf,
+    revision: Option<FileRevision>,
 }
 
 /// With `expected`, another version of the file is refused, as in [`trash_held_image`], but one made
@@ -204,10 +210,11 @@ fn trash_held(
 
     let mut sidecars = TrashedSidecars::default();
     let mut failures = Vec::new();
-    for (sidecar, _) in companions {
-        match trash_companion(&sidecar, &delete) {
+    for (path, _) in companions {
+        let revision = FileRevision::of(&path).ok();
+        match trash_companion(&path, &delete) {
             Some(failure) => failures.push(failure),
-            None => sidecars.paths.push(sidecar),
+            None => sidecars.files.push(TrashedSidecar { path, revision }),
         }
     }
     sidecars.finished_at = unix_now();
@@ -248,7 +255,15 @@ fn deletion_in_trash<'a>(items: &'a [TrashItem], deletion: &DeletionRef) -> Opti
         path_compare_key(&item.original_path()) == key
             && (started_at..=deleted_at).contains(&item.time_deleted)
     });
-    let Some(revision) = deletion.revision else {
+    entry_of_version(candidates, deletion.revision)
+}
+
+/// The entry holding `revision` among deletions of one path that their times do not tell apart.
+fn entry_of_version<'a>(
+    candidates: impl Iterator<Item = &'a TrashItem>,
+    revision: Option<FileRevision>,
+) -> Option<&'a TrashItem> {
+    let Some(revision) = revision else {
         return sole(candidates);
     };
     let versions: Vec<_> = candidates
@@ -263,10 +278,51 @@ fn deletion_in_trash<'a>(items: &'a [TrashItem], deletion: &DeletionRef) -> Opti
         None => sole(
             versions
                 .into_iter()
-                .filter(|(_, version)| version.is_none_or(|version| version.looks_like(revision)))
+                .filter(|(item, version)| {
+                    version.is_none_or(|version| {
+                        version.looks_like(revision) && !keeps_file_index(Path::new(&item.id))
+                    })
+                })
                 .map(|(item, _)| item),
         ),
     }
+}
+
+/// Whether the file system of `path` is NTFS, where a move into the bin keeps the file index and
+/// so another index is another file.
+#[cfg(windows)]
+fn keeps_file_index(path: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    let Ok(file) = FileRevision::open(path) else {
+        return false;
+    };
+    let mut name = [0; 32];
+    // SAFETY: the handle is borrowed from `file`, which outlives the call, and `name` is a live
+    // buffer whose length is passed with it. The other out-pointers are absent.
+    let result = unsafe {
+        GetVolumeInformationByHandleW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut name),
+        )
+    };
+    result.is_ok()
+        && name
+            .iter()
+            .copied()
+            .take_while(|&unit| unit != 0)
+            .eq("NTFS".encode_utf16())
+}
+
+#[cfg(not(windows))]
+fn keeps_file_index(_path: &Path) -> bool {
+    false
 }
 
 fn sole<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
@@ -274,42 +330,50 @@ fn sole<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     items.next().is_none().then_some(first)
 }
 
-/// Sidecars trashed by the same deletion as `main`, one per name, the closest one, and the recorded
-/// ones that have left the bin. With a history entry only its sidecars qualify, without one both
-/// [`SidecarNaming`] names within [`COMPANION_WINDOW_SECS`] after the image.
+/// Sidecars trashed together with `main`, the closest one per name, and those that have left the
+/// bin or cannot be told from another deletion of the same second. Without a history entry both
+/// [`SidecarNaming`] names within [`COMPANION_WINDOW_SECS`] after the image qualify.
 fn companions_of<'a>(
     items: &'a [TrashItem],
     main: &TrashItem,
     recorded: Option<&TrashedSidecars>,
 ) -> (Vec<&'a TrashItem>, Vec<PathBuf>) {
-    let (paths, latest) = match recorded {
+    let (sidecars, latest) = match recorded {
         Some(recorded) => (
-            recorded.paths.clone(),
+            recorded.files.clone(),
             i64::try_from(recorded.finished_at).unwrap_or(i64::MAX),
         ),
         None => {
             let image = main.original_path().to_string_lossy().into_owned();
-            let mut paths = [SidecarNaming::FullName, SidecarNaming::BaseName]
-                .map(|naming| naming.path_for(&image))
+            let mut sidecars = [SidecarNaming::FullName, SidecarNaming::BaseName]
+                .map(|naming| TrashedSidecar {
+                    path: naming.path_for(&image),
+                    revision: None,
+                })
                 .to_vec();
-            paths.dedup();
-            (paths, main.time_deleted + COMPANION_WINDOW_SECS)
+            sidecars.dedup();
+            (sidecars, main.time_deleted + COMPANION_WINDOW_SECS)
         }
     };
     let mut found = Vec::new();
     let mut missing = Vec::new();
-    for path in paths {
+    for TrashedSidecar { path, revision } in sidecars {
         let key = path_compare_key(&path);
-        let companion = items
+        let mut candidates: Vec<_> = items
             .iter()
             .filter(|item| {
                 path_compare_key(&item.original_path()) == key
                     && (main.time_deleted..=latest).contains(&item.time_deleted)
             })
-            .min_by_key(|item| item.time_deleted);
-        match companion {
+            .collect();
+        if revision.is_none() {
+            let closest = candidates.iter().map(|item| item.time_deleted).min();
+            candidates.retain(|item| Some(item.time_deleted) == closest);
+        }
+        let is_expected = recorded.is_some() || !candidates.is_empty();
+        match entry_of_version(candidates.into_iter(), revision) {
             Some(companion) => found.push(companion),
-            None if recorded.is_some() => missing.push(path),
+            None if is_expected => missing.push(path),
             None => {}
         }
     }
@@ -321,7 +385,7 @@ fn sidecar_left_the_bin(sidecar: &Path) -> FileFailure {
         path: sidecar.to_string_lossy().into_owned(),
         error: CommandError::new(
             ErrorCode::NothingToRestore,
-            format!("{} is no longer in the recycle bin", sidecar.display()),
+            format!("{} was not found in the recycle bin", sidecar.display()),
         ),
     }
 }
@@ -506,16 +570,81 @@ mod tests {
         }
     }
 
+    fn deleted_with_content(
+        bin: &Path,
+        name: &str,
+        original: &str,
+        content: &[u8],
+    ) -> std::io::Result<TrashItem> {
+        let path = bin.join(name);
+        std::fs::write(&path, content)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+        Ok(TrashItem {
+            id: path.into_os_string(),
+            ..deleted(original, 900)
+        })
+    }
+
+    #[test]
+    fn an_image_of_the_same_size_and_time_is_not_restored_in_place_of_a_purged_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = "C:\\photos\\IMG.png";
+        let in_bin = |name: &str, content: &[u8]| {
+            deleted_with_content(dir.path(), name, original, content).expect("write bin content")
+        };
+        let own = in_bin("$RAAAAAA.png", b"own");
+        let other = in_bin("$RBBBBBB.png", b"two");
+        let own = DeletionRef {
+            revision: FileRevision::of(Path::new(&own.id)).ok(),
+            ..deletion(original, 900, 900)
+        };
+
+        assert_eq!(deletion_in_trash(&[other], &own), None);
+    }
+
+    #[test]
+    fn the_deleted_version_settles_sidecars_of_the_same_second() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = "C:\\photos\\IMG.nef.xmp";
+        let in_bin = |name: &str, content: &[u8]| {
+            deleted_with_content(dir.path(), name, original, content).expect("write bin content")
+        };
+        let items = [
+            deleted("C:\\photos\\IMG.nef", 900),
+            in_bin("$RAAAAAA.xmp", b"other marks"),
+            in_bin("$RBBBBBB.xmp", b"marks"),
+        ];
+        let recorded = |revision| TrashedSidecars {
+            files: vec![TrashedSidecar {
+                path: original.into(),
+                revision,
+            }],
+            finished_at: 900,
+        };
+        let own = FileRevision::of(Path::new(&items[2].id)).ok();
+
+        assert_eq!(
+            companions_of(&items, &items[0], Some(&recorded(own))),
+            (vec![&items[2]], Vec::new())
+        );
+        for unsettled in [Some(&recorded(None)), None] {
+            assert_eq!(
+                companions_of(&items, &items[0], unsettled),
+                (Vec::new(), vec![PathBuf::from(original)]),
+                "an ambiguous sidecar must be reported, not guessed"
+            );
+        }
+    }
+
     #[test]
     fn the_deleted_version_settles_deletions_of_the_same_second() {
         let dir = tempfile::tempdir().expect("tempdir");
         let in_bin = |name: &str, content: &[u8]| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, content).expect("write bin content");
-            TrashItem {
-                id: path.into_os_string(),
-                ..deleted("C:\\photos\\IMG.png", 900)
-            }
+            deleted_with_content(dir.path(), name, "C:\\photos\\IMG.png", content)
+                .expect("write bin content")
         };
         let items = [
             in_bin("$RAAAAAA.png", b"own"),
@@ -609,7 +738,10 @@ mod tests {
             deletion_in_trash(&items, &deletion("C:\\photos\\IMG.nef", 900, 906)).expect("image");
         let own = PathBuf::from("C:\\photos\\IMG.nef.xmp");
         let recorded = TrashedSidecars {
-            paths: vec![own.clone()],
+            files: vec![TrashedSidecar {
+                path: own.clone(),
+                revision: None,
+            }],
             finished_at: 906,
         };
 
@@ -665,6 +797,7 @@ mod tests {
         std::fs::write(&raw, b"raw").expect("write raw");
         let sidecar = dir.path().join("IMG.xmp");
         std::fs::write(&sidecar, b"marks").expect("write sidecar");
+        let marks = FileRevision::of(&sidecar).expect("sidecar revision");
         let remove = |target: &Path| {
             std::fs::remove_file(target).map_err(|error| trash::Error::Unknown {
                 description: error.to_string(),
@@ -677,7 +810,13 @@ mod tests {
         assert!(sidecar.exists(), "the shared sidecar must remain");
 
         let trashed = trash_image_with(&raw.to_string_lossy(), None, remove).expect("trash raw");
-        assert_eq!(trashed.sidecars.paths, std::slice::from_ref(&sidecar));
+        assert_eq!(
+            trashed.sidecars.files,
+            [TrashedSidecar {
+                path: sidecar.clone(),
+                revision: Some(marks),
+            }]
+        );
         assert!(!raw.exists());
         assert!(
             !sidecar.exists(),
@@ -786,7 +925,7 @@ mod tests {
 
         assert!(!image.exists(), "the image must go to the recycle bin");
         assert!(
-            trashed.sidecars.paths.is_empty(),
+            trashed.sidecars.files.is_empty(),
             "the remaining sidecar is not part of the deletion"
         );
         assert_eq!(
