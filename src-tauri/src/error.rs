@@ -87,6 +87,8 @@ pub enum ErrorCode {
     UpdateInstallFailed,
     /// A check replaced the release the user confirmed before its installation started.
     UpdateOfferChanged,
+    /// Files were still being written when the installer was about to end the process.
+    UpdateFilesBusy,
 
     PrintFailed,
     MarginsTooLarge,
@@ -155,6 +157,7 @@ impl ErrorCode {
             Self::UpdateSignatureInvalid => "update.signatureInvalid",
             Self::UpdateInstallFailed => "update.installFailed",
             Self::UpdateOfferChanged => "update.offerChanged",
+            Self::UpdateFilesBusy => "update.filesBusy",
             Self::PrintFailed => "print.failed",
             Self::MarginsTooLarge => "print.marginsTooLarge",
             Self::ClipboardUnsupported => "clipboard.unsupported",
@@ -167,7 +170,7 @@ impl ErrorCode {
     }
 
     /// All codes, for the test that checks them against the dictionary.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 57] = [
         Self::FileNotFound,
         Self::FileAccessDenied,
         Self::FileExists,
@@ -216,6 +219,7 @@ impl ErrorCode {
         Self::UpdateSignatureInvalid,
         Self::UpdateInstallFailed,
         Self::UpdateOfferChanged,
+        Self::UpdateFilesBusy,
         Self::PrintFailed,
         Self::MarginsTooLarge,
         Self::ClipboardUnsupported,

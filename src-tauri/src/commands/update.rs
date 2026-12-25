@@ -160,13 +160,17 @@ pub async fn install_update(
     let bytes = update.download(on_chunk, on_finish).await?;
     crate::blocking::spawn(move || {
         // The plugin exits the process without `RunEvent::Exit`.
-        let _halted = crate::file_edit::halt(crate::file_edit::EXIT_WAIT);
-        update.install(bytes)
+        let halted = crate::file_edit::halt();
+        if !halted.is_complete() {
+            return Err(CommandError::new(
+                ErrorCode::UpdateFilesBusy,
+                "File edits are still running",
+            ));
+        }
+        update.install(bytes).map_err(CommandError::from)
     })
     .await
-    .context("Task failed")??;
-
-    Ok(())
+    .context("Task failed")?
 }
 
 #[cfg(test)]

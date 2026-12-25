@@ -25,6 +25,16 @@ struct Edits {
     active: HashSet<String>,
     /// Live [`EditsHalted`] values. New edits wait while any exists.
     halts: usize,
+    /// Running [`Stage::Renames`] sets.
+    renames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Publication is atomic, so the file is whole at any moment.
+    Atomic,
+    /// The user's files wait under staging names until the set is done.
+    Renames,
 }
 
 #[derive(Default)]
@@ -35,19 +45,21 @@ struct EditQueue {
 }
 
 impl EditQueue {
-    fn take(&self, keys: &[String]) {
+    fn take(&self, keys: &[String], stage: Stage) {
         let mut edits = self.edits.lock();
         while edits.halts > 0 || keys.iter().any(|key| edits.active.contains(key)) {
             self.finished.wait(&mut edits);
         }
         edits.active.extend(keys.iter().cloned());
+        edits.renames += usize::from(stage == Stage::Renames);
     }
 
-    fn release(&self, keys: &[String]) {
+    fn release(&self, keys: &[String], stage: Stage) {
         let mut edits = self.edits.lock();
         for key in keys {
             edits.active.remove(key);
         }
+        edits.renames -= usize::from(stage == Stage::Renames);
         drop(edits);
         self.finished.notify_all();
     }
@@ -58,16 +70,25 @@ impl EditQueue {
         edits.halts += 1;
         while !edits.active.is_empty() {
             if self.finished.wait_until(&mut edits, deadline).timed_out() {
-                tracing::warn!(
-                    "{} file edits still running after {limit:?}",
-                    edits.active.len()
-                );
                 break;
             }
+        }
+        let running = edits.active.len();
+        if running > 0 {
+            tracing::warn!("{running} file edits still running after {limit:?}");
         }
         EditsHalted {
             queue: self,
             resume: true,
+            complete: running == 0,
+        }
+    }
+
+    fn halt_for_exit(&'static self, limit: Duration) {
+        self.halt(limit).for_good();
+        let mut edits = self.edits.lock();
+        while edits.renames > 0 {
+            self.finished.wait(&mut edits);
         }
     }
 }
@@ -158,7 +179,7 @@ impl FileEdit {
     /// the rayon pool. Not reentrant: nested steps take the held edit as a parameter.
     pub fn begin(path: &str) -> FileEdit {
         let key = edit_key(Path::new(path));
-        QUEUE.take(std::slice::from_ref(&key));
+        QUEUE.take(std::slice::from_ref(&key), Stage::Atomic);
         FileEdit {
             path: path.to_string(),
             key,
@@ -242,7 +263,7 @@ impl Drop for FileEdit {
         {
             record_own_edit(*before, after);
         }
-        QUEUE.release(std::slice::from_ref(&self.key));
+        QUEUE.release(std::slice::from_ref(&self.key), Stage::Atomic);
     }
 }
 
@@ -336,12 +357,23 @@ pub(crate) enum OwnEdits {
 #[must_use = "the edit ends on drop, so without binding it to a variable it would not protect the operation"]
 pub struct FileEditSet {
     keys: Vec<String>,
+    stage: Stage,
 }
 
 impl FileEditSet {
     /// Takes all paths of the set. Same rules as [`FileEdit::begin`]: blocks the thread and is
     /// not reentrant.
     pub fn begin<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> FileEditSet {
+        Self::take(paths, Stage::Atomic)
+    }
+
+    /// [`FileEditSet::begin`] for a set that moves files through staging names. The process does
+    /// not exit until it is done ([`halt_for_exit`]).
+    pub(crate) fn begin_renames<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> FileEditSet {
+        Self::take(paths, Stage::Renames)
+    }
+
+    fn take<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>, stage: Stage) -> FileEditSet {
         let mut keys: Vec<String> = paths
             .into_iter()
             .map(|path| edit_key(path.as_ref()))
@@ -349,35 +381,45 @@ impl FileEditSet {
         keys.sort_unstable();
         keys.dedup();
 
-        QUEUE.take(&keys);
-        FileEditSet { keys }
+        QUEUE.take(&keys, stage);
+        FileEditSet { keys, stage }
     }
 }
 
 impl Drop for FileEditSet {
     fn drop(&mut self) {
-        QUEUE.release(&self.keys);
+        QUEUE.release(&self.keys, self.stage);
     }
 }
 
 /// How long an exit waits for running edits.
-pub const EXIT_WAIT: Duration = Duration::from_secs(30);
+const EXIT_WAIT: Duration = Duration::from_secs(30);
 
-/// Stops new edits from starting and waits up to `limit` for running ones to end.
-pub fn halt(limit: Duration) -> EditsHalted {
-    QUEUE.halt(limit)
+/// Stops new edits from starting and waits up to [`EXIT_WAIT`] for running ones to end.
+pub(crate) fn halt() -> EditsHalted {
+    QUEUE.halt(EXIT_WAIT)
+}
+
+/// Stops edits until the process ends. Waits for running ones as [`halt`] does, and for renames
+/// without a limit: a set cut short leaves files under staging names.
+pub(crate) fn halt_for_exit() {
+    QUEUE.halt_for_exit(EXIT_WAIT);
 }
 
 /// New edits wait while this lives. Dropping it lets them start again.
 #[must_use = "dropping the value lets new edits start at once"]
-pub struct EditsHalted {
+pub(crate) struct EditsHalted {
     queue: &'static EditQueue,
     resume: bool,
+    complete: bool,
 }
 
 impl EditsHalted {
-    /// For the process exit: edits stay halted until the process ends.
-    pub fn for_good(mut self) {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn for_good(mut self) {
         self.resume = false;
     }
 }
@@ -734,7 +776,7 @@ mod tests {
     fn a_halt_waits_for_running_edits_and_parks_new_ones() {
         static QUEUE: LazyLock<EditQueue> = LazyLock::new(EditQueue::default);
         let running = ["running".to_string()];
-        QUEUE.take(&running);
+        QUEUE.take(&running, Stage::Atomic);
 
         let (halted, halt_returned) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
@@ -750,13 +792,14 @@ mod tests {
                     .is_err(),
                 "the halt must not return while an edit runs"
             );
-            QUEUE.release(&running);
+            QUEUE.release(&running, Stage::Atomic);
             let gate = halt_returned
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the halt must return after the running edit ends");
+            assert!(gate.is_complete());
 
             scope.spawn(move || {
-                QUEUE.take(&["new".to_string()]);
+                QUEUE.take(&["new".to_string()], Stage::Atomic);
                 started.send(()).expect("send");
             });
             assert!(
@@ -767,6 +810,31 @@ mod tests {
             waiting
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the new edit must start once the halt is dropped");
+        });
+    }
+
+    #[test]
+    fn an_exit_stops_waiting_for_an_edit_but_not_for_a_rename() {
+        static QUEUE: LazyLock<EditQueue> = LazyLock::new(EditQueue::default);
+        let limit = Duration::from_millis(50);
+        QUEUE.take(&["edit".to_string()], Stage::Atomic);
+        assert!(!QUEUE.halt(limit).is_complete());
+        let renamed = ["from".to_string(), "to".to_string()];
+        QUEUE.take(&renamed, Stage::Renames);
+
+        let (exited, exit) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                QUEUE.halt_for_exit(limit);
+                exited.send(()).expect("send");
+            });
+            assert!(
+                exit.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the exit must not cut the rename short"
+            );
+            QUEUE.release(&renamed, Stage::Renames);
+            exit.recv_timeout(Duration::from_secs(10))
+                .expect("the exit must not wait for the other edit past the limit");
         });
     }
 }

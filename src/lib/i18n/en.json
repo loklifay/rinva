@@ -528,7 +528,8 @@
             "manifestInvalid": "The update server does not recognize this build",
             "signatureInvalid": "The update signature does not match — the downloaded file is not the published one",
             "installFailed": "The update was downloaded but could not be installed",
-            "offerChanged": "A newer check found a different version while the update was being prepared. Review it and click Update again"
+            "offerChanged": "A newer check found a different version while the update was being prepared. Review it and click Update again",
+            "filesBusy": "Files are still being saved. Wait for that to finish and click Update again"
         }
     },
     "toast": {

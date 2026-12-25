@@ -787,12 +787,14 @@ fn locked_with_sidecars(
     moves: &[(PathBuf, PathBuf)],
     transfer: Transfer,
 ) -> CommandResult<(FileEditSet, Vec<(PathBuf, PathBuf)>)> {
-    let edit = FileEditSet::begin(
-        moves
-            .iter()
-            .flat_map(|(source, target)| [source, target])
-            .flat_map(|path| with_sidecar_names(path)),
-    );
+    let names = moves
+        .iter()
+        .flat_map(|(source, target)| [source, target])
+        .flat_map(|path| with_sidecar_names(path));
+    let edit = match transfer {
+        Transfer::Move => FileEditSet::begin_renames(names),
+        Transfer::Copy => FileEditSet::begin(names),
+    };
     let planned = with_sidecars(moves, transfer)?;
     Ok((edit, planned))
 }

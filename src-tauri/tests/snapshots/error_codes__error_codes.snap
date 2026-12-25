@@ -51,6 +51,7 @@ expression: keys
   "update.signatureInvalid",
   "update.installFailed",
   "update.offerChanged",
+  "update.filesBusy",
   "print.failed",
   "print.marginsTooLarge",
   "clipboard.unsupported",

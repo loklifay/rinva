@@ -328,7 +328,7 @@ pub fn run() {
         Ok(app) => app.run(|handle, event| {
             // Thumbnail cache writes are deferred; the queue is lost on exit unless flushed.
             if matches!(event, tauri::RunEvent::Exit) {
-                file_edit::halt(file_edit::EXIT_WAIT).for_good();
+                file_edit::halt_for_exit();
                 commands::thumbnail::flush_thumb_cache();
                 handle.state::<keep_awake::KeepAwakeState>().release();
             }
