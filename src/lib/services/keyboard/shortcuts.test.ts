@@ -20,7 +20,7 @@ vi.mock('#lib/i18n/index.js', () => ({
     }
 }));
 
-import { isKeyboardBusy, resolveShortcutAction } from './shortcuts';
+import { initKeyboardShortcuts, isKeyboardBusy, resolveShortcutAction } from './shortcuts';
 import { overlayStore } from '#lib/stores/overlay.svelte.js';
 import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
 
@@ -76,5 +76,24 @@ describe('resolveShortcutAction', () => {
         expect(press({ code: 'Backspace' })).toBe('delete');
         expect(press({ code: 'Enter', altKey: true })).toBe('fullscreen');
         expect(press({ code: 'Slash', shiftKey: true })).toBe('help');
+    });
+});
+
+describe('initKeyboardShortcuts', () => {
+    it('a held delete key deletes once, while other keys repeat', () => {
+        const deleteFile = vi.fn();
+        const next = vi.fn();
+        const stop = initKeyboardShortcuts({ delete: deleteFile, next });
+        const press = (code: string, repeat: boolean) =>
+            window.dispatchEvent(new KeyboardEvent('keydown', { code, repeat }));
+
+        for (const repeat of [false, true, true]) {
+            press('Delete', repeat);
+            press('ArrowRight', repeat);
+        }
+        stop();
+
+        expect(deleteFile).toHaveBeenCalledTimes(1);
+        expect(next).toHaveBeenCalledTimes(3);
     });
 });

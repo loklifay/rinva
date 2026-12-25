@@ -648,6 +648,15 @@ function createImageStore() {
             return shownFile === path && !beingWritten.has(path);
         },
 
+        failedToLoad(path: string): boolean {
+            return (
+                path === requestedPath &&
+                shownFile === null &&
+                state.error !== null &&
+                !beingWritten.has(path)
+            );
+        },
+
         /** Re-requesting the shown file resets nothing; after a failure it retries. */
         async load(path: string, opts?: { force?: boolean; rebuild?: boolean }) {
             const rebuild = opts?.rebuild ?? false;

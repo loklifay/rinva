@@ -56,6 +56,8 @@ export function initKeyboardShortcuts(handlers: ShortcutHandlers): () => void {
         if (handler) {
             event.preventDefault();
             event.stopPropagation();
+            // A held key would delete one file after another.
+            if (event.repeat && action === 'delete') return;
             try {
                 const result = await handler();
                 if (result === false) {

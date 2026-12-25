@@ -13,7 +13,7 @@
     import { captureDatesStore } from '#lib/stores/captureDates.svelte.js';
     import { settingsStore } from '#lib/stores/settings.svelte.js';
     import { designerSession, setDesignerSource } from '#lib/stores/designerSession.svelte.js';
-    import { trashStore, type DeletionRef } from '#lib/stores/trash.svelte.js';
+    import { trashStore } from '#lib/stores/trash.svelte.js';
     import { uiScale } from '#lib/stores/uiScale.svelte.js';
     import { interfaceZoom } from '#lib/interfaceScale.js';
     import { clipboardStore } from '#lib/stores/clipboard.svelte.js';
@@ -28,12 +28,10 @@
         cropImage,
         setWindowSeeThrough,
         setWindowFullscreen,
-        toggleWindowMaximize,
-        type FileRevision
+        toggleWindowMaximize
     } from '#lib/services/tauri/index.js';
-    import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
+    import { deleteShownImage } from '#lib/services/delete-shown.js';
     import { BusyIndicator } from '#lib/components/ui/index.js';
-    import { historyStore } from '#lib/stores/history.svelte.js';
     import type GalleryViewComponent from '#lib/components/gallery/GalleryView.svelte';
     import ImageCanvas from '#lib/components/viewer/ImageCanvas.svelte';
     import ImageControls from '#lib/components/viewer/ImageControls.svelte';
@@ -220,60 +218,10 @@
         }
     }
 
-    async function performDelete(path: string, expected?: FileRevision): Promise<DeletionRef> {
-        const info = await deleteToTrash(path, { expected });
-
-        galleryStore.removeImage(path);
-        const newCurrentImage = galleryStore.currentImage;
-        if (newCurrentImage) {
-            await imageStore.load(newCurrentImage.path);
-        } else {
-            imageStore.clear();
-        }
-
-        return info;
-    }
-
     async function handleDelete() {
-        const currentImage = galleryStore.currentImage;
-        if (!currentImage) return;
-
-        busy = { label: $t('toast.deleting') };
-        try {
-            const path = currentImage.path;
-            // Redo deletes only the file undo restored, and the next undo restores that deletion.
-            let deletion = await performDelete(path);
-            let restored: FileRevision | null = null;
-
-            const historyId = historyStore.push({
-                type: 'delete',
-                undo: async () => {
-                    restored = await restoreDeleted(deletion);
-                },
-                redo: async () => {
-                    try {
-                        deletion = await performDelete(path, restored ?? undefined);
-                    } catch (e) {
-                        toast.error(`${$t('toast.deleteFailed')}: ${errorText(e)}`);
-                        throw e;
-                    }
-                }
-            });
-
-            toast.success($t('toast.movedToTrash'), {
-                action: {
-                    icon: 'undo',
-                    label: $t('actions.undo'),
-                    run: async () => {
-                        await historyStore.undoEntry(historyId);
-                    }
-                }
-            });
-        } catch (e) {
-            toast.error(`${$t('toast.deleteFailed')}: ${errorText(e)}`);
-        } finally {
-            busy = null;
-        }
+        await deleteShownImage((deleting) => {
+            busy = deleting ? { label: $t('toast.deleting') } : null;
+        });
     }
 
     async function handleChangeFolder() {

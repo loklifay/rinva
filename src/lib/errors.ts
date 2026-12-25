@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { locale, t } from './i18n';
+import { fileNameOf } from './paths';
 import { formatFileSize, getErrorMessage } from './utils';
 
 /**
@@ -28,6 +29,15 @@ export function isFileExists(error: unknown): error is BackendError {
 /** The file is no longer the version the operation was meant for, and was left alone. */
 export function isFileOutdated(error: unknown): boolean {
     return isBackendError(error) && error.code === 'file.outdated';
+}
+
+/** Refusal of a history step whose file version could not be read. */
+export function unknownVersion(path: string): BackendError {
+    return {
+        code: 'file.outdated',
+        params: { name: fileNameOf(path) },
+        detail: `The version of ${path} is unknown`
+    };
 }
 
 /** The file changed since it was read or previewed, so the result was not written. */
