@@ -72,6 +72,10 @@ function threadCount(): number {
     return Math.max(1, Math.min(MAX_THREADS, cores - 2));
 }
 
+function asError(error: unknown): Error {
+    return error instanceof Error ? error : new Error(String(error));
+}
+
 /** Worker pool for edge refinement; without `Worker` (jsdom tests) tiles run inline. */
 export function createTilePool(size = threadCount()): TilePool {
     if (typeof Worker === 'undefined') return createInlinePool();
@@ -97,7 +101,7 @@ export function createTilePool(size = threadCount()): TilePool {
                 job = run.prepare(tile);
             } catch (error) {
                 current = null;
-                run.reject(error instanceof Error ? error : new Error(String(error)));
+                run.reject(asError(error));
                 return;
             }
             nextId += 1;
@@ -107,7 +111,7 @@ export function createTilePool(size = threadCount()): TilePool {
                 slot.worker.postMessage(request, transferables(job));
             } catch (error) {
                 slot.busy = null;
-                fail(error instanceof Error ? error : new Error(String(error)));
+                fail(asError(error));
                 return;
             }
         }
@@ -153,9 +157,13 @@ export function createTilePool(size = threadCount()): TilePool {
                 if ('error' in data) {
                     fail(new Error(data.error));
                 } else {
-                    busy.run.onResult(busy.tile, data.data);
-                    busy.run.remaining -= 1;
-                    if (busy.run.remaining === 0) finish(busy.run, true);
+                    try {
+                        busy.run.onResult(busy.tile, data.data);
+                        busy.run.remaining -= 1;
+                        if (busy.run.remaining === 0) finish(busy.run, true);
+                    } catch (error) {
+                        fail(asError(error));
+                    }
                 }
             }
             if (!disposed) pump();

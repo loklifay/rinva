@@ -484,4 +484,22 @@ describe('worker pool', () => {
         expect(FakeWorker.created).toBe(2);
         session.dispose();
     });
+
+    it('a tile that cannot be shown fails the computation, and the next one runs', async () => {
+        vi.stubGlobal('Worker', FakeWorker);
+        const width = REFINE_TILE * 2;
+        let failures = 1;
+        const session = createRefineEdgeSession(
+            circleMask(width, width, REFINE_TILE / 2),
+            () => null,
+            () => {
+                if (failures-- > 0) throw new Error('no preview canvas');
+            },
+            createTilePool(1)
+        );
+
+        await expect(session.preview(options({ feather: 4 }))).rejects.toThrow('no preview canvas');
+        await expect(session.preview(options({ feather: 4 }))).resolves.toBe(true);
+        session.dispose();
+    });
 });
