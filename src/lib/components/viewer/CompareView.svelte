@@ -274,20 +274,22 @@
                 <input type="range" min="0" max="100" bind:value={overlayOpacity} />
             </div>
         {/if}
-        <span class="compare-count">{panes.length} / {MAX_COMPARE}</span>
-        <Button
-            size="sm"
-            onclick={() => (pickerOpen = true)}
-            disabled={panes.length >= MAX_COMPARE || candidates.length === 0}
-        >
-            <Icon name="plus" size={14} />
-            {$t('compare.add')}
-        </Button>
-        <label class="sync-label">
-            <input type="checkbox" bind:checked={syncZoom} />
-            {$t('compare.syncZoom')}
-        </label>
-        <CloseButton size={32} onclick={onClose} />
+        <div class="header-end">
+            <span class="compare-count">{panes.length} / {MAX_COMPARE}</span>
+            <Button
+                size="sm"
+                onclick={() => (pickerOpen = true)}
+                disabled={panes.length >= MAX_COMPARE || candidates.length === 0}
+            >
+                <Icon name="plus" size={14} />
+                {$t('compare.add')}
+            </Button>
+            <label class="sync-label">
+                <input type="checkbox" bind:checked={syncZoom} />
+                {$t('compare.syncZoom')}
+            </label>
+            <CloseButton size={32} onclick={onClose} />
+        </div>
     </div>
 
     <div class="compare-body">
@@ -371,16 +373,25 @@
         background: var(--bg-primary, #0a0a0a);
         display: flex;
         flex-direction: column;
+        -webkit-app-region: no-drag;
     }
 
     .compare-header {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: var(--space-lg);
+        gap: var(--space-sm) var(--space-lg);
         padding: var(--space-md) var(--space-lg);
+        padding-right: calc(var(--window-controls-reserve) + var(--space-sm));
         background: var(--bg-secondary, #1a1a1a);
         border-bottom: 1px solid var(--border, #333);
         user-select: none;
+        -webkit-app-region: drag;
+    }
+
+    .compare-header > :global(*),
+    :global(:root[data-window-fullscreen]) .compare-header {
+        -webkit-app-region: no-drag;
     }
 
     .compare-header h3 {
@@ -395,8 +406,14 @@
         gap: var(--space-2xs);
     }
 
+    .header-end {
+        display: flex;
+        align-items: center;
+        gap: var(--space-lg);
+        margin-inline-start: auto;
+    }
+
     .compare-count {
-        margin-left: auto;
         font-size: var(--font-sm);
         color: var(--text-secondary, #888);
         font-variant-numeric: tabular-nums;

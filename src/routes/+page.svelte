@@ -859,62 +859,6 @@
 />
 
 <div
-    class="window-controls"
-    class:maximized={windowFillsScreen}
-    class:hidden={!isWindowFocused && shouldHideOnFocusLoss()}
->
-    <IconButton
-        size={windowFillsScreen ? 36 : 28}
-        class="window-btn"
-        onclick={handleMinimize}
-        title={$t('window.minimize')}
-    >
-        <svg width="12" height="12" viewBox="0 0 12 12">
-            <rect x="2" y="5.5" width="8" height="1" fill="currentColor" />
-        </svg>
-    </IconButton>
-    <IconButton
-        size={windowFillsScreen ? 36 : 28}
-        class="window-btn"
-        onclick={handleMaximize}
-        title={windowFillsScreen ? $t('window.restore') : $t('window.maximize')}
-    >
-        <svg
-            width="12"
-            height="12"
-            viewBox="0 0 12 12"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linejoin="round"
-            stroke-linecap="round"
-        >
-            {#if windowFillsScreen}
-                <rect x="2" y="4" width="6" height="6" />
-                <path d="M4 4V2h6v6h-2" />
-            {:else}
-                <rect x="2" y="2" width="8" height="8" />
-            {/if}
-        </svg>
-    </IconButton>
-    <IconButton
-        size={windowFillsScreen ? 36 : 28}
-        class="window-btn close-btn"
-        onclick={handleClose}
-        title={$t('window.close')}
-    >
-        <svg width="12" height="12" viewBox="0 0 12 12">
-            <path
-                d="M2 2l8 8M10 2l-8 8"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-            />
-        </svg>
-    </IconButton>
-</div>
-
-<div
     class="rinva-app"
     role="none"
     class:drag-over={isDragOver}
@@ -1146,6 +1090,63 @@
 {#if busy}
     <BusyIndicator label={busy.label} done={busy.done} total={busy.total} />
 {/if}
+
+<!-- Last in the markup: `no-drag` cuts only the drag strips declared before it. -->
+<div
+    class="window-controls"
+    class:maximized={windowFillsScreen}
+    class:hidden={!isWindowFocused && shouldHideOnFocusLoss()}
+>
+    <IconButton
+        size={windowFillsScreen ? 36 : 28}
+        class="window-btn"
+        onclick={handleMinimize}
+        title={$t('window.minimize')}
+    >
+        <svg width="12" height="12" viewBox="0 0 12 12">
+            <rect x="2" y="5.5" width="8" height="1" fill="currentColor" />
+        </svg>
+    </IconButton>
+    <IconButton
+        size={windowFillsScreen ? 36 : 28}
+        class="window-btn"
+        onclick={handleMaximize}
+        title={windowFillsScreen ? $t('window.restore') : $t('window.maximize')}
+    >
+        <svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+        >
+            {#if windowFillsScreen}
+                <rect x="2" y="4" width="6" height="6" />
+                <path d="M4 4V2h6v6h-2" />
+            {:else}
+                <rect x="2" y="2" width="8" height="8" />
+            {/if}
+        </svg>
+    </IconButton>
+    <IconButton
+        size={windowFillsScreen ? 36 : 28}
+        class="window-btn close-btn"
+        onclick={handleClose}
+        title={$t('window.close')}
+    >
+        <svg width="12" height="12" viewBox="0 0 12 12">
+            <path
+                d="M2 2l8 8M10 2l-8 8"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+            />
+        </svg>
+    </IconButton>
+</div>
 
 <style>
     .rinva-app {

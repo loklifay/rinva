@@ -412,6 +412,7 @@
         background: var(--on-dark-scrim-strong);
         display: flex;
         flex-direction: column;
+        -webkit-app-region: no-drag;
     }
 
     .compare-header {
@@ -419,8 +420,15 @@
         align-items: center;
         gap: var(--space-lg);
         padding: var(--space-sm) var(--space-lg);
+        padding-right: calc(var(--window-controls-reserve) + var(--space-sm));
         background: var(--fullscreen-panel-bg);
         border-bottom: 1px solid var(--fullscreen-panel-border);
+        -webkit-app-region: drag;
+    }
+
+    .compare-header > :global(*),
+    :global(:root[data-window-fullscreen]) .compare-header {
+        -webkit-app-region: no-drag;
     }
 
     .header-end {

@@ -2940,6 +2940,7 @@
         --bg-tertiary: var(--designer-field-bg);
         --bg-secondary: var(--designer-field-bg-strong);
         color-scheme: dark;
+        -webkit-app-region: no-drag;
     }
 
     .designer-main {

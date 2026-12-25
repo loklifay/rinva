@@ -291,13 +291,12 @@
         -webkit-app-region: no-drag;
     }
 
-    /* Without this strip the app window cannot be moved while a dialog is open. On the right it
-       stops before the window buttons, or the system would turn their clicks into drags. */
+    /* Without this strip the app window cannot be moved while a dialog is open. */
     .modal-drag-strip {
         position: absolute;
         top: 0;
         left: 0;
-        right: var(--window-controls-reserve);
+        right: 0;
         height: 40px;
         -webkit-app-region: drag;
     }
