@@ -6,6 +6,7 @@ import type {
     ToolMeasure,
     TransformMode
 } from '#lib/types/designer.js';
+import { context2d } from '../canvas2d';
 import { fillChromeText } from '../screenLayers';
 import { transformSelectionRaster } from '../selection';
 import { applyAffine, invertAffine, multiplyAffine } from '../vectorLayers';
@@ -137,7 +138,7 @@ export function carrySelection(
 ): SelectionData | null {
     return transformSelectionRaster(selection, width, height, width, height, (target, source) => {
         const piece = new OffscreenCanvas(bounds.width, bounds.height);
-        piece.getContext('2d')?.drawImage(source, -bounds.x, -bounds.y);
+        context2d(piece).drawImage(source, -bounds.x, -bounds.y);
         paint(target, piece);
     });
 }

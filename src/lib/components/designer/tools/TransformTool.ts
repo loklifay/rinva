@@ -597,11 +597,21 @@ export class TransformTool extends BaseTool {
         }
 
         const content = lifted.piece.canvas;
+        const shift = this.mesh ? null : box.wholePixelShift(content);
+        let selection: SelectionData | null;
+        try {
+            // May run out of canvas memory, so it precedes the write into the layer.
+            selection = this.movedSelection(lifted.piece, shift, box, ctx);
+        } catch (error) {
+            toast.error(errorText(error));
+            this.cancelTransform(ctx);
+            return null;
+        }
+
         this.paint(lifted.layerCtx, content, box);
         this.clearOverlay(ctx);
         ctx.compositeToMain?.();
 
-        const shift = this.mesh ? null : box.wholePixelShift(content);
         const matrix = shift
             ? translation(shift.x - lifted.piece.bounds.x, shift.y - lifted.piece.bounds.y)
             : box.delta();
@@ -618,29 +628,31 @@ export class TransformTool extends BaseTool {
         else this.linked?.cancel();
         if (this.linked) ctx.compositeToMain?.();
 
-        if (this.startSelection && shift) {
-            this.store.setSelection(
-                translateSelection(
-                    this.startSelection,
-                    shift.x - lifted.piece.bounds.x,
-                    shift.y - lifted.piece.bounds.y
-                )
-            );
-        } else if (this.startSelection) {
-            const moved = carrySelection(
-                this.startSelection,
-                { ...lifted.piece.bounds, width: content.width, height: content.height },
-                ctx.canvasWidth,
-                ctx.canvasHeight,
-                (target, piece) => this.paint(target, piece, box)
-            );
-            this.store.setSelection(moved);
-        }
+        if (this.startSelection) this.store.setSelection(selection);
 
         const action = this.mesh ? MESH_HISTORY[this.mesh.kind] : 'transform';
         ctx.canvasApi?.saveHistoryState(action, { layerIds: [lifted.layerId] });
         this.reset(ctx);
         return null;
+    }
+
+    private movedSelection(
+        { bounds, canvas }: LiftedSelection,
+        shift: Point | null,
+        box: TransformFrame,
+        ctx: ToolContext
+    ): SelectionData | null {
+        if (!this.startSelection) return null;
+        if (shift) {
+            return translateSelection(this.startSelection, shift.x - bounds.x, shift.y - bounds.y);
+        }
+        return carrySelection(
+            this.startSelection,
+            { ...bounds, width: canvas.width, height: canvas.height },
+            ctx.canvasWidth,
+            ctx.canvasHeight,
+            (target, piece) => this.paint(target, piece, box)
+        );
     }
 
     /**
@@ -668,10 +680,10 @@ export class TransformTool extends BaseTool {
             );
             const result = await session.scale(size.width, size.height, requestId);
             ensureNotCancelled(requestId);
-            lifted.layerCtx.drawImage(result, x, y);
+            let moved: SelectionData | null = null;
             if (selection) {
                 const origin = session.origin;
-                const moved = transformSelectionRaster(
+                moved = transformSelectionRaster(
                     selection,
                     ctx.canvasWidth,
                     ctx.canvasHeight,
@@ -693,8 +705,9 @@ export class TransformTool extends BaseTool {
                         );
                     }
                 );
-                this.store.setSelection(moved);
             }
+            lifted.layerCtx.drawImage(result, x, y);
+            if (selection) this.store.setSelection(moved);
             ctx.compositeToMain?.();
             this.lastApplied = null;
             ctx.canvasApi?.saveHistoryState('contentAwareScale', { layerIds: [lifted.layerId] });

@@ -14,7 +14,7 @@ import { newShape } from '../vectorOptions';
 import { identityCurve } from '../adjustments/types';
 import type { SensorSample } from '../brushDynamics';
 import type { StrokeSpec } from '../strokeComposite';
-import { installFakeCanvas } from '../history/fakeCanvas';
+import { installFakeCanvas, withContextLimit } from '../history/fakeCanvas';
 import { createHistoryOps } from '../history/historyOps';
 import { fitRotatedFrame, frameInsideDocument, rotateAround } from '../cropGeometry';
 import { TOOL_DEFS } from '../toolDefs';
@@ -940,6 +940,54 @@ describe('lifted selection without a shift', () => {
         expect(pixels()).toEqual(before);
         expect(saved).toEqual([]);
     });
+});
+
+describe('transform without a 2D context', () => {
+    it.each([0, 1, 2])(
+        'after %i canvases the layer and the selection stay as they were',
+        (contexts) => {
+            const layer = designerStore.state.layers[0].canvas?.getContext('2d');
+            if (!layer) throw new Error('no layer canvas');
+            layer.fillStyle = '#ff0000';
+            layer.fillRect(20, 20, 40, 30);
+            designerStore.setSelection({
+                type: 'rectangle',
+                bounds: { x: 20, y: 20, width: 40, height: 30 },
+                feather: 0,
+                antiAlias: true
+            });
+            const selection = designerStore.state.selection;
+            const pixels = () => Array.from(layer.getImageData(0, 0, WIDTH, HEIGHT).data);
+            const before = pixels();
+            const saved: string[] = [];
+            const target: ToolContext = {
+                ...ctx,
+                activeLayerCtx: layer as unknown as CanvasRenderingContext2D,
+                canvasApi: {
+                    saveHistoryState: (action: string) => saved.push(action),
+                    discardStep: () => {}
+                } as unknown as CanvasApi
+            };
+            const transform = getTool('transform');
+            if (!transform) throw new Error('no transform tool');
+            const press = { button: 0 } as MouseEvent;
+
+            transform.onActivate(target);
+            transform.onMouseDown({ x: 60, y: 50, pressure: 1 }, target, press);
+            transform.onMouseMove({ x: 100, y: 80, pressure: 1 }, target, press);
+            transform.onMouseUp({ x: 100, y: 80, pressure: 1 }, target, press);
+            withContextLimit(contexts, () =>
+                transform.onKeyDown(
+                    { key: 'Enter', preventDefault: () => {} } as KeyboardEvent,
+                    target
+                )
+            );
+
+            expect(saved).toEqual([]);
+            expect(pixels()).toEqual(before);
+            expect(designerStore.state.selection).toBe(selection);
+        }
+    );
 });
 
 describe('transform frame handles', () => {
