@@ -8,7 +8,12 @@ vi.mock('#lib/i18n/index.js', () => ({
     locale: { subscribe: () => () => {} }
 }));
 
-const EXISTS = { code: 'file.exists', params: {}, detail: 'exists' };
+const EXISTS = { code: 'file.exists', params: { revision: 'occupant' }, detail: 'exists' };
+
+function takenBy(path: string) {
+    const name = path.slice(path.lastIndexOf('\\') + 1);
+    return { ...EXISTS, params: { ...EXISTS.params, name } };
+}
 
 function fakeDisk(occupied: string[], answers: ConflictAnswer[]) {
     const files = new Set(occupied);
@@ -157,9 +162,9 @@ describe('a batch with taken names', () => {
         const disk = fakeDisk(['D:\\dst\\a.jpg'], [{ action: 'replace', applyToAll: false }]);
         let stop = false;
         const trash = disk.deps.trash;
-        disk.deps.trash = async (target) => {
+        disk.deps.trash = async (target, expected) => {
             stop = true;
-            await trash(target);
+            await trash(target, expected);
         };
         disk.deps.stopped = () => stop;
 
@@ -212,7 +217,7 @@ describe('a replacement covers only the file the user was asked about', () => {
             asked.push(expected);
             if (versions.length > 1) versions.shift();
             if (expected !== versions[0]) throw OUTDATED;
-            await trash(target);
+            await trash(target, expected);
         };
         return asked;
     }
@@ -232,6 +237,56 @@ describe('a replacement covers only the file the user was asked about', () => {
         expect(disk.questions).toHaveLength(2);
         expect(asked).toEqual(['first', 'second']);
         expect(outcome.done[0].replaced).toEqual(['D:\\dst\\a.jpg']);
+    });
+
+    describe('an occupant whose version is unknown', () => {
+        const UNPINNED = { ...EXISTS, params: { name: 'a.jpg' } };
+
+        function failing(disk: ReturnType<typeof fakeDisk>, failures: unknown[]) {
+            const perform = vi.fn(async (_source: string, target: string) => {
+                if (failures.length > 0) throw failures.shift();
+                return target;
+            });
+            disk.deps.perform = perform;
+            return perform;
+        }
+
+        it('is not trashed: the operation is repeated and may find the name free', async () => {
+            const disk = fakeDisk([], [{ action: 'replace', applyToAll: false }]);
+            failing(disk, [UNPINNED]);
+
+            const outcome = await runTransfer(steps.slice(0, 1), disk.deps);
+
+            expect(disk.trashed).toEqual([]);
+            expect(outcome.done).toHaveLength(1);
+        });
+
+        it('fails the step when it is unknown again', async () => {
+            const disk = fakeDisk([], [{ action: 'replace', applyToAll: true }]);
+            const perform = failing(disk, [UNPINNED, UNPINNED]);
+
+            const outcome = await runTransfer(steps.slice(0, 1), disk.deps);
+
+            expect(perform).toHaveBeenCalledTimes(2);
+            expect(disk.trashed).toEqual([]);
+            expect(outcome.failed.map(({ error }) => error)).toEqual([UNPINNED]);
+        });
+
+        it('is asked about again once its version is known, even after "all"', async () => {
+            const disk = fakeDisk(
+                [],
+                [
+                    { action: 'replace', applyToAll: true },
+                    { action: 'replace', applyToAll: false }
+                ]
+            );
+            failing(disk, [UNPINNED, EXISTS]);
+
+            const outcome = await runTransfer(steps.slice(0, 1), disk.deps);
+
+            expect(disk.questions).toHaveLength(2);
+            expect(outcome.done[0].replaced).toEqual(['D:\\dst\\a.jpg']);
+        });
     });
 
     it('a folder is never sent to the trash, not even by "Replace" for all', async () => {
@@ -296,9 +351,7 @@ describe('a replacement after which the step did not complete', () => {
         );
         disk.deps.perform = async (_source, target) => {
             for (const path of [target, `${target}.xmp`]) {
-                if (disk.files.has(path)) {
-                    throw { ...EXISTS, params: { name: path.slice(path.lastIndexOf('\\') + 1) } };
-                }
+                if (disk.files.has(path)) throw takenBy(path);
             }
             disk.files.add(target);
             return target;
@@ -316,9 +369,7 @@ describe('a taken companion name', () => {
     function withSidecars(disk: ReturnType<typeof fakeDisk>) {
         disk.deps.perform = async (_source, target) => {
             for (const path of [target, `${target}.xmp`]) {
-                if (disk.files.has(path)) {
-                    throw { ...EXISTS, params: { name: path.slice(path.lastIndexOf('\\') + 1) } };
-                }
+                if (disk.files.has(path)) throw takenBy(path);
             }
             disk.files.add(target);
             return target;
@@ -501,8 +552,8 @@ describe('parallel steps', () => {
             [{ action: 'replace', applyToAll: false }, { action: 'cancel' }]
         );
         const trash = disk.deps.trash;
-        disk.deps.trash = async (target) => {
-            await trash(target);
+        disk.deps.trash = async (target, expected) => {
+            await trash(target, expected);
             await vi.waitFor(() => expect(disk.questions).toHaveLength(2));
             await new Promise((resolve) => setTimeout(resolve, 0));
         };

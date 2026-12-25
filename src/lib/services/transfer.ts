@@ -25,8 +25,8 @@ export interface TransferDeps {
      */
     perform(source: string, target: string): Promise<string>;
     suggestName(target: string): Promise<string>;
-    /** With `expected`, fails with `file.outdated` if another file is at `target`. */
-    trash(target: string, expected?: FileRevision): Promise<void>;
+    /** Fails with `file.outdated` if the file at `target` is not `expected`. */
+    trash(target: string, expected: FileRevision): Promise<void>;
     restore(target: string): Promise<unknown>;
     ask(question: ConflictQuestion): Promise<ConflictAnswer>;
     onProgress?(done: number, total: number): void;
@@ -70,7 +70,7 @@ function occupiedPath(target: string, { params }: BackendError): string {
 interface Conflict {
     /** The file in the way: the occupant of the name, or the image the sidecar would be shared with. */
     occupied: string;
-    /** Version of the occupant the user is asked about. "Replace" covers no other. */
+    /** Version the user is asked about. Without it nothing is replaced. */
     revision?: FileRevision;
     /** Why "Replace" cannot resolve the conflict, shown by the question. */
     irreplaceable?: Pick<ConflictQuestion, 'sharedSidecar' | 'folder'>;
@@ -109,7 +109,7 @@ export async function runTransfer(
 
     /**
      * `null` when the batch was cancelled while the question waited in the queue. `askAgain` means
-     * the occupant changed after "Replace", so a standing "Replace" does not cover it.
+     * a standing "Replace" does not cover this occupant.
      */
     const resolveConflict = (
         index: number,
@@ -169,6 +169,8 @@ export async function runTransfer(
         let target = step.target;
         const replaced: string[] = [];
         let askAgain = false;
+        /** Already repeated once for an occupant without a version. */
+        let repeated = false;
 
         /** Restores replaced files from the trash so neither the old nor the new file is lost. */
         const abandon = async (error?: unknown): Promise<void> => {
@@ -209,7 +211,11 @@ export async function runTransfer(
                     return false;
                 }
                 const found = conflictOf(target, error);
-                if (!found || replaced.some((path) => samePath(path, found.occupied))) {
+                if (
+                    !found ||
+                    (repeated && !found.irreplaceable && found.revision === undefined) ||
+                    replaced.some((path) => samePath(path, found.occupied))
+                ) {
                     await abandon(error);
                     break;
                 }
@@ -236,6 +242,7 @@ export async function runTransfer(
                     target = withFileName(target, newName ?? (await deps.suggestName(target)));
                     await abandon();
                     replaced.length = 0;
+                    repeated = false;
                     continue;
                 } catch (error) {
                     await abandon(error);
@@ -246,9 +253,15 @@ export async function runTransfer(
                 await abandon(failure);
                 break;
             }
+            if (conflict.revision === undefined) {
+                repeated = true;
+                askAgain = true;
+                continue;
+            }
             try {
                 await deps.trash(occupied, conflict.revision);
                 replaced.push(occupied);
+                repeated = false;
             } catch (error) {
                 if (isFileOutdated(error)) {
                     askAgain = true;
