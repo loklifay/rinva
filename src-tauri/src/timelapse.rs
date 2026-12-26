@@ -295,13 +295,9 @@ impl<W: Write> TimelapseEncoder<W> {
                     Some(rect) => (
                         rect,
                         png::BlendOp::Source,
-                        window(&frame.pixels, width, rect)
-                            .flatten()
-                            .flatten()
-                            .copied()
-                            .collect(),
+                        window_bytes(&frame.pixels, width, rect),
                     ),
-                    None => (EMPTY_FRAME, png::BlendOp::Over, CLEAR.to_vec()),
+                    None => (EMPTY_FRAME, png::BlendOp::Over, Cow::Borrowed(&CLEAR[..])),
                 };
                 let (numerator, denominator) = apng_delay(frame.delay_ms);
                 writer.set_frame_delay(numerator, denominator)?;
@@ -412,6 +408,20 @@ fn window(pixels: &[Pixel], width: usize, rect: Rect) -> impl Iterator<Item = &[
         .skip(rect.y)
         .take(rect.height)
         .filter_map(move |row| row.get(rect.x..rect.x + rect.width))
+}
+
+/// Bytes of [`window`], borrowed when `rect` spans whole rows.
+fn window_bytes(pixels: &[Pixel], width: usize, rect: Rect) -> Cow<'_, [u8]> {
+    match pixels.get(rect.y * width..(rect.y + rect.height) * width) {
+        Some(rows) if rect.width == width => Cow::Borrowed(rows.as_flattened()),
+        _ => Cow::Owned(
+            window(pixels, width, rect)
+                .flatten()
+                .flatten()
+                .copied()
+                .collect(),
+        ),
+    }
 }
 
 /// GIF frame for `rect`. Already shown pixels are written transparent: LZW compresses such runs
