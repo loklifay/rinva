@@ -1264,14 +1264,15 @@ fn begin_thumbnail(path: &str, width: u32, height: u32) -> ThumbStep {
             return ThumbStep::Done(resize_and_encode(img, width, height));
         }
 
-        // Transparent BMP and PNG stay with `image`; WIC alpha handling is unverified.
+        // Transparent BMP, PNG and files misnamed `.jpg` stay with `image`. WIC alpha handling is
+        // unverified.
         let large_opaque_png = ext == "png"
             && opaque
             && header
                 .dimensions
                 .is_some_and(|(w, h)| u64::from(w) * u64::from(h) >= PNG_WIC_MIN_PIXELS);
-        if (matches!(ext.as_str(), "jpg" | "jpeg" | "tif" | "tiff")
-            || (ext == "bmp" && opaque)
+        if (matches!(ext.as_str(), "tif" | "tiff")
+            || (matches!(ext.as_str(), "jpg" | "jpeg" | "bmp") && opaque)
             || large_opaque_png
             || header.is_oversized())
             && !wic_holds_whole_frame(&ext)
@@ -1458,9 +1459,6 @@ impl SourceHeader {
     /// and gray with alpha count, as the decoder converts them to RGBA.
     #[cfg(windows)]
     fn has_alpha(&self, path: &str, ext: &str) -> bool {
-        if matches!(ext, "jpg" | "jpeg") {
-            return false;
-        }
         // `GifDecoder::color_type()` in `image` 0.25 is always `Rgba8`.
         if ext == "gif" {
             return crate::frames::gif_declares_transparency(path).unwrap_or(true);
@@ -2534,7 +2532,6 @@ mod tests {
     #[test]
     fn transparent_png_keeps_alpha_in_the_thumbnail() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("alpha.png");
         let img = image::RgbaImage::from_fn(64, 64, |x, _| {
             if x < 32 {
                 image::Rgba([255, 0, 0, 255])
@@ -2542,21 +2539,25 @@ mod tests {
                 image::Rgba([0, 0, 0, 0])
             }
         });
-        image::DynamicImage::ImageRgba8(img).save(&path).unwrap();
+        for name in ["alpha.png", "misnamed.jpg"] {
+            let path = dir.path().join(name);
+            img.save_with_format(&path, image::ImageFormat::Png)
+                .unwrap();
 
-        let (_, _, bytes) = generate_thumbnail_bytes(path.to_str().unwrap(), 32, 32).unwrap();
-        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
-        let (w, h) = decoded.dimensions();
-        assert_eq!(
-            decoded.get_pixel(w / 4, h / 2)[3],
-            255,
-            "the left half is opaque"
-        );
-        assert_eq!(
-            decoded.get_pixel(w * 3 / 4, h / 2)[3],
-            0,
-            "the right half is transparent"
-        );
+            let (_, _, bytes) = generate_thumbnail_bytes(path.to_str().unwrap(), 32, 32).unwrap();
+            let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            let (w, h) = decoded.dimensions();
+            assert_eq!(
+                decoded.get_pixel(w / 4, h / 2)[3],
+                255,
+                "{name}: the left half is opaque"
+            );
+            assert_eq!(
+                decoded.get_pixel(w * 3 / 4, h / 2)[3],
+                0,
+                "{name}: the right half is transparent"
+            );
+        }
     }
 
     /// With `panic = "abort"` a decoder panic would kill the app, so any outcome is acceptable.
