@@ -232,10 +232,12 @@ function createSettingsStore() {
     }
 
     /**
-     * The backend checks the registry at startup. This runs only on a value change. On failure
-     * the setting returns to the registration that is in effect.
+     * The backend checks the registry at startup, so an unchanged value needs no call. On failure
+     * the setting returns to `previous`, the registration that is in effect.
      */
-    function syncSvgExplorerThumbnails(enabled: boolean) {
+    function syncSvgExplorerThumbnails(previous: boolean) {
+        const enabled = state.window.svgExplorerThumbnails;
+        if (enabled === previous) return;
         setSvgExplorerThumbnailsApi(enabled).catch((e) => {
             logError('Failed to toggle SVG Explorer thumbnails', e);
             toast.error(
@@ -244,7 +246,7 @@ function createSettingsStore() {
                 )
             );
             if (state.window.svgExplorerThumbnails !== enabled) return;
-            state.window.svgExplorerThumbnails = !enabled;
+            state.window.svgExplorerThumbnails = previous;
             debouncedSave();
         });
     }
@@ -499,9 +501,10 @@ function createSettingsStore() {
          * provider only at startup, so after an import the frontend does.
          */
         async importFrom(path: string): Promise<void> {
+            const svgThumbnails = state.window.svgExplorerThumbnails;
             await replaceFromBackend(() => importSettingsApi(path));
             await applyLanguage();
-            syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
+            syncSvgExplorerThumbnails(svgThumbnails);
         },
 
         /** Writes what the user sees, including changes still waiting for the autosave. */
@@ -519,6 +522,7 @@ function createSettingsStore() {
         },
 
         resetFields(fields: SettingsFields) {
+            const svgThumbnails = state.window.svgExplorerThumbnails;
             for (const section of Object.keys(fields) as (keyof SettingsFields)[]) {
                 const defaults: Record<string, unknown> = {
                     ...structuredClone(defaultSettings[section])
@@ -538,7 +542,7 @@ function createSettingsStore() {
             if (fields.backgroundRemoval) forgetPendingApiKeys();
             if (fields.window) {
                 syncResidentMode(state.window.residentMode);
-                syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
+                syncSvgExplorerThumbnails(svgThumbnails);
             }
             // Counted as an edit first, so a listener can flush it.
             debouncedSave();
@@ -546,11 +550,12 @@ function createSettingsStore() {
         },
 
         async reset() {
+            const svgThumbnails = state.window.svgExplorerThumbnails;
             try {
                 await replaceFromBackend(resetSettingsApi);
                 // The tray and thumbnail provider live outside markup and are removed explicitly.
                 void applyLanguage();
-                syncSvgExplorerThumbnails(state.window.svgExplorerThumbnails);
+                syncSvgExplorerThumbnails(svgThumbnails);
             } catch (e) {
                 logError('Failed to reset settings', e);
                 toast.error(get(t)('toast.settingsResetFailed'));
@@ -628,8 +633,9 @@ function createSettingsStore() {
         },
 
         setSvgExplorerThumbnails(value: boolean) {
+            const previous = state.window.svgExplorerThumbnails;
             state.window.svgExplorerThumbnails = value;
-            syncSvgExplorerThumbnails(value);
+            syncSvgExplorerThumbnails(previous);
             debouncedSave();
         },
 

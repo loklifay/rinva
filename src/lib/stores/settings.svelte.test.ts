@@ -494,6 +494,21 @@ describe('deferred settings saving', () => {
         expect(written.window.svgExplorerThumbnails).toBe(false);
     });
 
+    it('a reset calls the .svg provider only to turn it off', async () => {
+        setSvgExplorerThumbnailsMock.mockClear();
+
+        settingsStore.resetFields({ window: ['svgExplorerThumbnails'] });
+        expect(setSvgExplorerThumbnailsMock).not.toHaveBeenCalled();
+
+        settingsStore.setSvgExplorerThumbnails(true);
+        setSvgExplorerThumbnailsMock.mockRejectedValueOnce('access denied');
+        settingsStore.resetFields({ window: ['svgExplorerThumbnails'] });
+        await vi.runAllTimersAsync();
+
+        expect(setSvgExplorerThumbnailsMock.mock.calls).toEqual([[true], [false]]);
+        expect(settingsStore.state.window.svgExplorerThumbnails).toBe(true);
+    });
+
     describe('provider key', () => {
         let finishEncryption: (cipher: string) => void = () => {};
 
