@@ -1,7 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { fileNameOf, withFileName } from '#lib/paths.js';
 import { reportOwnWrites } from '#lib/services/own-writes.js';
-import type { GroupBy, ImageEntry, SortBy, SortOrder } from '#lib/types/index.js';
+import type { BehaviorSettings, GroupBy, ImageEntry, SortBy, SortOrder } from '#lib/types/index.js';
 import type { FileFailure } from './metadataService';
 
 /**
@@ -236,21 +236,40 @@ export async function isDirectory(path: string): Promise<boolean> {
     return await invoke<boolean>('is_directory', { path });
 }
 
-export async function copyFileToClipboard(path: string): Promise<void> {
-    return await invoke('copy_file_to_clipboard', { path });
+/** Sent with the command because the settings file lags behind the store until the autosave. */
+export type ClipboardCopySettings = Pick<
+    BehaviorSettings,
+    | 'anonymizeCopyName'
+    | 'copyFormat'
+    | 'copyWebpQuality'
+    | 'copyWebpFormats'
+    | 'copyWebpOnlySmaller'
+>;
+
+export async function copyFileToClipboard(
+    path: string,
+    settings: ClipboardCopySettings
+): Promise<void> {
+    return await invoke('copy_file_to_clipboard', { path, settings });
 }
 
 /** Puts the files on the clipboard as cut: pasting in Explorer moves them. */
-export async function cutFilesToClipboard(paths: readonly string[]): Promise<void> {
-    return await invoke('cut_files_to_clipboard', { paths });
+export async function cutFilesToClipboard(
+    paths: readonly string[],
+    withSidecars: boolean
+): Promise<void> {
+    return await invoke('cut_files_to_clipboard', { paths, withSidecars });
 }
 
 /**
  * Puts the pixels on the clipboard, for pasting into editors and messengers.
  * {@link copyFileToClipboard} puts the file reference that Explorer expects.
  */
-export async function copyImageToClipboard(path: string): Promise<void> {
-    return await invoke('copy_image_to_clipboard', { path });
+export async function copyImageToClipboard(
+    path: string,
+    settings: ClipboardCopySettings
+): Promise<void> {
+    return await invoke('copy_image_to_clipboard', { path, settings });
 }
 
 /**

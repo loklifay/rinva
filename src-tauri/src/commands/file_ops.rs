@@ -11,6 +11,7 @@ use crate::frame_rewrite::{
     Encoding, ExactEdit, FrameEdit, frames_would_be_lost, replaces_frames,
     rewrite as rewrite_frames,
 };
+use crate::models::settings::CopyFormat;
 use crate::pixel_source::{CarriedMetadata, MetadataEncoder, PixelSource};
 use crate::utils::{
     apply_view_transform, canonicalize_normalized, ext_of, output_format, parse_hex_color,
@@ -1218,21 +1219,42 @@ struct WebpCopyOptions<'a> {
     only_smaller: bool,
 }
 
-/// The file the clipboard points at: the original, or a temp copy when the settings rename or
+/// Copy fields of [`crate::models::settings::BehaviorSettings`] as they are on screen. The
+/// settings file lags behind them until the autosave.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClipboardCopySettings {
+    anonymize_copy_name: bool,
+    copy_format: CopyFormat,
+    copy_webp_quality: u8,
+    copy_webp_formats: Vec<String>,
+    copy_webp_only_smaller: bool,
+}
+
+impl ClipboardCopySettings {
+    fn options_for(&self, path: &str) -> ClipCopyOptions<'_> {
+        let webp = (self.copy_format == CopyFormat::Webp)
+            .then_some(WebpCopyOptions {
+                quality: self.copy_webp_quality,
+                formats: &self.copy_webp_formats,
+                only_smaller: self.copy_webp_only_smaller,
+            })
+            .filter(|webp| webp.formats.contains(&crate::utils::ext_of(path)));
+        ClipCopyOptions {
+            anonymize: self.anonymize_copy_name,
+            webp,
+        }
+    }
+}
+
+/// The file the clipboard points at: the original, or a temp copy when `settings` rename or
 /// re-encode it. `decoded` spares a second decode when the caller already has the pixels.
-fn resolve_clipboard_path(path: String, decoded: Option<&DynamicImage>) -> CommandResult<String> {
-    let behavior = crate::commands::settings::load_settings_sync().behavior;
-    let webp = (behavior.copy_format == crate::models::settings::CopyFormat::Webp)
-        .then_some(WebpCopyOptions {
-            quality: behavior.copy_webp_quality,
-            formats: &behavior.copy_webp_formats,
-            only_smaller: behavior.copy_webp_only_smaller,
-        })
-        .filter(|webp| webp.formats.contains(&crate::utils::ext_of(&path)));
-    let options = ClipCopyOptions {
-        anonymize: behavior.anonymize_copy_name,
-        webp,
-    };
+fn resolve_clipboard_path(
+    path: String,
+    decoded: Option<&DynamicImage>,
+    settings: &ClipboardCopySettings,
+) -> CommandResult<String> {
+    let options = settings.options_for(&path);
     if !options.anonymize && options.webp.is_none() {
         return Ok(path);
     }
@@ -1552,14 +1574,17 @@ fn write_image_to_clipboard(
 /// messengers send the file itself. The name is anonymized as in [`copy_file_to_clipboard`].
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
+pub async fn copy_image_to_clipboard(
+    path: String,
+    settings: ClipboardCopySettings,
+) -> CommandResult<()> {
     crate::archive::ensure_ready(&path).await?;
 
     crate::blocking::spawn(move || -> CommandResult<()> {
         let img = decode_for_clipboard(&path)?;
         let profile =
             crate::commands::image::embedded_profile(&path).and_then(crate::icc::of_rgb_raster);
-        let file = resolve_clipboard_path(path, Some(&img))?;
+        let file = resolve_clipboard_path(path, Some(&img), &settings)?;
         write_image_to_clipboard(&img.into_rgba8(), profile, Some(&file)).map(drop)
     })
     .await?
@@ -1626,8 +1651,11 @@ pub fn clipboard_sequence() -> Option<u32> {
 /// tested for.
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
-    let _ = path;
+pub async fn copy_image_to_clipboard(
+    path: String,
+    settings: ClipboardCopySettings,
+) -> CommandResult<()> {
+    let _ = (path, settings);
     Err(CommandError::new(
         ErrorCode::ClipboardUnsupported,
         "Raster clipboard is implemented on Windows only",
@@ -1636,13 +1664,16 @@ pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
 
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub async fn copy_file_to_clipboard(path: String) -> CommandResult<()> {
+pub async fn copy_file_to_clipboard(
+    path: String,
+    settings: ClipboardCopySettings,
+) -> CommandResult<()> {
     crate::archive::ensure_ready(&path).await?;
 
     crate::blocking::spawn(move || -> CommandResult<()> {
         use clipboard_win::{Clipboard, Setter, formats};
 
-        let path = resolve_clipboard_path(path, None)?;
+        let path = resolve_clipboard_path(path, None, &settings)?;
 
         let _clip = Clipboard::new_attempts(10).context("Failed to open clipboard")?;
         formats::RawData(formats::CF_HDROP)
@@ -1676,16 +1707,13 @@ pub fn files_to_cut(paths: &[String], with_sidecars: bool) -> CommandResult<Vec<
 /// regardless of the copy settings, which would substitute a temporary copy.
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
+pub async fn cut_files_to_clipboard(paths: Vec<String>, with_sidecars: bool) -> CommandResult<()> {
     crate::blocking::spawn(move || -> CommandResult<()> {
         use clipboard_win::{Clipboard, formats, raw};
 
         /// `DROPEFFECT_MOVE` under `CFSTR_PREFERREDDROPEFFECT`: what makes a paste a move.
         const DROPEFFECT_MOVE: u32 = 2;
 
-        let with_sidecars = crate::commands::settings::load_settings_sync()
-            .behavior
-            .cut_with_sidecars;
         let files = files_to_cut(&paths, with_sidecars)?;
         if files.is_empty() {
             return Err("No files to cut".into());
@@ -1708,8 +1736,8 @@ pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
 /// Cutting relies on Explorer's move-on-paste convention, which exists on Windows only.
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
-    let _ = paths;
+pub async fn cut_files_to_clipboard(paths: Vec<String>, with_sidecars: bool) -> CommandResult<()> {
+    let _ = (paths, with_sidecars);
     Err(CommandError::new(
         ErrorCode::ClipboardUnsupported,
         "Cutting files to the clipboard is implemented on Windows only",
@@ -1718,15 +1746,21 @@ pub async fn cut_files_to_clipboard(paths: Vec<String>) -> CommandResult<()> {
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub async fn copy_file_to_clipboard(path: String) -> CommandResult<()> {
-    crate::blocking::spawn(move || copy_file_to_clipboard_sync(path))
+pub async fn copy_file_to_clipboard(
+    path: String,
+    settings: ClipboardCopySettings,
+) -> CommandResult<()> {
+    crate::blocking::spawn(move || copy_file_to_clipboard_sync(path, &settings))
         .await
         .context("Task join error")?
 }
 
 #[cfg(not(target_os = "windows"))]
-fn copy_file_to_clipboard_sync(path: String) -> CommandResult<()> {
-    let path = resolve_clipboard_path(path, None)?;
+fn copy_file_to_clipboard_sync(
+    path: String,
+    settings: &ClipboardCopySettings,
+) -> CommandResult<()> {
+    let path = resolve_clipboard_path(path, None, settings)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -3089,6 +3123,30 @@ mod tests {
         })
         .save(path)
         .expect("write noise png");
+    }
+
+    #[test]
+    fn the_copy_follows_the_settings_sent_with_the_command() {
+        let settings: ClipboardCopySettings = serde_json::from_value(serde_json::json!({
+            "anonymizeCopyName": true,
+            "copyFormat": "webp",
+            "copyWebpQuality": 75,
+            "copyWebpFormats": ["png"],
+            "copyWebpOnlySmaller": true,
+        }))
+        .expect("settings from the frontend");
+
+        let chosen = settings.options_for(r"D:\Photos\a.PNG");
+        let other = settings.options_for(r"D:\Photos\a.jpg");
+
+        assert!(chosen.anonymize);
+        assert!(
+            chosen
+                .webp
+                .is_some_and(|webp| webp.quality == 75 && webp.only_smaller)
+        );
+        assert!(other.anonymize);
+        assert!(other.webp.is_none(), "the format is not chosen");
     }
 
     #[test]

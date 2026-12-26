@@ -3,6 +3,7 @@ import { t } from '#lib/i18n/index.js';
 import { toast } from '#lib/stores/toast.svelte.js';
 import { errorText } from '#lib/errors.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
+import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { withFileName } from '#lib/paths.js';
 import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
 import {
@@ -12,6 +13,7 @@ import {
     cutFilesToClipboard,
     openInExplorer,
     openWithChooser,
+    type ClipboardCopySettings,
     type FileRevision
 } from '#lib/services/tauri/index.js';
 
@@ -25,9 +27,21 @@ async function announce(action: () => Promise<void>, successKey: string, failure
     }
 }
 
+function copySettings(): ClipboardCopySettings {
+    const { anonymizeCopyName, copyFormat, copyWebpQuality, copyWebpFormats, copyWebpOnlySmaller } =
+        settingsStore.state.behavior;
+    return {
+        anonymizeCopyName,
+        copyFormat,
+        copyWebpQuality,
+        copyWebpFormats: [...copyWebpFormats],
+        copyWebpOnlySmaller
+    };
+}
+
 export function copyImageWithToast(path: string): Promise<void> {
     return announce(
-        () => copyImageToClipboard(path),
+        () => copyImageToClipboard(path, copySettings()),
         'toast.copiedToClipboard',
         'toast.copyFailed'
     );
@@ -36,7 +50,7 @@ export function copyImageWithToast(path: string): Promise<void> {
 /** Copies a file reference to the clipboard, for pasting in Explorer. */
 export function copyFileWithToast(path: string): Promise<void> {
     return announce(
-        () => copyFileToClipboard(path),
+        () => copyFileToClipboard(path, copySettings()),
         'toast.copiedFileToClipboard',
         'toast.copyFailed'
     );
@@ -46,7 +60,7 @@ export function copyFileWithToast(path: string): Promise<void> {
 export async function cutFilesWithToast(paths: readonly string[]): Promise<void> {
     const translate = get(t);
     try {
-        await cutFilesToClipboard(paths);
+        await cutFilesToClipboard(paths, settingsStore.state.behavior.cutWithSidecars);
         toast.success(translate('toast.filesCut', { values: { count: paths.length } }));
     } catch (e) {
         toast.error(`${translate('toast.cutFailed')}: ${errorText(e)}`);
