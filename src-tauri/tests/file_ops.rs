@@ -3246,6 +3246,45 @@ async fn pixel_writes_over_a_file_whose_xmp_cannot_be_carried_are_refused() {
     }
 }
 
+#[tokio::test]
+async fn a_conversion_with_a_packet_too_large_to_read_back_is_refused() {
+    use rinva_lib::error::ErrorCode;
+    use rinva_lib::xmp::{self, Property, Value};
+
+    const SUBJECT: Property = Property {
+        qname: "dc:subject",
+        namespace: "http://purl.org/dc/elements/1.1/",
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.tif");
+    write_source(&source);
+    let keywords = (0..60_000)
+        .map(|index| format!("keyword {index}"))
+        .collect();
+    let packet = xmp::new_packet(&[(SUBJECT, Some(Value::Bag(keywords)))]);
+    assert!(packet.len() > 1024 * 1024);
+    std::fs::write(dir.path().join("photo.tif.xmp"), packet).expect("write sidecar");
+
+    for format in ["png", "jpg"] {
+        let dest = dir.path().join(format!("result.{format}"));
+        std::fs::write(&dest, b"previous").expect("write destination");
+
+        let error = convert_image_cancellable(
+            ConvertOptions {
+                format: format.to_string(),
+                ..convert_options(&source, &dest, ExistingDestination::Overwrite)
+            },
+            Default::default(),
+        )
+        .await
+        .expect_err("the packet would be lost to the readers");
+
+        assert_eq!(error.code(), ErrorCode::ExifWriteFailed, "{format}");
+        assert_eq!(std::fs::read(&dest).expect("read destination"), b"previous");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).expect("list dir").count(), 4);
+}
+
 /// The orientation tag is not carried over; it would rotate the rotated frame twice.
 #[tokio::test]
 async fn conversion_writes_the_visible_frame_with_its_profile() {

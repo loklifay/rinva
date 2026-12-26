@@ -1000,6 +1000,34 @@ async fn converting_an_animation_into_another_animated_format_keeps_its_timing()
     }
 }
 
+#[tokio::test]
+async fn an_apng_with_a_sidecar_too_large_to_embed_is_left_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("animation.png");
+    write_apng(&path, false);
+    let title = "Pier".repeat(300_000);
+    let packet = xmp::new_packet(&[(TITLE, Some(Value::LangAlt(title)))]);
+    std::fs::write(dir.path().join("animation.png.xmp"), packet).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let error = save_image_as(
+        text(&path),
+        text(&path),
+        ExistingDestination::Overwrite,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("the packet would be lost to the readers");
+
+    assert_eq!(error.code(), ErrorCode::ExifWriteFailed);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
 /// The decoder fails on the last frame, after the earlier ones were already written.
 #[tokio::test]
 async fn a_failure_on_a_late_frame_leaves_the_file_untouched() {

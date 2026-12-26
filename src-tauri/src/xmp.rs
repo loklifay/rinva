@@ -411,13 +411,14 @@ pub fn write_packet(edit: &FileEdit, packet: Option<&str>) -> CommandResult<()> 
     }
 }
 
-/// Encoded JPEG or PNG with the packet embedded; other containers are returned unchanged (see
-/// the module table).
+/// Encoded JPEG or PNG with the packet embedded. Other containers are returned unchanged (see
+/// the module table). Fails on a packet the readers would not accept back.
 pub(crate) fn embed_packet(
     format: image::ImageFormat,
     data: Vec<u8>,
     packet: &str,
 ) -> CommandResult<Vec<u8>> {
+    refuse_unreadable_size(format, packet)?;
     match format {
         image::ImageFormat::Jpeg => rewrite_in_memory(&data, Some(packet), jpeg::write_with_packet),
         image::ImageFormat::Png => rewrite_in_memory(&data, Some(packet), png::write_with_packet),
@@ -426,8 +427,12 @@ pub(crate) fn embed_packet(
 }
 
 /// The `iTXt` chunk [`embed_packet`] stores in a PNG, `None` for an empty packet.
-pub(crate) fn png_text_chunk(packet: &str) -> Option<::png::text_metadata::ITXtChunk> {
-    (!packet.is_empty()).then(|| ::png::text_metadata::ITXtChunk::new(png::KEYWORD_NAME, packet))
+pub(crate) fn png_text_chunk(
+    packet: &str,
+) -> CommandResult<Option<::png::text_metadata::ITXtChunk>> {
+    refuse_unreadable_size(image::ImageFormat::Png, packet)?;
+    let chunk = || ::png::text_metadata::ITXtChunk::new(png::KEYWORD_NAME, packet);
+    Ok((!packet.is_empty()).then(chunk))
 }
 
 /// Rewrites a container with a new packet (`None` removes it), streaming the source. `length` is
@@ -587,8 +592,13 @@ fn next_packet_from(
     let packet = patched_packet(existing.as_deref(), &edits)
         .map_err(|error| error.context(path))?
         .or_else(|| sidecar_shows_through(path).then(|| new_packet(&[])));
-    if let Some(packet) = &packet {
-        refuse_unreadable_size(path, packet)?;
+    let container = match ext_of(path).as_str() {
+        "jpg" | "jpeg" => Some(image::ImageFormat::Jpeg),
+        "png" => Some(image::ImageFormat::Png),
+        _ => None,
+    };
+    if let (Some(packet), Some(container)) = (&packet, container) {
+        refuse_unreadable_size(container, packet).map_err(|error| error.context(path))?;
     }
     Ok(packet)
 }
@@ -611,12 +621,12 @@ fn sidecar_for_edit(path: &str) -> CommandResult<Option<String>> {
     Ok(None)
 }
 
-/// Refuses an edit that outgrows what the readers accept: the packet would vanish from the
-/// application and could not be edited again.
-fn refuse_unreadable_size(path: &str, packet: &str) -> CommandResult<()> {
-    let readable = match ext_of(path).as_str() {
-        "jpg" | "jpeg" => jpeg::is_readable_size(packet)?,
-        "png" => packet.len() <= MAX_PACKET_BYTES,
+/// Refuses a packet that outgrows what the readers of a JPEG or PNG accept: it would vanish from
+/// the application and could not be edited again.
+fn refuse_unreadable_size(container: image::ImageFormat, packet: &str) -> CommandResult<()> {
+    let readable = match container {
+        image::ImageFormat::Jpeg => jpeg::is_readable_size(packet)?,
+        image::ImageFormat::Png => packet.len() <= MAX_PACKET_BYTES,
         _ => true,
     };
     if readable {
@@ -624,7 +634,7 @@ fn refuse_unreadable_size(path: &str, packet: &str) -> CommandResult<()> {
     }
     Err(CommandError::new(
         ErrorCode::ExifWriteFailed,
-        format!("The XMP packet of {path} would exceed {MAX_PACKET_BYTES} bytes"),
+        format!("The XMP packet would exceed {MAX_PACKET_BYTES} bytes"),
     ))
 }
 

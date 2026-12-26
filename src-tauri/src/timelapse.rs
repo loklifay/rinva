@@ -121,8 +121,9 @@ impl AnimationHeader {
         info.icc_profile = self.icc.map(Cow::Owned);
         info.exif_metadata = self.exif.map(Cow::Owned);
         info.pixel_dims = self.density;
-        info.utf8_text
-            .extend(self.xmp.as_deref().and_then(crate::xmp::png_text_chunk));
+        if let Some(packet) = self.xmp.as_deref() {
+            info.utf8_text.extend(crate::xmp::png_text_chunk(packet)?);
+        }
         let mut encoder = png::Encoder::with_info(writer, info)?;
         encoder.set_animated(frames, self.plays)?;
         encoder.set_compression(self.compression);
