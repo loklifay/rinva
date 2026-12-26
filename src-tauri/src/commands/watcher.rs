@@ -118,11 +118,15 @@ impl NetChange {
         self.foreign && (self.existed_before || self.exists_now)
     }
 
-    /// A folder that arrives brings files the watcher does not name. Paths that look like files
-    /// are checked only when they replaced something, as a check costs a file system access.
+    /// A folder that arrives brings files the watcher does not name.
+    fn arrived(&self) -> bool {
+        self.appeared && self.exists_now
+    }
+
+    /// An arrival whose kind is checked before it is reported. A new path named like an image is
+    /// reported at once and checked afterwards, as a check costs a file system access.
     fn may_be_new_branch(&self) -> bool {
-        self.appeared
-            && self.exists_now
+        self.arrived()
             && (self.existed_before
                 || !crate::utils::is_listable_extension(&crate::utils::ext_of(&self.path)))
     }
@@ -484,10 +488,17 @@ impl DebouncedEmitter {
                     .into_iter()
                     .filter(|change| gallery.may_have_shown(change))
                     .partition(|change| gallery.recursive && change.may_be_new_branch());
+                let named_like_images: Vec<PathBuf> = rest
+                    .iter()
+                    .filter(|change| gallery.recursive && change.arrived())
+                    .map(|change| change.path.clone())
+                    .collect();
                 self.emit_paths(DIRECTORY_EVENT, rest);
-                if !branches.is_empty() {
+                if !branches.is_empty() || !named_like_images.is_empty() {
                     let emitter = Arc::clone(self);
-                    tauri::async_runtime::spawn_blocking(move || emitter.emit_branches(branches));
+                    tauri::async_runtime::spawn_blocking(move || {
+                        emitter.emit_branches(branches, named_like_images);
+                    });
                 }
             }
             Target::LinkedFiles(_) => self.emit_paths(LINKED_FILES_EVENT, changes),
@@ -503,14 +514,19 @@ impl DebouncedEmitter {
     }
 
     /// The watcher names a folder that was moved in or replaced, not the files inside it, so all
-    /// of them count as changed.
-    fn emit_branches(self: &Arc<Self>, candidates: Vec<NetChange>) {
+    /// of them count as changed. The paths of `reported` were already published.
+    fn emit_branches(self: &Arc<Self>, candidates: Vec<NetChange>, reported: Vec<PathBuf>) {
         let (folders, files): (Vec<_>, Vec<_>) = candidates
             .into_iter()
             .partition(|change| change.path.is_dir());
         self.emit_paths(DIRECTORY_EVENT, files);
+        let folders: Vec<PathBuf> = folders
+            .into_iter()
+            .map(|change| change.path)
+            .chain(reported.into_iter().filter(|path| path.is_dir()))
+            .collect();
         if !folders.is_empty() {
-            self.emit_lost_in(folders.into_iter().map(|change| change.path).collect());
+            self.emit_lost_in(folders);
         }
     }
 
@@ -949,6 +965,41 @@ mod tests {
         );
         assert_ne!(current(&inside), inside_before);
         assert_eq!(current(&beside), beside_before);
+    }
+
+    #[test]
+    fn a_branch_named_like_an_image_that_returns_counts_its_files_as_changed() {
+        use crate::content_epochs::current;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let branch = dir.path().join("trip.jpg");
+        std::fs::create_dir(&branch).expect("create branch");
+        let inside = branch.join("a.png");
+        std::fs::write(&inside, b"inside").expect("write inside");
+        let (emitter, published) = emitter(Target::Directory(Gallery {
+            roots: vec![dir.path().to_path_buf()],
+            recursive: true,
+        }));
+        let inside_before = current(&inside);
+
+        let name = branch.to_string_lossy();
+        for kind in [
+            EventKind::Remove(RemoveKind::Any),
+            EventKind::Create(CreateKind::Any),
+        ] {
+            emitter.add(event(kind, &[&name]));
+            flush(&emitter);
+            assert_eq!(
+                next_event(&published),
+                (DIRECTORY_EVENT.to_string(), vec![branch.clone()])
+            );
+        }
+
+        assert_eq!(
+            next_event(&published),
+            (DIRECTORY_LOST_EVENT.to_string(), vec![branch])
+        );
+        assert_ne!(current(&inside), inside_before);
     }
 
     #[test]
