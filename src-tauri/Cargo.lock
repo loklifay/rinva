@@ -3925,6 +3925,7 @@ dependencies = [
  "little_exif",
  "md-5",
  "miniz_oxide 0.9.1",
+ "moxcms",
  "natord",
  "notify",
  "parking_lot",

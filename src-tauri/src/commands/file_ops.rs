@@ -1321,7 +1321,13 @@ fn clip_webp(
     } else {
         crate::pixel_source::encode_lossy_webp(image, options.quality, webpx::Unstoppable)
     };
+    let profile =
+        crate::commands::image::embedded_profile(path).and_then(crate::icc::of_rgb_raster);
     let webp = encoded
+        .and_then(|webp| match profile {
+            Some(profile) => webpx::embed_icc(&webp, &profile).context("Failed to embed profile"),
+            None => Ok(webp),
+        })
         .inspect_err(|error| tracing::warn!("clipboard WebP: cannot encode {path}: {error}"))
         .ok()?;
 
@@ -1466,28 +1472,62 @@ fn decode_for_clipboard(path: &str) -> CommandResult<DynamicImage> {
     Ok(image)
 }
 
+/// The raster in every clipboard representation. PNG carries the profile, the DIB formats are
+/// read as sRGB and get converted pixels.
+#[cfg(target_os = "windows")]
+struct ClipboardRaster {
+    png: Vec<u8>,
+    dibv5: Vec<u8>,
+    dib: Vec<u8>,
+}
+
+#[cfg(target_os = "windows")]
+impl ClipboardRaster {
+    fn new(rgba: &image::RgbaImage, profile: Option<Vec<u8>>) -> CommandResult<Self> {
+        use image::ImageEncoder;
+
+        let converted = profile.as_ref().and_then(|profile| {
+            let converted = crate::icc::to_srgb(rgba, profile);
+            if converted.is_none() {
+                tracing::warn!("clipboard DIB: the color profile cannot be applied");
+            }
+            converted
+        });
+        let srgb = converted.as_ref().unwrap_or(rgba);
+
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        if let Some(profile) = profile {
+            let _ = encoder.set_icc_profile(profile);
+        }
+        encoder
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| CommandError::from(e).context("Failed to encode clipboard PNG"))?;
+        Ok(Self {
+            png,
+            dibv5: cf_dibv5(srgb),
+            dib: cf_dib(srgb),
+        })
+    }
+}
+
 /// Puts the raster on the clipboard in three representations at once and, for a known file, a
 /// reference to it. Returns the clipboard sequence number. The caller has checked the size with
-/// [`ensure_fits_clipboard`].
+/// [`ensure_fits_clipboard`]. `profile` is the RGB profile of the pixels, sRGB without it.
 #[cfg(target_os = "windows")]
 fn write_image_to_clipboard(
     rgba: &image::RgbaImage,
+    profile: Option<Vec<u8>>,
     file: Option<&str>,
 ) -> CommandResult<Option<u32>> {
     use clipboard_win::{Clipboard, formats, raw};
 
-    let mut png = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::png::PngEncoder::new(&mut png),
-        rgba.as_raw(),
-        rgba.width(),
-        rgba.height(),
-        image::ExtendedColorType::Rgba8,
-    )
-    .map_err(|e| CommandError::from(e).context("Failed to encode clipboard PNG"))?;
-
-    let dibv5 = cf_dibv5(rgba);
-    let dib = cf_dib(rgba);
+    let ClipboardRaster { png, dibv5, dib } = ClipboardRaster::new(rgba, profile)?;
 
     let _clip = Clipboard::new_attempts(10).context("Failed to open clipboard")?;
     // `raw::set` clears the clipboard on every call and would erase earlier formats.
@@ -1517,8 +1557,10 @@ pub async fn copy_image_to_clipboard(path: String) -> CommandResult<()> {
 
     crate::blocking::spawn(move || -> CommandResult<()> {
         let img = decode_for_clipboard(&path)?;
+        let profile =
+            crate::commands::image::embedded_profile(&path).and_then(crate::icc::of_rgb_raster);
         let file = resolve_clipboard_path(path, Some(&img))?;
-        write_image_to_clipboard(&img.into_rgba8(), Some(&file)).map(drop)
+        write_image_to_clipboard(&img.into_rgba8(), profile, Some(&file)).map(drop)
     })
     .await?
 }
@@ -1536,7 +1578,7 @@ pub async fn copy_png_to_clipboard(request: tauri::ipc::Request<'_>) -> CommandR
     crate::blocking::spawn(move || -> CommandResult<Option<u32>> {
         let img = crate::utils::decode_bytes(&png).context("Failed to decode clipboard image")?;
         ensure_fits_clipboard(img.width(), img.height())?;
-        write_image_to_clipboard(&img.into_rgba8(), None)
+        write_image_to_clipboard(&img.into_rgba8(), None, None)
     })
     .await?
 }
@@ -3091,6 +3133,66 @@ mod tests {
         assert_eq!(copy.file_name(), Some("photo.webp".as_ref()));
         let decoded = image::open(&copy).expect("decode copy").into_rgba8();
         assert_eq!(decoded, pixels);
+    }
+
+    #[test]
+    fn webp_copy_keeps_the_profile_and_no_other_metadata() {
+        use image::{ImageDecoder, ImageEncoder};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("photo.png");
+        let profile = moxcms::ColorProfile::new_adobe_rgb()
+            .encode()
+            .expect("encode profile");
+        let mut encoder =
+            image::codecs::png::PngEncoder::new(std::fs::File::create(&src).expect("create png"));
+        encoder
+            .set_icc_profile(profile.clone())
+            .expect("set profile");
+        encoder
+            .set_exif_metadata(b"II*\0\x08\0\0\0\0\0\0\0\0\0".to_vec())
+            .expect("set exif");
+        encoder
+            .write_image(&[200, 100, 50, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .expect("write png");
+
+        let formats = ["png".to_string()];
+        let webp = clip_webp(&src, None, webp_options(100, &formats, false)).expect("copy");
+
+        let mut decoder =
+            image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(webp)).expect("decoder");
+        assert_eq!(decoder.icc_profile().expect("profile"), Some(profile));
+        assert_eq!(decoder.exif_metadata().expect("exif"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_clipboard_raster_keeps_its_profile_in_png_and_is_srgb_in_dib() {
+        use image::ImageDecoder;
+
+        let profile = moxcms::ColorProfile::new_adobe_rgb()
+            .encode()
+            .expect("encode profile");
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 255]));
+
+        let raster = ClipboardRaster::new(&pixels, Some(profile.clone())).expect("raster");
+
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&raster.png))
+            .expect("decoder");
+        assert_eq!(
+            decoder.icc_profile().expect("profile"),
+            Some(profile.clone())
+        );
+        assert_eq!(
+            crate::utils::decode_bytes(&raster.png)
+                .expect("decode png")
+                .into_rgba8(),
+            pixels
+        );
+        let srgb = crate::icc::to_srgb(&pixels, &profile).expect("convert");
+        assert_ne!(srgb, pixels);
+        assert_eq!(raster.dibv5, cf_dibv5(&srgb));
+        assert_eq!(raster.dib, cf_dib(&srgb));
     }
 
     #[test]

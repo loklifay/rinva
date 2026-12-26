@@ -1,4 +1,5 @@
-//! Embedded ICC profile: its name for file info and a copy of the file without it.
+//! Embedded ICC profile: its name for file info, a copy of the file without it and pixels
+//! converted from it to sRGB.
 //!
 //! The profile-free copy backs the "Apply embedded profile" switch, since the WebView cannot
 //! disable color management for a single image. Compressed data is not re-encoded.
@@ -53,6 +54,37 @@ pub fn description(profile: &[u8]) -> Option<String> {
 
     let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The profile, unless it describes another color space than the RGB of the raster it goes with:
+/// a CMYK or gray image is decoded to RGB, which its profile does not describe.
+pub(crate) fn of_rgb_raster(profile: Vec<u8>) -> Option<Vec<u8>> {
+    (profile.get(16..20) == Some(b"RGB ")).then_some(profile)
+}
+
+/// The pixels converted from an RGB `profile` to sRGB, with alpha as is. `None` if the profile
+/// cannot be used.
+pub(crate) fn to_srgb(image: &image::RgbaImage, profile: &[u8]) -> Option<image::RgbaImage> {
+    use moxcms::{ColorProfile, Layout, TransformOptions};
+    use rayon::prelude::*;
+
+    let source = ColorProfile::new_from_slice(profile).ok()?;
+    let transform = source
+        .create_transform_8bit(
+            Layout::Rgba,
+            &ColorProfile::new_srgb(),
+            Layout::Rgba,
+            TransformOptions::default(),
+        )
+        .ok()?;
+    let mut converted = image::RgbaImage::new(image.width(), image.height());
+    let row = (image.width() as usize * 4).max(1);
+    converted
+        .par_chunks_mut(row)
+        .zip(image.par_chunks(row))
+        .try_for_each(|(target, source)| transform.transform(source, target))
+        .ok()?;
+    Some(converted)
 }
 
 /// Byte ranges of the profile segments of a JPEG, walked up to the scan. Empty if there is no
@@ -313,6 +345,42 @@ mod tests {
         expected.extend_from_slice(&end);
         assert_eq!(strip_png(&expected), None);
         assert_eq!(strip_png(&file), Some(expected));
+    }
+
+    #[test]
+    fn adobe_rgb_pixels_become_srgb_and_keep_their_alpha() {
+        let profile = moxcms::ColorProfile::new_adobe_rgb()
+            .encode()
+            .expect("encode profile");
+        let source = image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 100, 50, 77]));
+
+        let converted = to_srgb(&source, &profile).expect("convert");
+
+        assert_eq!(converted.dimensions(), (3, 2));
+        for pixel in converted.pixels() {
+            let [color @ .., alpha] = pixel.0;
+            assert!(
+                color
+                    .iter()
+                    .zip([227, 100, 42])
+                    .all(|(a, b)| a.abs_diff(b) <= 1),
+                "{color:?}"
+            );
+            assert_eq!(alpha, 77);
+        }
+        assert_eq!(to_srgb(&source, b"not a profile"), None);
+    }
+
+    #[test]
+    fn only_an_rgb_profile_goes_with_an_rgb_raster() {
+        let rgb = moxcms::ColorProfile::new_srgb().encode().expect("encode");
+        let gray = moxcms::ColorProfile::new_gray_with_gamma(2.2)
+            .encode()
+            .expect("encode");
+
+        assert_eq!(of_rgb_raster(rgb.clone()), Some(rgb));
+        assert_eq!(of_rgb_raster(gray), None);
+        assert_eq!(of_rgb_raster(Vec::new()), None);
     }
 
     #[test]

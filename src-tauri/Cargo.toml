@@ -47,6 +47,7 @@ image = { version = "0.25", default-features = false, features = [
 webpx = { version = "0.4", features = ["animation", "icc"] }
 jxl-oxide = { version = "0.12", features = ["image"] }
 fast_image_resize = { version = "6", features = ["image"] }
+moxcms = "0.8"
 resvg = "0.51"
 kamadak-exif = "0.6.2"
 little_exif = "0.6"
