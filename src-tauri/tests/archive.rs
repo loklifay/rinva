@@ -3,6 +3,7 @@
 // Clippy treats only `#[test]` functions as test code, so helpers need an explicit allow.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use rinva_lib::commands::print::{PrintItem, PrintLayout, SHEET_PRINTER, preview_page};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -569,6 +570,69 @@ fn a_held_page_survives_the_sweep_after_its_archive_leaves_the_registry() {
             "a released page is swept like any other"
         );
     }
+}
+
+#[test]
+fn a_print_preview_shows_pages_evicted_while_its_sheet_was_unpacked() {
+    let page = png([200, 0, 0, 255]);
+    let fixture = fixture(
+        "book.cbz",
+        &[
+            ("001.png", page.clone()),
+            ("002.png", page.clone()),
+            ("003.png", page.clone()),
+        ],
+    );
+    let limit = rinva_lib::archive::CacheLimit {
+        bytes: page.len() as u64,
+        protected_for: std::time::Duration::ZERO,
+    };
+    let pages = rinva_lib::archive::open_with_limit(
+        &fixture.archive.to_string_lossy(),
+        &fixture.cache,
+        limit,
+    )
+    .expect("open archive");
+    for page in &pages {
+        rinva_lib::archive::ensure_ready_blocking(&page.path).expect("unpack page");
+    }
+    assert!(
+        !Path::new(&pages[0].path).exists(),
+        "the first page must be evicted by the later ones"
+    );
+
+    let items: Vec<PrintItem> = pages
+        .iter()
+        .map(|page| {
+            serde_json::from_value(serde_json::json!({ "path": page.path })).expect("print item")
+        })
+        .collect();
+    let preview =
+        preview_page(&items, &contact_sheet(), 200.0, 300.0, 0, SHEET_PRINTER).expect("preview");
+
+    assert_eq!(
+        preview
+            .cells
+            .iter()
+            .map(|cell| cell.item)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+}
+
+fn contact_sheet() -> PrintLayout {
+    serde_json::from_value(serde_json::json!({
+        "copies": 1,
+        "orientation": "portrait",
+        "scaleMode": "fit",
+        "customScale": 100.0,
+        "centerOnPage": true,
+        "margins": { "top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0 },
+        "rows": 2,
+        "columns": 2,
+        "caption": "fileName"
+    }))
+    .expect("print layout")
 }
 
 #[test]

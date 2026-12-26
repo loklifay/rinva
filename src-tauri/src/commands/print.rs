@@ -1650,7 +1650,8 @@ impl PreviewPlan {
         items.get(self.first_item()..=last).unwrap_or_default()
     }
 
-    /// An unreadable image leaves its cell empty; the print reports the failure.
+    /// An unreadable image leaves its cell empty. The print reports the failure. Archive pages are
+    /// unpacked here, and a failed unpack fails the sheet.
     fn lay_out(
         self,
         items: &[PrintItem],
@@ -1664,9 +1665,11 @@ impl PreviewPlan {
             .items(items)
             .iter()
             .map(|item| {
-                item_dimensions(item).map(|size| (size, caption_text(&item.path, layout.caption)))
+                let _page = crate::archive::hold_blocking(&item.path)?;
+                Ok(item_dimensions(item)
+                    .map(|size| (size, caption_text(&item.path, layout.caption))))
             })
-            .collect();
+            .collect::<CommandResult<_>>()?;
 
         let mut cells = Vec::with_capacity(self.slots.len());
         for (&frame, &index) in self.grid.cells.iter().zip(&self.slots) {
@@ -1726,12 +1729,11 @@ pub async fn preview_print_page(
     page: usize,
     dpi: Option<PrinterDpi>,
 ) -> CommandResult<PreviewPage> {
-    let plan = PreviewPlan::new(items.len(), &layout, paper_width, paper_height, page)?;
-    for item in plan.items(&items) {
-        crate::archive::ensure_ready(&item.path).await?;
-    }
     let dpi = dpi.unwrap_or(SHEET_PRINTER);
-    crate::blocking::spawn(move || plan.lay_out(&items, &layout, dpi)).await?
+    crate::blocking::spawn(move || {
+        preview_page(&items, &layout, paper_width, paper_height, page, dpi)
+    })
+    .await?
 }
 
 /// GDI lays out the sheet the driver confirms, `lp` gets pre-rendered sheets ([`sheets_pdf`]).
