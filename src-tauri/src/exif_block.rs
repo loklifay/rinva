@@ -225,7 +225,7 @@ impl ExifBlock {
     }
 
     /// Unlinks the thumbnail directory and zeroes it and the thumbnail, which is cut off at the
-    /// very end of the block.
+    /// very end of the block. Bytes the rest of the block uses too stay, unless it does not parse.
     pub(crate) fn drop_thumbnail(&mut self) -> Option<()> {
         let link = self.entries_end(self.main_directory()?)?;
         let thumbnail = self.offset_at(link)?;
@@ -233,6 +233,8 @@ impl ExifBlock {
         if thumbnail == 0 {
             return Some(());
         }
+        let mut kept = self.occupied().unwrap_or_default();
+        kept.sort_by_key(|range| range.start);
         let mut length = self.data.len();
         for (offsets, lengths) in [
             (
@@ -252,17 +254,16 @@ impl ExifBlock {
             for (start, size) in offsets.into_iter().zip(lengths) {
                 let end = start.saturating_add(size).min(self.data.len());
                 if start >= TIFF_HEADER_SIZE
-                    && let Some(bytes) = self.data.get_mut(start..end)
+                    && self.erase(start..end, &kept).is_some()
+                    && end == length
                 {
-                    bytes.fill(0);
-                    if end == length {
-                        length = start;
-                    }
+                    length = start;
                 }
             }
         }
-        self.erase_directory(thumbnail)?;
-        self.data.truncate(length);
+        self.erase_directory(thumbnail, &kept)?;
+        let last_kept = kept.iter().map(|range| range.end).max().unwrap_or(0);
+        self.data.truncate(length.max(last_kept));
         Some(())
     }
 
@@ -274,7 +275,7 @@ impl ExifBlock {
         let Some(pointer) = self.pointer_to(Directory::Gps)? else {
             return Some(());
         };
-        self.erase_directory(self.offset_at(pointer + 8)?)?;
+        self.erase_directory(self.offset_at(pointer + 8)?, &[])?;
         self.delete_entry(Directory::Main, main, pointer)
     }
 
@@ -396,20 +397,37 @@ impl ExifBlock {
         self.put(at, &self.u16_bytes(count))
     }
 
-    /// Zeroes the directory at offset `at` and the values its entries store outside.
-    fn erase_directory(&mut self, at: usize) -> Option<()> {
+    /// Zeroes `range` except for the bytes in `kept`, which is sorted by start. `None` if `range`
+    /// is not within the block.
+    fn erase(&mut self, range: Range<usize>, kept: &[Range<usize>]) -> Option<()> {
+        self.data.get(range.clone())?;
+        let mut at = range.start;
+        for kept in kept {
+            if at < kept.start.min(range.end) {
+                self.data.get_mut(at..kept.start.min(range.end))?.fill(0);
+            }
+            at = at.max(kept.end);
+        }
+        if at < range.end {
+            self.data.get_mut(at..range.end)?.fill(0);
+        }
+        Some(())
+    }
+
+    /// Zeroes the directory at offset `at` and the values its entries store outside, except for
+    /// the bytes in `kept`.
+    fn erase_directory(&mut self, at: usize, kept: &[Range<usize>]) -> Option<()> {
         let end = self.entries_end(at)?;
         for entry in (at + 2..end).step_by(ENTRY_SIZE) {
             let size = type_size(self.u16_at(entry + 2)?)?
                 .checked_mul(usize::try_from(self.u32_at(entry + 4)?).ok()?)?;
             if size > 4 {
                 let start = self.offset_at(entry + 8)?;
-                self.data.get_mut(start..start.checked_add(size)?)?.fill(0);
+                self.erase(start..start.checked_add(size)?, kept)?;
             }
         }
         let end = end.saturating_add(4).min(self.data.len());
-        self.data.get_mut(at..end)?.fill(0);
-        Some(())
+        self.erase(at..end, kept)
     }
 
     /// Zeroes a directory or value, or cuts it off at the end of the block. One that shares bytes
@@ -897,6 +915,38 @@ mod tests {
         assert_eq!(middle.len(), 64);
         assert!(middle[26..62].iter().all(|&byte| byte == 0));
         assert_eq!(middle[62..], [7, 7]);
+    }
+
+    #[test]
+    fn dropping_the_thumbnail_keeps_a_value_it_shares_with_the_photo() {
+        for little_endian in [true, false] {
+            let original = camera(little_endian);
+            let mut shared = original.clone();
+            // The thumbnail's own `Make` takes the place of its JPEG offset.
+            let make: [u8; ENTRY_SIZE] = original[10..10 + ENTRY_SIZE].try_into().expect("entry");
+            shared[186..186 + ENTRY_SIZE].copy_from_slice(&make);
+            let mut block = parsed(shared);
+
+            block.drop_thumbnail().expect("drop thumbnail");
+
+            assert_eq!(block.as_bytes()[..80], original[..80]);
+            assert_eq!(block.as_bytes()[86..184], original[86..184]);
+            assert!(block.as_bytes()[184..214].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn dropping_the_thumbnail_cuts_off_no_value_of_the_photo() {
+        let mut data = camera(true);
+        // The artist moves into the last bytes of the block, which the thumbnail also claims.
+        let artist = 8 + 2 + 4 * ENTRY_SIZE;
+        data[artist + 4..artist + 8].copy_from_slice(&5u32.to_le_bytes());
+        data[artist + 8..artist + 12].copy_from_slice(&215u32.to_le_bytes());
+        let mut block = parsed(data.clone());
+
+        block.drop_thumbnail().expect("drop thumbnail");
+
+        assert_eq!(block.as_bytes()[214..], [&[0], &data[215..220]].concat());
     }
 
     #[test]
