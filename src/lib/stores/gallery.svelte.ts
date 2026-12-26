@@ -640,8 +640,8 @@ function createGalleryStore() {
     }
 
     /**
-     * Vanished current files by path key, with the file shown in their place (`null` if none was
-     * left). The shown file never has an entry, so a chain of them ends.
+     * Vanished current files with the file shown in their place (`null` if none was left). Paths are
+     * exact: `A.jpg` may give way to `a.jpg`. The shown file never has an entry, so a chain ends.
      */
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by store operations
     const replacements = new Map<string, string | null>();
@@ -649,8 +649,33 @@ function createGalleryStore() {
     function replaceCurrent(vanished: string, index: number) {
         state.currentIndex = successorAt(index);
         const shown = state.images[state.currentIndex]?.path ?? null;
-        if (shown !== null) replacements.delete(pathKey(shown));
-        replacements.set(pathKey(vanished), shown);
+        if (shown !== null) replacements.delete(shown);
+        replacements.set(vanished, shown);
+    }
+
+    /** The file at the end of the chain that starts at `vanished`. */
+    function shownInsteadOf(vanished: string): string | null {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local set of one call
+        const visited = new Set([vanished]);
+        let shown = replacements.get(vanished) ?? null;
+        while (shown !== null && !visited.has(shown)) {
+            const next = replacements.get(shown);
+            if (next === undefined) break;
+            visited.add(shown);
+            shown = next;
+        }
+        return shown;
+    }
+
+    /** Matches the exact spelling, or the only entry that differs in case. */
+    function vanishedLookup(): (path: string) => string | null {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local index of one call
+        const byKey = new Map<string, string | null>();
+        for (const vanished of replacements.keys()) {
+            const key = pathKey(vanished);
+            byKey.set(key, byKey.has(key) ? null : vanished);
+        }
+        return (path) => (replacements.has(path) ? path : (byKey.get(pathKey(path)) ?? null));
     }
 
     /** Counts user moves, so a listing can tell a move from the position it started at. */
@@ -1752,16 +1777,15 @@ function createGalleryStore() {
          * browsing direction is kept.
          */
         returnToRestored(paths: readonly string[]) {
-            if (state.pendingPath !== null) return;
+            if (state.pendingPath !== null || replacements.size === 0) return;
+            const vanishedAs = vanishedLookup();
             for (const path of paths.toReversed()) {
-                let shown = replacements.get(pathKey(path));
-                if (shown === undefined) continue;
-                while (shown !== null && replacements.has(pathKey(shown))) {
-                    shown = replacements.get(pathKey(shown)) ?? null;
-                }
+                const vanished = vanishedAs(path);
+                if (vanished === null || !replacements.has(vanished)) continue;
+                const shown = shownInsteadOf(vanished);
                 const index = indexOfPath(state.images, path);
                 if (index < 0) continue;
-                replacements.delete(pathKey(path));
+                replacements.delete(vanished);
                 if (shown !== null && shown !== this.currentImage?.path) continue;
                 choose(index, browsingStep);
             }

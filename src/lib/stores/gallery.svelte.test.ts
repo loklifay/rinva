@@ -549,6 +549,46 @@ describe('galleryStore', () => {
 
                 expect(galleryStore.state.images.map((image) => image.name)).toContain('c.gif');
             });
+
+            it('is shown again after the file shown in its place changed the case of its name', async () => {
+                galleryStore.state.currentIndex = 4;
+                galleryStore.removeImage('C:\\test\\e.bmp');
+                const recased = { ...sampleImages[3], path: 'C:\\test\\D.webp', name: 'D.webp' };
+                await mockDisk([...sampleImages.slice(0, 3), recased]);
+                await galleryStore.syncDirectory(['C:\\test\\d.webp', 'C:\\test\\D.webp']);
+                expect(galleryStore.currentImage?.name).toBe('D.webp');
+                await mockDisk([...sampleImages.slice(0, 3), recased, sampleImages[4]]);
+                await galleryStore.syncOwnWrites(['C:\\test\\e.bmp']);
+
+                galleryStore.returnToRestored(['C:\\test\\e.bmp']);
+
+                expect(galleryStore.currentImage?.name).toBe('e.bmp');
+            });
+
+            it('is found under another spelling of its path', async () => {
+                galleryStore.state.currentIndex = 2;
+                galleryStore.removeImage('C:\\test\\c.gif');
+                await mockDisk(sampleImages);
+                await galleryStore.syncOwnWrites(['C:\\test\\c.gif']);
+
+                galleryStore.returnToRestored(['c:\\Test\\C.gif']);
+
+                expect(galleryStore.currentImage?.name).toBe('c.gif');
+            });
+
+            it('is told from a neighbour whose name differs only in case', async () => {
+                const upper = { ...sampleImages[0], path: 'C:\\test\\A.png', name: 'A.png' };
+                galleryStore.state.images = [upper, sampleImages[0], sampleImages[1]];
+                galleryStore.removeImage(upper.path);
+                expect(galleryStore.currentImage?.name).toBe('a.png');
+                galleryStore.removeImage(sampleImages[0].path);
+                await mockDisk([upper, sampleImages[0], sampleImages[1]]);
+                await galleryStore.syncDirectory();
+
+                galleryStore.returnToRestored([upper.path]);
+
+                expect(galleryStore.currentImage?.name).toBe('A.png');
+            });
         });
 
         it('no-op for non-existent path', () => {
