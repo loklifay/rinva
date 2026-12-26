@@ -2,6 +2,7 @@
 //! line to the owner and exits, so an installed and a portable copy run side by side.
 
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -25,14 +26,28 @@ pub struct MalformedRequest(&'static str);
 impl Request {
     /// The command line and working directory of this process.
     pub fn current() -> Self {
+        Self::new(
+            &std::env::current_dir().unwrap_or_default(),
+            std::env::args_os(),
+        )
+    }
+
+    /// Skips arguments that are not valid Unicode: paths are passed around as UTF-8 text.
+    pub fn new(cwd: &Path, args: impl IntoIterator<Item = OsString>) -> Self {
+        let mut args = args.into_iter();
+        let executable = args
+            .next()
+            .map(|executable| executable.to_string_lossy().into_owned());
+        let files = args.filter_map(|arg| {
+            arg.into_string()
+                .inspect_err(|arg| {
+                    tracing::warn!("skipped a launch argument that is not valid Unicode: {arg:?}");
+                })
+                .ok()
+        });
         Self {
-            cwd: std::env::current_dir()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            args: std::env::args_os()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            args: executable.into_iter().chain(files).collect(),
         }
     }
 

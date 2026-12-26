@@ -91,9 +91,10 @@ fn window_state_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init();
+    let launch = single_instance::Request::current();
     // Held until exit so the profile stays owned.
     let mut instance = match app_dirs::data_local_dir() {
-        Some(root) => match single_instance::claim(&root, &single_instance::Request::current()) {
+        Some(root) => match single_instance::claim(&root, &launch) {
             single_instance::Launch::Primary(instance) => instance,
             single_instance::Launch::Forwarded => return,
         },
@@ -278,10 +279,8 @@ pub fn run() {
         .setup(move |app| {
             // Debug and past the single-instance check, so a normal launch creates no log file.
             tracing::debug!("application storage: {}", app_dirs::describe());
-            let boot_files = open_requests::image_arguments(
-                &std::env::args().collect::<Vec<_>>(),
-                &std::env::current_dir().unwrap_or_default(),
-            );
+            let boot_files =
+                open_requests::image_arguments(&launch.args, std::path::Path::new(&launch.cwd));
             let boot_file = boot_files.first().cloned();
 
             let settings = commands::settings::load_settings_sync();

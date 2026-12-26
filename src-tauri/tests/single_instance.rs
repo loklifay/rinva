@@ -21,6 +21,22 @@ fn a_request_survives_encoding() {
     assert_eq!(Request::decode(&request.encode()), Ok(request));
 }
 
+#[cfg(windows)]
+#[test]
+fn an_argument_with_an_unpaired_surrogate_is_skipped() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let unpaired = std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x2e, 0x70, 0x6e, 0x67]);
+
+    let request = Request::new(
+        std::path::Path::new(r"C:\Фото"),
+        [unpaired.clone(), unpaired, "снимок.png".into()],
+    );
+
+    assert_eq!(request.cwd, r"C:\Фото");
+    assert_eq!(request.args, ["a\u{fffd}.png", "снимок.png"]);
+}
+
 #[test]
 fn every_truncated_or_extended_message_is_rejected() {
     let message = request("a.png").encode();
