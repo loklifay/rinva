@@ -288,6 +288,12 @@ impl RenderIdentity {
         Self::new("frame", path, format_args!("{frame}:{policy:?}"))
     }
 
+    /// The first frame of an animation held still, apart from [`RenderIdentity::frame`] of the
+    /// file, which the WebView plays.
+    fn held_first_frame(path: &str, policy: ProfilePolicy) -> Self {
+        Self::new("still", path, format_args!("{policy:?}"))
+    }
+
     fn transform(path: &str, transform: &ViewTransform, frame: u32, policy: ProfilePolicy) -> Self {
         let ViewTransform {
             rotation,
@@ -1170,8 +1176,14 @@ fn routed_image(
 ) -> CommandResult<ImageData> {
     ticket.interrupted()?;
     let named = ext_of(path);
-    let early =
-        (frame > 0 || !may_show_source(&named)).then(|| RenderIdentity::frame(path, frame, policy));
+    let identity = || {
+        if route == Some(FrameRoute::Page(0)) {
+            RenderIdentity::held_first_frame(path, policy)
+        } else {
+            RenderIdentity::frame(path, frame, policy)
+        }
+    };
+    let early = (frame > 0 || !may_show_source(&named)).then(identity);
     if let Some(ready) = early
         .as_ref()
         .and_then(|identity| ticket.reusable(identity))
@@ -1217,18 +1229,19 @@ fn routed_image(
         | FrameRoute::Recoded { .. } => named,
     };
 
-    let identity = early.unwrap_or_else(|| RenderIdentity::frame(path, frame, policy));
-    identity.ready_or_render(ticket, format, || {
-        let memory = ticket.admit(path, frame)?;
-        let image = route.decode(path, &ext, ticket.stop_token().as_ref())?;
-        ticket.interrupted()?;
-        Ok(Rendered {
-            image,
-            icc: policy.profile(path, &ext, frame),
-            memory,
-            downscaled: matches!(route, FrameRoute::Oversized { .. }),
+    early
+        .unwrap_or_else(identity)
+        .ready_or_render(ticket, format, || {
+            let memory = ticket.admit(path, frame)?;
+            let image = route.decode(path, &ext, ticket.stop_token().as_ref())?;
+            ticket.interrupted()?;
+            Ok(Rendered {
+                image,
+                icc: policy.profile(path, &ext, frame),
+                memory,
+                downscaled: matches!(route, FrameRoute::Oversized { .. }),
+            })
         })
-    })
 }
 
 /// Needs [`crate::windows_wic::decode_scaled`]; codecs without `IWICBitmapSourceTransform` (PNG)
@@ -3538,6 +3551,26 @@ mod tests {
         assert_eq!(route, FrameRoute::Page(0));
         let rendered = image::open(cached_path(&still.data)).expect("decode still");
         assert_eq!(rendered.to_rgba8().get_pixel(0, 0).0, [200, 0, 0, 255]);
+    }
+
+    #[test]
+    fn an_animation_under_a_foreign_name_plays_again_after_its_first_frame_was_held() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("animated.tif");
+        write_two_frame_gif(&path);
+        let file = path.to_str().expect("path to str");
+        let ticket = DecodeTicket::prepaid();
+
+        let route = FrameRoute::still(file, 0).expect("still route");
+        let still = load_image_routed(file, 0, ProfilePolicy::Apply, &ticket, Some(route))
+            .expect("still frame");
+        let held_again = load_image_routed(file, 0, ProfilePolicy::Apply, &ticket, Some(route))
+            .expect("still frame again");
+        let playing = load_image_with(file, 0, ProfilePolicy::Apply, &ticket).expect("play");
+
+        assert_eq!(held_again.data, still.data);
+        assert_eq!(playing.data, format!("asset:{file}"));
+        assert!(matches!(prefetch_step(file), PrefetchStep::Decode(..)));
     }
 
     /// A preview below the usable side is not shown, so its size must not set the decode budget.
