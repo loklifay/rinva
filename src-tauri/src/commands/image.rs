@@ -1716,13 +1716,19 @@ fn prefetch_step(path: &str) -> PrefetchStep {
     PrefetchStep::Decode(route, footprint)
 }
 
-/// Dimensions of `frame` as the viewer decodes it. A RAW may be developed from the sensor, while
-/// the gallery layout ([`crate::frame_geometry::read_source_dimensions`]) follows its preview.
+/// Dimensions of `frame` as the viewer decodes it. The gallery layout
+/// ([`crate::frame_geometry::read_source_dimensions`]) differs: it follows the preview of a RAW
+/// that may be developed from the sensor, and the logical size of an SVG.
 pub(crate) fn decoded_dimensions(path: &str, frame: u32) -> Option<(u32, u32)> {
     if frame > 0 {
-        crate::frames::frame_dimensions(path, frame)
-    } else if is_raw_format(&ext_of(path)) {
+        return crate::frames::frame_dimensions(path, frame);
+    }
+    let ext = ext_of(path);
+    if is_raw_format(&ext) {
         crate::pixel_source::raw_frame_dimensions(path)
+    } else if ext == "svg" {
+        let svg = ViewerSvg::read(path).ok()?;
+        Some((svg.width, svg.height))
     } else {
         crate::frame_geometry::read_source_dimensions(path)
     }
@@ -3653,6 +3659,7 @@ mod tests {
             ("fractional", "10.6", "5.4", (10, 5)),
             ("at_limit", "16384", "2", (MAX_IMAGE_DIMENSIONS, 2)),
             ("beyond_limit", "40000", "20", (MAX_IMAGE_DIMENSIONS, 8)),
+            ("below_a_pixel", "0.5", "20", (1, 20)),
         ] {
             let path = dir.path().join(format!("{name}.svg"));
             std::fs::write(
@@ -3669,6 +3676,7 @@ mod tests {
 
             assert_eq!((reported.width, reported.height), expected, "{name}");
             assert_eq!((frame.width(), frame.height()), expected, "{name}");
+            assert_eq!(decoded_dimensions(file, 0), Some(expected), "{name}");
         }
     }
 
