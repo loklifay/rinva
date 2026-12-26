@@ -29,8 +29,8 @@ const NEUQUANT_SAMPLE: i32 = 10;
 /// Colors in a GIF frame palette, excluding the transparent one.
 const GIF_COLORS: usize = 255;
 
-/// Browsers replace delays under 2 cs with 10 cs.
-const GIF_MIN_DELAY_CS: u64 = 2;
+/// Browsers replace delays under 20 ms with 100 ms.
+const GIF_MIN_DELAY_MS: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -54,7 +54,8 @@ enum Sink<W: Write> {
 }
 
 /// Converts millisecond delays to GIF centiseconds by rounding the running total, so the clip
-/// lasts as long as the sum of the delays sent and not one rounding error per frame longer.
+/// lasts as long as the sum of the delays sent and not one rounding error per frame longer. A
+/// delay below [`GIF_MIN_DELAY_MS`] counts as that long, so the frames after it keep theirs.
 #[derive(Default)]
 struct GifClock {
     elapsed_ms: u64,
@@ -63,11 +64,10 @@ struct GifClock {
 
 impl GifClock {
     fn delay(&mut self, delay_ms: u32) -> u16 {
-        self.elapsed_ms = self.elapsed_ms.saturating_add(u64::from(delay_ms));
+        let delay_ms = u64::from(delay_ms.max(GIF_MIN_DELAY_MS));
+        self.elapsed_ms = self.elapsed_ms.saturating_add(delay_ms);
         let target_cs = self.elapsed_ms.saturating_add(5) / 10;
-        let centiseconds = target_cs
-            .saturating_sub(self.written_cs)
-            .max(GIF_MIN_DELAY_CS);
+        let centiseconds = target_cs.saturating_sub(self.written_cs);
         let centiseconds = u16::try_from(centiseconds).unwrap_or(u16::MAX);
         self.written_cs = self.written_cs.saturating_add(u64::from(centiseconds));
         centiseconds

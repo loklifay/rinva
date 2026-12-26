@@ -199,6 +199,24 @@ fn gif_lasts_as_long_as_the_delays_sent() {
 }
 
 #[test]
+fn gif_lengthens_a_delay_too_short_for_browsers_and_no_other() {
+    let first = canvas([200, 40, 40, 255]);
+    let second = canvas([20, 20, 220, 255]);
+    let frames = [
+        (first.clone(), 10),
+        (second.clone(), 100),
+        (first.clone(), 0),
+        (second, 19),
+        (first, 100),
+    ];
+
+    let shown = played(TimelapseFormat::Gif, &encode(TimelapseFormat::Gif, &frames));
+
+    let delays: Vec<u32> = shown.iter().map(|(_, delay)| *delay).collect();
+    assert_eq!(delays, [20, 100, 20, 20, 100]);
+}
+
+#[test]
 fn gif_quantizes_a_frame_with_more_colors_than_its_palette() {
     let mut gradient = RgbaImage::new(WIDTH, HEIGHT);
     for (x, y, pixel) in gradient.enumerate_pixels_mut() {
