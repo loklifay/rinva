@@ -64,26 +64,4 @@ jobs:
 
       - run: pnpm build:svg-thumb
 
-      # Limits leave headroom over 19.5 MB for `rinva.exe` and 5.7 MB for the installer.
-      - name: Check artifact size
-        shell: pwsh
-        run: |
-          $limits = @{
-            'src-tauri/target/release/rinva.exe' = 24MB
-            'src-tauri/target/release/bundle/nsis/*.exe' = 8MB
-          }
-          $failed = $false
-          foreach ($pattern in $limits.Keys) {
-            $limit = $limits[$pattern]
-            foreach ($file in Get-ChildItem -Path $pattern) {
-              $size = [math]::Round($file.Length / 1MB, 2)
-              $cap = [math]::Round($limit / 1MB, 2)
-              if ($file.Length -gt $limit) {
-                Write-Output "::error::$($file.Name): $size MB exceeds the $cap MB limit"
-                $failed = $true
-              } else {
-                Write-Output "$($file.Name): $size MB (limit $cap MB)"
-              }
-            }
-          }
-          if ($failed) { exit 1 }
+      - run: node scripts/check-artifacts.js
