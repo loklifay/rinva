@@ -274,6 +274,17 @@ interface ImageState {
     fitMode: FitMode;
 }
 
+type ViewTransform = Readonly<
+    Pick<ImageState, 'rotation' | 'flipHorizontal' | 'flipVertical' | 'inverted'>
+>;
+
+const UPRIGHT: ViewTransform = {
+    rotation: 0,
+    flipHorizontal: false,
+    flipVertical: false,
+    inverted: false
+};
+
 function createImageStore() {
     const state = $state<ImageState>({
         path: null,
@@ -328,6 +339,8 @@ function createImageStore() {
     let shownRevision: FileRevision | null = null;
 
     let shownDownscaled = false;
+
+    let shownTransform = UPRIGHT;
 
     /** Files being written over with their shown view. */
     const beingWritten = new SvelteSet<string>();
@@ -432,8 +445,18 @@ function createImageStore() {
         return state.rotation !== 0 || state.flipHorizontal || state.flipVertical || state.inverted;
     }
 
-    function viewTransformKey(): string {
-        return `${state.rotation}:${state.flipHorizontal}:${state.flipVertical}:${state.inverted}`;
+    function requestedTransform(): ViewTransform {
+        const { rotation, flipHorizontal, flipVertical, inverted } = state;
+        return { rotation, flipHorizontal, flipVertical, inverted };
+    }
+
+    function isRequested(transform: ViewTransform): boolean {
+        return (
+            transform.rotation === state.rotation &&
+            transform.flipHorizontal === state.flipHorizontal &&
+            transform.flipVertical === state.flipVertical &&
+            transform.inverted === state.inverted
+        );
     }
 
     async function applyTransform() {
@@ -443,14 +466,15 @@ function createImageStore() {
         const load = loadToken;
         const token = ++transformToken;
         const requestId = beginViewRequest();
+        const transform = requestedTransform();
 
         try {
             const result = await transformImage(
                 path,
-                state.rotation,
-                state.flipHorizontal,
-                state.flipVertical,
-                state.inverted,
+                transform.rotation,
+                transform.flipHorizontal,
+                transform.flipVertical,
+                transform.inverted,
                 state.frameIndex,
                 state.colorManaged,
                 requestId
@@ -460,6 +484,7 @@ function createImageStore() {
 
             state.error = null;
             state.still = true;
+            shownTransform = transform;
             state.data = result.data;
             state.width = result.width;
             state.height = result.height;
@@ -484,7 +509,7 @@ function createImageStore() {
         if (!path) return;
         const { frameIndex, colorManaged, still } = target;
         const transformed = hasViewTransform();
-        const transform = viewTransformKey();
+        const transform = requestedTransform();
         const load = loadToken;
         const token = ++transformToken;
         targetToken = token;
@@ -494,10 +519,10 @@ function createImageStore() {
             const result = transformed
                 ? await transformImage(
                       path,
-                      state.rotation,
-                      state.flipHorizontal,
-                      state.flipVertical,
-                      state.inverted,
+                      transform.rotation,
+                      transform.flipHorizontal,
+                      transform.flipVertical,
+                      transform.inverted,
                       frameIndex,
                       colorManaged,
                       requestId
@@ -505,7 +530,7 @@ function createImageStore() {
                 : await loadImageFrame(path, frameIndex, colorManaged, requestId, still);
             endViewRequest(requestId);
             if (!isCurrent(path, load, token)) return;
-            if (viewTransformKey() !== transform) return await showTarget();
+            if (!isRequested(transform)) return await showTarget();
 
             targetToken = null;
             state.error = null;
@@ -516,6 +541,7 @@ function createImageStore() {
             state.frameIndex = frameIndex;
             state.colorManaged = colorManaged;
             state.still = still || transformed;
+            shownTransform = transform;
             state.data = result.data;
             state.width = result.width;
             state.height = result.height;
@@ -547,6 +573,7 @@ function createImageStore() {
         target = { ...target, still: originalStill };
         state.error = null;
         state.still = originalStill;
+        shownTransform = UPRIGHT;
         state.data = originalData;
         state.width = originalWidth;
         state.height = originalHeight;
@@ -618,6 +645,11 @@ function createImageStore() {
 
         get shownDownscaled(): boolean {
             return shownDownscaled;
+        },
+
+        /** Transform of the frame on screen. {@link state} holds the last requested one. */
+        get shownTransform(): ViewTransform {
+            return shownTransform;
         },
 
         isBeingWritten(path: string): boolean {
@@ -709,6 +741,7 @@ function createImageStore() {
                 shownFile = path;
                 shownRevision = result.revision ?? null;
                 shownDownscaled = result.downscaled ?? false;
+                shownTransform = UPRIGHT;
                 state.path = path;
                 state.data = result.data;
                 state.width = result.width;

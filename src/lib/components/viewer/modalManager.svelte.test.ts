@@ -36,7 +36,18 @@ vi.mock('#lib/stores/image.svelte.js', () => {
         inverted: false,
         frameIndex: 0
     });
-    return { imageStore: { state, shows: (path: string) => state.path === path } };
+    return {
+        imageStore: {
+            state,
+            shownTransform: {
+                rotation: 90,
+                flipHorizontal: false,
+                flipVertical: false,
+                inverted: false
+            },
+            shows: (path: string) => state.path === path
+        }
+    };
 });
 
 vi.mock('#lib/stores/designerSession.svelte.js', () => ({ designerSession: { source: null } }));
@@ -73,17 +84,31 @@ describe('print job', () => {
     function show(path: string) {
         (galleryStore.state as unknown as { current: string }).current = path;
         Object.assign(imageStore.state, { path, data: `blob:${path}`, rotation: 0 });
+        Object.assign(imageStore.shownTransform, { rotation: 0 });
         flushSync();
     }
 
-    it('stays the image the dialog was opened for when the viewer moves to another', async () => {
+    async function openPrint(printPaths: string[] = []) {
         instance = mount(ModalManager, {
             target: document.body,
-            props: { batchSelectedPaths: [], printPaths: [], onCloseDesigner: () => {} }
+            props: { batchSelectedPaths: [], printPaths, onCloseDesigner: () => {} }
         });
         overlayStore.set('print', true);
         flushSync();
         await vi.waitFor(() => expect(dialog).not.toBeNull());
+    }
+
+    it('is the frame on screen while the next turn is on its way', async () => {
+        imageStore.state.rotation = 180;
+
+        await openPrint();
+
+        expect(dialog?.items).toMatchObject([{ path: 'C:/a.png', rotation: 90 }]);
+        imageStore.state.rotation = 90;
+    });
+
+    it('stays the image the dialog was opened for when the viewer moves to another', async () => {
+        await openPrint();
 
         show('C:/b.png');
 

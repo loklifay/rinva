@@ -37,12 +37,13 @@
         if (!imageStore.shows(current.path)) {
             return { items: [{ path: current.path }], previewData: null, width: 0, height: 0 };
         }
+        const { rotation, flipHorizontal, flipVertical, inverted } = imageStore.shownTransform;
         const item = {
             path: current.path,
-            rotation: view.rotation,
-            flipHorizontal: view.flipHorizontal,
-            flipVertical: view.flipVertical,
-            invert: view.inverted,
+            rotation,
+            flipHorizontal,
+            flipVertical,
+            invert: inverted,
             frame: view.frameIndex
         };
         return {

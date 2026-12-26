@@ -721,6 +721,68 @@ describe('imageStore', () => {
             expect(imageStore.state.error).toBeNull();
         });
 
+        describe('the transform of the frame on screen', () => {
+            const upright = {
+                rotation: 0,
+                flipHorizontal: false,
+                flipVertical: false,
+                inverted: false
+            };
+
+            it('changes together with the pixels', async () => {
+                const reply = deferred<ReturnType<typeof frame>>();
+                mockTransformImage.mockReturnValueOnce(reply.promise);
+
+                const rotating = imageStore.rotate(90);
+                expect(imageStore.state.rotation).toBe(90);
+                expect(imageStore.shownTransform).toEqual(upright);
+
+                reply.resolve(frame('rotated'));
+                await rotating;
+                expect(imageStore.shownTransform).toEqual({ ...upright, rotation: 90 });
+
+                await imageStore.resetTransforms();
+                expect(imageStore.shownTransform).toEqual(upright);
+            });
+
+            it('stays when the new one fails', async () => {
+                mockTransformImage.mockResolvedValueOnce(frame('flipped'));
+                await imageStore.flipH();
+                mockTransformImage.mockRejectedValueOnce(new Error('decode failed'));
+
+                await imageStore.rotate(90);
+
+                expect(imageStore.shownTransform).toEqual({ ...upright, flipHorizontal: true });
+            });
+
+            it('arrives with a page requested for the turned view', async () => {
+                imageStore.state.frameCount = 3;
+                mockTransformImage.mockResolvedValueOnce(frame('rotated'));
+                await imageStore.rotate(90);
+                const page = deferred<ReturnType<typeof frame>>();
+                mockTransformImage.mockReturnValueOnce(page.promise);
+                mockTransformImage.mockResolvedValueOnce(frame('turned page 2'));
+
+                const turning = imageStore.setFrame(1);
+                await imageStore.rotate(90);
+                expect(imageStore.shownTransform).toEqual({ ...upright, rotation: 90 });
+                page.resolve(frame('page 2'));
+                await turning;
+
+                expect(imageStore.state.data).toBe('turned page 2');
+                expect(imageStore.shownTransform).toEqual({ ...upright, rotation: 180 });
+            });
+
+            it('is reset by another file', async () => {
+                mockTransformImage.mockResolvedValueOnce(frame('rotated'));
+                await imageStore.rotate(90);
+
+                await imageStore.load('C:\\other.png');
+
+                expect(imageStore.shownTransform).toEqual(upright);
+            });
+        });
+
         it('resetTransforms restores original data and dimensions', async () => {
             mockTransformImage.mockResolvedValue({ data: 'transformed', width: 600, height: 800 });
             await imageStore.rotate(90);
