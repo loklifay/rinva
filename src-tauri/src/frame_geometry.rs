@@ -54,7 +54,7 @@ impl SourceHeader {
         if ext == "jxl" {
             return Self {
                 color_type: None,
-                dimensions: jxl_dimensions(path),
+                dimensions: jxl_header(path).map(|decoder| decoder.dimensions()),
                 quarter_turn: false,
             };
         }
@@ -88,9 +88,7 @@ pub(crate) fn may_have_alpha(path: &str) -> bool {
     match ext.as_str() {
         "svg" => true,
         "gif" => crate::frames::gif_declares_transparency(path).unwrap_or(true),
-        "jxl" => jxl_oxide::JxlImage::builder()
-            .open(path)
-            .map_or(true, |image| image.pixel_format().has_alpha()),
+        "jxl" => jxl_header(path).is_none_or(|decoder| decoder.color_type().has_alpha()),
         _ if is_raw_format(&ext) => false,
         _ => SourceHeader::read(path, &ext)
             .color_type
@@ -104,10 +102,10 @@ fn svg_dimensions(path: &str) -> Option<(u32, u32)> {
     Some((size.width() as u32, size.height() as u32))
 }
 
-/// jxl-oxide parses the header lazily, so no pixels are decoded.
-fn jxl_dimensions(path: &str) -> Option<(u32, u32)> {
-    let image = jxl_oxide::JxlImage::builder().open(path).ok()?;
-    Some((image.width(), image.height()))
+/// Decoder that has read the file only as far as the image header. `JxlImage::open` would read all
+/// frames into memory.
+fn jxl_header(path: &str) -> Option<jxl_oxide::integration::JxlDecoder<std::fs::File>> {
+    jxl_oxide::integration::JxlDecoder::new(std::fs::File::open(path).ok()?).ok()
 }
 
 /// Dimensions of the embedded preview, not the sensor, since the thumbnail is made from the
@@ -166,6 +164,22 @@ mod tests {
             SourceHeader::read("Z:\\nope\\missing.png", "png").dimensions,
             None
         );
+    }
+
+    #[test]
+    fn a_jxl_header_does_not_depend_on_the_frames_after_it() {
+        /// The start of a 6×4 JPEG XL without alpha, encoded by libjxl.
+        const JXL_START: &[u8] = &[
+            0xFF, 0x0A, 0x18, 0x40, 0x10, 0x09, 0x08, 0x04, 0x01, 0x00, 0x54, 0x00, 0x4B, 0x18,
+            0x8B, 0x15,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jxl");
+        std::fs::write(&path, JXL_START).unwrap();
+        let path = path.to_str().unwrap();
+
+        assert_eq!(read_source_dimensions(path), Some((6, 4)));
+        assert!(!may_have_alpha(path));
     }
 
     #[test]
