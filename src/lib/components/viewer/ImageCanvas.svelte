@@ -105,6 +105,11 @@
         releaseWarmFrame();
     }
 
+    // A failed load creates no `<img>` whose events would settle the frame.
+    $effect(() => {
+        if (imageStore.state.error) releaseWarmFrame();
+    });
+
     let frameElement = $state<HTMLImageElement | null>(null);
     /** The displayed frame once loaded, for measuring already decoded pixels. */
     let loadedFrame = $derived(browserLoading ? null : frameElement);

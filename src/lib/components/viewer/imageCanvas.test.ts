@@ -35,12 +35,10 @@ vi.mock('#lib/i18n/index.js', () => ({
 
 vi.mock('#lib/services/tauri/index.js', async (original) => ({
     ...(await original<typeof import('#lib/services/tauri/index.js')>()),
-    loadImage: async (path: string) => ({
-        data: `asset:${path}`,
-        width: 2000,
-        height: 500,
-        format: 'jpg'
-    })
+    loadImage: async (path: string) => {
+        if (path.includes('unreadable')) throw new Error('decode failed');
+        return { data: `asset:${path}`, width: 2000, height: 500, format: 'jpg' };
+    }
 }));
 
 describe('image canvas', () => {
@@ -98,6 +96,15 @@ describe('image canvas', () => {
         window.__RINVA_WARM__ = new Image();
 
         frame().dispatchEvent(new Event('load'));
+
+        expect(window.__RINVA_WARM__).toBeUndefined();
+    });
+
+    it('the frame warmed at launch is released when its file fails to load', async () => {
+        window.__RINVA_WARM__ = new Image();
+
+        await imageStore.load('C:/photos/unreadable.png');
+        flushSync();
 
         expect(window.__RINVA_WARM__).toBeUndefined();
     });
