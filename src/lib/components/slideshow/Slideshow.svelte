@@ -155,13 +155,15 @@
 
         const done = loadSlide(entry).then((slide) => {
             prefetching = null;
-            const upcoming = upcomingEntry();
-            if (!destroyed && (entry === upcoming || entry === galleryStore.currentImage)) {
+            // {@link present} waits for the current slide and warms up the next one itself.
+            const awaited = entry === galleryStore.currentImage;
+            const upcoming = entry === upcomingEntry();
+            if (!destroyed && (upcoming || awaited)) {
                 prefetched = slide;
             } else {
                 discard(slide);
             }
-            if (entry !== upcoming) prefetchNext();
+            if (!upcoming && !awaited) prefetchNext();
         });
         prefetching = { entry, done };
     }

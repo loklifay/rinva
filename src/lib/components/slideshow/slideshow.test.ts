@@ -162,6 +162,22 @@ describe('slideshow', () => {
         expect(revoke).not.toHaveBeenCalledWith(`blob:${B}#2`);
     });
 
+    it('a step to a slide still being warmed up shows it without a second load', async () => {
+        const releaseSecond = hold(B);
+        render();
+        await shows(A);
+        await vi.waitFor(() => expect(loads).toEqual([A, B]));
+
+        press('ArrowRight');
+        releaseSecond();
+        await shows(B);
+        await settle();
+
+        expect(shownSlide()).toBe(`blob:${B}#2`);
+        expect(revoke).not.toHaveBeenCalledWith(`blob:${B}#2`);
+        expect(loads).toEqual([A, B, C]);
+    });
+
     it('every slide loaded during the show is released after it', async () => {
         render();
         await shows(A);
