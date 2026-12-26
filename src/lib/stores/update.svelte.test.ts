@@ -56,6 +56,15 @@ describe('updateStore', () => {
         });
     });
 
+    it('checks again after a failure', async () => {
+        check.mockRejectedValueOnce(new Error('timed out'));
+        check.mockResolvedValueOnce({ status: 'upToDate' });
+
+        await updateStore.check();
+
+        expect(await updateStore.check()).toEqual({ kind: 'upToDate' });
+    });
+
     it('does not start a second check on top of a running one', async () => {
         let release: ((value: { status: 'upToDate' }) => void) | undefined;
         check.mockReturnValue(

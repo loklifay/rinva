@@ -46,6 +46,15 @@ impl Drop for Installing<'_> {
 /// Minimum gap between progress events; downloads deliver thousands of chunks.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Longest silence of the server. A slow download has no overall limit.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn limit_waiting(client: reqwest::ClientBuilder, idle: Duration) -> reqwest::ClientBuilder {
+    client.connect_timeout(CONNECT_TIMEOUT).read_timeout(idle)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum UpdateCheck {
@@ -84,7 +93,11 @@ pub async fn check_for_update(
         return Ok(UpdateCheck::NotConfigured);
     }
 
-    let found = app.updater()?.check().await?;
+    let updater = app
+        .updater_builder()
+        .configure_client(|client| limit_waiting(client, IDLE_TIMEOUT))
+        .build()?;
+    let found = updater.check().await?;
 
     let Some(update) = found else {
         *pending.found.lock() = None;
@@ -176,6 +189,42 @@ pub async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn a_download_that_falls_silent_after_a_chunk_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.read(&mut [0; 1024]).expect("read request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nchunk")
+                .expect("write the first chunk");
+            let _ = finished.recv();
+        });
+        let idle = Duration::from_millis(200);
+        let client = limit_waiting(reqwest::Client::builder().no_proxy(), idle)
+            .build()
+            .expect("client");
+
+        let mut response = client
+            .get(format!("http://{address}/setup.exe"))
+            .send()
+            .await
+            .expect("headers");
+        let chunk = response.chunk().await.expect("the first chunk");
+        let silence = tokio::time::timeout(Duration::from_secs(10), response.chunk())
+            .await
+            .expect("the client must stop waiting");
+        drop(finish);
+        server.join().expect("server");
+
+        assert_eq!(chunk.as_deref(), Some(b"chunk".as_slice()));
+        let error = CommandError::from(silence.expect_err("silence is a failure"));
+        assert_eq!(error.code(), ErrorCode::NetworkTimeout);
+    }
 
     #[test]
     fn a_second_installation_waits_for_the_first_to_end() {
