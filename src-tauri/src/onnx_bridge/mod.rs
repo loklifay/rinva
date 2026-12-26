@@ -287,8 +287,8 @@ fn encode_png(image: &RgbaImage) -> CommandResult<Vec<u8>> {
     Ok(png.into_inner())
 }
 
-/// Runs `call` with the plugin's stop flag on a worker thread that holds [`FfiSlot`]. A result
-/// that arrives after the caller gave up goes to `release`.
+/// Runs `call` with the plugin's stop flag on a worker thread that holds [`FfiSlot`]. The flag
+/// is raised on cancellation and on timeout. A result after the timeout goes to `release`.
 fn call_plugin<R: Send + 'static>(
     cancel: &AtomicBool,
     timeout: std::time::Duration,
@@ -322,13 +322,13 @@ fn call_plugin<R: Send + 'static>(
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(Ordering::Relaxed) {
+                let expired = started.elapsed() >= timeout;
+                if expired || cancel.load(Ordering::Relaxed) {
                     stop_flag.store(1, Ordering::Relaxed);
                 }
-                if started.elapsed() >= timeout {
-                    // A native call cannot be interrupted: the thread and `FFI_BUSY` stay taken.
+                if expired {
                     tracing::error!(
-                        "ONNX inference timed out after {timeout:?}; FFI worker/slot stay busy until the native call returns"
+                        "ONNX inference timed out after {timeout:?}, the plugin was told to stop and stays busy until its call returns"
                     );
                     return Err(inference_timed_out());
                 }
@@ -543,6 +543,39 @@ mod tests {
             );
         }
         assert!(calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_timeout_tells_the_plugin_to_stop() {
+        let stopped = loop {
+            let (report, reported) = std::sync::mpsc::channel();
+            let result = call_plugin(
+                &AtomicBool::new(false),
+                CANCEL_POLL,
+                move |stop_flag| {
+                    // SAFETY: `call_plugin` keeps the flag alive for the whole call and accesses it
+                    // only atomically.
+                    let stop_flag = unsafe { AtomicU32::from_ptr(stop_flag.cast_mut()) };
+                    let started = std::time::Instant::now();
+                    while stop_flag.load(Ordering::Relaxed) == 0
+                        && started.elapsed() < CANCEL_POLL * 50
+                    {
+                        std::thread::sleep(CANCEL_POLL / 10);
+                    }
+                    let _ = report.send(stop_flag.load(Ordering::Relaxed) == 1);
+                },
+                |()| {},
+            );
+            assert_eq!(
+                result.err().map(|error| error.code()),
+                Some(ErrorCode::ProcessingTimeout)
+            );
+            // Another test may hold the slot past the timeout, then the plugin is not called.
+            if let Ok(stopped) = reported.recv() {
+                break stopped;
+            }
+        };
+        assert!(stopped, "the plugin must see the stop flag");
     }
 
     /// Hands a buffer out the way the plugin does.
