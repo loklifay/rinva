@@ -591,6 +591,55 @@ describe('galleryStore', () => {
             });
         });
 
+        it.each([
+            [
+                'deleted in the app',
+                async (path: string) => {
+                    await mockDisk(sampleImages);
+                    galleryStore.removeImage(path);
+                }
+            ],
+            [
+                'found missing by a full reconcile',
+                async (path: string) => {
+                    await mockDisk(sampleImages.filter((image) => image.path !== path));
+                    await galleryStore.syncDirectory();
+                }
+            ],
+            [
+                'found missing by a targeted reconcile',
+                async (path: string) => {
+                    await mockDisk(sampleImages.filter((image) => image.path !== path));
+                    await galleryStore.syncDirectory([path]);
+                }
+            ]
+        ])(
+            'nothing cached of a file %s is left for a new file of that name',
+            async (_way, remove) => {
+                const cache = await import('#lib/services/thumbnail-cache.js');
+                const tauri = await import('#lib/services/tauri/index.js');
+                const { galleryCache } = await import('./galleryCache.svelte');
+                const { imageStore } = await import('./image.svelte');
+                const { marksStore } = await import('./marks.svelte');
+                const path = 'C:\\test\\b.jpg';
+                const invalidateCache = vi.spyOn(imageStore, 'invalidateCache');
+                galleryCache.deliver(path, 'blob:old', 256);
+                vi.mocked(tauri.getMarks).mockResolvedValueOnce({ rating: 3, label: null });
+                await marksStore.ensure(path);
+                vi.mocked(tauri.getMarks).mockClear();
+                vi.mocked(cache.removeFromThumbnailCache).mockClear();
+
+                await remove(path);
+
+                expect(galleryStore.state.images.map((image) => image.path)).not.toContain(path);
+                expect(cache.removeFromThumbnailCache).toHaveBeenCalledWith(path);
+                expect(galleryCache.thumbnails.has(path)).toBe(false);
+                expect(invalidateCache).toHaveBeenCalledWith(path);
+                expect(marksStore.of(path).rating).toBe(0);
+                expect(tauri.getMarks).not.toHaveBeenCalled();
+            }
+        );
+
         it('no-op for non-existent path', () => {
             galleryStore.removeImage('C:\\nonexistent.png');
             expect(galleryStore.state.images.length).toBe(5);

@@ -127,16 +127,24 @@ class GalleryCache {
         return this.thumbnails.has(path) && this.#sizeOf.get(path) === size;
     }
 
+    #dropThumbnail(path: string): void {
+        const entry = this.thumbnails.get(path);
+        if (entry) releaseThumbUrl(entry.data);
+        this.thumbnails.delete(path);
+        this.#sizeOf.delete(path);
+    }
+
+    forget(path: string): void {
+        this.markStale(path);
+        this.#dropThumbnail(path);
+    }
+
     /** Evicts the earliest delivered thumbnails, skipping `keep`. */
     capThumbnails(keep: ReadonlySet<string>, limit: number): void {
         if (this.thumbnails.size <= limit) return;
         for (const path of this.thumbnails.keys()) {
             if (this.thumbnails.size <= limit) break;
-            if (keep.has(path)) continue;
-            const entry = this.thumbnails.get(path);
-            if (entry) releaseThumbUrl(entry.data);
-            this.thumbnails.delete(path);
-            this.#sizeOf.delete(path);
+            if (!keep.has(path)) this.#dropThumbnail(path);
         }
     }
 }

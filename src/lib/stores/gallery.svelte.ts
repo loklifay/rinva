@@ -377,16 +377,27 @@ function sameOrderKeys(a: ImageEntry, b: ImageEntry): boolean {
 /**
  * In-memory copies only; the backend rekeys the disk thumbnail cache before reporting the edit.
  */
-function dropStaleCaches(path: string, change: 'changed' | 'removed') {
-    dropStalePixels(path, change);
+function dropStaleCaches(path: string) {
+    dropStalePixels(path);
     dropStaleMetadata(path);
 }
 
-function dropStalePixels(path: string, change: 'changed' | 'removed') {
+function dropStalePixels(path: string) {
     invalidateThumbnails(path);
     galleryCache.markStale(path);
-    if (change === 'changed') imageStore.contentChanged(path);
-    else imageStore.invalidateCache(path);
+    imageStore.contentChanged(path);
+}
+
+/** Nothing about a file that left the list may be taken for a new file under its name. */
+function dropRemoved(paths: ReadonlySet<string>) {
+    if (paths.size === 0) return;
+    for (const path of paths) {
+        invalidateThumbnails(path);
+        galleryCache.forget(path);
+        imageStore.invalidateCache(path);
+    }
+    captureDatesStore.forget(paths);
+    marksStore.forget(paths);
 }
 
 /**
@@ -843,14 +854,12 @@ function createGalleryStore() {
         });
 
         const freshPaths = new Set(merged.map((img) => img.path));
-        for (const path of previous.keys()) {
-            if (!freshPaths.has(path)) dropStaleCaches(path, 'removed');
-        }
+        dropRemoved(new Set([...previous.keys()].filter((path) => !freshPaths.has(path))));
         if (lost !== null) {
-            for (const path of changed) dropStalePixels(path, 'changed');
+            for (const path of changed) dropStalePixels(path);
             dropLostMetadata(changed);
         } else {
-            for (const path of changed) dropStaleCaches(path, 'changed');
+            for (const path of changed) dropStaleCaches(path);
         }
         for (const path of relabelled) dropStaleMetadata(path);
 
@@ -953,16 +962,16 @@ function createGalleryStore() {
                 if (entry) added.push(entry);
             } else if (!entry) {
                 removed.add(old);
-                dropStaleCaches(old.path, 'removed');
             } else {
                 const revision = revisionOf(old, entry, reportedKeys, touchesMetadata);
                 if (revision === 'same') continue;
                 replaced.set(old, entry);
-                if (revision === 'rewritten') dropStaleCaches(entry.path, 'changed');
+                if (revision === 'rewritten') dropStaleCaches(entry.path);
                 else if (revision === 'relabelled') dropStaleMetadata(entry.path);
             }
         }
         if (removed.size === 0 && replaced.size === 0 && added.length === 0) return true;
+        dropRemoved(new Set([...removed].map((image) => image.path)));
 
         const kept: ImageEntry[] = [];
         const moved = [...added];
@@ -1800,6 +1809,7 @@ function createGalleryStore() {
             const previous = state.images;
             const kept = previous.filter((image) => !paths.has(image.path));
             if (kept.length === previous.length) return;
+            dropRemoved(paths);
 
             const current = previous[state.currentIndex];
             let keptBefore = 0;

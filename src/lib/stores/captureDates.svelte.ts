@@ -129,6 +129,15 @@ function createCaptureDatesStore() {
             if (users.size > 0 && !running) void run(generation);
         },
 
+        /** Files that left the folder. A new file under one of the names is read as unknown. */
+        forget(paths: Iterable<string>) {
+            const reading = new Set(inFlight);
+            for (const path of paths) {
+                entries.delete(path);
+                if (reading.has(path)) stale.add(path);
+            }
+        },
+
         /** The pass stops once no user needs it. Read dates are kept. */
         stop(user: CaptureDateUser) {
             if (!users.delete(user) || users.size > 0) return;
