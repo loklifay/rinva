@@ -271,6 +271,10 @@
         if (currentImage) imageStore.load(currentImage.path);
     }
 
+    function turn(change: () => void) {
+        if (viewerFile() !== null) change();
+    }
+
     const shortcutHandlers: ShortcutHandlers = {
         next: () => browse(() => galleryStore.next(settingsStore.state.behavior.loopGallery)),
         prev: () => browse(() => galleryStore.prev(settingsStore.state.behavior.loopGallery)),
@@ -290,10 +294,10 @@
         zoomReset: () => imageStore.resetZoom(),
         zoomActual: () => imageStore.zoomToActualSize(),
         fitMode: cycleFitMode,
-        rotateRight: () => imageStore.rotate(90),
-        rotateLeft: () => imageStore.rotate(-90),
-        flipHorizontal: () => imageStore.flipH(),
-        flipVertical: () => imageStore.flipV(),
+        rotateRight: () => turn(() => imageStore.rotate(90)),
+        rotateLeft: () => turn(() => imageStore.rotate(-90)),
+        flipHorizontal: () => turn(() => imageStore.flipH()),
+        flipVertical: () => turn(() => imageStore.flipV()),
         saveAs: handleSaveAs,
         copy: handleCopy,
         copyAsFile: handleCopyAsFile,

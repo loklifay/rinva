@@ -7,6 +7,7 @@ import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { marksStore } from '#lib/stores/marks.svelte.js';
 import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
+import { imageStore } from '#lib/stores/image.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import type { ImageEntry } from '#lib/types/index.js';
 
@@ -525,5 +526,23 @@ describe('acting on one file from the gallery with the key', () => {
         press(keys);
 
         expect(fileActions).toEqual([]);
+    });
+
+    it('the hidden viewer file is not turned', () => {
+        const rotate = vi.spyOn(imageStore, 'rotate').mockResolvedValue();
+        const flip = vi.spyOn(imageStore, 'flipH').mockResolvedValue();
+        const turn = () => {
+            press({ key: 'r', code: 'KeyR' });
+            press({ key: 'h', code: 'KeyH' });
+        };
+
+        turn();
+        expect(rotate).not.toHaveBeenCalled();
+        expect(flip).not.toHaveBeenCalled();
+
+        settingsStore.state.viewMode = 'viewer';
+        turn();
+        expect(rotate).toHaveBeenCalledOnce();
+        expect(flip).toHaveBeenCalledOnce();
     });
 });
