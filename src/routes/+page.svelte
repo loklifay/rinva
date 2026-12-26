@@ -880,6 +880,9 @@
                         printPaths = paths;
                         showLayer('print');
                     }}
+                    onRename={(path) => {
+                        if (galleryStore.goToPath(path)) startRename();
+                    }}
                 />
             </div>
         {/if}

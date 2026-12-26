@@ -2,10 +2,12 @@ import { describe, it, expect, afterAll, beforeEach, afterEach, vi } from 'vites
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 import GalleryView from './GalleryView.svelte';
+import KeyboardManager from '../viewer/KeyboardManager.svelte';
 import { contextMenuStore } from '#lib/stores/contextMenu.svelte.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { marksStore } from '#lib/stores/marks.svelte.js';
 import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
+import { settingsStore } from '#lib/stores/settings.svelte.js';
 import type { ImageEntry } from '#lib/types/index.js';
 
 vi.hoisted(() => {
@@ -47,6 +49,20 @@ vi.mock('#lib/services/trash.js', () => ({
 
 const confirmed = vi.fn(() => Promise.resolve(true));
 vi.mock('#lib/stores/confirm.svelte.js', () => ({ confirm: () => confirmed() }));
+
+const fileActions: [string, string][] = [];
+vi.mock('#lib/services/file-actions.js', async (original) => {
+    const record = (name: string) => async (path: string) => {
+        fileActions.push([name, path]);
+    };
+    return {
+        ...(await original<typeof import('#lib/services/file-actions.js')>()),
+        copyImageWithToast: record('copy'),
+        copyFileWithToast: record('copyAsFile'),
+        copyPathWithToast: record('copyPath'),
+        revealInExplorerReporting: record('openInExplorer')
+    };
+});
 
 function entry(path: string): ImageEntry {
     return {
@@ -441,5 +457,73 @@ describe('printing from the gallery with the key', () => {
         press({ key: 'p', code: 'KeyP', ctrlKey: true });
 
         expect(printed).not.toHaveBeenCalled();
+    });
+});
+
+/** The viewer listens to the same shortcuts and must not act on its own file, `a.jpg`. */
+describe('acting on one file from the gallery with the key', () => {
+    let instances: Record<string, unknown>[] = [];
+    let target: HTMLElement;
+    const { viewMode } = settingsStore.state;
+
+    beforeEach(() => {
+        fileActions.length = 0;
+        settingsStore.state.viewMode = 'gallery';
+        target = document.createElement('div');
+        document.body.append(target);
+        galleryStore.state.images = PATHS.map(entry);
+        galleryStore.state.currentIndex = 0;
+        instances = [
+            mount(KeyboardManager, {
+                target,
+                props: {
+                    onRename: () => fileActions.push(['viewer rename', '']),
+                    onFileOperationProgress: () => {}
+                } as never
+            }),
+            mount(GalleryView, {
+                target,
+                props: { onRename: (path: string) => fileActions.push(['rename', path]) }
+            })
+        ];
+        flushSync();
+    });
+
+    afterEach(() => {
+        for (const instance of instances) unmount(instance);
+        settingsStore.state.viewMode = viewMode;
+        document.body.innerHTML = '';
+        galleryStore.state.images = [];
+        galleryCache.clear();
+    });
+
+    function press(init: KeyboardEventInit, on: EventTarget = window) {
+        on.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...init }));
+        flushSync();
+    }
+
+    const SHORTCUTS: [string, KeyboardEventInit][] = [
+        ['copy', { key: 'c', code: 'KeyC', ctrlKey: true }],
+        ['copyAsFile', { key: 'c', code: 'KeyC', ctrlKey: true, altKey: true }],
+        ['copyPath', { key: 'c', code: 'KeyC', ctrlKey: true, shiftKey: true }],
+        ['openInExplorer', { key: 'e', code: 'KeyE', ctrlKey: true, shiftKey: true }],
+        ['rename', { key: 'F2', code: 'F2' }]
+    ];
+
+    it.each(SHORTCUTS)('%s takes the focused file', (action, keys) => {
+        const grid = target.querySelector('.gallery-view') ?? window;
+        press({ key: 'Home' }, grid);
+        press({ key: 'End' }, grid);
+        press(keys);
+
+        expect(fileActions).toEqual([[action, 'C:/photos/c.jpg']]);
+    });
+
+    it.each(SHORTCUTS)('%s takes no file of several or of none', (_action, keys) => {
+        press(keys);
+        press({ key: 'a', code: 'KeyA', ctrlKey: true });
+        press(keys);
+
+        expect(fileActions).toEqual([]);
     });
 });

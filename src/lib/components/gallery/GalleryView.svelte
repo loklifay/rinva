@@ -10,7 +10,17 @@
     import { requestActionBatch } from '#lib/services/action-batch.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import { BatchRun } from '#lib/services/batch-run.svelte.js';
-    import { isKeyboardBusy, resolveShortcutAction } from '#lib/services/keyboard/shortcuts.js';
+    import {
+        copyFileWithToast,
+        copyImageWithToast,
+        copyPathWithToast,
+        revealInExplorerReporting
+    } from '#lib/services/file-actions.js';
+    import {
+        isKeyboardBusy,
+        resolveShortcutAction,
+        type ShortcutAction
+    } from '#lib/services/keyboard/shortcuts.js';
     import { t } from '#lib/i18n/index.js';
     import { confirm } from '#lib/stores/confirm.svelte.js';
     import GalleryGrid from './GalleryGrid.svelte';
@@ -66,6 +76,7 @@
         onBatchMetadata?: (paths: string[]) => void;
         onBatchDate?: (paths: string[]) => void;
         onBatchPrint?: (paths: string[]) => void;
+        onRename?: (path: string) => void;
     }
 
     let {
@@ -80,7 +91,8 @@
         onBatchRename,
         onBatchMetadata,
         onBatchDate,
-        onBatchPrint
+        onBatchPrint,
+        onRename
     }: Props = $props();
 
     let searchQuery = $state('');
@@ -388,7 +400,6 @@
         contextMenuStore.close();
     }
 
-    /** An open layer owns the keys; the gallery closes its own layers topmost first. */
     /** Pages follow the gallery order. */
     function printPaths(paths: Iterable<string>) {
         const targets = new Set(paths);
@@ -398,6 +409,21 @@
         if (ordered.length > 0) onBatchPrint?.(ordered);
     }
 
+    const singleFileActions: Partial<Record<ShortcutAction, (path: string) => void>> = {
+        copy: (path) => void copyImageWithToast(path),
+        copyAsFile: (path) => void copyFileWithToast(path),
+        copyPath: (path) => void copyPathWithToast(path),
+        openInExplorer: (path) => void revealInExplorerReporting(path),
+        rename: renameFile
+    };
+
+    /** The name is edited in the details panel, which shows only images. */
+    function renameFile(path: string) {
+        const image = galleryStore.state.images.find((listed) => listed.path === path);
+        if (image && !image.isArchive && !galleryStore.readOnly) onRename?.(path);
+    }
+
+    /** An open layer owns the keys; the gallery closes its own layers topmost first. */
     function handleKeyDown(e: KeyboardEvent) {
         const top = overlayStore.top;
         if (top) {
@@ -413,15 +439,24 @@
             return;
         }
 
-        if (!isKeyboardBusy(e) && resolveShortcutAction(e) === 'delete') {
+        const action = isKeyboardBusy(e) ? null : resolveShortcutAction(e);
+        if (action === 'delete') {
             e.preventDefault();
             void deletePaths(gridRef?.keyboardTargets() ?? []);
             return;
         }
 
-        if (!isKeyboardBusy(e) && resolveShortcutAction(e) === 'print') {
+        if (action === 'print') {
             e.preventDefault();
             printPaths(gridRef?.keyboardTargets() ?? []);
+            return;
+        }
+
+        const actOnFile = action && singleFileActions[action];
+        if (actOnFile) {
+            e.preventDefault();
+            const targets = gridRef?.keyboardTargets() ?? [];
+            if (targets.length === 1) actOnFile(targets[0]);
             return;
         }
 

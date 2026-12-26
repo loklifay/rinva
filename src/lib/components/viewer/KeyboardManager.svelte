@@ -162,14 +162,20 @@
         }
     }
 
+    /** The viewer file, or `null` in the gallery, which handles the shortcut itself. */
+    function viewerFile(): string | null {
+        if (settingsStore.state.viewMode === 'gallery') return null;
+        return galleryStore.currentImage?.path ?? null;
+    }
+
     /** Busy indicator; putting a large frame's raster on the clipboard takes seconds. */
     async function copyCurrent(copy: (path: string) => Promise<void>): Promise<void> {
-        const currentImage = galleryStore.currentImage;
-        if (!currentImage) return;
+        const path = viewerFile();
+        if (path === null) return;
 
         onFileOperationProgress(true);
         try {
-            await copy(currentImage.path);
+            await copy(path);
         } finally {
             onFileOperationProgress(false);
         }
@@ -190,32 +196,24 @@
         await copyCurrent(copyFileWithToast);
     }
 
-    /**
-     * In the gallery the gallery handles the shortcut itself, by selection and not by the viewer
-     * file, which is not visible there.
-     */
     async function handleDelete() {
         if (settingsStore.state.viewMode === 'gallery') return;
         await onDelete();
     }
 
-    /** Same rule as [`handleDelete`]. */
     async function handleCutFile() {
-        if (settingsStore.state.viewMode === 'gallery' || galleryStore.readOnly) return;
-        const currentImage = galleryStore.currentImage;
-        if (currentImage) await cutFilesWithToast([currentImage.path]);
+        const path = viewerFile();
+        if (path !== null && !galleryStore.readOnly) await cutFilesWithToast([path]);
     }
 
-    /** Same rule as [`handleDelete`]. */
     async function handleDuplicate() {
-        if (settingsStore.state.viewMode === 'gallery' || galleryStore.readOnly) return;
-        const currentImage = galleryStore.currentImage;
-        if (currentImage) await duplicateFiles([currentImage.path]);
+        const path = viewerFile();
+        if (path !== null && !galleryStore.readOnly) await duplicateFiles([path]);
     }
 
     async function handleOpenInExplorer() {
-        const currentImage = galleryStore.currentImage;
-        if (currentImage) await revealInExplorerReporting(currentImage.path);
+        const path = viewerFile();
+        if (path !== null) await revealInExplorerReporting(path);
     }
 
     /** The history step reports its own failure, since only it knows what went wrong. */
@@ -239,7 +237,6 @@
         }
     }
 
-    /** Same rule as [`handleDelete`]. */
     function handlePrint() {
         if (settingsStore.state.viewMode === 'gallery') return;
         if (currentIsShown()) onShowPrintDialog(true);
@@ -267,7 +264,6 @@
         );
     }
 
-    /** Same rule as [`handleDelete`]. */
     function browse(move: () => void) {
         if (settingsStore.state.viewMode === 'gallery') return;
         move();
@@ -327,12 +323,12 @@
         info: () => onToggleSidebar(),
         toggleThumbnails: () => onToggleThumbnails(),
         copyPath: async () => {
-            const currentImage = galleryStore.currentImage;
-            if (currentImage) await copyPathWithToast(currentImage.path);
+            const path = viewerFile();
+            if (path !== null) await copyPathWithToast(path);
         },
         changeFolder: () => onChangeFolder(),
         rename: () => {
-            if (galleryStore.currentImage) onRename();
+            if (viewerFile() !== null) onRename();
         },
         miniMap: () => settingsStore.toggleMiniMap(),
         restoreLast: handleRestoreLast,
