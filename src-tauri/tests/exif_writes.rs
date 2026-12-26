@@ -44,6 +44,22 @@ async fn exif_written_into_a_png_drops_an_array_field_from_its_xmp_whole() {
     insta::assert_snapshot!(xmp::read_packet(&path_text).expect("read packet"));
 }
 
+#[tokio::test]
+async fn exif_written_into_a_png_drops_only_the_exif_namespace_from_its_xmp() {
+    const PACKET: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:camera="http://ns.adobe.com/exif/1.0/" xmlns:exif="http://example.com/other/" xmlns:q="http://example.com/quoted/" camera:PixelXDimension="8" exif:Kept="1" q:Quoted='a "b"'><camera:Flash>1</camera:Flash><exif:Note>kept</exif:Note></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = plain_picture(dir.path(), "photo.png");
+    let path_text = path.to_string_lossy().to_string();
+    xmp::write_packet(&FileEdit::begin(&path_text), Some(PACKET)).expect("write packet");
+
+    set_exif(path_text.clone(), dated("2024:01:15 10:30:00"))
+        .await
+        .expect("write exif");
+
+    insta::assert_snapshot!(xmp::read_packet(&path_text).expect("read packet"), @r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:camera="http://ns.adobe.com/exif/1.0/" xmlns:exif="http://example.com/other/" xmlns:q="http://example.com/quoted/" exif:Kept="1" q:Quoted="a &quot;b&quot;"><exif:Note>kept</exif:Note></rdf:Description></rdf:RDF></x:xmpmeta>"#);
+}
+
 /// Bytes of `MakerNote` in [`camera_exif`]: a directory whose text is addressed from the start of
 /// the block, as Canon and Panasonic do.
 const MAKER_NOTE: std::ops::Range<usize> = 8..34;
