@@ -44,7 +44,8 @@
             flipHorizontal,
             flipVertical,
             invert: inverted,
-            frame: view.frameIndex
+            frame: view.frameIndex,
+            revision: imageStore.shownRevision ?? undefined
         };
         return {
             items: [item],

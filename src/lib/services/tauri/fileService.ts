@@ -530,6 +530,8 @@ export interface ShownFrame {
 /** The user's view is printed, not the file. */
 export interface PrintItem extends ShownFrame {
     path: string;
+    /** Version on screen: a file replaced since then is not printed. */
+    revision?: FileRevision;
 }
 
 export interface PrintRect {

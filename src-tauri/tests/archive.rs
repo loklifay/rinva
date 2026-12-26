@@ -3,7 +3,10 @@
 // Clippy treats only `#[test]` functions as test code, so helpers need an explicit allow.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use rinva_lib::commands::print::{PrintItem, PrintLayout, SHEET_PRINTER, preview_page};
+use rinva_lib::commands::print::{
+    PrintItem, PrintLayout, PrintSettings, SHEET_PRINTER, preview_page, render_sheets,
+};
+use rinva_lib::file_edit::FileRevision;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -618,6 +621,32 @@ fn a_print_preview_shows_pages_evicted_while_its_sheet_was_unpacked() {
             .collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
+}
+
+#[test]
+fn a_page_unpacked_again_after_it_was_shown_is_printed() {
+    let fixture = fixture("book.cbz", &[("001.png", png([200, 0, 0, 255]))]);
+    let page = open(&fixture).remove(0).path;
+    rinva_lib::archive::ensure_ready_blocking(&page).expect("unpack page");
+    let shown = FileRevision::of(Path::new(&page)).expect("revision");
+    std::fs::remove_file(&page).expect("evict the page");
+    let item = serde_json::from_value(serde_json::json!({ "path": page, "revision": shown }))
+        .expect("print item");
+    let settings = PrintSettings {
+        printer_name: String::new(),
+        grayscale: false,
+        layout: contact_sheet(),
+    };
+
+    let mut sheets = 0;
+    render_sheets(&[item], &settings, (100.0, 150.0), |_| {
+        sheets += 1;
+        Ok(())
+    })
+    .expect("render");
+
+    assert_eq!(sheets, 1);
+    assert_ne!(FileRevision::of(Path::new(&page)).expect("revision"), shown);
 }
 
 fn contact_sheet() -> PrintLayout {

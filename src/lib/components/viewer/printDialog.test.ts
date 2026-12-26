@@ -58,6 +58,11 @@ vi.mock('#lib/services/thumbnail-cache.js', () => ({ discardThumbUrl: mockDiscar
 const mockToast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn() }));
 vi.mock('#lib/stores/toast.svelte.js', () => ({ toast: mockToast }));
 
+const mockContentChanged = vi.hoisted(() => vi.fn());
+vi.mock('#lib/stores/image.svelte.js', () => ({
+    imageStore: { contentChanged: mockContentChanged }
+}));
+
 const ITEMS = [{ path: 'C:/a.png' }, { path: 'C:/b.png' }, { path: 'C:/c.png' }];
 
 /**
@@ -315,6 +320,25 @@ describe('print preview', () => {
             expect(replies[1].printer).toBe('Photo');
             expect(await settledDpi()).toBeNull();
         });
+    });
+
+    it('a file changed after the dialog opened is reported and reread', async () => {
+        mockPrint.mockRejectedValueOnce({
+            code: 'file.outdated',
+            params: { name: 'a.png' },
+            detail: 'C:/a.png is no longer the expected version'
+        });
+        mockToast.error.mockClear();
+        const items = [{ path: 'C:/a.png', revision: '1.2.3.4' }];
+        instance = mount(PrintDialog, { target, props: { open: true, items } });
+        flushSync();
+        await vi.waitFor(() => expect(button('print.printButton').disabled).toBe(false));
+
+        button('print.printButton').click();
+
+        await vi.waitFor(() => expect(mockToast.error).toHaveBeenCalledTimes(1));
+        expect(mockToast.error).toHaveBeenCalledWith('print.fileChanged');
+        expect(mockContentChanged.mock.calls).toEqual([['C:/a.png']]);
     });
 
     it('actual size is previewed at the resolution of the printer', async () => {

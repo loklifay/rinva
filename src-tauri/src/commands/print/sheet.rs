@@ -37,7 +37,7 @@ pub fn render_sheets(
     let grid = page_grid(page, &settings.layout)?;
     let caption_px = (CAPTION_FONT_MM / 25.4 * SHEET_DPI) as f32;
 
-    let mut cells = CellPreparer::new(items, settings, &grid, Density::of_device(page));
+    let mut cells = CellPreparer::new(items, settings, &grid, Density::of_device(page))?;
     for slots in page_slots(items.len(), settings.layout.copies(), grid.cells.len()) {
         let mut sheet = tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
             CommandError::new(ErrorCode::PrintFailed, "Failed to allocate the sheet")

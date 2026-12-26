@@ -39,6 +39,7 @@ vi.mock('#lib/stores/image.svelte.js', () => {
     return {
         imageStore: {
             state,
+            shownRevision: '1.2.3.4',
             shownTransform: {
                 rotation: 90,
                 flipHorizontal: false,
@@ -105,6 +106,22 @@ describe('print job', () => {
 
         expect(dialog?.items).toMatchObject([{ path: 'C:/a.png', rotation: 90 }]);
         imageStore.state.rotation = 90;
+    });
+
+    it('names the version of the open image, but not of a gallery selection', async () => {
+        await openPrint();
+        expect(dialog?.items).toMatchObject([{ path: 'C:/a.png', revision: '1.2.3.4' }]);
+
+        overlayStore.set('print', false);
+        if (instance) unmount(instance);
+        dialog = null;
+        await openPrint(['C:/a.png', 'C:/b.png']);
+
+        expect(dialog).not.toBeNull();
+        expect((dialog as PrintProps | null)?.items).toEqual([
+            { path: 'C:/a.png' },
+            { path: 'C:/b.png' }
+        ]);
     });
 
     it('stays the image the dialog was opened for when the viewer moves to another', async () => {

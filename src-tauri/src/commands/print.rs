@@ -1,4 +1,6 @@
 use crate::error::{CommandError, CommandResult, ErrorCode, ErrorContext};
+use crate::file_edit::{FileEdit, FileRevision, OwnEdits};
+use std::path::Path;
 
 mod pdf;
 mod sheet;
@@ -80,6 +82,24 @@ pub struct PrintItem {
     /// Page or animation frame the viewer shows.
     #[serde(default)]
     pub frame: u32,
+    /// Version the viewer shows, `None` for an image picked in the gallery.
+    #[serde(default)]
+    pub revision: Option<FileRevision>,
+}
+
+impl PrintItem {
+    /// Fails with `FileOutdated` if the file is not the one the viewer shows, own edits aside. An
+    /// archive page unpacked again is a new file with the same contents, so it is not checked.
+    fn ensure_shown(&self) -> CommandResult<()> {
+        let Some(revision) = self.revision else {
+            return Ok(());
+        };
+        if crate::archive::is_archive_entry(&self.path) {
+            return Ok(());
+        }
+        let _edit = FileEdit::begin(&self.path);
+        revision.ensure_current(Path::new(&self.path), OwnEdits::Accept)
+    }
 }
 
 /// Limits for frontend values, which arrive as arbitrary JSON: `copies` sets the loop count,
@@ -174,12 +194,14 @@ fn prepare_item(
     let _page = crate::archive::hold_blocking(&item.path)?;
     let image = decode_for_print(item)?;
     let dimensions = image.dimensions();
+    let caption = caption_text(&item.path, settings.layout.caption);
+    item.ensure_shown()?;
     let placement = place_in_cell(frame, dimensions, &settings.layout, single, density)?;
     Ok(PreparedItem {
         index,
         dimensions,
         bitmap: prepare_bitmap(image, &placement, settings.grayscale)?,
-        caption: caption_text(&item.path, settings.layout.caption),
+        caption,
     })
 }
 
@@ -194,19 +216,21 @@ struct CellPreparer<'a> {
 }
 
 impl<'a> CellPreparer<'a> {
+    /// Refuses a job with an outdated image, so call it before the first sheet.
     fn new(
         items: &'a [PrintItem],
         settings: &'a PrintSettings,
         grid: &PageGrid,
         density: Density,
-    ) -> Self {
-        Self {
+    ) -> CommandResult<Self> {
+        items.iter().try_for_each(PrintItem::ensure_shown)?;
+        Ok(Self {
             items,
             settings,
             single: grid.cells.len() == 1,
             density,
             prepared: None,
-        }
+        })
     }
 
     /// Image `index` and its placement in `frame`; `None` if the job has no such index.
@@ -872,6 +896,7 @@ mod win {
         let (grid, density) = device_grid(sheet, &settings.layout)?;
         let pages = page_slots(items.len(), settings.layout.copies(), grid.cells.len());
         let caption_font = (CAPTION_FONT_MM / 25.4 * sheet.dpi_y).round() as i32;
+        let mut cells = CellPreparer::new(items, settings, &grid, density)?;
 
         let doc_name = to_wide("Rinva Print");
         let doc_info = DOCINFOW {
@@ -889,7 +914,6 @@ mod win {
             ));
         }
 
-        let mut cells = CellPreparer::new(items, settings, &grid, density);
         for slots in pages {
             // SAFETY: the document is started on a live context.
             if unsafe { StartPage(dc) } <= 0 {

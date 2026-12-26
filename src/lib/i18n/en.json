@@ -2495,6 +2495,7 @@
         "loading": "Loading printers...",
         "success": "Sent to printer",
         "error": "Print failed",
+        "fileChanged": "The file changed after this window was opened and was not printed. Open printing again to print the current version",
         "paperSubstituted": "The printer prints on {actual}, not on the selected {selected}",
         "paperMillimeters": "{width} × {height} mm",
         "preview": "Preview",

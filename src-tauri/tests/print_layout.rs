@@ -10,6 +10,8 @@ use rinva_lib::commands::print::{
     render_sheets, resample_size, sheets_pdf,
 };
 use rinva_lib::error::{CommandResult, ErrorCode};
+use rinva_lib::file_edit::FileRevision;
+use rinva_lib::marks::{self, Marks};
 use std::path::Path;
 
 /// A4 at 300 dpi, 210 × 297 mm.
@@ -286,8 +288,105 @@ fn print_items(paths: &[&Path]) -> Vec<PrintItem> {
             flip_vertical: false,
             invert: false,
             frame: 0,
+            revision: None,
         })
         .collect()
+}
+
+fn shown(path: &Path) -> PrintItem {
+    PrintItem {
+        revision: Some(FileRevision::of(path).expect("revision")),
+        ..print_items(&[path]).remove(0)
+    }
+}
+
+fn replace_image(path: &Path) {
+    let staged = path.with_extension("staged.png");
+    write_image(&staged, 30, 20);
+    std::fs::rename(&staged, path).expect("replace image");
+}
+
+#[test]
+fn a_job_with_an_image_replaced_since_it_was_shown_prints_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kept = dir.path().join("kept.png");
+    let replaced = dir.path().join("replaced.png");
+    write_image(&kept, 60, 40);
+    write_image(&replaced, 60, 40);
+    let items = [shown(&kept), shown(&replaced)];
+    replace_image(&replaced);
+
+    let mut sheets = 0;
+    let error = render_sheets(
+        &items,
+        &job(settings(1, 1, "portrait")),
+        (100.0, 150.0),
+        |_| {
+            sheets += 1;
+            Ok(())
+        },
+    )
+    .expect_err("the replaced image must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileOutdated);
+    assert_eq!(sheets, 0);
+}
+
+#[test]
+fn an_image_replaced_between_sheets_is_not_printed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("first.png");
+    let second = dir.path().join("second.png");
+    write_image(&first, 60, 40);
+    write_image(&second, 60, 40);
+
+    let mut sheets = 0;
+    let error = render_sheets(
+        &[shown(&first), shown(&second)],
+        &job(settings(1, 1, "portrait")),
+        (100.0, 150.0),
+        |_| {
+            sheets += 1;
+            replace_image(&second);
+            Ok(())
+        },
+    )
+    .expect_err("the replaced image must be refused");
+
+    assert_eq!(error.code(), ErrorCode::FileOutdated);
+    assert_eq!(sheets, 1);
+}
+
+#[test]
+fn an_image_this_app_edited_since_it_was_shown_is_printed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("photo.jpg");
+    write_image(&photo, 60, 40);
+    let item = shown(&photo);
+    let rating = Marks {
+        rating: 4,
+        label: None,
+    };
+    marks::write(&photo.to_string_lossy(), &rating).expect("rate the photo");
+    assert_ne!(
+        FileRevision::of(&photo).expect("revision"),
+        item.revision.expect("shown revision"),
+        "the rating must be written to the photo itself"
+    );
+
+    let mut sheets = 0;
+    render_sheets(
+        &[item],
+        &job(settings(1, 1, "portrait")),
+        (100.0, 150.0),
+        |_| {
+            sheets += 1;
+            Ok(())
+        },
+    )
+    .expect("render");
+
+    assert_eq!(sheets, 1);
 }
 
 /// Without GDI the sheet is assembled with the preview's layout; `lp` alone would print one
@@ -443,6 +542,7 @@ fn preview_lays_out_selection_with_captions() {
             flip_vertical: false,
             invert: false,
             frame: 0,
+            revision: None,
         })
         .collect();
     let mut captioned = settings(1, 2, "portrait");

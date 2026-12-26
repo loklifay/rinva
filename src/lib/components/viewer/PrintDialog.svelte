@@ -5,6 +5,7 @@
     import Modal from '#lib/components/ui/Modal.svelte';
     import Select from '#lib/components/ui/Select.svelte';
     import { t } from '#lib/i18n/index.js';
+    import { imageStore } from '#lib/stores/image.svelte.js';
     import { toast } from '#lib/stores/toast.svelte.js';
     import {
         generateThumbnail,
@@ -24,7 +25,7 @@
         PrintSettings
     } from '#lib/services/tauri/fileService.js';
     import { discardThumbUrl } from '#lib/services/thumbnail-cache.js';
-    import { errorText } from '#lib/errors.js';
+    import { errorText, isFileOutdated } from '#lib/errors.js';
 
     interface Props {
         open?: boolean;
@@ -410,7 +411,14 @@
             }
             open = false;
         } catch (e) {
-            toast.error(`${$t('print.error')}: ${errorText(e)}`);
+            if (isFileOutdated(e)) {
+                for (const { path, revision } of items) {
+                    if (revision) imageStore.contentChanged(path);
+                }
+                toast.error($t('print.fileChanged'));
+            } else {
+                toast.error(`${$t('print.error')}: ${errorText(e)}`);
+            }
         } finally {
             printing = false;
         }
