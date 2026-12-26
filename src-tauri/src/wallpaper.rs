@@ -4,8 +4,10 @@
 //! run only.
 
 use crate::atomic_write::{Durability, write_file_atomic};
+use crate::commands::file_ops::{WHITE, without_unsupported_alpha};
 use crate::error::{CommandError, CommandResult, ErrorCode};
 use crate::utils::Orientation;
+use image::ImageFormat;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,7 +89,8 @@ fn copies_dir() -> CommandResult<PathBuf> {
 }
 
 /// The file handed to the system. Copies always get a fresh name, since Windows treats a path
-/// equal to the current wallpaper as the same picture and may show stale content.
+/// equal to the current wallpaper as the same picture and may show stale content. A transparent
+/// picture is copied over white.
 fn prepare_source(path: &str, copies: &Path) -> CommandResult<PathBuf> {
     let source = Path::new(path);
     let orientation = crate::commands::exif::read_orientation(source);
@@ -95,7 +98,15 @@ fn prepare_source(path: &str, copies: &Path) -> CommandResult<PathBuf> {
         return Ok(source.to_path_buf());
     }
 
-    let pixels = crate::commands::image::decode_oriented(path)?.into_rgb8();
+    let mut image = crate::commands::image::decode_oriented(path)?;
+    // The copy carries no profile, so its pixels are read as sRGB.
+    if let Some(profile) =
+        crate::commands::image::embedded_profile(path).and_then(crate::icc::of_rgb_raster)
+        && let Some(converted) = crate::icc::to_srgb(&image.to_rgba8(), &profile)
+    {
+        image = converted.into();
+    }
+    let pixels = without_unsupported_alpha(image, ImageFormat::Jpeg, || Ok(WHITE))?.into_rgb8();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
@@ -382,6 +393,30 @@ mod tests {
     #[test]
     fn archive_entry_forces_a_copy() {
         assert!(needs_copy(Path::new("a.jpg"), Orientation::IDENTITY, true));
+    }
+
+    #[test]
+    fn a_transparent_picture_is_copied_over_white() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("logo.webp");
+        image::RgbaImage::from_fn(32, 16, |x, _| {
+            image::Rgba([10, 20, 30, if x < 16 { 255 } else { 0 }])
+        })
+        .save(&source)
+        .expect("write webp");
+
+        let copy = prepare_source(&source.to_string_lossy(), dir.path()).expect("copy");
+
+        let copy = image::open(copy).expect("decode copy").into_rgb8();
+        let near = |x: u32, expected: [u8; 3]| {
+            let color = copy.get_pixel(x, 8).0;
+            assert!(
+                color.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 4),
+                "{color:?} at {x} instead of {expected:?}"
+            );
+        };
+        near(4, [10, 20, 30]);
+        near(28, [255, 255, 255]);
     }
 
     #[test]

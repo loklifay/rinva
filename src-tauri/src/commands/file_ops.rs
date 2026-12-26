@@ -2839,12 +2839,12 @@ fn render_svg_to_image(
     crate::utils::svg_pixmap_to_image(pixmap)
 }
 
-const WHITE: [u8; 4] = [255, 255, 255, 255];
+pub(crate) const WHITE: [u8; 4] = [255, 255, 255, 255];
 
 /// Flattens alpha onto the background for formats without it. The background is evaluated lazily,
 /// so a bad color does not block other formats. The frontend's `supportsTransparency` mirrors
 /// the format list; `tests/file_ops.rs` checks both.
-fn without_unsupported_alpha(
+pub(crate) fn without_unsupported_alpha(
     img: DynamicImage,
     format: ImageFormat,
     background: impl FnOnce() -> CommandResult<[u8; 4]>,
