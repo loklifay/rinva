@@ -32,8 +32,8 @@ pub(crate) struct PixelSource {
     pub(crate) metadata: CarriedMetadata,
 }
 
-/// Source metadata adjusted for the rotated frame: orientation tags are reset and the EXIF
-/// thumbnail, which shows the old frame, is dropped.
+/// Source metadata adjusted for the rotated frame: orientation tags are reset and the EXIF and
+/// XMP thumbnails, which show the old frame, are dropped.
 #[derive(Default)]
 pub(crate) struct CarriedMetadata {
     icc: Option<Vec<u8>>,
@@ -294,7 +294,9 @@ fn carried_foreign(
         icc,
         exif: exif.map(upright_exif),
         // The packet the viewer shows: the sidecar merged over the embedded one.
-        xmp: crate::xmp::with_sidecar(path, xmp).map(without_xmp_orientation),
+        xmp: crate::xmp::with_sidecar(path, xmp)
+            .map(without_xmp_thumbnails)
+            .map(without_xmp_orientation),
         xmp_left_in: None,
         resolution,
     }
@@ -366,11 +368,22 @@ fn exif_without_gps(chunk: Vec<u8>) -> Option<Vec<u8>> {
     Some(block.into_bytes())
 }
 
+/// The packet for pixels already turned by `orientation`, without the thumbnail of the old frame.
 pub(crate) fn upright_xmp(packet: String, orientation: Orientation) -> String {
+    let packet = without_xmp_thumbnails(packet);
     if orientation == Orientation::NoTransforms {
         return packet;
     }
     without_xmp_orientation(packet)
+}
+
+/// A packet that fails to parse is kept as is, as in [`without_xmp_orientation`]. An export that
+/// strips personal data drops it.
+fn without_xmp_thumbnails(packet: String) -> String {
+    match crate::xmp::without_thumbnails(&packet) {
+        Some(stripped) => stripped,
+        None => packet,
+    }
 }
 
 /// A packet that fails to parse is kept as is: erasing it for one tag would lose the rest.
@@ -431,11 +444,14 @@ impl CarriedMetadata {
     }
 
     /// Metadata without capture coordinates. An EXIF block or XMP packet that fails to parse is
-    /// dropped whole, since it may still hold coordinates.
+    /// dropped whole, since it may still hold coordinates or the source's thumbnail.
     pub(crate) fn without_gps(self) -> Self {
         Self {
             exif: self.exif.and_then(exif_without_gps),
-            xmp: self.xmp.and_then(|packet| crate::xmp::without_gps(&packet)),
+            xmp: self
+                .xmp
+                .and_then(|packet| crate::xmp::without_gps(&packet))
+                .and_then(|packet| crate::xmp::without_thumbnails(&packet)),
             ..self
         }
     }
@@ -446,7 +462,8 @@ impl CarriedMetadata {
         Self {
             xmp: self
                 .xmp
-                .and_then(|packet| crate::xmp::without_place_names(&packet)),
+                .and_then(|packet| crate::xmp::without_place_names(&packet))
+                .and_then(|packet| crate::xmp::without_thumbnails(&packet)),
             ..self
         }
     }
@@ -746,6 +763,47 @@ mod tests {
         );
         let link = 8 + 2 + 2 * 12;
         assert_eq!(chunk[link..link + 4], [0; 4]);
+    }
+
+    #[test]
+    fn a_carried_packet_loses_the_thumbnail_of_the_source_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("photo.jpg").to_string_lossy().to_string();
+        DynamicImage::new_rgb8(8, 8)
+            .save(&path)
+            .expect("write jpeg");
+        let packet = crate::xmp::fixtures::oversized_packet();
+        crate::xmp::write_packet(&FileEdit::begin(&path), Some(&packet)).expect("write packet");
+        let result = dir.path().join("result.jpg").to_string_lossy().to_string();
+
+        let mut source = read(&path).expect("read source");
+        let metadata = std::mem::take(&mut source.metadata);
+        rewrite_as_jpeg(source, metadata, &result);
+
+        let carried = crate::xmp::read_packet(&result).expect("packet of the result");
+        assert!(packet.contains("Thumbnails") && !carried.contains("Thumbnails"));
+        assert_eq!(crate::marks::read(&result).rating, 4);
+        assert_eq!(crate::metadata::read(&result).title, "Закат");
+    }
+
+    #[test]
+    fn a_thumbnail_in_a_broken_packet_stays_in_a_rewrite_and_not_in_a_stripped_export() {
+        let broken = "<x:xmpmeta><xmp:Thumbnails>QUJD".to_string();
+
+        assert_eq!(
+            upright_xmp(broken.clone(), Orientation::NoTransforms),
+            broken
+        );
+        for strip in [
+            CarriedMetadata::without_gps,
+            CarriedMetadata::without_place_names,
+        ] {
+            let stripped = strip(CarriedMetadata {
+                xmp: Some(broken.clone()),
+                ..CarriedMetadata::default()
+            });
+            assert_eq!(stripped.xmp, None);
+        }
     }
 
     /// A block without the density fields gets them and keeps its other fields.

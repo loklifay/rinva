@@ -1127,6 +1127,8 @@ fn open_page(source: &str, page: &Page) -> CommandResult<OpenedPage> {
     let xmp = decoder
         .xmp_metadata()?
         .and_then(|packet| String::from_utf8(packet).ok())
+        // The XML parser rejects the NUL bytes some writers pad the packet with.
+        .map(|packet| packet.trim_end_matches('\0').to_string())
         .map(|packet| crate::pixel_source::upright_xmp(packet, orientation));
     Ok(OpenedPage {
         decoder,

@@ -949,6 +949,20 @@ pub(crate) fn without_place_names(packet: &str) -> Option<String> {
     .map(|(patched, _)| patched)
 }
 
+/// The packet without `xmp:Thumbnails`, previews of the frame as the source stores it. `None` if
+/// parsing failed and a preview may remain.
+pub(crate) fn without_thumbnails(packet: &str) -> Option<String> {
+    if !packet.contains(THUMBNAILS.local()) {
+        return Some(packet.to_string());
+    }
+    rewrite(packet, &[], |name| name.is(THUMBNAILS)).map(|(patched, _)| patched)
+}
+
+const THUMBNAILS: Property = Property {
+    qname: "xmp:Thumbnails",
+    namespace: "http://ns.adobe.com/xap/1.0/",
+};
+
 /// Two packets of one file as one: `primary` wins every property both hold, and the top-level
 /// properties only `secondary` has are added. `primary` comes back as is if either fails to parse.
 pub(crate) fn merged(primary: &str, secondary: &str) -> String {
