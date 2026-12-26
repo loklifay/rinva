@@ -87,10 +87,12 @@
         return galleryStore.navigableImages.find((image) => image.path === path) ?? null;
     }
 
-    /** In random order, an image deleted mid-show is skipped. */
+    /** `false` when there is no other slide. In random order, an image deleted mid-show is skipped. */
     function moveBy(step: 1 | -1): boolean {
+        const current = galleryStore.currentImage;
         if (!shuffleOn) {
-            if (!galleryStore.peek(step, loop)) return false;
+            const next = galleryStore.peek(step, loop);
+            if (!next || next === current) return false;
             if (step === 1) galleryStore.next(loop);
             else galleryStore.prev(loop);
             return true;
@@ -100,6 +102,7 @@
             const next = stepPosition(position, step, order.length, loop);
             if (next === null) return false;
             position = next;
+            if (order[position] === current?.path) continue;
             if (galleryStore.goToPath(order[position])) {
                 orderPosition = position;
                 return true;

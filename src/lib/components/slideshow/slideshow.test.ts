@@ -403,5 +403,23 @@ describe('slideshow', () => {
             flushSync();
             expect(button('slideshow.resume')).not.toBeNull();
         });
+
+        it.each([
+            ['in order', false],
+            ['shuffled', true]
+        ])('a looped show %s pauses when no other slide is left', async (_order, shuffle) => {
+            Object.assign(settingsStore.state.slideshow, { loopSlideshow: true, shuffle });
+            galleryStore.state.images = [entry(A), entry(B)];
+            render();
+            await shows(A);
+            galleryStore.state.images = galleryStore.state.images.slice(0, 1);
+            flushSync();
+
+            await vi.advanceTimersByTimeAsync(60000);
+            flushSync();
+
+            expect(shownSlide()).toBe(`blob:${A}#1`);
+            expect(button('slideshow.resume')).not.toBeNull();
+        });
     });
 });
