@@ -4,6 +4,7 @@ import {
     type ProjectBlob
 } from '#lib/services/tauri/index.js';
 import { logError } from '#lib/services/diagnostics.js';
+import { unsavedWork } from '#lib/services/unsaved-work.js';
 import { linkLibraryFlush } from '#lib/stores/designerSession.svelte.js';
 import type { PngBytes } from '#lib/types/designer.js';
 import {
@@ -160,9 +161,11 @@ function createDesignerLibrary() {
             blobs.push({ name: file, bytes });
         }
         const edit = ++edits;
+        unsavedWork.set('library', true);
         const write = writes.then(async () => {
             await saveDesignerLibrary(manifest, blobs);
             written = edit;
+            unsavedWork.set('library', written !== edits);
         });
         writes = write.catch((error: unknown) =>
             logError('Designer library failed to save', error)

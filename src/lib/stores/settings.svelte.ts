@@ -1,4 +1,5 @@
 import { logError } from '#lib/services/diagnostics.js';
+import { unsavedWork } from '#lib/services/unsaved-work.js';
 import { revealChange, type RevealOrigin } from '#lib/services/themeReveal.js';
 import { accentBase, deriveAccent, type ResolvedTheme } from '#lib/services/accent.js';
 import { rememberKeywords as rememberInDictionary } from '#lib/services/keyword-dictionary.js';
@@ -203,6 +204,11 @@ function createSettingsStore() {
     let editRevision = 0;
     let savedRevision = 0;
 
+    function markSaved(revision: number) {
+        savedRevision = Math.max(savedRevision, revision);
+        unsavedWork.set('settings', savedRevision !== editRevision);
+    }
+
     function syncResidentMode(enabled: boolean) {
         const labels = get(t);
         setResidentModeApi(enabled, labels('tray.open'), labels('tray.quit')).catch((e) => {
@@ -270,7 +276,7 @@ function createSettingsStore() {
             const revision = editRevision;
             try {
                 await saveSettingsApi(snapshotForSave(state));
-                savedRevision = Math.max(savedRevision, revision);
+                markSaved(revision);
             } catch (e) {
                 logError('Failed to save settings', e);
                 toast.error(get(t)('toast.settingsSaveFailed'));
@@ -281,6 +287,7 @@ function createSettingsStore() {
 
     function debouncedSave() {
         editRevision += 1;
+        unsavedWork.set('settings', true);
         if (saveTimeout) {
             clearTimeout(saveTimeout);
         }
@@ -449,7 +456,7 @@ function createSettingsStore() {
         const replaced = writeQueue.then(async () => {
             const settings = await write();
             forgetPendingApiKeys();
-            savedRevision = Math.max(savedRevision, replacedRevision);
+            markSaved(replacedRevision);
             const later = editRevision === replacedRevision ? null : snapshotForSave(state);
             chosenViewMode = null;
             adopt(settings);

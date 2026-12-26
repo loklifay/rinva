@@ -58,6 +58,10 @@ export async function acknowledgeQuit(request: number): Promise<void> {
     return await invoke('acknowledge_quit', { request });
 }
 
+export async function setUnsavedWork(unsaved: boolean): Promise<void> {
+    return await invoke('set_unsaved_work', { unsaved });
+}
+
 /** Also brings the window back from the tray to the monitor under the cursor. */
 export async function showMainWindow(): Promise<void> {
     return await invoke('show_main_window');

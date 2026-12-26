@@ -455,6 +455,21 @@ describe('deferred settings saving', () => {
         expect(saveSettingsMock).toHaveBeenCalledTimes(1);
     });
 
+    it('edits count as unsaved work until a write succeeds', async () => {
+        const { unsavedWork } = await import('#lib/services/unsaved-work.js');
+        const send = vi.fn(async (_unsaved: boolean) => {});
+        unsavedWork.connect(send);
+        saveSettingsMock.mockRejectedValueOnce('disk full');
+
+        settingsStore.setSlideshowInterval(3000);
+        settingsStore.setSlideshowInterval(4000);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(send.mock.calls).toEqual([[false], [true]]);
+
+        await settingsStore.flush();
+        expect(send.mock.calls).toEqual([[false], [true], [false]]);
+    });
+
     it('flush retries a failed write and reports a repeated failure', async () => {
         saveSettingsMock.mockRejectedValueOnce('disk full').mockRejectedValueOnce('disk full');
 

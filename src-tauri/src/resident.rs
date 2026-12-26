@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -35,16 +35,36 @@ pub fn show_window(app: &AppHandle) {
     }
 }
 
+/// How long the webview may leave a quit request unacknowledged. `unsaved` is not the shorter one.
+#[derive(Clone, Copy)]
+struct QuitLimits {
+    saved: Duration,
+    unsaved: Duration,
+}
+
+/// The longer limit outlasts a synchronous designer operation, which blocks the webview for seconds.
+const QUIT_LIMITS: QuitLimits = QuitLimits {
+    saved: Duration::from_secs(2),
+    unsaved: Duration::from_secs(30),
+};
+
 /// Numbers tray quit requests, so an acknowledgment of an earlier request does not cover a later one.
 #[derive(Default)]
 pub struct QuitRequests {
     issued: AtomicU64,
     acknowledged: AtomicU64,
+    unsaved_work: AtomicBool,
 }
 
 impl QuitRequests {
-    fn issue(&self) -> u64 {
-        self.issued.fetch_add(1, Ordering::SeqCst) + 1
+    /// `None` while the last request still waits for the webview: it needs no second timer.
+    fn issue(&self) -> Option<u64> {
+        let acknowledged = self.acknowledged.load(Ordering::SeqCst);
+        let request = acknowledged + 1;
+        self.issued
+            .compare_exchange(acknowledged, request, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            .then_some(request)
     }
 
     fn acknowledge(&self, request: u64) {
@@ -54,22 +74,40 @@ impl QuitRequests {
     fn is_acknowledged(&self, request: u64) -> bool {
         self.acknowledged.load(Ordering::SeqCst) >= request
     }
+
+    /// Waits out the limit. Returns whether the webview left `request` unacknowledged.
+    async fn expires(&self, request: u64, limits: QuitLimits) -> bool {
+        tokio::time::sleep(limits.saved).await;
+        if !self.is_acknowledged(request) && self.unsaved_work.load(Ordering::SeqCst) {
+            tokio::time::sleep(limits.unsaved.saturating_sub(limits.saved)).await;
+        }
+        !self.is_acknowledged(request)
+    }
 }
 
-/// Asks the frontend to settle unsaved work and quit. Exits after 2 s only if the webview has
-/// not acknowledged the request: after that the user's answer decides, and it may be a refusal.
+/// Asks the frontend to settle unsaved work and quit. Exits by [`QUIT_LIMITS`] only if the webview
+/// has not acknowledged the request: after that the user's answer decides, and it may be a refusal.
 fn request_quit(app: &AppHandle) {
-    let request = app.state::<QuitRequests>().issue();
+    let Some(request) = app.state::<QuitRequests>().issue() else {
+        return;
+    };
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.emit("app-quit", request);
     }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        if !handle.state::<QuitRequests>().is_acknowledged(request) {
+        let requests = handle.state::<QuitRequests>();
+        if requests.expires(request, QUIT_LIMITS).await {
             handle.exit(0);
         }
     });
+}
+
+/// Whether quitting may lose work. The frontend reports every change and, after a page load, the
+/// current value.
+#[tauri::command]
+pub fn set_unsaved_work(requests: tauri::State<'_, QuitRequests>, unsaved: bool) {
+    requests.unsaved_work.store(unsaved, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -170,10 +208,9 @@ mod tests {
     #[test]
     fn acknowledged_request_does_not_cover_a_later_one() {
         let requests = QuitRequests::default();
-        let first = requests.issue();
-        let second = requests.issue();
-
+        let first = requests.issue().expect("first request");
         requests.acknowledge(first);
+        let second = requests.issue().expect("second request");
 
         assert!(requests.is_acknowledged(first));
         assert!(!requests.is_acknowledged(second));
@@ -182,12 +219,61 @@ mod tests {
     #[test]
     fn late_acknowledgment_of_an_earlier_request_keeps_the_later_one() {
         let requests = QuitRequests::default();
-        let first = requests.issue();
-        let second = requests.issue();
+        let first = requests.issue().expect("first request");
+        requests.acknowledge(first);
+        let second = requests.issue().expect("second request");
 
         requests.acknowledge(second);
         requests.acknowledge(first);
 
         assert!(requests.is_acknowledged(second));
+    }
+
+    #[test]
+    fn a_repeated_quit_joins_the_request_that_still_waits() {
+        let requests = QuitRequests::default();
+        let first = requests.issue().expect("first request");
+
+        assert_eq!(requests.issue(), None);
+        requests.acknowledge(first);
+        assert!(requests.issue().is_some());
+    }
+
+    #[tokio::test]
+    async fn only_unsaved_work_gets_the_longer_limit() {
+        let hour = Duration::from_secs(60 * 60);
+        let limits = QuitLimits {
+            saved: Duration::ZERO,
+            unsaved: hour,
+        };
+        let requests = QuitRequests::default();
+        let request = requests.issue().expect("request");
+
+        assert!(requests.expires(request, limits).await);
+
+        requests.unsaved_work.store(true, Ordering::SeqCst);
+        let waiting = requests.expires(request, limits);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), waiting)
+                .await
+                .is_err(),
+            "unsaved work must keep the request waiting"
+        );
+
+        requests.acknowledge(request);
+        assert!(!requests.expires(request, limits).await);
+    }
+
+    #[tokio::test]
+    async fn a_silent_webview_with_unsaved_work_does_not_keep_the_app_forever() {
+        let limits = QuitLimits {
+            saved: Duration::ZERO,
+            unsaved: Duration::from_millis(1),
+        };
+        let requests = QuitRequests::default();
+        requests.unsaved_work.store(true, Ordering::SeqCst);
+        let request = requests.issue().expect("request");
+
+        assert!(requests.expires(request, limits).await);
     }
 }

@@ -95,14 +95,23 @@ export function createAppClose(deps: AppCloseDeps) {
 
         /** `request` comes from the tray. Its acknowledgment leaves the decision to the user. */
         async onQuit(request: number): Promise<void> {
-            try {
-                await deps.acknowledgeQuit(request);
-            } catch (e) {
-                console.error('Failed to acknowledge the quit request:', e);
-            }
+            const acknowledge = async () => {
+                try {
+                    await deps.acknowledgeQuit(request);
+                    return true;
+                } catch (e) {
+                    console.error('Failed to acknowledge the quit request:', e);
+                    return false;
+                }
+            };
+            const acknowledged = await acknowledge();
             // In resident mode the window may be hidden, and the question must be visible.
             if (designerSession.hasUnsavedChanges) await deps.window.show();
-            if (!(await prepareAppExit(deps.flushSettings, () => deps.window.show()))) return;
+            if (!(await prepareAppExit(deps.flushSettings, () => deps.window.show()))) {
+                // The fallback exit still runs and would override the refusal.
+                if (!acknowledged) await acknowledge();
+                return;
+            }
             await exit(() => deps.quit());
         }
     };

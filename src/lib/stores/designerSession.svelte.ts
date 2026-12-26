@@ -1,4 +1,5 @@
 import type { FileRevision } from '#lib/services/tauri/index.js';
+import { unsavedWork } from '#lib/services/unsaved-work.js';
 
 /**
  * The slice of designer mode the rest of the app needs; it keeps the document code out of
@@ -89,8 +90,10 @@ export function setDesignerSource(next: DesignerSource | null): void {
     source = next;
 }
 
+/** An open document counts as unsaved work: its first edit may be the one that blocks the window. */
 export function setDesignerActive(active: boolean): void {
     session.active = active;
+    unsavedWork.set('designer', active);
 }
 
 export function linkDesignerDocument(next: DesignerDocument): void {

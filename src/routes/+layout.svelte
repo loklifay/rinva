@@ -15,8 +15,10 @@
         acknowledgeQuit,
         quitApp,
         residentTrayActive,
+        setUnsavedWork,
         showMainWindow
     } from '#lib/services/tauri/index.js';
+    import { unsavedWork } from '#lib/services/unsaved-work.js';
     import { openBootFile, openOverDesigner } from '#lib/services/open-requests.js';
     import { initFocusSource } from '#lib/services/focus-source.js';
     import { onOwnWrites } from '#lib/services/own-writes.js';
@@ -113,6 +115,8 @@
         };
         window.addEventListener('unhandledrejection', onUnhandledRejection);
         window.addEventListener('error', onUncaughtError);
+
+        unsavedWork.connect(setUnsavedWork);
 
         const listeners = createListeners();
         const stopOwnWrites = onOwnWrites((paths, renames) =>

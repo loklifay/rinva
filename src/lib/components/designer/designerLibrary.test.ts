@@ -128,6 +128,23 @@ describe('designer library', () => {
         await expect(designerLibrary.flush()).resolves.toBe(true);
     });
 
+    it('an edit counts as unsaved work until it is in the file', async () => {
+        vi.mocked(loadDesignerLibrary).mockResolvedValue(
+            library([{ id: 'user:kept', name: 'Kept', bytes: pngHeader(2, 2) }])
+        );
+        const designerLibrary = await freshLibrary();
+        const { unsavedWork } = await import('#lib/services/unsaved-work.js');
+        const send = vi.fn(async (_unsaved: boolean) => {});
+        unsavedWork.connect(send);
+        await designerLibrary.load();
+
+        designerLibrary.renamePattern('user:kept', 'Renamed');
+        expect(send.mock.calls).toEqual([[false], [true]]);
+
+        await designerLibrary.flush();
+        expect(send.mock.calls).toEqual([[false], [true], [false]]);
+    });
+
     it('writes back an entry whose image does not decode', async () => {
         vi.mocked(loadDesignerLibrary).mockResolvedValue(
             library([

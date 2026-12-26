@@ -259,6 +259,22 @@ describe('quitting from the tray', () => {
         expect(quit).toHaveBeenCalledTimes(1);
     });
 
+    it('a refusal repeats an acknowledgment that failed', async () => {
+        designerStore.activate('', 8, 8);
+        designerStore.markUnsaved();
+        unregister = registerDesignerLeave(async () => false);
+        const acknowledgeQuit = vi.fn(async (_request: number) => {});
+        acknowledgeQuit.mockRejectedValueOnce(new Error('ipc'));
+        const { quit, appClose } = closer({ acknowledgeQuit });
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        await appClose.onQuit(3);
+
+        expect(acknowledgeQuit.mock.calls).toEqual([[3], [3]]);
+        expect(quit).not.toHaveBeenCalled();
+        consoleError.mockRestore();
+    });
+
     it('a failed acknowledgment does not stop the quit', async () => {
         const { quit, appClose } = closer({
             acknowledgeQuit: () => Promise.reject(new Error('ipc'))

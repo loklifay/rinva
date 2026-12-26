@@ -238,6 +238,7 @@ pub fn run() {
             resident::set_resident_mode,
             resident::resident_tray_active,
             resident::acknowledge_quit,
+            resident::set_unsaved_work,
             resident::show_main_window,
             resident::quit_app,
             app_icon::set_app_icon,
