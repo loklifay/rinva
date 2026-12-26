@@ -28,7 +28,8 @@ import { clearThumbnailCache } from '#lib/services/thumbnail-cache.js';
 import { invalidateThumbnails } from '#lib/services/thumbnail-loader.js';
 import { matchesTypeFilter, NO_TYPE_FILTER, type TypeFilter } from '#lib/utils.js';
 import { coalesceFrame } from '#lib/frameThrottle.js';
-import { folderOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
+import type { Renames } from '#lib/services/own-writes.js';
+import { fileNameOf, folderOf, pathKey, splitExtension, withFileName } from '#lib/paths.js';
 import { captureDatesStore } from '#lib/stores/captureDates.svelte.js';
 import { galleryCache } from '#lib/stores/galleryCache.svelte.js';
 import { imageStore } from '#lib/stores/image.svelte.js';
@@ -1732,7 +1733,6 @@ function createGalleryStore() {
                 }
 
                 // All requested files, so one that was unavailable joins the list when it returns.
-                // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only by store operations
                 customPaths = new Set(filePaths);
                 state.directory = directory;
                 state.images = sortImages(
@@ -1772,9 +1772,10 @@ function createGalleryStore() {
         },
 
         /** The watcher suppresses echoes of own writes, so affected paths are reconciled from here. */
-        async syncOwnWrites(paths: string[]) {
+        async syncOwnWrites(paths: string[], renames?: Renames) {
             const directory = state.directory;
             if (!directory) return;
+            if (renames) this.renameImages(renames);
             const inside = inFolders([directory], state.recursive);
             const members = new Set([...(customPaths ?? [])].map(pathKey));
             const touched = paths.filter((path) => members.has(pathKey(path)) || inside(path));
@@ -1823,17 +1824,30 @@ function createGalleryStore() {
             else state.currentIndex = keptBefore;
         },
 
-        updateImagePath(oldPath: string, newPath: string, newName: string) {
-            const index = state.images.findIndex((img) => img.path === oldPath);
+        updateImagePath(oldPath: string, newPath: string) {
+            this.renameImages(new Map([[oldPath, newPath]]));
+        },
 
-            if (index >= 0) {
-                state.images = state.images.map((img, i) =>
-                    i === index ? { ...img, path: newPath, name: newName } : img
-                );
-                if (customPaths?.delete(oldPath)) customPaths.add(newPath);
-                nameRanks.delete(oldPath);
-                void this.refreshNameRanks(currentOperationId);
+        renameImages(renames: Renames) {
+            if (customPaths) {
+                customPaths = new Set([...customPaths].map((path) => renames.get(path) ?? path));
             }
+            if (!state.images.some((image) => renames.has(image.path))) return;
+
+            const affected = new Set([...renames].flat());
+            // An entry under a taken name belongs to a file that is already gone.
+            this.removeImages(new Set([...renames.values()].filter((path) => !renames.has(path))));
+            state.images = state.images.map((image) => {
+                const path = renames.get(image.path);
+                return path === undefined ? image : { ...image, path, name: fileNameOf(path) };
+            });
+            dropRemoved(affected);
+            for (const path of renames.values()) replacements.delete(path);
+            for (const [vanished, shown] of replacements) {
+                if (shown !== null) replacements.set(vanished, renames.get(shown) ?? shown);
+            }
+            for (const path of affected) nameRanks.delete(path);
+            void this.refreshNameRanks(currentOperationId);
         },
 
         async clear() {

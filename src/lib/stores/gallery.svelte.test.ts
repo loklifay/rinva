@@ -1208,14 +1208,36 @@ describe('galleryStore', () => {
 
     describe('updateImagePath', () => {
         it('updates path and name', () => {
-            galleryStore.updateImagePath('C:\\test\\a.png', 'C:\\test\\renamed.png', 'renamed.png');
+            galleryStore.updateImagePath('C:\\test\\a.png', 'C:\\test\\renamed.png');
             expect(galleryStore.state.images[0].path).toBe('C:\\test\\renamed.png');
             expect(galleryStore.state.images[0].name).toBe('renamed.png');
         });
 
         it('no-op for non-existent path', () => {
-            galleryStore.updateImagePath('C:\\nonexistent.png', 'C:\\new.png', 'new.png');
+            galleryStore.updateImagePath('C:\\nonexistent.png', 'C:\\new.png');
             expect(galleryStore.state.images[0].path).toBe('C:\\test\\a.png');
+        });
+
+        it('takes over the entry of a file that is gone', () => {
+            galleryStore.updateImagePath('C:\\test\\c.gif', 'C:\\test\\a.png');
+
+            expect(galleryStore.state.images.map((image) => image.name)).toEqual([
+                'b.jpg',
+                'a.png',
+                'd.webp',
+                'e.bmp'
+            ]);
+        });
+
+        it('a file restored after the one shown in its place was renamed is shown again', async () => {
+            galleryStore.state.currentIndex = 4;
+            galleryStore.removeImage('C:\\test\\e.bmp');
+            galleryStore.updateImagePath('C:\\test\\d.webp', 'C:\\test\\z.webp');
+            galleryStore.state.images = [...galleryStore.state.images, sampleImages[4]];
+
+            galleryStore.returnToRestored(['C:\\test\\e.bmp']);
+
+            expect(galleryStore.currentImage?.name).toBe('e.bmp');
         });
     });
 
@@ -1611,8 +1633,8 @@ describe('galleryStore', () => {
             const answerStale = answerRanks;
             vi.mocked(getNaturalNameOrder).mockClear();
 
-            galleryStore.updateImagePath('C:\\test\\a.png', 'C:\\test\\z.png', 'z.png');
-            galleryStore.updateImagePath('C:\\test\\b.jpg', 'C:\\test\\y.jpg', 'y.jpg');
+            galleryStore.updateImagePath('C:\\test\\a.png', 'C:\\test\\z.png');
+            galleryStore.updateImagePath('C:\\test\\b.jpg', 'C:\\test\\y.jpg');
             const renamed = galleryStore.state.images;
             answerStale(reversedRanks);
 
@@ -1788,7 +1810,7 @@ describe('galleryStore', () => {
         it('a renamed file stays in the set', async () => {
             const tauri = await openSet();
             const renamed = { ...second, path: 'D:\\b\\3.jpg', name: '3.jpg' };
-            galleryStore.updateImagePath(second.path, renamed.path, renamed.name);
+            galleryStore.updateImagePath(second.path, renamed.path);
             vi.mocked(tauri.entriesForPaths).mockImplementationOnce(async (paths) =>
                 [first, renamed].filter((entry) => paths.includes(entry.path))
             );
@@ -1799,6 +1821,36 @@ describe('galleryStore', () => {
                 first.path,
                 renamed.path
             ]);
+        });
+
+        it('files renamed together stay in the set, and an exchange of names keeps the current one', async () => {
+            const tauri = await openSet();
+            const beside = { ...second, path: 'D:\\a\\3.jpg', name: '3.jpg' };
+            const moved = { ...second, path: 'D:\\b\\4.jpg', name: '4.jpg' };
+            vi.mocked(tauri.getDirectoryFromFile).mockResolvedValueOnce('D:\\a');
+            vi.mocked(tauri.entriesForPaths).mockResolvedValueOnce([first, beside, second]);
+            await galleryStore.openPaths([first.path, beside.path, second.path]);
+            expect(galleryStore.currentImage?.size).toBe(first.size);
+            const renames = new Map([
+                [first.path, beside.path],
+                [beside.path, first.path],
+                [second.path, moved.path]
+            ]);
+            const onDisk = [
+                { ...beside, path: first.path, name: first.name },
+                { ...first, path: beside.path, name: beside.name },
+                moved
+            ];
+            vi.mocked(tauri.entriesForPaths).mockImplementation(async (paths) =>
+                onDisk.filter((entry) => paths.includes(entry.path))
+            );
+
+            await galleryStore.syncOwnWrites([...renames].flat(), renames);
+            await galleryStore.syncDirectory();
+            vi.mocked(tauri.entriesForPaths).mockReset().mockResolvedValue([]);
+
+            expect(galleryStore.state.images).toEqual(onDisk);
+            expect(galleryStore.currentImage).toEqual(onDisk[1]);
         });
     });
 

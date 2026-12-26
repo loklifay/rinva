@@ -20,7 +20,7 @@
     import { createFileDates, shownDateRows } from '#lib/services/file-date-editor.svelte.js';
     import { renameResolvingConflict } from '#lib/services/file-transfer.svelte.js';
     import { revealInExplorerReporting } from '#lib/services/file-actions.js';
-    import { fileNameOf, isBareFileName, splitExtension } from '#lib/paths.js';
+    import { isBareFileName, splitExtension } from '#lib/paths.js';
     import { historyStore } from '#lib/stores/history.svelte.js';
     import { formatDateTimeDisplay, formatFileSize } from '#lib/utils.js';
     import { errorText } from '#lib/errors.js';
@@ -380,7 +380,7 @@
             const newPath = renamed.path;
             // The page loads the file that is selected, which may be in another folder by now.
             const showRenamed = async (from: string, to: string) => {
-                galleryStore.updateImagePath(from, to, fileNameOf(to));
+                galleryStore.updateImagePath(from, to);
                 if (renamed.replaced) await galleryStore.syncDirectory();
             };
             await showRenamed(oldPath, newPath);

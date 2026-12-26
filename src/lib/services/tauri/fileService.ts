@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { fileNameOf, withFileName } from '#lib/paths.js';
 import { reportOwnWrites } from '#lib/services/own-writes.js';
 import type { GroupBy, ImageEntry, SortBy, SortOrder } from '#lib/types/index.js';
 import type { FileFailure } from './metadataService';
@@ -218,9 +219,16 @@ export interface BatchRenameResult {
     revision: FileRevision | null;
 }
 
+/** `new_path` keeps the folder as `entries` spell it, so it matches the gallery list. */
 export async function batchRename(entries: BatchRenameEntry[]): Promise<BatchRenameResult[]> {
-    const results = await invoke<BatchRenameResult[]>('batch_rename', { entries });
-    reportOwnWrites(results.filter((r) => r.success).flatMap((r) => [r.old_path, r.new_path]));
+    const answer = await invoke<BatchRenameResult[]>('batch_rename', { entries });
+    const results = answer.map((r) =>
+        r.success ? { ...r, new_path: withFileName(r.old_path, fileNameOf(r.new_path)) } : r
+    );
+    const renames = new Map(
+        results.filter((r) => r.success).map((r) => [r.old_path, r.new_path] as const)
+    );
+    reportOwnWrites([...renames].flat(), renames);
     return results;
 }
 

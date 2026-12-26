@@ -115,7 +115,9 @@
         window.addEventListener('error', onUncaughtError);
 
         const listeners = createListeners();
-        const stopOwnWrites = onOwnWrites((paths) => galleryStore.syncOwnWrites(paths));
+        const stopOwnWrites = onOwnWrites((paths, renames) =>
+            galleryStore.syncOwnWrites(paths, renames)
+        );
         const stopProfile = settingsStore.onReplaced(({ behavior }) =>
             galleryStore.followSettings(behavior)
         );

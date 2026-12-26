@@ -5,8 +5,14 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { invoke } from '@tauri-apps/api/core';
-import { copyFile, duplicateFile, resizedSides, type ResizeTarget } from './fileService';
-import { onOwnWrites } from '#lib/services/own-writes.js';
+import {
+    batchRename,
+    copyFile,
+    duplicateFile,
+    resizedSides,
+    type ResizeTarget
+} from './fileService';
+import { onOwnWrites, type Renames } from '#lib/services/own-writes.js';
 
 const mockedInvoke = vi.mocked(invoke);
 
@@ -38,6 +44,39 @@ describe('file copying', () => {
         await duplicateFile('C:/a.jpg');
 
         expect(reported).toEqual([['C:/a (2).jpg']]);
+    });
+
+    it('a batch rename reports every renamed file under the folder spelling of the request', async () => {
+        const renames: Renames[] = [];
+        const stopRenames = onOwnWrites((_paths, renamed) => renames.push(renamed));
+        const result = { success: true, error: null, revision: '1.2.3.4' };
+        mockedInvoke.mockResolvedValue([
+            { ...result, old_path: 'z:/a/1.jpg', new_path: '\\\\nas\\a\\2.jpg' },
+            { ...result, old_path: 'z:/a/2.jpg', new_path: '\\\\nas\\a\\1.jpg', revision: null },
+            {
+                old_path: 'z:/a/3.jpg',
+                new_path: '',
+                success: false,
+                error: 'locked',
+                revision: null
+            }
+        ]);
+
+        const results = await batchRename([]);
+        stopRenames();
+
+        expect(results.map((renamed) => renamed.new_path)).toEqual([
+            'z:/a/2.jpg',
+            'z:/a/1.jpg',
+            ''
+        ]);
+        expect(reported).toEqual([['z:/a/1.jpg', 'z:/a/2.jpg', 'z:/a/2.jpg', 'z:/a/1.jpg']]);
+        expect(renames).toEqual([
+            new Map([
+                ['z:/a/1.jpg', 'z:/a/2.jpg'],
+                ['z:/a/2.jpg', 'z:/a/1.jpg']
+            ])
+        ]);
     });
 });
 
