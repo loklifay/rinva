@@ -1134,6 +1134,32 @@ async fn accept_download(
     Err(api_rejected(&host, status, &refusal_text(response).await))
 }
 
+/// Empties `.part` for the version named by `etag`. The ETag file never names a version other
+/// than the one in `.part`, and is there before the first byte.
+async fn restart_partial(
+    temp_path: &Path,
+    etag_path: &Path,
+    etag: &str,
+) -> CommandResult<tokio::fs::File> {
+    match tokio::fs::remove_file(etag_path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("Failed to remove the old version marker");
+        }
+        _ => {}
+    }
+    let file = tokio::fs::File::create(temp_path)
+        .await
+        .context("Failed to create file")?;
+    if !etag.is_empty()
+        && let Err(e) = tokio::fs::write(etag_path, etag).await
+    {
+        tracing::warn!(
+            "model version marker not saved ({e}), the download will resume from scratch"
+        );
+    }
+    Ok(file)
+}
+
 #[tauri::command]
 pub async fn download_model(
     model_id: String,
@@ -1214,44 +1240,27 @@ pub async fn download_model(
     let total_size = resume_total_size(is_partial, downloaded, content_length, model.size_bytes);
     ensure_free_space(&models_dir, space_to_grow(total_size, partial_len)).await?;
 
-    // The version tag is written before the data so an abort on the first chunk keeps it.
-    if !is_partial {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut hasher, mut file) = if is_partial && downloaded > 0 {
+        let hasher = signal
+            .unless_cancelled(digest_of_partial(temp_path.clone()))
+            .await?;
+        let file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&temp_path)
+            .await
+            .context("Failed to open temp file")?;
+        (hasher, file)
+    } else {
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        if etag.is_empty() {
-            let _ = tokio::fs::remove_file(&etag_path).await;
-        } else if let Err(e) = tokio::fs::write(&etag_path, &etag).await {
-            tracing::warn!(
-                "model version marker not saved ({e}), the download will resume from scratch"
-            );
-        }
-    }
-
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
-    let mut hasher = if is_partial && downloaded > 0 {
-        signal
-            .unless_cancelled(digest_of_partial(temp_path.clone()))
-            .await?
-    } else {
-        Sha256::new()
-    };
-
-    let mut file = if is_partial && downloaded > 0 {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&temp_path)
-            .await
-            .context("Failed to open temp file")?
-    } else {
-        tokio::fs::File::create(&temp_path)
-            .await
-            .context("Failed to create file")?
+            .unwrap_or_default();
+        let file = restart_partial(&temp_path, &etag_path, etag).await?;
+        (Sha256::new(), file)
     };
 
     // The body of a 416 response is an error description, not model bytes.
@@ -1502,7 +1511,7 @@ mod tests {
         BUILTIN_MODELS, MAX_POLL_DELAY_SECS, MAX_REPLY_BYTES, MAX_RESULT_BYTES, accept_download,
         carve_result_url, get_available_models, get_model_path, model_file_name,
         models_directory_from, models_folder_in, next_poll_delay, preview_size, read_body_limited,
-        refusal_text, resume_total_size, run_local_model_png, space_to_grow,
+        refusal_text, restart_partial, resume_total_size, run_local_model_png, space_to_grow,
     };
     use crate::error::ErrorCode;
     use crate::models::settings::{InferenceDevice, LocalModelType};
@@ -1693,6 +1702,36 @@ mod tests {
             models_directory_from(Some("D:\\models")).ok(),
             Some(PathBuf::from("D:\\models"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_restarted_download_marks_only_the_version_it_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("model.onnx.part");
+        let marker = dir.path().join("model.onnx.part.etag");
+        std::fs::write(&part, b"old").expect("write part");
+        std::fs::write(&marker, "\"old\"").expect("write marker");
+
+        drop(
+            restart_partial(&part, &marker, "\"new\"")
+                .await
+                .expect("restart"),
+        );
+        assert_eq!(std::fs::read(&part).expect("read part"), b"");
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("read marker"),
+            "\"new\""
+        );
+
+        drop(restart_partial(&part, &marker, "").await.expect("restart"));
+        assert!(!marker.exists(), "a reply without an ETag leaves no marker");
+
+        // A folder in place of the file makes its creation fail.
+        std::fs::remove_file(&part).expect("remove part");
+        std::fs::create_dir(&part).expect("block part");
+        std::fs::write(&marker, "\"old\"").expect("write marker");
+        assert!(restart_partial(&part, &marker, "\"new\"").await.is_err());
+        assert!(!marker.exists(), "a failed restart leaves no marker");
     }
 
     #[test]
