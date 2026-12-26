@@ -109,7 +109,6 @@ jobs:
       - run: cargo test --locked
         working-directory: src-tauri/onnx-plugin
 
-  # No separate deny/audit: its dependencies (resvg, windows) are in the main crate's graph.
   check-svg-thumbnailer:
     runs-on: windows-latest
     steps:
@@ -155,6 +154,9 @@ jobs:
       - run: cargo deny --locked --config ../deny.toml check bans licenses sources
         working-directory: src-tauri/onnx-plugin
 
+      - run: cargo deny --locked --config ../deny.toml check bans licenses sources
+        working-directory: src-tauri/svg-thumbnailer
+
   security-audit:
     runs-on: windows-latest
     # Non-blocking: a new RUSTSEC or npm advisory must not stop a release.
@@ -194,6 +196,10 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: src-tauri/onnx-plugin
 
+      - run: cargo audit
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri/svg-thumbnailer
+
       - run: cargo deny --locked check advisories
         if: ${{ !cancelled() }}
         working-directory: src-tauri
@@ -201,3 +207,7 @@ jobs:
       - run: cargo deny --locked --config ../deny.toml check advisories
         if: ${{ !cancelled() }}
         working-directory: src-tauri/onnx-plugin
+
+      - run: cargo deny --locked --config ../deny.toml check advisories
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri/svg-thumbnailer
