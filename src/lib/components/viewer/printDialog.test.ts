@@ -218,20 +218,113 @@ describe('print preview', () => {
         expect(mockToast.success).not.toHaveBeenCalled();
     });
 
-    it('actual size is previewed at the resolution of the printer', async () => {
+    function choose(label: string, option: string) {
         Element.prototype.scrollIntoView = vi.fn();
+        document.querySelector<HTMLElement>(`[aria-label="${label}"]`)?.click();
+        flushSync();
+        const found = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(
+            (node) => node.textContent?.trim() === option
+        );
+        if (!found) throw new Error(`option ${option} not found`);
+        found.click();
+        flushSync();
+    }
+
+    describe('with two printers', () => {
+        interface DpiReply {
+            printer: unknown;
+            resolve: (dpi: { x: number; y: number }) => void;
+            reject: (reason: unknown) => void;
+        }
+        const replies: DpiReply[] = [];
+
+        beforeEach(async () => {
+            replies.length = 0;
+            mockDpi.mockImplementation(
+                (printer) =>
+                    new Promise((resolve, reject) => replies.push({ printer, resolve, reject }))
+            );
+            mockPrinters.mockResolvedValue([
+                { name: 'Office', isDefault: true, isOnline: true },
+                { name: 'Photo', isDefault: false, isOnline: true }
+            ]);
+            await open();
+            await answer(0, 0, 3);
+            await vi.waitFor(() => expect(button('print.printButton').disabled).toBe(false));
+        });
+
+        afterEach(() => {
+            mockDpi.mockReset();
+            mockDpi.mockImplementation(() => Promise.resolve({ x: 600, y: 600 }));
+        });
+
+        async function settledDpi(): Promise<unknown> {
+            let answered = 0;
+            while (answered < previews.length) {
+                answered = previews.length;
+                await answer(answered - 1, 0, 3);
+                await new Promise((resolve) => setTimeout(resolve));
+            }
+            return mockPreview.mock.lastCall?.[5];
+        }
+
+        async function measureOffice() {
+            choose('print.scale', 'print.actual');
+            replies[0].resolve({ x: 600, y: 600 });
+            expect(await settledDpi()).toEqual({ x: 600, y: 600 });
+        }
+
+        it('a printer that has not answered is not previewed at the resolution of another', async () => {
+            await measureOffice();
+
+            choose('print.printer', 'Photo');
+            expect(await settledDpi()).toBeNull();
+
+            replies[1].resolve({ x: 300, y: 300 });
+            expect(await settledDpi()).toEqual({ x: 300, y: 300 });
+        });
+
+        it('a printer that fails to answer is previewed at the standard resolution', async () => {
+            const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+            await measureOffice();
+
+            choose('print.printer', 'Photo');
+            replies[1].reject(new Error('offline'));
+
+            expect(await settledDpi()).toBeNull();
+            logged.mockRestore();
+        });
+
+        it('another paper is not previewed at the resolution of the previous one', async () => {
+            await measureOffice();
+
+            choose('print.paperSize', '10x15');
+
+            expect(await settledDpi()).toBeNull();
+        });
+
+        it('a late answer of a printer left while fitting to the page is ignored', async () => {
+            choose('print.scale', 'print.actual');
+            choose('print.scale', 'print.fit');
+            choose('print.printer', 'Photo');
+            replies[0].resolve({ x: 600, y: 600 });
+            await settledDpi();
+
+            choose('print.scale', 'print.actual');
+
+            expect(replies[1].printer).toBe('Photo');
+            expect(await settledDpi()).toBeNull();
+        });
+    });
+
+    it('actual size is previewed at the resolution of the printer', async () => {
+        mockDpi.mockClear();
         await open();
         await answer(0, 0, 3);
         await vi.waitFor(() => expect(button('print.printButton').disabled).toBe(false));
         expect(mockDpi).not.toHaveBeenCalled();
 
-        const scale = document.querySelector<HTMLElement>('[aria-label="print.scale"]');
-        scale?.click();
-        flushSync();
-        Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
-            .find((option) => option.textContent?.trim() === 'print.actual')
-            ?.click();
-        flushSync();
+        choose('print.scale', 'print.actual');
         await vi.waitFor(() => expect(mockPreview).toHaveBeenCalledTimes(2));
         await answer(1, 0, 3);
 

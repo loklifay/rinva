@@ -212,20 +212,38 @@
             : { width: size.w, height: size.h };
     });
 
-    /** Last resolution a printer answered with, `null` before the first answer. */
-    let printerDpi = $state.raw<PrinterDpi | null>(null);
+    /** Last resolution a printer answered with, and the printer and sheet it answered for. */
+    let answeredDpi = $state.raw<{
+        printer: string;
+        orientation: string;
+        width: number;
+        height: number;
+        dpi: PrinterDpi;
+    } | null>(null);
     let dpiRequest = 0;
+
+    const printerDpi = $derived(
+        answeredDpi?.printer === selectedPrinter &&
+            answeredDpi.orientation === orientation &&
+            answeredDpi.width === paper.width &&
+            answeredDpi.height === paper.height
+            ? answeredDpi.dpi
+            : null
+    );
 
     /** Only these modes size the image by printer dots, and a remote printer answers slowly. */
     const sizedByDots = $derived(effectiveScale === 'actual' || effectiveScale === 'custom');
 
     $effect(() => {
-        if (!open || !sizedByDots || !selectedPrinter) return;
         const request = ++dpiRequest;
-        getPrinterDpi(selectedPrinter, orientation, paper.width, paper.height).then(
+        if (!open || !sizedByDots || !selectedPrinter) return;
+        const { width, height } = paper;
+        const sheet = { printer: selectedPrinter, orientation, width, height };
+        getPrinterDpi(sheet.printer, sheet.orientation, width, height).then(
             (dpi) => {
                 if (request !== dpiRequest) return;
-                if (dpi.x !== printerDpi?.x || dpi.y !== printerDpi.y) printerDpi = dpi;
+                if (dpi.x === printerDpi?.x && dpi.y === printerDpi.y) return;
+                answeredDpi = { ...sheet, dpi };
             },
             (e: unknown) => console.error('Printer resolution is unknown:', e)
         );
