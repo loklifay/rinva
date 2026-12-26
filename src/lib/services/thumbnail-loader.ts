@@ -82,12 +82,12 @@ function isStale(entry: QueueEntry): boolean {
     return entry.revision !== revisionOf(entry.path);
 }
 
-/** Retries waiting out their pause; their entries hold a captured revision. */
-let deferredRetries = 0;
+/** Retries waiting out their pause, by work key. Their entries hold a captured revision. */
+const deferred = new Map<string, { entry: QueueEntry; timer: ReturnType<typeof setTimeout> }>();
 
 /** Revisions are forgotten when nothing is queued, in flight or paused. */
 function forgetRevisionsWhenIdle() {
-    if (queue.length === 0 && activeStreams.size === 0 && deferredRetries === 0) {
+    if (queue.length === 0 && activeStreams.size === 0 && deferred.size === 0) {
         revisions.forget();
     }
 }
@@ -230,10 +230,10 @@ const DEFERRED_RETRY_MS = 1500;
 
 /** Not a failure: the tile stays in the loading state. */
 function deferRetry(entry: QueueEntry) {
-    deferredRetries++;
-    setTimeout(() => {
-        deferredRetries--;
-        const key = entryKey(entry);
+    const key = entryKey(entry);
+    cancelRetry(key);
+    const timer = setTimeout(() => {
+        deferred.delete(key);
         if (!waiters.has(key) || queuedKeys.has(key) || inFlightKeys.has(key)) {
             forgetRevisionsWhenIdle();
             return;
@@ -242,6 +242,19 @@ function deferRetry(entry: QueueEntry) {
         queue.push(entry);
         pump();
     }, DEFERRED_RETRY_MS);
+    deferred.set(key, { entry, timer });
+}
+
+function cancelRetry(key: string) {
+    clearTimeout(deferred.get(key)?.timer);
+    deferred.delete(key);
+}
+
+/** Drops paused retries that no consumer waits for once `owner` stops waiting. */
+function dropDeferred(unwanted: (entry: QueueEntry) => boolean, owner?: string) {
+    for (const [key, { entry }] of deferred) {
+        if (unwanted(entry) && dropForOwner(key, owner)) cancelRetry(key);
+    }
 }
 
 async function runStream(requestId: number, batch: QueueEntry[], size: number, boxHeight: number) {
@@ -359,7 +372,9 @@ export function reconcileWanted(size: number, wanted: ReadonlySet<string>, owner
             if (unwanted(entry)) dropForOwner(entryKey(entry), owner);
         }
     }
+    dropDeferred(unwanted, owner);
     cancelIdleStreams();
+    forgetRevisionsWhenIdle();
 }
 
 /**
@@ -381,6 +396,7 @@ export function invalidateThumbnails(path: string) {
         const entry = stream.pending.get(path);
         if (entry) waiters.delete(entryKey(entry));
     }
+    dropDeferred((entry) => entry.path === path);
     cancelIdleStreams();
     forgetRevisionsWhenIdle();
 }
@@ -391,7 +407,9 @@ export function cancelAllThumbnails(size?: number, owner?: string) {
         queue = [];
         queuedKeys.clear();
         waiters.clear();
+        dropDeferred(() => true);
         cancelIdleStreams();
+        forgetRevisionsWhenIdle();
         return;
     }
     queue = queue.filter((e) => {
@@ -402,5 +420,7 @@ export function cancelAllThumbnails(size?: number, owner?: string) {
         if (stream.size !== size) continue;
         for (const entry of stream.pending.values()) dropForOwner(entryKey(entry), owner);
     }
+    dropDeferred((entry) => entry.size === size, owner);
     cancelIdleStreams();
+    forgetRevisionsWhenIdle();
 }

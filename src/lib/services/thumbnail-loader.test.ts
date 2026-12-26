@@ -234,6 +234,23 @@ describe('thumbnail sources', () => {
         expect(ready).toHaveBeenCalledWith(expect.objectContaining({ path: 'e5.png' }));
     });
 
+    it.each([
+        ['reconciling without it', () => loader.reconcileWanted(128, new Set(), 'grid'), 1],
+        ['cancelling its size', () => loader.cancelAllThumbnails(128, 'grid'), 1],
+        ['a change of the file', () => loader.invalidateThumbnails('e7.png'), 1],
+        ['cancelling another consumer', () => loader.cancelAllThumbnails(128, 'strip'), 2]
+    ])('after %s a deferred path gets %i stream requests', async (_way, drop, requests) => {
+        vi.useFakeTimers();
+        respondWith((path) => ({ path, data: '', success: false, deferred: true }));
+        loader.requestThumbnails([request('e7.png')], 128, vi.fn(), vi.fn(), 'grid');
+        await vi.advanceTimersByTimeAsync(1000);
+
+        drop();
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(stream).toHaveBeenCalledTimes(requests);
+    });
+
     it('a result that arrives late for stream closing goes into the cache', async () => {
         vi.useFakeTimers();
         let emit: OnResults = () => {};
