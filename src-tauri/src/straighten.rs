@@ -34,11 +34,13 @@ pub fn straightened_size(width: u32, height: u32, angle_degrees: f64) -> (u32, u
 
 /// Pixel channel convertible to and from `f32` for interpolation.
 trait Channel: Copy + Send + Sync {
+    const OPAQUE: f32;
     fn to_f32(self) -> f32;
     fn from_f32(value: f32) -> Self;
 }
 
 impl Channel for u8 {
+    const OPAQUE: f32 = 255.0;
     fn to_f32(self) -> f32 {
         f32::from(self)
     }
@@ -48,6 +50,7 @@ impl Channel for u8 {
 }
 
 impl Channel for u16 {
+    const OPAQUE: f32 = 65535.0;
     fn to_f32(self) -> f32 {
         f32::from(self)
     }
@@ -69,8 +72,9 @@ fn catmull_rom(t: f32) -> [f32; 4] {
 }
 
 /// Rotates an RGBA buffer clockwise, cropping to `out_width × out_height` around the center.
-/// Neighbours beyond the edge are clamped to the nearest pixel.
-fn rotate_rgba<C: Channel>(
+/// Neighbours beyond the edge are clamped to the nearest pixel. With `HAS_ALPHA` a color counts in
+/// proportion to its opacity, so the color hidden in transparent pixels does not bleed out.
+fn rotate_rgba<C: Channel, const HAS_ALPHA: bool>(
     source: &[C],
     width: u32,
     height: u32,
@@ -109,9 +113,27 @@ fn rotate_rgba<C: Channel>(
                         let sample_x = (base_x as i64 + tap_x as i64 - 1).clamp(0, max_x) as usize;
                         let weight = weight_x * weight_y;
                         let at = (sample_y * width as usize + sample_x) * 4;
-                        for (channel, total) in sum.iter_mut().enumerate() {
-                            *total += source[at + channel].to_f32() * weight;
+                        let alpha = source[at + 3].to_f32();
+                        let color_weight = if HAS_ALPHA {
+                            weight * (alpha / C::OPAQUE)
+                        } else {
+                            weight
+                        };
+                        for (channel, total) in sum[..3].iter_mut().enumerate() {
+                            *total += source[at + channel].to_f32() * color_weight;
                         }
+                        sum[3] += alpha * weight;
+                    }
+                }
+                if HAS_ALPHA {
+                    // Below half a step the alpha rounds to zero and the color is noise.
+                    let opacity = if sum[3] < 0.5 {
+                        f32::INFINITY
+                    } else {
+                        sum[3] / C::OPAQUE
+                    };
+                    for total in &mut sum[..3] {
+                        *total /= opacity;
                     }
                 }
                 for (target, value) in pixel.iter_mut().zip(sum) {
@@ -141,7 +163,12 @@ pub fn straighten(img: &DynamicImage, angle_degrees: f64) -> DynamicImage {
 
     let rotated = if deep {
         let source = img.to_rgba16();
-        let pixels = rotate_rgba(
+        let rotate = if has_alpha {
+            rotate_rgba::<_, true>
+        } else {
+            rotate_rgba::<_, false>
+        };
+        let pixels = rotate(
             source.as_raw(),
             width,
             height,
@@ -153,7 +180,12 @@ pub fn straighten(img: &DynamicImage, angle_degrees: f64) -> DynamicImage {
             .map(DynamicImage::ImageRgba16)
     } else {
         let source = img.to_rgba8();
-        let pixels = rotate_rgba(
+        let rotate = if has_alpha {
+            rotate_rgba::<_, true>
+        } else {
+            rotate_rgba::<_, false>
+        };
+        let pixels = rotate(
             source.as_raw(),
             width,
             height,
@@ -250,6 +282,23 @@ mod tests {
         assert_eq!(rotated.dimensions(), (146, 146));
         assert!(rotated.get_pixel(116, 98)[0] > 200);
         assert!(rotated.get_pixel(116, 47)[0] < 50);
+    }
+
+    #[test]
+    fn the_color_of_transparent_pixels_does_not_bleed_into_the_edge() {
+        let half = |x: u32, visible: [u8; 4], hidden: [u8; 4]| if x < 2 { visible } else { hidden };
+        let source =
+            image::RgbaImage::from_fn(4, 4, |x, _| Rgba(half(x, [0, 0, 255, 255], [255, 0, 0, 0])));
+
+        for source in [
+            DynamicImage::ImageRgba8(source.clone()),
+            DynamicImage::ImageRgba16(DynamicImage::ImageRgba8(source).into_rgba16()),
+        ] {
+            let rotated = straighten(&source, 5.0).into_rgba8();
+
+            assert_eq!(rotated.dimensions(), (3, 3));
+            assert_eq!(rotated.get_pixel(1, 1).0, [0, 0, 255, 128]);
+        }
     }
 
     #[test]
