@@ -50,9 +50,12 @@ read_chunk_data
 )
 -> Result<Vec<u8>, std::io::Error>
 {
-    let mut chunk_data_buffer = vec![0u8; chunk_length];
-    let     bytes_read        = cursor.read(&mut chunk_data_buffer)?;
-    
+    // Grows with the data that is there, as the length may be a damaged one
+    let mut chunk_data_buffer = Vec::new();
+    let     bytes_read        = cursor
+        .take(chunk_length as u64)
+        .read_to_end(&mut chunk_data_buffer)?;
+
     if bytes_read != chunk_length
     {
         return io_error!(Other, "Could not read chunk data");

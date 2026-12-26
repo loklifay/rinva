@@ -29,6 +29,7 @@ changes.
 | `little_exif` | 0.6.23 | Length checks in `src/jxl.rs` | An `Exif`/`brob` box shorter than four bytes, or decompressed EXIF shorter than its header, caused an overflow or a panic on a foreign file. |
 | `little_exif` | 0.6.23 | `block::read` and `block::write` (`src/block.rs`, `src/metadata/mod.rs`, `src/metadata/metadata_io.rs`, `src/heif/container.rs`) | Encoding `Metadata` rebuilds the EXIF block and moves `MakerNote`, whose values Canon and Panasonic address from the start of the block. Rinva edits the block itself, and the crate only takes it from the container and puts it back. Test: `tests/exif_writes.rs`. |
 | `little_exif` | 0.6.23 | Size check in `src/jpg.rs` | The 16-bit length of a JPEG segment overflowed on a block that does not fit, which damaged the file. |
+| `little_exif` | 0.6.23 | Errors instead of panics on damaged PNG text chunks, and a 16 MiB limit on their decompressed text (`src/png/text.rs`, `src/png/read.rs`, `src/png/mod.rs`) | A chunk without a separator or an EXIF profile without a valid length crashed the process (`panic = "abort"`), a small deflate stream could expand without a bound, and the buffer of a chunk was allocated by its declared length. The rewritten head of a `zTXt` chunk also lost its compression method byte. Test: `tests/exif_writes.rs`. |
 | `little_exif` | 0.6.23 | Files cut to the new length in `src/jpg.rs` and `src/jxl.rs` | A file that got shorter kept the end of the longer one. Test: `tests/exif_writes.rs`. |
 
 ## How to update

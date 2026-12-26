@@ -773,62 +773,16 @@ decode_metadata_png
     // Now remove the first element until the exif header or endian information 
     // is found.
     // Store the popped elements to get the size information
-    let mut exif_header_found = false;
-    let mut endian_info_found = false;
     let mut pop_storage: Vec<u8> = Vec::new();
 
-    while !exif_header_found && !endian_info_found
+    loop
     {
-        let mut counter = 0;
-        for header_value in &EXIF_HEADER
-        {
-            if *header_value != exif_all[counter]
-            {
-                break;
-            }
-            counter += 1;
-        }
-
-        exif_header_found = counter == EXIF_HEADER.len();
-
-        if exif_header_found
-        {
-            break;
-        }
-
-        counter = 0;
-
         // But what if the EXIF_HEADER is missing and we are directly starting
         // with the endian information? See issue #54
-        for endian_info in &LITTLE_ENDIAN_INFO
-        {
-            if *endian_info != exif_all[counter]
-            {
-                break;
-            }
-            counter += 1;
-        }
-
-        endian_info_found = counter == LITTLE_ENDIAN_INFO.len();
-
-        if endian_info_found
-        {
-            break;
-        }
-
-        // And the same check for big endian
-        for endian_info in &BIG_ENDIAN_INFO
-        {
-            if *endian_info != exif_all[counter]
-            {
-                break;
-            }
-            counter += 1;
-        }
-
-        endian_info_found = counter == BIG_ENDIAN_INFO.len();
-
-        if endian_info_found
+        let remaining = exif_all.make_contiguous();
+        if remaining.starts_with(&EXIF_HEADER)
+            || remaining.starts_with(&LITTLE_ENDIAN_INFO)
+            || remaining.starts_with(&BIG_ENDIAN_INFO)
         {
             break;
         }
@@ -852,7 +806,10 @@ decode_metadata_png
     //    that will now get extracted
     // Consider this part optional as it might be removed in the future and
     // isn't strictly necessary and just for validating the data we get
-    assert!(!pop_storage.is_empty());
+    if pop_storage.is_empty()
+    {
+        return io_error!(InvalidData, "No EXIF size info found!");
+    }
 
     // Using the encode_byte function re-encode the bytes regarding the size
     // information and construct its value using decimal based shifting
@@ -878,7 +835,10 @@ decode_metadata_png
         given_exif_len += ones_place *  1 * 10_u64.pow((2 * i) as u32);
     }
 
-    assert_eq!(given_exif_len, exif_all.len() as u64);
+    if given_exif_len != exif_all.len() as u64
+    {
+        return io_error!(InvalidData, "EXIF size info does not match the data!");
+    }
     // End optional part
 
     return Ok(Vec::from(exif_all));

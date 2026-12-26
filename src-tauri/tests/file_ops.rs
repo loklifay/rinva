@@ -137,7 +137,35 @@ async fn rotating_a_jpeg_keeps_its_pixels_byte_for_byte() {
     assert_eq!(orientation, 6, "a 90° clockwise rotation is tag 6");
 }
 
-/// `little_exif` takes the first APP1 for EXIF and cannot parse a file with XMP before it.
+#[tokio::test]
+async fn a_jpeg_with_damaged_exif_is_rotated_by_pixels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("photo.jpg");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([3, 4, 5]))
+        .save_with_format(&source, image::ImageFormat::Jpeg)
+        .expect("write source");
+    let mut bytes = std::fs::read(&source).expect("read source");
+    bytes.splice(2..2, *b"\xFF\xE1\x00\x0EExif\0\0MM\0\0\0\0");
+    std::fs::write(&source, bytes).expect("insert exif");
+
+    let dest = dir.path().join("rotated.jpg");
+    save_image_as(
+        source.to_string_lossy().to_string(),
+        dest.to_string_lossy().to_string(),
+        ExistingDestination::Refuse,
+        90,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("rotate");
+
+    let rotated = image::open(&dest).expect("decode result");
+    assert_eq!((rotated.width(), rotated.height()), (32, 48));
+}
+
 #[tokio::test]
 async fn rotating_a_jpeg_with_xmp_before_exif_keeps_its_exif() {
     use little_exif::exif_tag::ExifTag;
@@ -188,8 +216,8 @@ async fn rotating_a_jpeg_with_xmp_before_exif_keeps_its_exif() {
         .unwrap_or(1);
     assert_eq!(
         (rotated.width(), rotated.height(), orientation),
-        (32, 48, 1),
-        "a frame that cannot be rotated by a tag must be rotated by pixels"
+        (48, 32, 6),
+        "the rotation must change only the tag"
     );
 }
 

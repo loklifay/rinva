@@ -253,6 +253,191 @@ async fn an_edit_leaves_the_maker_note_as_it_was_in_every_container() {
     }
 }
 
+fn insert_png_chunk(path: &std::path::Path, kind: &[u8; 4], payload: &[u8]) {
+    let mut bytes = std::fs::read(path).expect("read png");
+    let checked = [kind, payload].concat();
+    let length = u32::try_from(payload.len()).expect("chunk length");
+    let chunk = [
+        length.to_be_bytes().as_slice(),
+        &checked,
+        &crc32fast::hash(&checked).to_be_bytes(),
+    ]
+    .concat();
+    bytes.splice(33..33, chunk);
+    std::fs::write(path, bytes).expect("write png");
+}
+
+fn insert_app1(path: &std::path::Path, payload: &[u8]) {
+    let mut bytes = std::fs::read(path).expect("read jpeg");
+    let length = u16::try_from(payload.len() + 2).expect("segment length");
+    let segment = [&[0xFF, 0xE1], length.to_be_bytes().as_slice(), payload].concat();
+    bytes.splice(2..2, segment);
+    std::fs::write(path, bytes).expect("write jpeg");
+}
+
+fn raw_profile(block: &[u8], length: usize) -> Vec<u8> {
+    let digits: String = [b"Exif\0\0".as_slice(), block]
+        .concat()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("\nexif\n{length:8}\n{digits}\n").into_bytes()
+}
+
+#[tokio::test]
+async fn an_edit_over_damaged_or_ambiguous_exif_is_refused_and_leaves_the_file_as_it_was() {
+    const KEYWORD: &[u8] = b"Raw profile type exif\0";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let block = camera_exif(&[]);
+    let profile = |text: &[u8]| [KEYWORD, text].concat();
+    let whole = profile(&raw_profile(&block, block.len() + 6));
+
+    let mut cases = Vec::new();
+    for (name, chunks) in [
+        ("empty", vec![(b"tEXt", profile(b""))]),
+        ("one byte", vec![(b"tEXt", profile(b"\nexif\n1\n49\n"))]),
+        ("no length", vec![(b"tEXt", profile(b"\nexif\n49492a00\n"))]),
+        (
+            "wrong length",
+            vec![(b"tEXt", profile(&raw_profile(&block, block.len())))],
+        ),
+        ("bad zlib", vec![(b"zTXt", profile(b"\0not zlib"))]),
+        ("international", vec![(b"iTXt", profile(b"\0\0\0\0text"))]),
+        ("bad eXIf", vec![(b"eXIf", b"II*".to_vec())]),
+        (
+            "two blocks",
+            vec![(b"tEXt", whole), (b"eXIf", camera_tiff())],
+        ),
+    ] {
+        let path = plain_picture(dir.path(), &format!("{name}.png"));
+        for (kind, payload) in chunks {
+            insert_png_chunk(&path, kind, &payload);
+        }
+        cases.push(path);
+    }
+    for (name, blocks) in [
+        ("damaged", vec![b"MM\0\0\0\0".to_vec()]),
+        ("two blocks", vec![block, camera_tiff()]),
+    ] {
+        let path = plain_picture(dir.path(), &format!("{name}.jpg"));
+        for block in blocks {
+            insert_app1(&path, &[b"Exif\0\0", block.as_slice()].concat());
+        }
+        cases.push(path);
+    }
+    for name in ["damaged.webp", "damaged.jxl"] {
+        let path = plain_picture(dir.path(), name);
+        little_exif::block::write(&path, b"MM\0\0\0\0").expect("write exif");
+        cases.push(path);
+    }
+
+    for path in &cases {
+        let before = std::fs::read(path).expect("read file");
+
+        let error = set_exif(
+            path.to_string_lossy().to_string(),
+            dated("2024:01:15 10:30:00"),
+        )
+        .await
+        .expect_err(&path.to_string_lossy());
+
+        assert_eq!(
+            error.code(),
+            rinva_lib::error::ErrorCode::ExifReadFailed,
+            "{path:?}"
+        );
+        assert!(
+            std::fs::read(path).expect("read file") == before,
+            "{path:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("list dir").count(),
+        cases.len()
+    );
+}
+
+#[tokio::test]
+async fn an_edit_takes_over_the_exif_of_other_programs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original = camera_exif(&[]);
+    let segment = [b"Exif\0\0", original.as_slice()].concat();
+
+    let after_xmp = plain_picture(dir.path(), "xmp-first.jpg");
+    insert_app1(&after_xmp, &segment);
+    insert_app1(
+        &after_xmp,
+        &[b"http://ns.adobe.com/xap/1.0/\0", CAMERA_PACKET.as_bytes()].concat(),
+    );
+    let doubled = plain_picture(dir.path(), "same-twice.jpg");
+    insert_app1(&doubled, &segment);
+    insert_app1(&doubled, &segment);
+    let profile = plain_picture(dir.path(), "profile.png");
+    insert_png_chunk(
+        &profile,
+        b"tEXt",
+        &[
+            b"Raw profile type exif\0".as_slice(),
+            &raw_profile(&original, segment.len()),
+        ]
+        .concat(),
+    );
+    let marked = plain_picture(dir.path(), "marked.webp");
+    little_exif::block::write(&marked, &segment).expect("write exif");
+
+    for path in [after_xmp, doubled, profile, marked] {
+        let path_text = path.to_string_lossy().to_string();
+        set_exif(path_text.clone(), dated("2024:01:15 10:30:00"))
+            .await
+            .expect(&path_text);
+
+        let exif = read_sync(&path_text).expect(&path_text);
+        assert_eq!(
+            exif.date_taken.as_deref(),
+            Some("2024:01:15 10:30:00"),
+            "{path_text}"
+        );
+        let field = exif::Reader::new()
+            .read_from_container(&mut std::io::BufReader::new(
+                std::fs::File::open(&path).expect("open"),
+            ))
+            .expect(&path_text)
+            .get_field(exif::Tag::Artist, exif::In::PRIMARY)
+            .expect(&path_text)
+            .value
+            .clone();
+        assert!(
+            matches!(&field, exif::Value::Ascii(parts) if parts.concat() == ARTIST),
+            "{path_text}: {field:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_xmp_chunk_with_a_cut_header_fails_the_exif_write_and_leaves_the_png_as_it_was() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (kind, header) in [
+        (b"iTXt", b"".as_slice()),
+        (b"iTXt", b"\0\0en"),
+        (b"iTXt", b"\0\0en\0keyword"),
+        (b"zTXt", b""),
+    ] {
+        let path = plain_picture(dir.path(), "photo.png");
+        insert_png_chunk(&path, kind, &[b"XML:com.adobe.xmp\0", header].concat());
+        let before = std::fs::read(&path).expect("read file");
+
+        set_exif(
+            path.to_string_lossy().to_string(),
+            dated("2024:01:15 10:30:00"),
+        )
+        .await
+        .expect_err("a cut chunk cannot be rewritten");
+
+        assert!(std::fs::read(&path).expect("read file") == before);
+    }
+}
+
 /// A TIFF is an EXIF block itself, with the pixels among its values.
 #[tokio::test]
 async fn an_edit_of_a_tiled_tiff_leaves_its_pixels_and_maker_note_as_they_were() {

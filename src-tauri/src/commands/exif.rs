@@ -7,7 +7,7 @@ use crate::utils::{container_ext, ext_of};
 use crate::xmp;
 use exif::{In, Reader, Tag, Value};
 use std::fs::{File, FileTimes};
-use std::io::{BufReader, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 /// ASCII tags skip `display_value()`, which adds quotes. An empty string equals a missing tag.
@@ -129,13 +129,13 @@ pub(crate) fn exif_of(file: File) -> Result<exif::Exif, exif::Error> {
 /// length comes from an untrusted file.
 const MAX_PNG_EXIF_BYTES: u32 = 16 * 1024 * 1024;
 
-/// Keyword of the text chunk where ImageMagick and early releases of the app store EXIF.
-const RAW_PROFILE_EXIF: &[u8] = b"Raw profile type exif";
+/// Keyword of the text chunk where ImageMagick and early releases of the app store EXIF, with its
+/// NUL separator.
+const RAW_PROFILE_EXIF: &[u8] = b"Raw profile type exif\0";
 
 /// PNG EXIF as TIFF, from `eXIf` or a [`RAW_PROFILE_EXIF`] chunk. Stops at the first `IDAT`; the
 /// `exif` crate scans to `IEND` and ignores the text chunk.
 fn png_exif(reader: &mut BufReader<File>) -> Option<Vec<u8>> {
-    use std::io::Read;
     loop {
         let chunk = crate::png_chunks::next_header(reader)?;
         let wanted = matches!(&chunk.kind, b"eXIf" | b"zTXt" | b"tEXt");
@@ -166,15 +166,16 @@ pub(crate) fn png_exif_block(path: &str) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// Payload after the keyword (zlib-compressed in `zTXt`): `\nexif\n<length>\n`, then hex bytes
-/// starting with an APP1-style `Exif\0\0` header.
+/// The TIFF block of a [`RAW_PROFILE_EXIF`] chunk, as far as its digits go.
 fn raw_profile_exif(payload: &[u8], compressed: bool) -> Option<Vec<u8>> {
-    let separator = payload.iter().position(|&byte| byte == 0)?;
-    let (keyword, rest) = payload.split_at(separator);
-    if keyword != RAW_PROFILE_EXIF {
-        return None;
-    }
-    let text = match rest.get(1..)? {
+    let (length, digits) = raw_profile_digits(payload, compressed)?;
+    profile_bytes(length, &digits)
+}
+
+/// Payload after the keyword (zlib-compressed in `zTXt`): `\nexif\n<length>\n`, then hex bytes
+/// starting with an APP1-style `Exif\0\0` header. Returns the length and the hex digits.
+fn raw_profile_digits(payload: &[u8], compressed: bool) -> Option<(usize, Vec<u8>)> {
+    let text = match payload.strip_prefix(RAW_PROFILE_EXIF)? {
         [0, deflated @ ..] if compressed => {
             let limit = usize::try_from(MAX_PNG_EXIF_BYTES).ok()?;
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(deflated, limit).ok()?
@@ -189,7 +190,10 @@ fn raw_profile_exif(payload: &[u8], compressed: bool) -> Option<Vec<u8>> {
         return None;
     }
     let length: usize = std::str::from_utf8(words.next()?).ok()?.parse().ok()?;
-    let digits: Vec<u8> = words.flatten().copied().collect();
+    Some((length, words.flatten().copied().collect()))
+}
+
+fn profile_bytes(length: usize, digits: &[u8]) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(length.min(digits.len() / 2));
     let digit = |byte: u8| char::from(byte).to_digit(16);
     for &[high, low] in digits.as_chunks::<2>().0.iter().take(length) {
@@ -439,38 +443,137 @@ fn is_tiff(path: &Path) -> bool {
     )
 }
 
-/// An empty block comes back only if neither `little_exif` nor kamadak-exif finds tags, so the
-/// write never erases EXIF that cannot be parsed.
+/// The EXIF an edit replaces. The writer drops every block of the container, so a damaged block or
+/// two different ones make the edit unsafe.
+enum StoredExif {
+    Absent,
+    Block(Vec<u8>),
+    Unreadable,
+}
+
+impl StoredExif {
+    /// Takes in one more block of the same file, `None` for one that cannot be read.
+    fn and(self, block: Option<Vec<u8>>) -> Self {
+        match (self, block) {
+            (Self::Absent, Some(block)) => Self::Block(block),
+            (Self::Block(held), Some(block)) if held == block => Self::Block(held),
+            _ => Self::Unreadable,
+        }
+    }
+
+    fn of_jpeg(path: &str) -> Self {
+        let mut found = Self::Absent;
+        let Some(mut reader) = crate::jpeg_segments::open(path) else {
+            return found;
+        };
+        while let Some((marker, length)) = crate::jpeg_segments::next_segment(&mut reader) {
+            let mut payload = vec![0u8; length];
+            if reader.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if marker == 0xE1
+                && let Some(block) = payload.strip_prefix(b"Exif\0\0")
+            {
+                found = found.and(Some(block.to_vec()));
+            }
+        }
+        found
+    }
+
+    /// Walks all chunks, as the writer does, unlike [`png_exif`].
+    fn of_png(path: &str) -> CommandResult<Self> {
+        let mut reader = BufReader::new(File::open(path).context("Failed to read image")?);
+        let mut found = Self::Absent;
+        if !crate::png_chunks::read_signature(&mut reader) {
+            return Ok(found);
+        }
+        while let Some(chunk) = crate::png_chunks::next_header(&mut reader) {
+            let keyword: &[u8] = match &chunk.kind {
+                b"eXIf" => b"",
+                b"tEXt" | b"zTXt" | b"iTXt" => RAW_PROFILE_EXIF,
+                _ => {
+                    crate::png_chunks::skip_rest(&mut reader, chunk.length)?;
+                    continue;
+                }
+            };
+            let mut payload = Vec::new();
+            (&mut reader)
+                .take(u64::from(chunk.length).min(keyword.len() as u64))
+                .read_to_end(&mut payload)?;
+            if payload == keyword {
+                if chunk.length > MAX_PNG_EXIF_BYTES {
+                    return Ok(Self::Unreadable);
+                }
+                (&mut reader)
+                    .take(u64::from(chunk.length) - payload.len() as u64)
+                    .read_to_end(&mut payload)?;
+                found = found.and(match &chunk.kind {
+                    b"eXIf" => Some(std::mem::take(&mut payload)),
+                    b"iTXt" => None,
+                    kind => whole_raw_profile(&payload, kind == b"zTXt"),
+                });
+                crate::png_chunks::skip_rest(&mut reader, 0)?;
+            } else {
+                let unread = chunk.length.saturating_sub(keyword.len() as u32);
+                crate::png_chunks::skip_rest(&mut reader, unread)?;
+            }
+        }
+        Ok(found)
+    }
+
+    fn of_other(file_path: &Path, ext: &str) -> Self {
+        if let Ok(block) = little_exif::block::read(file_path) {
+            return Self::Block(block);
+        }
+        let held = match ext {
+            "jxl" => crate::bmff_metadata::jxl_holds_exif(&file_path.to_string_lossy()),
+            "webp" | "heic" | "heif" | "avif" => File::open(file_path).is_ok_and(|file| {
+                let exif = Reader::new().read_from_container(&mut BufReader::new(file));
+                !matches!(exif, Err(exif::Error::NotFound(_)))
+            }),
+            _ => false,
+        };
+        if held { Self::Unreadable } else { Self::Absent }
+    }
+}
+
+/// [`raw_profile_exif`] of a chunk whose digits match its declared length.
+fn whole_raw_profile(payload: &[u8], compressed: bool) -> Option<Vec<u8>> {
+    let (length, digits) = raw_profile_digits(payload, compressed)?;
+    (length.checked_mul(2) == Some(digits.len()))
+        .then(|| profile_bytes(length, &digits))
+        .flatten()
+}
+
+/// The EXIF block to edit, an empty one only for a file without EXIF. EXIF that is damaged or
+/// stored in several different copies is an error, since a write would erase it.
 pub(crate) fn open_for_write(file_path: &Path) -> CommandResult<ExifBlock> {
-    let unreadable = || {
+    let path = file_path.to_string_lossy();
+    let stored = match container_ext(&path).as_str() {
+        "tif" | "tiff" => {
+            StoredExif::Block(std::fs::read(file_path).context("Failed to read TIFF")?)
+        }
+        "jpg" | "jpeg" => StoredExif::of_jpeg(&path),
+        "png" => StoredExif::of_png(&path)?,
+        ext => StoredExif::of_other(file_path, ext),
+    };
+    let block = match stored {
+        StoredExif::Absent => return Ok(ExifBlock::empty()),
+        // Some writers keep the marker of a JPEG segment in other containers too.
+        StoredExif::Block(block) => ExifBlock::parse(match block.strip_prefix(b"Exif\0\0") {
+            Some(tiff) => tiff.to_vec(),
+            None => block,
+        })
+        .ok()
+        .filter(ExifBlock::has_directory),
+        StoredExif::Unreadable => None,
+    };
+    block.ok_or_else(|| {
         CommandError::new(
             ErrorCode::ExifReadFailed,
             "Failed to read existing EXIF; refusing to overwrite it",
         )
-    };
-    if is_tiff(file_path) {
-        let file = std::fs::read(file_path).context("Failed to read TIFF")?;
-        return ExifBlock::parse(file)
-            .ok()
-            .filter(ExifBlock::has_directory)
-            .ok_or_else(unreadable);
-    }
-    let block = little_exif::block::read(file_path)
-        .ok()
-        .and_then(|block| ExifBlock::parse(block).ok())
-        .filter(ExifBlock::has_directory);
-    if let Some(block) = block {
-        return Ok(block);
-    }
-    let existing = File::open(file_path).ok().and_then(|file| {
-        Reader::new()
-            .read_from_container(&mut BufReader::new(file))
-            .ok()
-    });
-    match existing {
-        Some(_) => Err(unreadable()),
-        None => Ok(ExifBlock::empty()),
-    }
+    })
 }
 
 /// The [`TempFile`] keeps the destination's extension, which `little_exif` uses to pick the format.

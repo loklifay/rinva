@@ -77,6 +77,19 @@ pub(crate) fn jxl_with_boxes(path: &str) -> Option<jxl_oxide::integration::JxlDe
     Some(decoder)
 }
 
+/// Whether the JPEG XL at `path` has an EXIF box, a damaged one included. A file that does not
+/// open may have one.
+pub(crate) fn jxl_holds_exif(path: &str) -> bool {
+    use jxl_oxide::AuxBoxData;
+
+    jxl_with_boxes(path).is_none_or(|decoder| {
+        !matches!(
+            decoder.image().aux_boxes().first_exif(),
+            Ok(AuxBoxData::NotFound)
+        )
+    })
+}
+
 /// EXIF and XMP boxes of a JPEG XL container already read by `jxl-oxide`. A bare codestream has
 /// neither.
 pub(crate) fn jxl(image: &jxl_oxide::JxlImage) -> Embedded {
