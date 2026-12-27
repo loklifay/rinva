@@ -21,6 +21,8 @@
 !.github/
 !.github/*.webp
 !.github/PULL_REQUEST_TEMPLATE.md
+!.github/DISCUSSION_TEMPLATE/
+!.github/DISCUSSION_TEMPLATE/*.yml
 !.github/ISSUE_TEMPLATE/
 !.github/ISSUE_TEMPLATE/*.yml
 !.github/workflows/

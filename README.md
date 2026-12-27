@@ -185,7 +185,8 @@ to the Recycle Bin.
 Rinva is developed by one person and has been tested on a limited set of
 machines. Expect rough edges, and please
 [report them](https://github.com/loklifay/rinva/issues/new/choose); the log the
-form asks for is under Settings → Behavior → Diagnostics. Pull requests are
+form asks for is under Settings → Behavior → Diagnostics. Ideas and questions go
+to [Discussions](https://github.com/loklifay/rinva/discussions). Pull requests are
 rarely accepted, so open an issue first, except for a typo or an obvious
 two-line fix. Security issues go to [SECURITY.md](SECURITY.md), not the
 tracker. What changed in each release is in its notes on the

@@ -1,6 +1,3 @@
-name: Suggestion
-description: Something is missing or should work differently
-labels: [enhancement]
 body:
     - type: textarea
       id: problem
@@ -43,7 +40,7 @@ body:
       attributes:
           label: Checked
           options:
-              - label: There is no such suggestion among the issues yet
+              - label: There is no such idea in Discussions or among the issues yet
                 required: true
               - label: There is no setting that already does this
                 required: true

@@ -8,6 +8,7 @@ on:
       - ".github/screenshots/**"
       - ".github/icons/**"
       - ".github/logo-*.png"
+      - ".github/DISCUSSION_TEMPLATE/**"
       - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     branches: [main, master]
@@ -16,6 +17,7 @@ on:
       - ".github/screenshots/**"
       - ".github/icons/**"
       - ".github/logo-*.png"
+      - ".github/DISCUSSION_TEMPLATE/**"
       - ".github/ISSUE_TEMPLATE/**"
   # Called from release.yml so a tag is never published without CI.
   workflow_call:

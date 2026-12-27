@@ -3,3 +3,9 @@ contact_links:
     - name: Vulnerability
       url: https://github.com/loklifay/rinva/security/advisories/new
       about: Private report. Do not open a public issue for a vulnerability, see SECURITY.md.
+    - name: Idea
+      url: https://github.com/loklifay/rinva/discussions/new?category=ideas
+      about: Something Rinva could do, or do better.
+    - name: Question
+      url: https://github.com/loklifay/rinva/discussions/new?category=q-a
+      about: How to do something, or whether Rinva can.

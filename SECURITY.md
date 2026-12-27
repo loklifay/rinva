@@ -15,8 +15,8 @@ only after a fix is out.
 
 [advisory]: https://github.com/loklifay/rinva/security/advisories/new
 
-Please do not open a public issue for a vulnerability: a working attack becomes
-known before the fix reaches users.
+Please do not open a public issue or discussion for a vulnerability: a working
+attack becomes known before the fix reaches users.
 
 What helps to sort it out faster:
 
