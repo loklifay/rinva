@@ -29,6 +29,8 @@ let preloadTimeout: ReturnType<typeof setTimeout> | null = null;
 const pendingPreloadPaths: string[] = [];
 
 let loadToken = 0;
+/** Settles when the load that took the last `loadToken` ends. */
+let lastLoad: Promise<void> = Promise.resolve();
 /** Separate from `loadToken`: a rapid series of rotations gets replies out of order. */
 let transformToken = 0;
 
@@ -695,12 +697,14 @@ function createImageStore() {
             );
         },
 
-        /** Re-requesting the shown file resets nothing; after a failure it retries. */
+        /** Repeating the shown file waits for its running load, or retries after a failure. */
         async load(path: string, opts?: { force?: boolean; rebuild?: boolean }) {
             const rebuild = opts?.rebuild ?? false;
             const force = rebuild || (opts?.force ?? false);
-            if (!force && path === requestedPath && !state.error) return;
+            if (!force && path === requestedPath && !state.error) return await lastLoad;
 
+            const { promise, resolve: settle } = Promise.withResolvers<void>();
+            lastLoad = promise;
             const token = ++loadToken;
             cancelViewRequest();
             const revision = revisionOf(path);
@@ -774,6 +778,7 @@ function createImageStore() {
                 if (activeLoad === entry) activeLoad = null;
                 if (token === loadToken) state.loading = false;
                 forgetRevisionsWhenIdle();
+                settle();
             }
         },
 

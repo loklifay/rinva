@@ -14,7 +14,7 @@ vi.mock('svelte/store', () => ({
 }));
 
 vi.mock('#lib/services/file-actions.js', () => ({
-    copyFileWithToast: vi.fn(),
+    copyFilesWithToast: vi.fn(),
     copyImageWithToast: vi.fn(),
     copyPathWithToast: vi.fn(),
     cutFilesWithToast: vi.fn(),

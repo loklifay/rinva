@@ -53,13 +53,13 @@ vi.mock('#lib/stores/confirm.svelte.js', () => ({ confirm: () => confirmed() }))
 
 const fileActions: [string, string][] = [];
 vi.mock('#lib/services/file-actions.js', async (original) => {
-    const record = (name: string) => async (path: string) => {
-        fileActions.push([name, path]);
+    const record = (name: string) => async (target: string | readonly string[]) => {
+        fileActions.push([name, String(target)]);
     };
     return {
         ...(await original<typeof import('#lib/services/file-actions.js')>()),
         copyImageWithToast: record('copy'),
-        copyFileWithToast: record('copyAsFile'),
+        copyFilesWithToast: record('copyAsFile'),
         copyPathWithToast: record('copyPath'),
         revealInExplorerReporting: record('openInExplorer')
     };
@@ -479,12 +479,17 @@ describe('acting on one file from the gallery with the key', () => {
                 target,
                 props: {
                     onRename: () => fileActions.push(['viewer rename', '']),
+                    onDialogOpen: () => fileActions.push(['viewer saveAs', '']),
+                    onOpenDesigner: () => fileActions.push(['viewer designer', '']),
                     onFileOperationProgress: () => {}
                 } as never
             }),
             mount(GalleryView, {
                 target,
-                props: { onRename: (path: string) => fileActions.push(['rename', path]) }
+                props: {
+                    onRename: (path: string) => fileActions.push(['rename', path]),
+                    onOpenWindow: (window: string, path: string) => fileActions.push([window, path])
+                }
             })
         ];
         flushSync();
@@ -505,10 +510,13 @@ describe('acting on one file from the gallery with the key', () => {
 
     const SHORTCUTS: [string, KeyboardEventInit][] = [
         ['copy', { key: 'c', code: 'KeyC', ctrlKey: true }],
-        ['copyAsFile', { key: 'c', code: 'KeyC', ctrlKey: true, altKey: true }],
         ['copyPath', { key: 'c', code: 'KeyC', ctrlKey: true, shiftKey: true }],
         ['openInExplorer', { key: 'e', code: 'KeyE', ctrlKey: true, shiftKey: true }],
-        ['rename', { key: 'F2', code: 'F2' }]
+        ['rename', { key: 'F2', code: 'F2' }],
+        ['saveAs', { key: 's', code: 'KeyS', ctrlKey: true }],
+        ['compare', { key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true }],
+        ['removeBackground', { key: 'b', code: 'KeyB' }],
+        ['designer', { key: 'd', code: 'KeyD' }]
     ];
 
     it.each(SHORTCUTS)('%s takes the focused file', (action, keys) => {
@@ -526,6 +534,17 @@ describe('acting on one file from the gallery with the key', () => {
         press(keys);
 
         expect(fileActions).toEqual([]);
+    });
+
+    it('files are copied for Explorer as one selection', () => {
+        const copyAsFile = { key: 'c', code: 'KeyC', ctrlKey: true, altKey: true };
+
+        press(copyAsFile);
+        expect(fileActions).toEqual([]);
+
+        press({ key: 'a', code: 'KeyA', ctrlKey: true });
+        press(copyAsFile);
+        expect(fileActions).toEqual([['copyAsFile', String(PATHS)]]);
     });
 
     it('the hidden viewer file is not turned', () => {

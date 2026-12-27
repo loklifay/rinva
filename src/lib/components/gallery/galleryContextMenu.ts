@@ -2,7 +2,7 @@ import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
 import type { ContextMenuEntry, ContextMenuItem } from '#lib/stores/contextMenu.svelte.js';
 import {
-    copyFileWithToast,
+    copyFilesWithToast,
     copyImageWithToast,
     copyPathWithToast,
     cutFilesWithToast,
@@ -30,10 +30,7 @@ export interface GalleryMenuActions {
      * modifying items are shown.
      */
     readOnly?: boolean;
-    /**
-     * Files for "Cut", "Duplicate", "Copy to..." and "Move to...": the selection when the clicked
-     * file is part of it. Defaults to `path` alone.
-     */
+    /** The selection when the clicked file is part of it. Defaults to `path` alone. */
     targets?: readonly string[];
 }
 
@@ -102,7 +99,7 @@ export function buildGalleryFileMenu(actions: GalleryMenuActions): ContextMenuEn
             label: translate('contextMenu.copyAsFile'),
             icon: 'file',
             shortcut: 'copyAsFile',
-            action: () => copyFileWithToast(path)
+            action: () => void copyFilesWithToast(targets)
         },
         ...(actions.readOnly
             ? []

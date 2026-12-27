@@ -246,11 +246,11 @@ export type ClipboardCopySettings = Pick<
     | 'copyWebpOnlySmaller'
 >;
 
-export async function copyFileToClipboard(
-    path: string,
+export async function copyFilesToClipboard(
+    paths: readonly string[],
     settings: ClipboardCopySettings
 ): Promise<void> {
-    return await invoke('copy_file_to_clipboard', { path, settings });
+    return await invoke('copy_files_to_clipboard', { paths, settings });
 }
 
 /** Puts the files on the clipboard as cut: pasting in Explorer moves them. */
@@ -263,7 +263,7 @@ export async function cutFilesToClipboard(
 
 /**
  * Puts the pixels on the clipboard, for pasting into editors and messengers.
- * {@link copyFileToClipboard} puts the file reference that Explorer expects.
+ * {@link copyFilesToClipboard} puts the file references that Explorer expects.
  */
 export async function copyImageToClipboard(
     path: string,

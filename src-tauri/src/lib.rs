@@ -154,7 +154,7 @@ pub fn run() {
             is_directory,
             get_file_dates,
             set_file_dates,
-            copy_file_to_clipboard,
+            copy_files_to_clipboard,
             copy_image_to_clipboard,
             copy_png_to_clipboard,
             cut_files_to_clipboard,

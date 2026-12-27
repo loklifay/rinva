@@ -1,3 +1,7 @@
+<script lang="ts" module>
+    export type FrameWindow = 'saveAs' | 'compare' | 'removeBackground' | 'designer';
+</script>
+
 <script lang="ts">
     import { onDestroy, untrack } from 'svelte';
     import { galleryStore } from '#lib/stores/gallery.svelte.js';
@@ -11,7 +15,7 @@
     import { toast } from '#lib/stores/toast.svelte.js';
     import { BatchRun } from '#lib/services/batch-run.svelte.js';
     import {
-        copyFileWithToast,
+        copyFilesWithToast,
         copyImageWithToast,
         copyPathWithToast,
         revealInExplorerReporting
@@ -77,6 +81,7 @@
         onBatchDate?: (paths: string[]) => void;
         onBatchPrint?: (paths: string[]) => void;
         onRename?: (path: string) => void;
+        onOpenWindow?: (window: FrameWindow, path: string) => void;
     }
 
     let {
@@ -92,7 +97,8 @@
         onBatchMetadata,
         onBatchDate,
         onBatchPrint,
-        onRename
+        onRename,
+        onOpenWindow
     }: Props = $props();
 
     let searchQuery = $state('');
@@ -411,16 +417,27 @@
 
     const singleFileActions: Partial<Record<ShortcutAction, (path: string) => void>> = {
         copy: (path) => void copyImageWithToast(path),
-        copyAsFile: (path) => void copyFileWithToast(path),
         copyPath: (path) => void copyPathWithToast(path),
         openInExplorer: (path) => void revealInExplorerReporting(path),
-        rename: renameFile
+        rename: renameFile,
+        saveAs: (path) => openWindow('saveAs', path),
+        compare: (path) => openWindow('compare', path),
+        removeBackground: (path) => openWindow('removeBackground', path),
+        designer: (path) => openWindow('designer', path)
     };
+
+    function isImage(path: string): boolean {
+        const entry = galleryStore.state.images.find((listed) => listed.path === path);
+        return entry !== undefined && !entry.isArchive;
+    }
 
     /** The name is edited in the details panel, which shows only images. */
     function renameFile(path: string) {
-        const image = galleryStore.state.images.find((listed) => listed.path === path);
-        if (image && !image.isArchive && !galleryStore.readOnly) onRename?.(path);
+        if (isImage(path) && !galleryStore.readOnly) onRename?.(path);
+    }
+
+    function openWindow(window: FrameWindow, path: string) {
+        if (isImage(path)) onOpenWindow?.(window, path);
     }
 
     /** An open layer owns the keys; the gallery closes its own layers topmost first. */
@@ -449,6 +466,13 @@
         if (action === 'print') {
             e.preventDefault();
             printPaths(gridRef?.keyboardTargets() ?? []);
+            return;
+        }
+
+        if (action === 'copyAsFile') {
+            e.preventDefault();
+            const targets = gridRef?.keyboardTargets() ?? [];
+            if (targets.length > 0) void copyFilesWithToast(targets);
             return;
         }
 

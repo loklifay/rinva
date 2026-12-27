@@ -22,7 +22,7 @@
     } from '#lib/services/tauri/index.js';
     import {
         besideCurrentImage,
-        copyFileWithToast,
+        copyFilesWithToast,
         copyImageWithToast,
         copyPathWithToast,
         cutFilesWithToast,
@@ -193,7 +193,7 @@
     }
 
     async function handleCopyAsFile() {
-        await copyCurrent(copyFileWithToast);
+        await copyCurrent((path) => copyFilesWithToast([path]));
     }
 
     async function handleDelete() {
@@ -271,8 +271,8 @@
         if (currentImage) imageStore.load(currentImage.path);
     }
 
-    function turn(change: () => void) {
-        if (viewerFile() !== null) change();
+    function inViewer(act: () => unknown) {
+        if (viewerFile() !== null) act();
     }
 
     const shortcutHandlers: ShortcutHandlers = {
@@ -294,11 +294,11 @@
         zoomReset: () => imageStore.resetZoom(),
         zoomActual: () => imageStore.zoomToActualSize(),
         fitMode: cycleFitMode,
-        rotateRight: () => turn(() => imageStore.rotate(90)),
-        rotateLeft: () => turn(() => imageStore.rotate(-90)),
-        flipHorizontal: () => turn(() => imageStore.flipH()),
-        flipVertical: () => turn(() => imageStore.flipV()),
-        saveAs: handleSaveAs,
+        rotateRight: () => inViewer(() => imageStore.rotate(90)),
+        rotateLeft: () => inViewer(() => imageStore.rotate(-90)),
+        flipHorizontal: () => inViewer(() => imageStore.flipH()),
+        flipVertical: () => inViewer(() => imageStore.flipV()),
+        saveAs: () => inViewer(handleSaveAs),
         copy: handleCopy,
         copyAsFile: handleCopyAsFile,
         cutFile: handleCutFile,
@@ -331,25 +331,25 @@
             if (path !== null) await copyPathWithToast(path);
         },
         changeFolder: () => onChangeFolder(),
-        rename: () => {
-            if (viewerFile() !== null) onRename();
-        },
+        rename: () => inViewer(onRename),
         miniMap: () => settingsStore.toggleMiniMap(),
         restoreLast: handleRestoreLast,
         findDuplicates: () => onFindDuplicates(),
-        designer: () => onOpenDesigner(),
+        designer: () => inViewer(onOpenDesigner),
         print: handlePrint,
-        compare: () => {
-            if (currentIsShown()) onShowCompare(true);
-        },
+        compare: () =>
+            inViewer(() => {
+                if (currentIsShown()) onShowCompare(true);
+            }),
         slideshow: () => {
             if (galleryStore.state.images.length > 0) {
                 onShowSlideshow(true);
             }
         },
-        removeBackground: () => {
-            if (currentIsShown()) onRemoveBackground();
-        }
+        removeBackground: () =>
+            inViewer(() => {
+                if (currentIsShown()) onRemoveBackground();
+            })
     };
 
     export function getShortcutHandlers(): ShortcutHandlers {

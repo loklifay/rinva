@@ -1,13 +1,13 @@
 import { get } from 'svelte/store';
 import { t } from '#lib/i18n/index.js';
-import { toast } from '#lib/stores/toast.svelte.js';
+import { dismissToast, toast } from '#lib/stores/toast.svelte.js';
 import { errorText } from '#lib/errors.js';
 import { galleryStore } from '#lib/stores/gallery.svelte.js';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import { withFileName } from '#lib/paths.js';
 import { deleteToTrash, restoreDeleted } from '#lib/services/trash.js';
 import {
-    copyFileToClipboard,
+    copyFilesToClipboard,
     copyImageToClipboard,
     copyToClipboard,
     cutFilesToClipboard,
@@ -47,13 +47,25 @@ export function copyImageWithToast(path: string): Promise<void> {
     );
 }
 
-/** Copies a file reference to the clipboard, for pasting in Explorer. */
-export function copyFileWithToast(path: string): Promise<void> {
-    return announce(
-        () => copyFileToClipboard(path, copySettings()),
-        'toast.copiedFileToClipboard',
-        'toast.copyFailed'
-    );
+/** Re-encoding many files takes long, and until it ends a paste gives the old clipboard. */
+const COPY_NOTICE_DELAY = 500;
+
+export async function copyFilesWithToast(paths: readonly string[]): Promise<void> {
+    const translate = get(t);
+    const values = { count: paths.length };
+    let notice: number | null = null;
+    const delay = setTimeout(() => {
+        notice = toast.info(translate('toast.copyingFiles', { values }), { duration: 0 });
+    }, COPY_NOTICE_DELAY);
+    try {
+        await copyFilesToClipboard(paths, copySettings());
+        toast.success(translate('toast.copiedFilesToClipboard', { values }));
+    } catch (e) {
+        toast.error(`${translate('toast.copyFailed')}: ${errorText(e)}`);
+    } finally {
+        clearTimeout(delay);
+        if (notice !== null) dismissToast(notice);
+    }
 }
 
 /** Cuts the files for pasting in Explorer, which moves them. */

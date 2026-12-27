@@ -3,10 +3,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { settingsStore } from '#lib/stores/settings.svelte.js';
 import {
     besideCurrentImage,
-    copyFileWithToast,
+    copyFilesWithToast,
     copyImageWithToast,
     cutFilesWithToast
 } from './file-actions';
+import { dismissToast, getToasts } from '#lib/stores/toast.svelte.js';
 
 const gallery = vi.hoisted(() => ({
     currentImage: null as { path: string } | null,
@@ -61,16 +62,27 @@ describe('save dialog suggestion', () => {
 });
 
 describe('clipboard commands', () => {
-    beforeEach(() => vi.mocked(invoke).mockReset());
+    beforeEach(() => {
+        vi.mocked(invoke).mockReset();
+        for (const { id } of getToasts()) dismissToast(id);
+    });
 
     it.each([
-        ['copy_image_to_clipboard', copyImageWithToast],
-        ['copy_file_to_clipboard', copyFileWithToast]
-    ])('%s gets the copy settings from the store', async (command, copy) => {
-        await copy('D:/photo.png');
+        [
+            'copy_image_to_clipboard',
+            () => copyImageWithToast('D:/photo.png'),
+            { path: 'D:/photo.png' }
+        ],
+        [
+            'copy_files_to_clipboard',
+            () => copyFilesWithToast(['D:/photo.png', 'D:/other.png']),
+            { paths: ['D:/photo.png', 'D:/other.png'] }
+        ]
+    ])('%s gets the copy settings from the store', async (command, copy, files) => {
+        await copy();
 
         expect(invoke).toHaveBeenCalledWith(command, {
-            path: 'D:/photo.png',
+            ...files,
             settings: {
                 anonymizeCopyName: true,
                 copyFormat: 'webp',
@@ -79,6 +91,28 @@ describe('clipboard commands', () => {
                 copyWebpOnlySmaller: false
             }
         });
+    });
+
+    it('a long copy is announced until it ends', async () => {
+        vi.useFakeTimers();
+        const shown = () =>
+            getToasts()
+                .filter((toast) => !toast.dismissing)
+                .map((toast) => toast.message);
+        try {
+            let finish: () => void = () => {};
+            vi.mocked(invoke).mockReturnValueOnce(new Promise<void>((done) => (finish = done)));
+            const copying = copyFilesWithToast(['D:/photo.png']);
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(shown()).toEqual(['toast.copyingFiles']);
+
+            finish();
+            await copying;
+
+            expect(shown()).toEqual(['toast.copiedFilesToClipboard']);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('a cut takes the sidecars as the store says at that moment', async () => {

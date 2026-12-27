@@ -1247,59 +1247,97 @@ impl ClipboardCopySettings {
     }
 }
 
-/// The file the clipboard points at: the original, or a temp copy when `settings` rename or
-/// re-encode it. `decoded` spares a second decode when the caller already has the pixels.
-fn resolve_clipboard_path(
-    path: String,
-    decoded: Option<&DynamicImage>,
-    settings: &ClipboardCopySettings,
-) -> CommandResult<String> {
-    let options = settings.options_for(&path);
-    if !options.anonymize && options.webp.is_none() {
-        return Ok(path);
-    }
-
-    let root = std::env::temp_dir().join(CLIP_ROOT);
-    std::fs::create_dir_all(&root).context("Failed to create clip dir")?;
-    prune_clipboard_copies(&root);
-
-    let dst = make_clip_copy(&root, Path::new(&path), decoded, options)?;
-    Ok(dst.to_string_lossy().into_owned())
+fn clip_root() -> PathBuf {
+    std::env::temp_dir().join(CLIP_ROOT)
 }
 
-/// The directory is unique, not the file name, since recipients read lazily, possibly after the
-/// next copy. Its name is unique across instances (pid) and within a millisecond (counter).
-fn make_clip_copy(
+/// The files the clipboard points at: the originals, or temp copies when `settings` rename or
+/// re-encode them. `decoded` holds the pixels of a single file to spare a second decode.
+fn clipboard_files(
     root: &Path,
-    src: &Path,
+    paths: Vec<String>,
     decoded: Option<&DynamicImage>,
-    options: ClipCopyOptions<'_>,
-) -> CommandResult<PathBuf> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = CLIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = root.join(format!("{:x}-{:x}-{:x}", std::process::id(), stamp, seq));
-    std::fs::create_dir_all(&dir).context("Failed to create clip dir")?;
+    settings: &ClipboardCopySettings,
+) -> CommandResult<Vec<PathBuf>> {
+    let mut copies: Option<ClipCopies> = None;
+    paths
+        .into_iter()
+        .map(|path| {
+            let options = settings.options_for(&path);
+            if !options.anonymize && options.webp.is_none() {
+                return Ok(PathBuf::from(path));
+            }
+            let copies = match &mut copies {
+                Some(copies) => copies,
+                None => {
+                    prune_clipboard_copies(root);
+                    copies.insert(ClipCopies::create(root)?)
+                }
+            };
+            copies.add(Path::new(&path), decoded, options)
+        })
+        .collect()
+}
 
-    let stem = match src.file_stem().and_then(|stem| stem.to_str()) {
-        Some(stem) if !options.anonymize => stem,
-        _ => "image",
-    };
+/// Copies made for one clipboard write, pruned together. The directory is new each time, since
+/// recipients read lazily, possibly after the next copy.
+struct ClipCopies {
+    dir: PathBuf,
+    /// Lowercase names already given out.
+    names: HashSet<String>,
+}
 
-    if let Some(webp_options) = options.webp
-        && let Some(webp) = clip_webp(src, decoded, webp_options)
-    {
-        let dst = dir.join(format!("{stem}.webp"));
-        std::fs::write(&dst, webp).context("Failed to write WebP for clipboard")?;
-        return Ok(dst);
+impl ClipCopies {
+    /// The directory name is unique across instances (pid) and within a millisecond (counter).
+    fn create(root: &Path) -> CommandResult<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = CLIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("{:x}-{:x}-{:x}", std::process::id(), stamp, seq));
+        std::fs::create_dir_all(&dir).context("Failed to create clip dir")?;
+        Ok(Self {
+            dir,
+            names: HashSet::new(),
+        })
     }
 
-    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png");
-    let dst = dir.join(format!("{stem}.{ext}"));
-    std::fs::copy(src, &dst).context("Failed to copy for clipboard")?;
-    Ok(dst)
+    fn add(
+        &mut self,
+        src: &Path,
+        decoded: Option<&DynamicImage>,
+        options: ClipCopyOptions<'_>,
+    ) -> CommandResult<PathBuf> {
+        let stem = match src.file_stem().and_then(|stem| stem.to_str()) {
+            Some(stem) if !options.anonymize => stem,
+            _ => "image",
+        };
+
+        if let Some(webp_options) = options.webp
+            && let Some(webp) = clip_webp(src, decoded, webp_options)
+        {
+            let dst = self.free_path(&format!("{stem}.webp"))?;
+            std::fs::write(&dst, webp).context("Failed to write WebP for clipboard")?;
+            return Ok(dst);
+        }
+
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let dst = self.free_path(&format!("{stem}.{ext}"))?;
+        std::fs::copy(src, &dst).context("Failed to copy for clipboard")?;
+        Ok(dst)
+    }
+
+    fn free_path(&mut self, name: &str) -> CommandResult<PathBuf> {
+        let wanted = self.dir.join(name);
+        std::iter::once(wanted.clone())
+            .chain(numbered_siblings(&wanted))
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| self.names.insert(name.to_string_lossy().to_lowercase()))
+            })
+            .ok_or_else(|| no_free_name(&wanted))
+    }
 }
 
 /// `None` leaves the file as is: its format is not chosen, it has several frames or pages,
@@ -1571,7 +1609,7 @@ fn write_image_to_clipboard(
 }
 
 /// Raster as `PNG`, `CF_DIBV5` (alpha) and `CF_DIB` (Paint, Word), then `CF_HDROP` last so
-/// messengers send the file itself. The name is anonymized as in [`copy_file_to_clipboard`].
+/// messengers send the file itself. The name is anonymized as in [`copy_files_to_clipboard`].
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub async fn copy_image_to_clipboard(
@@ -1584,8 +1622,9 @@ pub async fn copy_image_to_clipboard(
         let img = decode_for_clipboard(&path)?;
         let profile =
             crate::commands::image::embedded_profile(&path).and_then(crate::icc::of_rgb_raster);
-        let file = resolve_clipboard_path(path, Some(&img), &settings)?;
-        write_image_to_clipboard(&img.into_rgba8(), profile, Some(&file)).map(drop)
+        let files = clipboard_files(&clip_root(), vec![path], Some(&img), &settings)?;
+        let file = files.first().map(|file| file.to_string_lossy());
+        write_image_to_clipboard(&img.into_rgba8(), profile, file.as_deref()).map(drop)
     })
     .await?
 }
@@ -1664,20 +1703,26 @@ pub async fn copy_image_to_clipboard(
 
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub async fn copy_file_to_clipboard(
-    path: String,
+pub async fn copy_files_to_clipboard(
+    paths: Vec<String>,
     settings: ClipboardCopySettings,
 ) -> CommandResult<()> {
-    crate::archive::ensure_ready(&path).await?;
-
     crate::blocking::spawn(move || -> CommandResult<()> {
         use clipboard_win::{Clipboard, Setter, formats};
 
-        let path = resolve_clipboard_path(path, None, &settings)?;
+        if paths.is_empty() {
+            return Err("No files to copy".into());
+        }
+        // Unpacking later archive pages must not evict the earlier ones.
+        let _pages = paths
+            .iter()
+            .map(|path| crate::archive::hold_blocking(path))
+            .collect::<CommandResult<Vec<_>>>()?;
+        let files = clipboard_files(&clip_root(), paths, None, &settings)?;
 
         let _clip = Clipboard::new_attempts(10).context("Failed to open clipboard")?;
         formats::RawData(formats::CF_HDROP)
-            .write_clipboard(&cf_hdrop(&[&path]))
+            .write_clipboard(&cf_hdrop(&files))
             .context("Failed to write to clipboard")?;
         Ok(())
     })
@@ -1746,24 +1791,31 @@ pub async fn cut_files_to_clipboard(paths: Vec<String>, with_sidecars: bool) -> 
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub async fn copy_file_to_clipboard(
-    path: String,
+pub async fn copy_files_to_clipboard(
+    paths: Vec<String>,
     settings: ClipboardCopySettings,
 ) -> CommandResult<()> {
-    crate::blocking::spawn(move || copy_file_to_clipboard_sync(path, &settings))
+    crate::blocking::spawn(move || copy_files_to_clipboard_sync(paths, &settings))
         .await
         .context("Task join error")?
 }
 
 #[cfg(not(target_os = "windows"))]
-fn copy_file_to_clipboard_sync(
-    path: String,
+fn copy_files_to_clipboard_sync(
+    paths: Vec<String>,
     settings: &ClipboardCopySettings,
 ) -> CommandResult<()> {
-    let path = resolve_clipboard_path(path, None, settings)?;
+    let files = clipboard_files(&clip_root(), paths, None, settings)?;
 
     #[cfg(target_os = "macos")]
     {
+        let [file] = files.as_slice() else {
+            return Err(CommandError::new(
+                ErrorCode::ClipboardUnsupported,
+                "Only one file at a time can be copied on macOS",
+            ));
+        };
+        let path = file.to_string_lossy();
         let script = format!(
             "set the clipboard to POSIX file \"{}\"",
             path.replace('\\', "\\\\").replace('"', "\\\"")
@@ -1782,7 +1834,9 @@ fn copy_file_to_clipboard_sync(
     {
         use std::io::Write;
 
-        let uri = format!("copy\nfile://{}", path);
+        let uri = files.iter().fold("copy".to_string(), |list, file| {
+            format!("{list}\nfile://{}", file.to_string_lossy())
+        });
         let mut child = std::process::Command::new("xclip")
             .args([
                 "-selection",
@@ -3147,6 +3201,52 @@ mod tests {
         );
         assert!(other.anonymize);
         assert!(other.webp.is_none(), "the format is not chosen");
+    }
+
+    fn make_clip_copy(
+        root: &Path,
+        src: &Path,
+        decoded: Option<&DynamicImage>,
+        options: ClipCopyOptions<'_>,
+    ) -> CommandResult<PathBuf> {
+        ClipCopies::create(root)?.add(src, decoded, options)
+    }
+
+    #[test]
+    fn copies_of_one_selection_have_own_names_and_survive_pruning_together() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("clip");
+        let sources: Vec<PathBuf> = (0..CLIP_KEEP + 4)
+            .map(|index| dir.path().join(format!("{index}.png")))
+            .collect();
+        for (index, source) in sources.iter().enumerate() {
+            std::fs::write(source, index.to_string()).expect("write source");
+        }
+        let settings = ClipboardCopySettings {
+            anonymize_copy_name: true,
+            copy_format: CopyFormat::Original,
+            copy_webp_quality: 80,
+            copy_webp_formats: Vec::new(),
+            copy_webp_only_smaller: false,
+        };
+        let paths = |sources: &[PathBuf]| {
+            sources
+                .iter()
+                .map(|source| source.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let files = clipboard_files(&root, paths(&sources), None, &settings).expect("files");
+        clipboard_files(&root, paths(&sources[..1]), None, &settings).expect("next copy");
+
+        let contents: Vec<String> = files
+            .iter()
+            .map(|file| std::fs::read_to_string(file).expect("read copy"))
+            .collect();
+        let expected: Vec<String> = (0..sources.len()).map(|index| index.to_string()).collect();
+        assert_eq!(contents, expected);
+        assert_eq!(files[0].file_name(), Some("image.png".as_ref()));
+        assert_eq!(files[1].file_name(), Some("image (2).png".as_ref()));
     }
 
     #[test]

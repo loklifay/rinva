@@ -353,6 +353,19 @@ describe('imageStore', () => {
             });
         });
 
+        it('a repeated request waits for the load in progress', async () => {
+            const reply = deferred<ReturnType<typeof frame>>();
+            mockLoadImage.mockReturnValueOnce(reply.promise);
+            void imageStore.load('C:\\photos\\a.tif');
+
+            const repeated = imageStore.load('C:\\photos\\a.tif');
+            reply.resolve(frame('asset:a'));
+            await repeated;
+
+            expect(mockLoadImage).toHaveBeenCalledOnce();
+            expect(imageStore.shows('C:\\photos\\a.tif')).toBe(true);
+        });
+
         describe('the file the view state belongs to', () => {
             beforeEach(async () => {
                 mockLoadImage.mockResolvedValueOnce(frame('asset:a'));

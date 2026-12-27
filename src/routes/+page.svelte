@@ -33,6 +33,7 @@
     import { deleteShownImage } from '#lib/services/delete-shown.js';
     import { BusyIndicator } from '#lib/components/ui/index.js';
     import type GalleryViewComponent from '#lib/components/gallery/GalleryView.svelte';
+    import type { FrameWindow } from '#lib/components/gallery/GalleryView.svelte';
     import ImageCanvas from '#lib/components/viewer/ImageCanvas.svelte';
     import ImageControls from '#lib/components/viewer/ImageControls.svelte';
     import { searchMatchAfter } from '#lib/components/viewer/searchMatch.js';
@@ -205,6 +206,27 @@
             downscaled: imageStore.shownDownscaled
         });
         showLayer('designer');
+    }
+
+    const openFrameWindow: Record<FrameWindow, () => void> = {
+        saveAs: () => void keyboardManagerRef?.handleSaveAs(),
+        compare: () => showLayer('compare'),
+        removeBackground: () => showLayer('removeBg'),
+        designer: openDesignerMode
+    };
+
+    let frameWindowRequest = 0;
+
+    /** These windows take the frame of the current file, so the tile's frame is loaded first. */
+    async function openWindowFromGallery(window: FrameWindow, path: string) {
+        if (!galleryStore.goToPath(path)) return;
+        const request = ++frameWindowRequest;
+        await imageStore.load(path);
+        if (request !== frameWindowRequest || galleryStore.currentImage?.path !== path) return;
+        if (imageStore.shows(path)) openFrameWindow[window]();
+        else if (imageStore.failedToLoad(path)) {
+            toast.error(`${$t('toast.openFailed')}: ${imageStore.state.error}`);
+        }
     }
 
     async function handleOpenFile() {
@@ -883,6 +905,7 @@
                     onRename={(path) => {
                         if (galleryStore.goToPath(path)) startRename();
                     }}
+                    onOpenWindow={openWindowFromGallery}
                 />
             </div>
         {/if}
