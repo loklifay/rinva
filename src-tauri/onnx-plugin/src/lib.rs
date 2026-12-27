@@ -874,6 +874,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read model").len(), 11);
         let reread = FileVersion::of(&path).expect("version");
 
+        // Writes within one tick of the system clock get the same change time.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         std::fs::write(&path, b"other model").expect("replace model");
         std::fs::File::options()
             .write(true)
