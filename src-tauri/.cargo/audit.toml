@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # `zbus` reaches the lock file through the Linux part of `tauri-plugin-opener`, which requires
+    # version 5. Windows builds do not compile it. Remove once the plugin accepts zbus 6.9.
+    "RUSTSEC-2026-0724",
+]
