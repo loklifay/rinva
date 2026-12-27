@@ -1,4 +1,4 @@
-name: Nightly release build
+name: nightly
 
 # Builds the release profile (fat LTO, one codegen unit, `panic = "abort"`, `strip`,
 # `+crt-static`) to catch LTO out-of-memory and link errors before a tag.
