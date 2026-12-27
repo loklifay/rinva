@@ -1,11 +1,6 @@
 <!--
-Rinva is developed by its author, and outside pull requests are rarely
-accepted: a change agreed on in an issue first is reviewed faster than ready
-code that may run against what is already planned. Open an issue before you
-write code.
-
-A typo or an obvious one- or two-line fix is the exception and can be sent
-right away.
+Pull requests are rarely merged as they are, CONTRIBUTING.md explains why.
+Please open an issue first and link it below.
 -->
 
 ## What changes
@@ -14,10 +9,7 @@ right away.
 
 ## Why this way
 
-<!--
-What else was considered and why this was chosen. The less obvious the change,
-the more the "why" matters: it also goes into the code comment.
--->
+<!-- What else was considered and why this was chosen. -->
 
 Related issue: #
 
@@ -40,3 +32,4 @@ All eight steps, the same ones CI runs:
 - [ ] New UI strings are added to both `en` and `ru`
 - [ ] Comments explain "why" and do not retell the code
 - [ ] The commit title is a single-line Conventional Commit
+- [ ] I have read and agree to the [Contributor License Agreement](https://github.com/loklifay/rinva/blob/main/CLA.md)

@@ -192,7 +192,7 @@ Rinva разрабатывает один человек, и проверена 
 который просит форма, лежит в Настройки → Поведение → Диагностика. Идеи и вопросы —
 в [Discussions](https://github.com/loklifay/rinva/discussions). Pull request
 принимаются редко, поэтому сначала откройте issue — кроме опечатки или
-очевидной правки в пару строк. Уязвимости — через [SECURITY.md](SECURITY.md),
+очевидной правки в пару строк, подробнее в [CONTRIBUTING.md](CONTRIBUTING.md). Уязвимости — через [SECURITY.md](SECURITY.md),
 а не в трекер. Что вошло в каждый выпуск — в его описании на странице
 [Releases](https://github.com/loklifay/rinva/releases).
 
@@ -200,7 +200,8 @@ Rinva разрабатывает один человек, и проверена 
 
 Copyright © 2026 loklifay. Rinva — свободная программа под
 [European Union Public Licence 1.2](LICENSE). Сторонние компоненты и их
-лицензии перечислены в [THIRD-PARTY.md](THIRD-PARTY.md).
+лицензии перечислены в [THIRD-PARTY.md](THIRD-PARTY.md). Вклад в проект
+принимается на условиях [Contributor License Agreement](CLA.md).
 
 ---
 

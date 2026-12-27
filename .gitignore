@@ -5,6 +5,8 @@
 !.gitignore
 !.prettierignore
 !.prettierrc
+!CLA.md
+!CONTRIBUTING.md
 !LICENSE
 !NOTICE
 !README.md

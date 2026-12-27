@@ -188,7 +188,7 @@ machines. Expect rough edges, and please
 form asks for is under Settings → Behavior → Diagnostics. Ideas and questions go
 to [Discussions](https://github.com/loklifay/rinva/discussions). Pull requests are
 rarely accepted, so open an issue first, except for a typo or an obvious
-two-line fix. Security issues go to [SECURITY.md](SECURITY.md), not the
+two-line fix, see [CONTRIBUTING.md](CONTRIBUTING.md). Security issues go to [SECURITY.md](SECURITY.md), not the
 tracker. What changed in each release is in its notes on the
 [Releases](https://github.com/loklifay/rinva/releases) page.
 
@@ -196,7 +196,8 @@ tracker. What changed in each release is in its notes on the
 
 Copyright © 2026 loklifay. Rinva is free software under the
 [European Union Public Licence 1.2](LICENSE). Third-party components and their
-licenses are listed in [THIRD-PARTY.md](THIRD-PARTY.md).
+licenses are listed in [THIRD-PARTY.md](THIRD-PARTY.md). Contributions are made
+under the [Contributor License Agreement](CLA.md).
 
 ---
 
